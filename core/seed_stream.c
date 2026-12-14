@@ -11,7 +11,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-typedef char sm_arena_fits[(sizeof(sm_brain) <= SM_MMAP_BYTES) ? 1 : -1];
+typedef char sm_arena_fits[(sizeof(sm_brain) <= SM_ARENA_MAX) ? 1 : -1];
 
 static void sm_brain_zero(sm_brain *b) {
     memset(b, 0, sizeof(*b));
@@ -31,14 +31,14 @@ int sm_brain_open(sm_brain **out, const char *path, uint64_t seed, int create) {
         close(fd);
         return -1;
     }
-    if ((uint64_t)st.st_size < (uint64_t)SM_MMAP_BYTES) {
-        if (ftruncate(fd, (off_t)SM_MMAP_BYTES) != 0) {
+    if ((uint64_t)st.st_size < (uint64_t)sizeof(sm_brain)) {
+        if (ftruncate(fd, (off_t)sizeof(sm_brain)) != 0) {
             close(fd);
             return -1;
         }
-        fresh = 1;
+        fresh = st.st_size == 0;
     }
-    base = mmap(NULL, SM_MMAP_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    base = mmap(NULL, sizeof(sm_brain), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
     if (base == MAP_FAILED) return -1;
 
@@ -48,13 +48,13 @@ int sm_brain_open(sm_brain **out, const char *path, uint64_t seed, int create) {
         sm_brain_setup(b, seed);
         b->mapped = 1;
         b->map_base = base;
-        b->map_len = SM_MMAP_BYTES;
+        b->map_len = sizeof(sm_brain);
         snprintf(b->path, sizeof(b->path), "%s", path);
         msync(base, sizeof(sm_meta), MS_SYNC);
     } else {
         b->mapped = 1;
         b->map_base = base;
-        b->map_len = SM_MMAP_BYTES;
+        b->map_len = sizeof(sm_brain);
         snprintf(b->path, sizeof(b->path), "%s", path);
     }
     *out = b;
@@ -65,7 +65,7 @@ void sm_brain_sync(sm_brain *b) {
     if (!b) return;
     b->meta.magic = SM_MAGIC;
     b->meta.version = SM_VERSION;
-    if (b->mapped && b->map_base) msync(b->map_base, SM_MMAP_BYTES, MS_SYNC);
+    if (b->mapped && b->map_base) msync(b->map_base, b->map_len, MS_SYNC);
 }
 
 void sm_brain_close(sm_brain *b) {

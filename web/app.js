@@ -235,7 +235,9 @@
     $("#m-params").textContent = fmt(s.params);
 
     $("#cycle-indicator").textContent =
-      s.sleep_pressure > 0.7 ? "sleepy — consolidation near" : "awake · " + s.wake_cycles + " wakes";
+      s.sleep_pressure > 0.7
+        ? "sleepy — consolidation near"
+        : `awake · ${s.wake_cycles} wakes · ${s.sleep_cycles} sleeps`;
     $("#dream").textContent = s.dream || s.last_thought || "";
     $("#nurture-btn").textContent = s.stage === 0 ? "Feed womb batch" : "Feed pathway batch";
 

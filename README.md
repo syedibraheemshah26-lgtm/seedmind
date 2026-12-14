@@ -209,8 +209,8 @@ the Python layer never touches brain memory directly.
 ./bin/seedmind-core --body                                     # print the avatar HTML
 ```
 
-`make bench` reports peak RSS; the engine typically uses **4–6 MB** while the
-arena reserves 48 MB of virtual address space.
+`make bench` reports peak RSS; the engine typically uses **4–5 MB**, and the
+whole brain is one memory-mapped arena of about **1.7 MB** (`sizeof(sm_brain)`).
 
 ---
 

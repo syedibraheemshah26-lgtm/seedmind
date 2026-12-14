@@ -19,8 +19,10 @@ Peak RSS must stay **under 100 MB** (currently ~5 MB).
 ## Architecture invariants
 
 * `core/seed_core.h` defines one `sm_brain` struct that is memory-mapped
-  directly (`core/seed_stream.c`). It must always fit inside `SM_MMAP_BYTES`
-  (48 MB virtual, a few MB touched). There is a compile-time size assert.
+  directly (`core/seed_stream.c`). It must stay under `SM_ARENA_MAX` (4 MB)
+  and currently weighs ~1.7 MB, which keeps `brain.mmap` under the 2 MB seed
+  budget. There is a compile-time size assert; bump `SM_VERSION` whenever the
+  struct layout changes so stale arenas are reinitialised.
 * All brain state lives in that struct. Do not add heap pointers to it.
 * The server never touches brain memory: it speaks JSONL to
   `bin/seedmind-core --serve --state <mmap>`. One core process per seed.

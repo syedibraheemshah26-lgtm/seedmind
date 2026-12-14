@@ -355,7 +355,13 @@ static int sm_stopword(const char *w) {
         "not", "no", "my", "me", "us", "them", "there", "who", "do", "does", "did", "so",
         "but", "if", "then", "than", "as", "by", "from", "have", "has", "had", "can",
         "will", "would", "could", "should", "its", "our", "your", "their", "he", "she",
-        "what", "why", "how", "when", "where", "who", "which", "whose", "whom"};
+        "what", "why", "how", "when", "where", "who", "which", "whose", "whom",
+        "his", "her", "him", "hers", "mine", "ours", "yours", "itself", "himself",
+        "herself", "themselves", "anyone", "everyone", "someone", "something",
+        "anything", "everything", "nothing", "each", "other", "another", "some",
+        "any", "all", "more", "most", "very", "just", "also", "only", "into", "over",
+        "under", "about", "after", "before", "again", "still", "then", "now", "here",
+        "there", "been", "being", "because", "while", "much", "many", "own", "same"};
     size_t i;
     if (strlen(w) < 3) return 1;
     for (i = 0; i < sizeof(stop) / sizeof(stop[0]); i++)
