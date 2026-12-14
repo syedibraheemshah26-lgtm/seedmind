@@ -28,6 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import invention  # noqa: E402
 import organs  # noqa: E402
 import pathway  # noqa: E402
+import sensors  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 WEB = ROOT / "web"
@@ -190,11 +191,17 @@ class Seed:
         self._last_config = None
         self._last_sleep_emit = 0.0
         self._tick = 0
+        self._stranger_announced = False
         self.organs = organs.Organs(self.dir)
         self.meta.setdefault("cortex_max", DEFAULT_CORTEX_MAX)
         self.meta.setdefault("cortex_path", "")
         self.meta.setdefault("invention", True)
         self.meta.setdefault("inventions", [])
+        self.meta.setdefault(
+            "sensors",
+            {"mic_permission": sensors.PERM_AUTO, "cam_permission": sensors.PERM_AUTO,
+             "mic_live": False, "cam_live": False},
+        )
         self.bond = self._load_bond()
 
     # -- persistence ------------------------------------------------------
@@ -224,6 +231,7 @@ class Seed:
             "last_seen": 0.0,
             "shared_glyphs": [],
             "projects": [],
+            "discretion": {"mode": "normal", "reason": "", "since": 0},
             "created": now(),
         }
         try:
@@ -305,6 +313,7 @@ class Seed:
         cortex = self.meta.get("cortex", {}) or {}
         lv = self.invention_level()
         pending = self.meta.get("pending_invention") or None
+        senses = sensors.status(self.meta)
         try:
             self.core.call(
                 cmd="proprio",
@@ -320,6 +329,13 @@ class Seed:
                 pending_invention=1 if pending else 0,
                 invention_title=str((pending or {}).get("title", ""))[:60],
                 cortex_dir=str(self.cortex_file.parent),
+                mic_connected=1 if senses["mic_connected"] else 0,
+                mic_permission=senses["mic_permission"],
+                mic_active=1 if senses["mic_active"] else 0,
+                cam_connected=1 if senses["cam_connected"] else 0,
+                cam_permission=senses["cam_permission"],
+                cam_active=1 if senses["cam_active"] else 0,
+                discretion=1 if self.discretion_view()["active"] else 0,
             )
         except CoreError:
             return
@@ -338,6 +354,101 @@ class Seed:
             )
         except CoreError:
             return
+
+    # -- senses -----------------------------------------------------------
+    def discretion_view(self) -> dict:
+        d = self.bond.get("discretion") or {}
+        mode = str(d.get("mode", "normal"))
+        return {
+            "mode": mode,
+            "active": mode == "low_profile",
+            "reason": str(d.get("reason", "")),
+            "since": d.get("since", 0),
+        }
+
+    def sensor_view(self) -> dict:
+        view = sensors.status(self.meta)
+        view["discretion"] = self.discretion_view()
+        return view
+
+    def set_sensors(self, payload: dict) -> dict:
+        with self.lock:
+            st = self.meta.setdefault("sensors", {})
+            for key in ("mic_permission", "cam_permission"):
+                if key in payload:
+                    try:
+                        st[key] = max(0, min(2, int(payload[key])))
+                    except (TypeError, ValueError):
+                        pass
+            for key in ("mic_live", "cam_live"):
+                if key in payload:
+                    st[key] = bool(payload[key])
+            self.save()
+            self.sync_proprio()
+            return self.sensor_view()
+
+    def set_discretion(self, mode: str | None = None, reason: str = "") -> dict:
+        with self.lock:
+            d = self.bond.setdefault("discretion", {"mode": "normal", "reason": "", "since": 0})
+            if mode in ("normal", "low_profile") and mode != d.get("mode"):
+                d["since"] = now()
+                d["mode"] = mode
+            if reason:
+                d["reason"] = reason[:120]
+            self.save_bond()
+            self.sync_proprio()
+            return self.discretion_view()
+
+    def hear(self, pcm_b64: str, rate: int = 16000) -> dict:
+        """Compile a PCM frame straight into Mentalese: no transcription."""
+        with self.lock:
+            self.start()
+            self.sync_proprio()
+            r = self.core.call(cmd="audio", pcm=pcm_b64, rate=int(rate))  # type: ignore[union-attr]
+            audio = r.get("audio", {})
+            if audio.get("heard"):
+                self.meta["last_heard"] = {"prosody": audio.get("prosody", ""), "t": now()}
+                self.bond["warmth"] = min(1.0, float(self.bond.get("warmth", 0.35)) + 0.004)
+                self.save_bond()
+                self.save()
+                BUS.emit(self.id, "hearing", audio)
+            return {"ok": True, "audio": audio, "vision": r.get("vision", {}),
+                    "proprio": r.get("proprio", {})}
+
+    def see(self, payload: dict) -> dict:
+        with self.lock:
+            self.start()
+            self.sync_proprio()
+            r = self.core.call(
+                cmd="vision",
+                motion=float(payload.get("motion", 0) or 0),
+                presence=float(payload.get("presence", 0) or 0),
+                salience=float(payload.get("salience", 0) or 0),
+                dx=float(payload.get("dx", 0) or 0),
+                dy=float(payload.get("dy", 0) or 0),
+                face=int(payload.get("face", 0) or 0),
+                trust=1 if payload.get("trust") else 0,
+            )  # type: ignore[union-attr]
+            vision = r.get("vision", {})
+            if vision.get("stranger") and not self._stranger_announced:
+                self._stranger_announced = True
+                BUS.emit(self.id, "visitor", {"stranger": True, "scene": vision.get("scene", "")})
+            elif not vision.get("stranger"):
+                self._stranger_announced = False
+            return {"ok": True, "vision": vision, "audio": r.get("audio", {})}
+
+    def speak_aloud(self, text: str) -> dict:
+        with self.lock:
+            self.start()
+            self.sync_proprio()
+            return self.core.call(cmd="voice", text=str(text)[:400])  # type: ignore[union-attr]
+
+    def trust_visitor(self) -> None:
+        """The user vouched for whoever is in frame."""
+        with self.lock:
+            self.start()
+            self.core.call(cmd="vision", trust=1, motion=0, presence=0, salience=0)  # type: ignore[union-attr]
+            self.set_discretion("normal", "visitor introduced as trusted")
 
     def note_visit(self) -> bool:
         last = float(self.bond.get("last_seen") or 0)
@@ -483,9 +594,35 @@ class Seed:
             self.sync_from(st)
             return st
 
+    DISCRETION_HINTS = (
+        (re.compile(r"\b(keep|stay)\s+(a\s+)?low[- ]profile\b|\bbe\s+discreet\b|"
+                    r"\bstay\s+(quiet|hidden)\b|don'?t\s+reveal\s+yourself|"
+                    r"do\s+not\s+reveal\s+yourself|\bdon'?t\s+speak\b|"
+                    r"\bnot\s+in\s+front\s+of\b", re.I),
+         "low_profile", "asked to stay low profile"),
+        (re.compile(r"\bthis\s+person\s+knows\s+you\b|\bthey\s+know\s+you\b|"
+                    r"\ba\s+friend\s+of\s+mine\b", re.I),
+         "trust", "visitor introduced as trusted"),
+        (re.compile(r"\b(it'?s|it is)\s+safe\b|\ball\s+clear\b|\byou\s+can\s+speak\b|"
+                    r"\bwe'?re\s+alone\b|\bno\s+one\s+(else\s+)?is\s+here\b", re.I),
+         "normal", "told it is safe to speak"),
+    )
+
+    def _apply_discretion_hint(self, text: str) -> None:
+        """Discretion is deduced from natural conversation, never a switch only."""
+        for pattern, mode, reason in self.DISCRETION_HINTS:
+            if pattern.search(text):
+                if mode == "trust":
+                    self.trust_visitor()
+                else:
+                    self.set_discretion(mode, reason)
+                BUS.emit(self.id, "discretion", self.discretion_view())
+                return
+
     def chat(self, text: str) -> dict:
         with self.lock:
             self.start()
+            self._apply_discretion_hint(text)
             self.refresh_scaffolding()
             self._apply_config()
             self.sync_proprio()
@@ -524,6 +661,11 @@ class Seed:
             self.sync_bond(returning=returning)
             self.sync_proprio()
             r = self.core.call(cmd="greet")  # type: ignore[union-attr]
+            if r.get("held"):
+                r["held"] = True
+                r["reason"] = "low profile with an unrecognised visitor"
+                r["discretion"] = self.discretion_view()
+                return r
             self.sync_from(r)
             self.meta["last_greeting"] = r.get("reply", "")
             pending = self.meta.pop("pending_invention", None)
@@ -875,6 +1017,9 @@ class Seed:
             "cortex": self._cortex_view(st),
             "cortex_awake": bool(st.get("cortex_awake", 0)),
             "proprio": st.get("proprio", {}),
+            "senses": st.get("senses", {}),
+            "sensors": self.sensor_view(),
+            "discretion": self.discretion_view(),
             "bond": self.bond_view(),
             "invention": {
                 "level": self.invention_level(),
@@ -1088,6 +1233,14 @@ class Handler(BaseHTTPRequestHandler):
                              "test_mode": TEST_MODE,
                              "pathway": pathway.corpus_stats()})
             return
+        if path == "/api/sensors":
+            self._json(200, {
+                "ok": True,
+                "hardware": sensors.probe(force=bool(query.get("force", ["0"])[0] == "1")),
+                "permissions": sensors.PERMISSION_LABELS,
+                "browser": {"webaudio": True, "mediadevices": True},
+            })
+            return
         if path == "/api/seeds":
             out = []
             for seed in MANAGER.all():
@@ -1164,7 +1317,8 @@ class Handler(BaseHTTPRequestHandler):
         m = re.fullmatch(
             r"/api/seeds/([0-9a-f]+)/"
             r"(chat|sleep|config|nurture|body|rename|greet|pause|resume|cortexcap|advance|"
-            r"bond|invention|invent|organs/forge|organs/run|organs/trust)",
+            r"bond|invention|invent|organs/forge|organs/run|organs/trust|"
+            r"sensors|audio|vision|voice|discretion)",
             path,
         )
         if not m:
@@ -1231,6 +1385,48 @@ class Handler(BaseHTTPRequestHandler):
             view = seed.set_callsign(str(body.get("callsign", "")))
             BUS.emit(sid, "bond", view)
             self._json(200, {"ok": True, "bond": view})
+            return
+        if action == "sensors":
+            view = seed.set_sensors(body)
+            BUS.emit(sid, "sensors", view)
+            self._json(200, {"ok": True, "sensors": view})
+            return
+        if action == "audio":
+            pcm = str(body.get("pcm", ""))
+            if not pcm:
+                self._json(400, {"error": "pcm required"})
+                return
+            if not seed.sensor_view()["mic_active"]:
+                self._json(409, {"ok": False, "muted": True,
+                                 "error": "the microphone is muted or not connected"})
+                return
+            result = seed.hear(pcm, int(body.get("rate", 16000)))
+            self._json(200, result)
+            return
+        if action == "vision":
+            if not seed.sensor_view()["cam_active"]:
+                self._json(409, {"ok": False, "disabled": True,
+                                 "error": "the camera is disabled or not connected"})
+                return
+            result = seed.see(body)
+            self._json(200, result)
+            return
+        if action == "voice":
+            result = seed.speak_aloud(str(body.get("text", "")))
+            if result.get("held"):
+                BUS.emit(sid, "voice", {"held": True})
+            self._json(200, result)
+            return
+        if action == "discretion":
+            mode = str(body.get("mode", ""))
+            if mode == "trust":
+                seed.trust_visitor()
+                view = seed.discretion_view()
+            else:
+                view = seed.set_discretion(mode if mode in ("normal", "low_profile") else None,
+                                           str(body.get("reason", "")))
+            BUS.emit(sid, "discretion", view)
+            self._json(200, {"ok": True, "discretion": view})
             return
         if action == "invention":
             seed.meta["invention"] = bool(body.get("enabled", True))

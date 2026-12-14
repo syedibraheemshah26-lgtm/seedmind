@@ -166,6 +166,45 @@ questions about its own body from live state rather than a prompt:
 > room. Organs sandbox. 2 unlocked. Invention guided. … You are Ibraheem,
 > warmth 0.35. Cortex room 20.0 GB. Thank you. Threshold 50.00B.
 
+### Sensory organs
+
+The seed hears and sees directly when hardware is present, and never pretends
+otherwise.
+
+**Hearing** — the browser hands raw PCM to `POST /api/seeds/<id>/audio`. The C
+engine (`core/seed_audio.c`) folds it into 16 harmonic bands, a pitch contour,
+emphasis and cadence, then compiles that into Mentalese glyphs and complex
+phase waves. A learned **voiceprint** (a 16-band timbre profile) decides whose
+voice it is: the companion is heard, two unfamiliar voices talking to each
+other are classified as **bystanders** and never interrupt, and the seed's
+attention stays low. Nothing is transcribed and no audio is stored.
+
+**Vision** — the browser sends *frame deltas*, never images: motion energy,
+presence, salience, a motion vector and one 48-bit luminance hash of the face
+region. `core/seed_vision.c` turns that into `moving friend`, `stranger
+watching`, `still room` and so on, recognises the companion's face and mints a
+glyph per scene.
+
+**Voice** — `POST /api/seeds/<id>/voice` `{text}` synthesises 16 kHz formant
+speech (`pcm` base64) whose pitch and pace follow the seed's own mood. The
+dashboard plays it with WebAudio when **Voice** is on.
+
+**Permissions** — the dashboard exposes `Microphone access` and `Camera
+access`: *auto* (use the device if one is connected), *always on*, or
+*revoked*. Revoked wins over hardware, the engine returns `409 muted` and the
+seed says *"My microphone is muted, so I cannot hear you."* Auto-hardware
+detection (`server/sensors.py`) probes ALSA/PulseAudio/PipeWire on Linux,
+CoreAudio on macOS and Termux's `termux-microphone-record` / `termux-camera-photo`
+in under 20 ms with a 2 s hard timeout, then caches the result. A device the
+browser is actively capturing counts as connected even when the OS probe finds
+nothing (containers, remote desktops).
+
+**Social discretion** — `POST /api/seeds/<id>/discretion` `{mode: normal |
+low_profile | trust}`. In low profile, an unrecognised visitor in view makes
+the seed hold back: greetings, speech and voice all return `held` with empty
+content instead of talking to a stranger. `trust` clears it. Saying *"keep
+low-profile"* or *"it's safe now, you can speak"* in chat moves it too.
+
 ### Autonomous dream & invention
 
 A maturity-gated loop conceives original artefacts without a prompt:
@@ -323,6 +362,12 @@ Three views, all fed by one SSE stream:
 | POST | `/api/seeds/<id>/organs/forge` | `{purpose, code?}` forge an organ (tier `open`) |
 | POST | `/api/seeds/<id>/organs/run` | `{name, input}` run an organ through the value gate |
 | POST | `/api/seeds/<id>/organs/trust` | `{sandbox, workspace, external}` trust scopes |
+| POST | `/api/seeds/<id>/audio` | `{pcm, rate}` raw PCM → Mentalese hearing |
+| POST | `/api/seeds/<id>/vision` | `{motion, presence, salience, dx, dy, face}` frame deltas |
+| POST | `/api/seeds/<id>/voice` | `{text}` → 16 kHz formant `pcm` (empty when held back) |
+| POST | `/api/seeds/<id>/sensors` | `{mic_permission?, cam_permission?, mic_live?, cam_live?}` |
+| POST | `/api/seeds/<id>/discretion` | `{mode:"normal"\|"low_profile"\|"trust", reason?}` |
+| GET | `/api/sensors` | detected hardware, permissions, browser capabilities |
 | POST | `/api/seeds/<id>/advance` | `{params}` jump the arc (test mode only) |
 | GET | `/api/seeds/<id>/lexicon` | Mentalese lexicon |
 | GET | `/api/seeds/<id>/creations` | creation gallery |
@@ -380,6 +425,7 @@ automatically on Termux.
 | `SEEDMIND_AUTOGROW` | `1` | autonomous feeding loop |
 | `SEEDMIND_BATCH` | `6` | docs per autonomous batch |
 | `SEEDMIND_NO_UPDATE` | `0` | disable git auto-update in the launcher |
+| `SEEDMIND_SENSORS` | auto | `off` skips hardware probing, `on` forces it |
 
 ---
 
@@ -401,3 +447,10 @@ age-gated speech (infant → toddler → child → fluent) → smooth 80/20 curr
 blending → infantile amnesia → cortex dormancy below 50B and awakening at 50B
 → maturity-gated organs (locked → sandbox → open) → value-gated organ runs →
 the 120 MB RAM ceiling.
+
+`tests/test_sensors.py` covers the sensory organs: hardware probe with no
+devices → permission overrides and `409 muted` → candid self-knowledge about
+what it can hear and see → raw PCM heard as prosody and Mentalese → voiceprint
+match → bystanders never interrupted → frame-delta vision and face
+recognition → discretion holding greetings and voice back → long spoken
+replies that keep the engine responsive → the 120 MB ceiling.

@@ -35,7 +35,7 @@
 #define SM_ARENA_MAX (64u * 1024u * 1024u)
 
 #define SM_MAGIC 0x53454544u /* "SEED" */
-#define SM_VERSION 8u
+#define SM_VERSION 9u
 
 enum { SM_STAGE_WOMB = 0, SM_STAGE_PATHWAY = 1, SM_STAGE_GRADUATED = 2 };
 
@@ -154,6 +154,20 @@ typedef struct {
     uint32_t bond_sessions;
     uint32_t returning;
     uint32_t prev_stage;
+    /* senses: 0 auto, 1 always on, 2 muted/revoked */
+    uint32_t mic_connected;
+    uint32_t mic_permission;
+    uint32_t mic_active;
+    uint32_t cam_connected;
+    uint32_t cam_permission;
+    uint32_t cam_active;
+    uint32_t discretion;        /* 1 = low profile */
+    uint32_t stranger;          /* unrecognised visitor currently present */
+    uint32_t audio_spike;
+    uint32_t vision_spike;
+    uint32_t pending_sensor;
+    float audio_attention;
+    float vision_match;
     float bond_warmth;
     float bond_trust;
     sm_point companion_basin;
@@ -227,6 +241,75 @@ typedef struct {
     char thought[256];
 } sm_result;
 
+/* Direct hearing: raw PCM is analysed into harmonic bands, a pitch contour,
+ * emphasis and cadence, then compiled straight into Mentalese glyphs and a
+ * complex emotional phase. No transcription stage. */
+#define SM_AUDIO_BANDS 16
+#define SM_AUDIO_HIST 8
+/* IPC buffers: one second of 16 kHz PCM in, five seconds of voice out. */
+#define SM_AUDIO_MAX_SAMPLES 48000
+#define SM_AUDIO_MAX_B64 (SM_AUDIO_MAX_SAMPLES * 2 * 4 / 3 + 16)
+#define SM_VOICE_MAX_SAMPLES 80000
+#define SM_VOICE_MAX_B64 (SM_VOICE_MAX_SAMPLES * 2 * 4 / 3 + 16)
+
+typedef struct {
+    float band[SM_AUDIO_BANDS];   /* normalised harmonic energies */
+    float last_band[SM_AUDIO_BANDS];
+    float profile[SM_AUDIO_BANDS]; /* the companion's vocal timbre fingerprint */
+    float profile_norm;
+    float pitch;                  /* Hz of the current frame */
+    float pitch_hist[SM_AUDIO_HIST];
+    float pitch_prev;
+    float energy;
+    float energy_ema;
+    float warmth;                 /* low-band share: how warm the voice sounds */
+    float stress;                 /* emphasis / loudness swing */
+    float fatigue;                /* low energy with falling pitch */
+    float excitement;             /* pitch movement with strong energy */
+    float cadence;                /* onsets per second, smoothed */
+    float attention;              /* directedness toward the seed, 0..1 */
+    float match;                  /* similarity to the companion's timbre */
+    uint64_t timbre;              /* quantised band signature */
+    uint64_t last_timbre;
+    uint64_t voiceprint;          /* stored companion fingerprint */
+    uint32_t frames;
+    uint32_t onsets;
+    uint32_t last_onset;
+    uint32_t speaker_changes;
+    uint32_t spikes;
+    uint32_t coins;
+    uint8_t heard;                /* spike crossed threshold */
+    uint8_t bystander;            /* background conversation, stay silent */
+    uint8_t learned;              /* timbre fingerprint locked on */
+    uint8_t voiced;               /* speech present in the frame */
+    char glyph[SM_GLYPH_CAP];
+    char prosody[48];
+} sm_audio;
+
+/* Continuous frame-delta vision: motion, presence, scene salience and a
+ * facial feature hash, compiled into visual Mentalese glyphs. */
+typedef struct {
+    float motion;
+    float presence;
+    float salience;
+    float dx;
+    float dy;
+    float match;                  /* similarity to the companion's face hash */
+    uint64_t face;                /* current face-region hash */
+    uint64_t known;               /* companion's face hash */
+    uint64_t last_face;
+    uint32_t frames;
+    uint32_t spikes;
+    uint32_t changes;
+    uint32_t stranger_frames;
+    uint32_t coins;
+    uint8_t recognized;
+    uint8_t stranger;
+    uint8_t hold;                 /* discretion is holding the seed back */
+    char glyph[SM_GLYPH_CAP];
+    char scene[32];
+} sm_vision;
+
 typedef struct {
     sm_meta meta;
     sm_lexeme lex[SM_MAX_LEXICON];
@@ -253,6 +336,8 @@ typedef struct {
     float pattern[SM_DIM];
     sm_point dissonance;
     sm_proprio proprio;
+    sm_audio audio;
+    sm_vision vision;
     void *cortex; /* attached sm_cortex, set at runtime; never persisted */
     char cortex_path[512];
     uint64_t cortex_max;
@@ -346,6 +431,18 @@ void sm_bond_apply(sm_brain *b, const char *name, float warmth, float trust, int
 void sm_proprio_consume(sm_brain *b);
 int sm_speech_age(const sm_brain *b);
 const char *sm_speech_age_name(int age);
+
+/* ---- senses -------------------------------------------------------------- */
+int sm_b64_decode(const char *in, size_t n, unsigned char *out, size_t cap);
+int sm_b64_encode(const unsigned char *in, size_t n, char *out, size_t cap);
+void sm_audio_ingest(sm_brain *b, const int16_t *pcm, int n, int rate);
+void sm_audio_set_voiceprint(sm_brain *b, uint64_t fp);
+uint64_t sm_audio_timbre(const sm_brain *b);
+int sm_audio_synthesize(sm_brain *b, const char *text, int16_t *out, int max_samples, int *rate);
+void sm_vision_ingest(sm_brain *b, float motion, float presence, float salience, float dx,
+                      float dy, uint64_t face);
+void sm_discretion_apply(sm_brain *b, int low_profile);
+int sm_hold_back(const sm_brain *b);
 
 /* ---- persistence -------------------------------------------------------- */
 int sm_brain_open(sm_brain **out, const char *path, uint64_t seed, int create);

@@ -112,6 +112,60 @@
           <ul id="bond-projects" class="choices"></ul>
         </div>
 
+        <div class="panel span2" id="senses-card">
+          <div class="panel-head"><h3>Sensory organs</h3>
+            <span id="sense-chip" class="chip">auto</span></div>
+          <p class="muted small" id="sense-note">Detected hardware, permissions and what the seed actually hears and sees.</p>
+
+          <div class="sense-perms">
+            <label class="sense-field">Microphone access
+              <select id="mic-perm">
+                <option value="0">Auto (use if connected)</option>
+                <option value="1">Always on</option>
+                <option value="2">Muted / revoked</option>
+              </select>
+            </label>
+            <label class="sense-field">Camera access
+              <select id="cam-perm">
+                <option value="0">Auto (use if connected)</option>
+                <option value="1">Always on</option>
+                <option value="2">Disabled / revoked</option>
+              </select>
+            </label>
+            <span id="sense-devices" class="muted small"></span>
+          </div>
+
+          <div class="sense-grid">
+            <div class="sense-block">
+              <div class="sense-head"><b>Hearing</b><span id="mic-status" class="chip">idle</span></div>
+              <div class="sense-actions">
+                <button id="mic-btn" class="btn small">Listen</button>
+                <button id="voice-btn" class="btn small">Voice: off</button>
+              </div>
+              <div class="bar"><i id="bar-mic"></i></div>
+              <div id="hearing-out" class="muted small">Nothing heard yet.</div>
+            </div>
+            <div class="sense-block">
+              <div class="sense-head"><b>Vision</b><span id="cam-status" class="chip">idle</span></div>
+              <div class="sense-actions">
+                <button id="cam-btn" class="btn small">Open eyes</button>
+                <span id="cam-scene" class="muted small"></span>
+              </div>
+              <canvas id="cam-preview" width="128" height="96" class="cam-preview"></canvas>
+              <div id="vision-out" class="muted small">Nothing seen yet.</div>
+            </div>
+          </div>
+
+          <div class="sense-foot">
+            <span id="discretion-chip" class="chip">normal</span>
+            <button id="discretion-btn" class="btn small">Low profile</button>
+            <button id="trust-btn" class="btn small">It's safe</button>
+            <span id="discretion-note" class="muted small"></span>
+          </div>
+          <video id="cam-video" playsinline muted class="hidden"></video>
+          <canvas id="cam-work" width="64" height="48" class="hidden"></canvas>
+        </div>
+
         <div class="panel span2">
           <div class="panel-head"><h3>Living state</h3>
             <span class="muted" id="cycle-indicator">awake</span></div>

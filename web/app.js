@@ -17,6 +17,15 @@
     greeted: {},
     bodyLoaded: {},
     slidersTouched: false,
+    micStream: null,
+    micNode: null,
+    audioCtx: null,
+    micBuf: null,
+    camStream: null,
+    camTimer: null,
+    prevLum: null,
+    voiceOn: false,
+    hearing: null,
   };
 
   /* ---------------------------------------------------------------- utils */
@@ -92,6 +101,7 @@
 
   async function selectSeed(id, greet) {
     if (S.id === id && S.snap) return;
+    stopSenses();
     S.id = id;
     S.chat = [];
     S.slidersTouched = false;
@@ -150,6 +160,18 @@
     } else if (kind === "invention" && data) {
       toast("It invented: " + (data.title || "something new"));
       refreshState();
+    } else if (kind === "hearing" && data) {
+      S.hearing = data;
+      renderSenses();
+    } else if (kind === "visitor" && data) {
+      toast(data.stranger ? "An unrecognised visitor is in view — staying quiet." : "Visitor noted.");
+      refreshState();
+    } else if (kind === "discretion" && data) {
+      if (S.snap) S.snap.discretion = data;
+      renderSenses();
+    } else if (kind === "sensors" && data) {
+      if (S.snap) S.snap.sensors = data;
+      renderSenses();
     } else if (kind === "creation") {
       if (S.snap) S.snap.creations = (S.snap.creations || []).concat([data]).slice(-12);
       renderGallery();
@@ -262,9 +284,396 @@
     renderOrgans();
     renderBond();
     renderInvention();
+    renderSenses();
     renderChoices();
     loadLexicon();
     drawRadar();
+  }
+
+  /* --------------------------------------------------------------- senses */
+  function b64FromInt16(arr) {
+    const bytes = new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength);
+    let bin = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(bin);
+  }
+
+  function renderSenses() {
+    const s = S.snap;
+    if (!s) return;
+    const sen = s.sensors || {};
+    const senses = s.senses || {};
+    const audio = senses.audio || S.hearing || {};
+    const vision = senses.vision || {};
+    const hw = sen.hardware || {};
+    const disc = s.discretion || sen.discretion || { mode: "normal" };
+
+    const chip = $("#sense-chip");
+    if (chip) {
+      const micOn = !!sen.mic_active, camOn = !!sen.cam_active;
+      chip.textContent = micOn || camOn ? (micOn && camOn ? "hearing + seeing" : micOn ? "hearing" : "seeing") : "no senses";
+      chip.classList.toggle("ok", micOn || camOn);
+    }
+    const note = $("#sense-note");
+    if (note) {
+      const devices = []
+        .concat((hw.mic_devices || []).slice(0, 2).map((d) => "mic: " + d))
+        .concat((hw.cam_devices || []).slice(0, 2).map((d) => "cam: " + d));
+      note.textContent = devices.length
+        ? `${hw.backend || "native"} · ${devices.join(" · ")}`
+        : `${hw.backend || "native"} · no microphone or camera detected (browser capture still works)`;
+    }
+    const micSel = $("#mic-perm");
+    if (micSel && document.activeElement !== micSel) micSel.value = String(sen.mic_permission ?? 0);
+    const camSel = $("#cam-perm");
+    if (camSel && document.activeElement !== camSel) camSel.value = String(sen.cam_permission ?? 0);
+
+    const micChip = $("#mic-status");
+    if (micChip) {
+      micChip.textContent = sen.mic_permission === 2 ? "revoked" : sen.mic_active ? (S.micStream ? "live" : "ready") : "idle";
+      micChip.classList.toggle("ok", !!sen.mic_active);
+      micChip.classList.toggle("alert", sen.mic_permission === 2);
+    }
+    const camChip = $("#cam-status");
+    if (camChip) {
+      camChip.textContent = sen.cam_permission === 2 ? "revoked" : sen.cam_active ? (S.camStream ? "live" : "ready") : "idle";
+      camChip.classList.toggle("ok", !!sen.cam_active);
+      camChip.classList.toggle("alert", sen.cam_permission === 2);
+    }
+    const micBtn = $("#mic-btn");
+    if (micBtn) micBtn.textContent = S.micStream ? "Stop listening" : "Listen";
+    const camBtn = $("#cam-btn");
+    if (camBtn) camBtn.textContent = S.camStream ? "Close eyes" : "Open eyes";
+    const voiceBtn = $("#voice-btn");
+    if (voiceBtn) voiceBtn.textContent = "Voice: " + (S.voiceOn ? "on" : "off");
+
+    const bar = $("#bar-mic");
+    if (bar) bar.style.width = Math.round(clamp((audio.energy || 0) * 260, 0, 100)) + "%";
+    const hearing = $("#hearing-out");
+    if (hearing) {
+      if (audio.heard) {
+        hearing.textContent = `${audio.glyph || "✦"} ${audio.prosody || "voice"} · attention ${Number(audio.attention || 0).toFixed(2)} · ${Number(audio.pitch || 0).toFixed(0)} Hz`;
+      } else if (audio.bystander) {
+        hearing.textContent = "Background conversation — staying quiet, not interrupting.";
+      } else if (audio.frames) {
+        hearing.textContent = "Listening quietly. Nothing addressed to me yet.";
+      } else {
+        hearing.textContent = sen.mic_permission === 2
+          ? "My microphone is revoked, so I cannot hear."
+          : "Nothing heard yet.";
+      }
+    }
+    const visionOut = $("#vision-out");
+    if (visionOut) {
+      if (vision.frames) {
+        visionOut.textContent = `${vision.glyph || "✦"} ${vision.scene || "scene"} · motion ${Number(vision.motion || 0).toFixed(2)} · match ${Number(vision.match || 0).toFixed(2)}`;
+      } else {
+        visionOut.textContent = sen.cam_permission === 2 ? "My camera is disabled, so I cannot see." : "Nothing seen yet.";
+      }
+    }
+    const scene = $("#cam-scene");
+    if (scene) scene.textContent = vision.stranger ? "stranger in view" : vision.recognized ? "companion in view" : "";
+
+    const dchip = $("#discretion-chip");
+    if (dchip) {
+      dchip.textContent = disc.active ? "low profile" : "normal";
+      dchip.classList.toggle("alert", !!disc.active);
+    }
+    const dbtn = $("#discretion-btn");
+    if (dbtn) dbtn.textContent = disc.active ? "Normal profile" : "Low profile";
+    const dnote = $("#discretion-note");
+    if (dnote) {
+      if (disc.active && vision.stranger) dnote.textContent = "Holding back: an unrecognised visitor is present.";
+      else if (disc.active) dnote.textContent = disc.reason || "Staying low profile.";
+      else dnote.textContent = "";
+    }
+  }
+
+  async function setPermission(kind, value) {
+    if (!S.id) return;
+    const body = kind === "mic" ? { mic_permission: Number(value) } : { cam_permission: Number(value) };
+    try {
+      const r = await post(`/api/seeds/${S.id}/sensors`, body);
+      if (S.snap) S.snap.sensors = r.sensors;
+      if (Number(value) === 2) {
+        if (kind === "mic") stopMic();
+        else stopCam();
+      }
+      renderSenses();
+      toast(`${kind === "mic" ? "Microphone" : "Camera"} access: ${["auto", "always on", "revoked"][Number(value)]}`);
+      await refreshState();
+    } catch (e) { toast("sensor setting failed: " + e.message); }
+  }
+
+  async function sendAudio(samples, rate) {
+    if (!S.id) return;
+    const i16 = new Int16Array(samples.length);
+    for (let i = 0; i < samples.length; i++) {
+      i16[i] = Math.max(-1, Math.min(1, samples[i])) * 32767;
+    }
+    try {
+      const r = await post(`/api/seeds/${S.id}/audio`, { pcm: b64FromInt16(i16), rate });
+      if (r.audio) {
+        S.hearing = r.audio;
+        if (r.audio.heard && r.audio.glyph) {
+          const out = $("#hearing-out");
+          if (out) out.textContent = `${r.audio.glyph} ${r.audio.prosody} · attention ${Number(r.audio.attention).toFixed(2)}`;
+        }
+        renderSenses();
+      }
+    } catch (e) {
+      if (String(e.message).includes("microphone")) { stopMic(); toast("Microphone is muted."); }
+    }
+  }
+
+  async function startMic() {
+    if (!S.id) return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      toast("This browser has no microphone capture (MediaDevices missing).");
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      S.micStream = stream;
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      const ctx = S.audioCtx || new Ctx();
+      S.audioCtx = ctx;
+      if (ctx.state === "suspended") await ctx.resume();
+      const src = ctx.createMediaStreamSource(stream);
+      const node = ctx.createScriptProcessor(4096, 1, 1);
+      const mute = ctx.createGain();
+      mute.gain.value = 0;
+      S.micBuf = new Float32Array(0);
+      node.onaudioprocess = (e) => {
+        const input = e.inputBuffer.getChannelData(0);
+        const merged = new Float32Array(S.micBuf.length + input.length);
+        merged.set(S.micBuf);
+        merged.set(input, S.micBuf.length);
+        S.micBuf = merged;
+        if (S.micBuf.length >= ctx.sampleRate * 0.6) {
+          const frame = S.micBuf;
+          S.micBuf = new Float32Array(0);
+          sendAudio(frame, ctx.sampleRate).catch(() => {});
+        }
+      };
+      src.connect(node);
+      node.connect(mute);
+      mute.connect(ctx.destination);
+      S.micNode = node;
+      await post(`/api/seeds/${S.id}/sensors`, { mic_live: true });
+      toast("Listening. Speak, and it hears the voice itself — not a transcript.");
+      renderSenses();
+      await refreshState();
+    } catch (err) {
+      toast("Microphone unavailable: " + (err.message || err));
+      stopMic();
+    }
+  }
+
+  function stopMic() {
+    if (S.micNode) { try { S.micNode.disconnect(); } catch { /* already gone */ } S.micNode = null; }
+    if (S.micStream) { S.micStream.getTracks().forEach((t) => t.stop()); S.micStream = null; }
+    S.micBuf = new Float32Array(0);
+    if (S.id) post(`/api/seeds/${S.id}/sensors`, { mic_live: false }).catch(() => {});
+    renderSenses();
+  }
+
+  /* Frame deltas: 64x48 luminance, 8x8 blocks, one 48-bit face hash. */
+  function frameStats() {
+    const video = $("#cam-video");
+    const work = $("#cam-work");
+    if (!video || !work || !video.videoWidth) return null;
+    const ctx = work.getContext("2d", { willReadFrequently: true });
+    ctx.drawImage(video, 0, 0, 64, 48);
+    const px = ctx.getImageData(0, 0, 64, 48).data;
+    const lum = new Float32Array(64 * 48);
+    let mean = 0;
+    for (let i = 0; i < lum.length; i++) {
+      const v = (px[i * 4] * 0.299 + px[i * 4 + 1] * 0.587 + px[i * 4 + 2] * 0.114) / 255;
+      lum[i] = v;
+      mean += v;
+    }
+    mean /= lum.length;
+    let changed = 0, total = 0, sx = 0, sy = 0, sw = 0;
+    if (S.prevLum) {
+      for (let by = 0; by < 6; by++) {
+        for (let bx = 0; bx < 8; bx++) {
+          let d = 0;
+          for (let y = 0; y < 8; y++) {
+            for (let x = 0; x < 8; x++) {
+              const i = (by * 8 + y) * 64 + (bx * 8 + x);
+              d += Math.abs(lum[i] - S.prevLum[i]);
+            }
+          }
+          d /= 64;
+          total++;
+          if (d > 0.045) { changed++; sx += bx * d; sy += by * d; sw += d; }
+        }
+      }
+    }
+    const motion = S.prevLum ? clamp((changed / Math.max(1, total)) * 1.8, 0, 1) : 0;
+    const salience = S.prevLum ? clamp(Math.abs(mean - (S.prevMean || mean)) * 6 + motion * 0.4, 0, 1) : 0;
+    const dx = sw > 0 ? (sx / sw) / 8 - 0.5 : 0;
+    const dy = sw > 0 ? (sy / sw) / 6 - 0.5 : 0;
+
+    let face = 0;
+    let n = 0;
+    for (let gy = 0; gy < 3; gy++) {
+      for (let gx = 0; gx < 4; gx++) {
+        let sum = 0, count = 0;
+        for (let y = 0; y < 8; y++) {
+          for (let x = 0; x < 8; x++) {
+            const px0 = 16 + gx * 8 + x, py0 = 12 + gy * 8 + y;
+            sum += lum[py0 * 64 + px0];
+            count++;
+          }
+        }
+        const q = Math.max(0, Math.min(15, Math.round((sum / count) * 15)));
+        face += q * Math.pow(16, n);
+        n++;
+      }
+    }
+    S.prevLum = lum;
+    S.prevMean = mean;
+    return { motion, presence: clamp((mean - 0.05) * 1.4, 0, 1), salience, dx, dy, face };
+  }
+
+  async function camTick() {
+    if (!S.id || !S.camStream) return;
+    const stats = frameStats();
+    if (!stats) return;
+    try {
+      const r = await post(`/api/seeds/${S.id}/vision`, stats);
+      if (r.vision) {
+        const v = r.vision;
+        const out = $("#vision-out");
+        if (out) out.textContent = `${v.glyph || "✦"} ${v.scene} · motion ${Number(v.motion).toFixed(2)} · match ${Number(v.match).toFixed(2)}`;
+        const scene = $("#cam-scene");
+        if (scene) scene.textContent = v.stranger ? "stranger in view" : v.recognized ? "companion in view" : "";
+        if (v.hold && S.snap) { S.snap.senses = { ...(S.snap.senses || {}), vision: v }; }
+      }
+    } catch (e) {
+      if (String(e.message).includes("camera")) { stopCam(); toast("Camera is disabled."); }
+    }
+  }
+
+  async function startCam() {
+    if (!S.id) return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      toast("This browser has no camera capture (MediaDevices missing).");
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 320, height: 240 } });
+      S.camStream = stream;
+      const video = $("#cam-video");
+      video.srcObject = stream;
+      await video.play();
+      S.prevLum = null;
+      await post(`/api/seeds/${S.id}/sensors`, { cam_live: true });
+      S.camTimer = setInterval(() => { camTick().catch(() => {}); }, 280);
+      toast("Eyes open. It sees motion, presence and faces — never stored images.");
+      renderSenses();
+      await refreshState();
+    } catch (err) {
+      toast("Camera unavailable: " + (err.message || err));
+      stopCam();
+    }
+  }
+
+  function stopCam() {
+    if (S.camTimer) { clearInterval(S.camTimer); S.camTimer = null; }
+    if (S.camStream) { S.camStream.getTracks().forEach((t) => t.stop()); S.camStream = null; }
+    S.prevLum = null;
+    const video = $("#cam-video");
+    if (video) video.srcObject = null;
+    if (S.id) post(`/api/seeds/${S.id}/sensors`, { cam_live: false }).catch(() => {});
+    renderSenses();
+  }
+
+  function playPcm(b64, rate) {
+    try {
+      const bin = atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const i16 = new Int16Array(bytes.buffer);
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      const ctx = S.audioCtx || new Ctx();
+      S.audioCtx = ctx;
+      const buf = ctx.createBuffer(1, i16.length, rate || 16000);
+      const ch = buf.getChannelData(0);
+      for (let i = 0; i < i16.length; i++) ch[i] = i16[i] / 32768;
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(ctx.destination);
+      src.start();
+    } catch { /* audio unavailable */ }
+  }
+
+  async function speak(text) {
+    if (!S.id || !text) return;
+    try {
+      const r = await post(`/api/seeds/${S.id}/voice`, { text: String(text).slice(0, 400) });
+      if (r.held) { toast("Staying quiet — low profile."); return; }
+      if (r.pcm) playPcm(r.pcm, r.rate);
+    } catch { /* keep the text reply even if voice fails */ }
+  }
+
+  function initSenses() {
+    const micSel = $("#mic-perm");
+    if (micSel) micSel.onchange = () => setPermission("mic", micSel.value);
+    const camSel = $("#cam-perm");
+    if (camSel) camSel.onchange = () => setPermission("cam", camSel.value);
+    const micBtn = $("#mic-btn");
+    if (micBtn) micBtn.onclick = () => (S.micStream ? stopMic() : startMic());
+    const camBtn = $("#cam-btn");
+    if (camBtn) camBtn.onclick = () => (S.camStream ? stopCam() : startCam());
+    const voiceBtn = $("#voice-btn");
+    if (voiceBtn) {
+      voiceBtn.onclick = async () => {
+        S.voiceOn = !S.voiceOn;
+        if (S.voiceOn) {
+          const Ctx = window.AudioContext || window.webkitAudioContext;
+          if (!S.audioCtx) S.audioCtx = new Ctx();
+          if (S.audioCtx.state === "suspended") await S.audioCtx.resume();
+          toast("Voice on — it will speak its replies aloud.");
+        }
+        renderSenses();
+      };
+    }
+    const dbtn = $("#discretion-btn");
+    if (dbtn) {
+      dbtn.onclick = async () => {
+        if (!S.id) return;
+        const active = !!(S.snap?.discretion?.active);
+        const r = await post(`/api/seeds/${S.id}/discretion`, {
+          mode: active ? "normal" : "low_profile",
+          reason: active ? "" : "set from the dashboard",
+        });
+        if (S.snap) S.snap.discretion = r.discretion;
+        renderSenses();
+        toast(active ? "Normal profile." : "Low profile — it will hold back around strangers.");
+      };
+    }
+    const tbtn = $("#trust-btn");
+    if (tbtn) {
+      tbtn.onclick = async () => {
+        if (!S.id) return;
+        const r = await post(`/api/seeds/${S.id}/discretion`, { mode: "trust" });
+        if (S.snap) S.snap.discretion = r.discretion;
+        renderSenses();
+        toast("It trusts this visitor now.");
+        await refreshState();
+      };
+    }
+  }
+
+  function stopSenses() {
+    stopMic();
+    stopCam();
   }
 
   /* --------------------------------------------------------------- cortex */
@@ -601,6 +1010,7 @@
   function pushSeedMessage(text, meta) {
     S.chat.push({ role: "seed", text, meta, t: Date.now() });
     renderChat();
+    if (S.voiceOn && text) speak(text);
   }
   function pushUserMessage(text) {
     S.chat.push({ role: "user", text, meta: null, t: Date.now() });
@@ -712,6 +1122,7 @@
 
   /* --------------------------------------------------------------- wiring */
   function wire() {
+    initSenses();
     $("#new-seed").onclick = async () => {
       const name = prompt("Name your new seed:", "Sprout " + (S.seeds.length + 1));
       if (!name) return;

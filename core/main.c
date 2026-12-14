@@ -161,6 +161,8 @@ static const char *stage_name(int stage) {
 }
 
 /* -------------------------------------------------------------- responses */
+static void put_senses(sm_buf *sb, const sm_brain *b);
+
 static void put_state_fields(sm_buf *sb, const sm_brain *b) {
     sm_buf_printf(sb,
                   "\"stage\":%u,\"stage_name\":\"%s\",\"params\":%llu,\"x_params\":%llu,"
@@ -204,6 +206,11 @@ static void put_state_fields(sm_buf *sb, const sm_brain *b) {
                       "\"pending_cortex\":%u,\"pending_organs\":%u,\"pending_threshold\":%u,"
                       "\"pending_pause\":%u,\"pending_invention\":%u,\"companion_set\":%u,"
                       "\"bond_sessions\":%u,\"bond_warmth\":%.3f,\"bond_trust\":%.3f,"
+                      "\"mic_connected\":%u,\"mic_permission\":%u,\"mic_active\":%u,"
+                      "\"cam_connected\":%u,\"cam_permission\":%u,\"cam_active\":%u,"
+                      "\"discretion\":%u,\"stranger\":%u,\"audio_spike\":%u,"
+                      "\"vision_spike\":%u,\"pending_sensor\":%u,"
+                      "\"audio_attention\":%.3f,\"vision_match\":%.3f,"
                       "\"companion\":",
                       (unsigned long long)p->cortex_budget, (unsigned long long)p->cortex_used,
                       p->cortex_awake, p->organs_tier, p->organs_unlocked, p->organs_total,
@@ -211,7 +218,10 @@ static void put_state_fields(sm_buf *sb, const sm_brain *b) {
                       p->pending_organs,
                       p->pending_threshold, p->pending_pause, p->pending_invention,
                       p->companion_set, p->bond_sessions, (double)p->bond_warmth,
-                      (double)p->bond_trust);
+                      (double)p->bond_trust, p->mic_connected, p->mic_permission, p->mic_active,
+                      p->cam_connected, p->cam_permission, p->cam_active, p->discretion,
+                      p->stranger, p->audio_spike, p->vision_spike, p->pending_sensor,
+                      (double)p->audio_attention, (double)p->vision_match);
         json_escape(sb, p->companion);
         sm_buf_puts(sb, ",\"cortex_dir\":");
         json_escape(sb, p->cortex_dir);
@@ -219,6 +229,9 @@ static void put_state_fields(sm_buf *sb, const sm_brain *b) {
         json_escape(sb, p->invention_title);
         sm_buf_puts(sb, "}");
     }
+    sm_buf_puts(sb, ",\"senses\":{");
+    put_senses(sb, b);
+    sm_buf_puts(sb, "}");
     sm_buf_puts(sb, ",\"values\":[");
     for (int v = 0; v < SM_VALUES; v++) {
         sm_buf_printf(sb, "%s{\"name\":\"%s\",\"resonance\":%.3f,\"strength\":%.3f}",
@@ -301,6 +314,13 @@ static void cmd_sleep(sm_buf *sb, sm_brain *b) {
 
 static void cmd_greet(sm_buf *sb, sm_brain *b) {
     sm_result r;
+    if (sm_hold_back(b)) {
+        /* Low profile with an unknown visitor: no greeting, no voice, no flash. */
+        sm_buf_puts(sb, "{\"ok\":true,\"held\":1,\"reply\":\"\",");
+        put_state_fields(sb, b);
+        sm_buf_puts(sb, "}");
+        return;
+    }
     sm_greet(b, &r);
     sm_buf_puts(sb, "{\"ok\":true,");
     put_result_fields(sb, &r);
@@ -388,7 +408,16 @@ static void cmd_proprio(sm_buf *sb, sm_brain *b, const char *line) {
         snprintf(p.invention_title, sizeof(p.invention_title), "%.63s", text);
     if (json_get_str(line, "cortex_dir", text, sizeof(text)))
         snprintf(p.cortex_dir, sizeof(p.cortex_dir), "%.191s", text);
+    if (json_get_num(line, "mic_connected", &v)) p.mic_connected = v > 0 ? 1u : 0u;
+    if (json_get_num(line, "mic_permission", &v)) p.mic_permission = (uint32_t)v;
+    if (json_get_num(line, "mic_active", &v)) p.mic_active = v > 0 ? 1u : 0u;
+    if (json_get_num(line, "cam_connected", &v)) p.cam_connected = v > 0 ? 1u : 0u;
+    if (json_get_num(line, "cam_permission", &v)) p.cam_permission = (uint32_t)v;
+    if (json_get_num(line, "cam_active", &v)) p.cam_active = v > 0 ? 1u : 0u;
+    if (json_get_num(line, "discretion", &v)) p.discretion = v > 0 ? 1u : 0u;
+    if (json_get_num(line, "stranger", &v)) p.stranger = v > 0 ? 1u : 0u;
     sm_proprio_apply(b, &p);
+    sm_discretion_apply(b, (int)p.discretion);
     sm_buf_puts(sb, "{\"ok\":true,");
     put_state_fields(sb, b);
     sm_buf_puts(sb, "}");
@@ -429,11 +458,134 @@ static void cmd_config(sm_buf *sb, sm_brain *b, const char *line) {
     sm_buf_puts(sb, "}");
 }
 
+/* --------------------------------------------------------------- senses */
+static void put_senses(sm_buf *sb, const sm_brain *b) {
+    const sm_audio *a = &b->audio;
+    const sm_vision *v = &b->vision;
+    sm_buf_printf(sb,
+                  "\"audio\":{\"heard\":%u,\"bystander\":%u,\"attention\":%.3f,"
+                  "\"match\":%.3f,\"pitch\":%.1f,\"energy\":%.4f,\"warmth\":%.3f,"
+                  "\"stress\":%.3f,\"fatigue\":%.3f,\"excitement\":%.3f,"
+                  "\"cadence\":%.2f,\"frames\":%u,\"spikes\":%u,\"glyph\":",
+                  a->heard, a->bystander, (double)a->attention, (double)a->match,
+                  (double)a->pitch, (double)a->energy, (double)a->warmth, (double)a->stress,
+                  (double)a->fatigue, (double)a->excitement, (double)a->cadence, a->frames,
+                  a->spikes);
+    json_escape(sb, a->glyph);
+    sm_buf_puts(sb, ",\"prosody\":");
+    json_escape(sb, a->prosody);
+    sm_buf_printf(sb, ",\"voiceprint\":%llu,\"learned\":%u}",
+                  (unsigned long long)a->voiceprint, a->learned);
+    sm_buf_printf(sb,
+                  ",\"vision\":{\"motion\":%.3f,\"presence\":%.3f,\"salience\":%.3f,"
+                  "\"match\":%.3f,\"recognized\":%u,\"stranger\":%u,\"hold\":%u,"
+                  "\"frames\":%u,\"spikes\":%u,\"glyph\":",
+                  (double)v->motion, (double)v->presence, (double)v->salience, (double)v->match,
+                  v->recognized, v->stranger, v->hold, v->frames, v->spikes);
+    json_escape(sb, v->glyph);
+    sm_buf_puts(sb, ",\"scene\":");
+    json_escape(sb, v->scene);
+    sm_buf_puts(sb, "}");
+}
+
+static void cmd_audio(sm_buf *sb, sm_brain *b, const char *line) {
+    static int16_t pcm[SM_AUDIO_MAX_SAMPLES];
+    char b64[SM_AUDIO_MAX_B64];
+    int n, rate = 16000;
+    double v;
+    if (!json_get_str(line, "pcm", b64, sizeof(b64))) {
+        sm_buf_puts(sb, "{\"ok\":false,\"error\":\"pcm required\"}");
+        return;
+    }
+    if (json_get_num(line, "rate", &v) && v >= 8000 && v <= 48000) rate = (int)v;
+    n = sm_b64_decode(b64, strlen(b64), (unsigned char *)pcm, sizeof(pcm));
+    if (n < 2) {
+        sm_buf_puts(sb, "{\"ok\":false,\"error\":\"empty pcm\"}");
+        return;
+    }
+    sm_audio_ingest(b, pcm, n / 2, rate);
+    b->proprio.audio_spike = b->audio.heard;
+    sm_buf_puts(sb, "{\"ok\":true,");
+    put_senses(sb, b);
+    sm_buf_puts(sb, "}");
+}
+
+static void cmd_voice(sm_buf *sb, sm_brain *b, const char *line) {
+    static int16_t pcm[SM_VOICE_MAX_SAMPLES];
+    static char b64[SM_VOICE_MAX_B64];
+    char text[SM_REPLY_CAP];
+    int n, rate = 16000;
+    if (!json_get_str(line, "text", text, sizeof(text)) || !text[0])
+        snprintf(text, sizeof(text), "%s", b->meta.dream);
+    if (sm_hold_back(b)) {
+        /* Held back: no sound leaves the seed at all. */
+        sm_buf_puts(sb, "{\"ok\":true,\"held\":1,\"rate\":16000,\"samples\":0,\"pcm\":\"\",\"text\":");
+        json_escape(sb, text);
+        sm_buf_puts(sb, "}");
+        return;
+    }
+    /* Keep a spoken reply near 2.5 s so the dashboard never waits on audio. */
+    n = sm_audio_synthesize(b, text, pcm, 40000, &rate);
+    sm_b64_encode((const unsigned char *)pcm, (size_t)n * sizeof(int16_t), b64, sizeof(b64));
+    sm_buf_printf(sb, "{\"ok\":true,\"held\":0,\"rate\":%d,\"samples\":%d,\"text\":", rate, n);
+    json_escape(sb, text);
+    sm_buf_puts(sb, ",\"pcm\":");
+    json_escape(sb, b64);
+    sm_buf_puts(sb, "}");
+}
+
+static void cmd_vision(sm_buf *sb, sm_brain *b, const char *line) {
+    double motion = 0, presence = 0, salience = 0, dx = 0, dy = 0, face = 0;
+    json_get_num(line, "motion", &motion);
+    json_get_num(line, "presence", &presence);
+    json_get_num(line, "salience", &salience);
+    json_get_num(line, "dx", &dx);
+    json_get_num(line, "dy", &dy);
+    json_get_num(line, "face", &face);
+    sm_vision_ingest(b, (float)motion, (float)presence, (float)salience, (float)dx, (float)dy,
+                     (uint64_t)face);
+    {
+        double trust = 0;
+        if (json_get_num(line, "trust", &trust) && trust > 0 && b->vision.face) {
+            b->vision.known = b->vision.face;
+            b->vision.match = 1.0f;
+            b->vision.recognized = 1;
+            b->vision.stranger = 0;
+            b->vision.stranger_frames = 0;
+            b->vision.hold = 0;
+            b->proprio.stranger = 0;
+        }
+    }
+    b->proprio.vision_spike = (b->vision.salience > 0.35f) ? 1u : 0u;
+    sm_buf_puts(sb, "{\"ok\":true,");
+    put_senses(sb, b);
+    sm_buf_puts(sb, "}");
+}
+
+static void cmd_sensors(sm_buf *sb, sm_brain *b, const char *line) {
+    sm_proprio p = b->proprio;
+    double v;
+    if (json_get_num(line, "mic_connected", &v)) p.mic_connected = v > 0 ? 1u : 0u;
+    if (json_get_num(line, "mic_permission", &v)) p.mic_permission = (uint32_t)v;
+    if (json_get_num(line, "mic_active", &v)) p.mic_active = v > 0 ? 1u : 0u;
+    if (json_get_num(line, "cam_connected", &v)) p.cam_connected = v > 0 ? 1u : 0u;
+    if (json_get_num(line, "cam_permission", &v)) p.cam_permission = (uint32_t)v;
+    if (json_get_num(line, "cam_active", &v)) p.cam_active = v > 0 ? 1u : 0u;
+    if (json_get_num(line, "discretion", &v)) p.discretion = v > 0 ? 1u : 0u;
+    sm_proprio_apply(b, &p);
+    sm_discretion_apply(b, (int)p.discretion);
+    sm_buf_puts(sb, "{\"ok\":true,");
+    put_state_fields(sb, b);
+    sm_buf_puts(sb, "}");
+}
+
 /* ------------------------------------------------------------------ serve */
 static int serve(sm_brain *b) {
     char line[65536];
     char text[32768];
-    static char outbuf[131072];
+    /* Voice replies carry base64 PCM, so the line buffer is larger than the
+     * text protocol needs; a truncated line would never see its newline. */
+    static char outbuf[524288];
     sm_buf sb;
 
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -476,6 +628,14 @@ static int serve(sm_brain *b) {
             cmd_setparams(&sb, b, v > 0 ? (uint64_t)v : b->meta.params);
         } else if (!strcmp(cmd, "proprio")) {
             cmd_proprio(&sb, b, line);
+        } else if (!strcmp(cmd, "audio")) {
+            cmd_audio(&sb, b, line);
+        } else if (!strcmp(cmd, "voice")) {
+            cmd_voice(&sb, b, line);
+        } else if (!strcmp(cmd, "vision")) {
+            cmd_vision(&sb, b, line);
+        } else if (!strcmp(cmd, "sensors")) {
+            cmd_sensors(&sb, b, line);
         } else if (!strcmp(cmd, "bond")) {
             cmd_bond(&sb, b, line);
         } else if (!strcmp(cmd, "cortexcap")) {

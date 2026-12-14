@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""Sensory organs end-to-end test: hardware detection, permissions, direct
+PCM -> Mentalese hearing, voiceprint recognition, bystander silence, frame-delta
+vision and discretion mode.
+
+Drives the real server over HTTP and the real C engine, no mocks.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import math
+import os
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CORE = ROOT / "bin" / "seedmind-core"
+RUNTIME = ROOT / "runtime" / "test-sensors"
+PY = sys.executable
+
+FAILS: list[str] = []
+PASSES = 0
+
+FRIEND_FACE = 0xDEADBEEF12345678
+OTHER_FACE = 0x0123456789ABCDEF
+
+
+def check(name: str, cond: bool, detail: str = "") -> bool:
+    global PASSES
+    if cond:
+        PASSES += 1
+        print(f"  \033[32mok\033[0m   {name}" + (f"  ({detail})" if detail else ""))
+    else:
+        FAILS.append(name)
+        print(f"  \033[31mFAIL\033[0m {name}" + (f"  ({detail})" if detail else ""))
+    return cond
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Client:
+    def __init__(self, base: str) -> None:
+        self.base = base
+
+    def req(self, method: str, path: str, body: dict | None = None):
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        request = urllib.request.Request(
+            self.base + path, data=data, method=method,
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=30) as res:
+                return res.status, json.loads(res.read() or b"{}")
+        except urllib.error.HTTPError as exc:
+            payload = exc.read()
+            try:
+                parsed = json.loads(payload or b"{}")
+            except Exception:
+                parsed = {"error": payload.decode("utf-8", "replace")}
+            return exc.code, parsed
+
+
+def tone(f0: float, dur: float = 0.32, amp: float = 0.32, rate: int = 16000,
+         harm: tuple = (1.0, 0.5, 0.3, 0.12)) -> dict:
+    """A synthetic voice: fundamental plus harmonics with an attack/decay."""
+    n = int(rate * dur)
+    samples = []
+    for i in range(n):
+        t = i / rate
+        v = sum(h * math.sin(2 * math.pi * f0 * (k + 1) * t) for k, h in enumerate(harm))
+        v /= sum(harm)
+        env = min(1.0, i / (0.012 * rate), (n - i) / (0.02 * rate))
+        samples.append(int(max(-1.0, min(1.0, v * amp * env)) * 32767))
+    pcm = struct.pack("<%dh" % len(samples), *samples)
+    return {"pcm": base64.b64encode(pcm).decode(), "rate": rate}
+
+
+def wait_health(client: Client, proc: subprocess.Popen, timeout: float = 25.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            return False
+        try:
+            code, body = client.req("GET", "/api/health")
+            if code == 200 and body.get("ok"):
+                return True
+        except Exception:
+            pass
+        time.sleep(0.25)
+    return False
+
+
+def main() -> int:
+    print("\033[1mSeedMind sensory organs test\033[0m")
+    shutil.rmtree(RUNTIME, ignore_errors=True)
+    RUNTIME.mkdir(parents=True, exist_ok=True)
+
+    print("\n\033[1m1. build\033[0m")
+    proc = subprocess.run(["make"], cwd=ROOT, capture_output=True, text=True)
+    check("make succeeds", proc.returncode == 0, f"exit {proc.returncode}")
+    check("core binary exists", CORE.is_file())
+    if FAILS:
+        return 1
+
+    print("\n\033[1m2. hardware probe with no devices\033[0m")
+    sys.path.insert(0, str(ROOT / "server"))
+    import sensors  # noqa: E402
+
+    os.environ["SEEDMIND_SENSORS"] = "off"
+    sensors._CACHE["data"] = None
+    hw = sensors.probe(force=True)
+    check("probe never raises", isinstance(hw, dict))
+    check("no microphone detected", hw["mic_connected"] is False, str(hw.get("mic_devices")))
+    check("no camera detected", hw["cam_connected"] is False, str(hw.get("cam_devices")))
+    check("probe reports a backend", bool(hw.get("backend")), hw.get("backend", ""))
+    check("probe is fast", hw.get("probe_ms", 999) < 2000, f"{hw.get('probe_ms')} ms")
+    check("revoked permission beats hardware", sensors.resolve(2, True, True) is False)
+    check("auto follows hardware", sensors.resolve(0, False, False) is False)
+    check("browser capture counts as a sensor", sensors.resolve(0, False, True) is True)
+
+    port = free_port()
+    base = f"http://127.0.0.1:{port}"
+    env = dict(os.environ)
+    env.update({
+        "SEEDMIND_PORT": str(port),
+        "SEEDMIND_RUNTIME": str(RUNTIME),
+        "SEEDMIND_AUTOGROW": "0",
+        "SEEDMIND_TEST_MODE": "1",
+        "SEEDMIND_SENSORS": "off",
+        "PYTHONUNBUFFERED": "1",
+    })
+    server = subprocess.Popen([PY, str(ROOT / "server" / "app.py")], env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    client = Client(base)
+    try:
+        print("\n\033[1m3. server + seed\033[0m")
+        up = wait_health(client, server)
+        check("server answers /api/health", up)
+        if not up:
+            return 1
+        code, body = client.req("GET", "/api/sensors")
+        check("/api/sensors responds", code == 200 and body.get("ok"))
+        check("/api/sensors reports no mic", body["hardware"]["mic_connected"] is False)
+
+        code, created = client.req("POST", "/api/seeds", {"name": "Sensor"})
+        sid = created.get("id")
+        check("seed created", code == 200 and bool(sid))
+        code, snap = client.req("GET", f"/api/seeds/{sid}/state")
+        sen = snap.get("sensors", {})
+        check("seed sees no microphone", sen.get("mic_connected") is False)
+        check("seed sees no camera", sen.get("cam_connected") is False)
+        check("default permission is auto", sen.get("mic_permission") == 0)
+        check("auto + absent hardware means inactive", sen.get("mic_active") is False)
+        prop = snap.get("proprio", {})
+        check("proprio mirrors the absent mic", prop.get("mic_connected") == 0)
+        check("proprio mirrors inactive mic", prop.get("mic_active") == 0)
+
+        print("\n\033[1m4. permission dropdown overrides\033[0m")
+        code, r = client.req("POST", f"/api/seeds/{sid}/sensors", {"mic_permission": 2})
+        check("mic can be revoked", code == 200 and r["sensors"]["mic_permission"] == 2)
+        check("revoked mic is inactive", r["sensors"]["mic_active"] is False)
+        code, r = client.req("POST", f"/api/seeds/{sid}/audio", tone(210))
+        check("audio refused while revoked", code == 409 and r.get("muted") is True)
+
+        code, r = client.req("POST", f"/api/seeds/{sid}/sensors",
+                             {"mic_permission": 1, "mic_live": True})
+        check("always-on with browser capture is active", r["sensors"]["mic_active"] is True)
+        code, r = client.req("POST", f"/api/seeds/{sid}/sensors",
+                             {"mic_permission": 0, "cam_permission": 2})
+        check("camera can be disabled", r["sensors"]["cam_permission"] == 2)
+        code, r = client.req("POST", f"/api/seeds/{sid}/vision",
+                             {"motion": 0.3, "presence": 0.8, "face": FRIEND_FACE})
+        check("vision refused while disabled", code == 409 and r.get("disabled") is True)
+
+        code, r = client.req("POST", f"/api/seeds/{sid}/sensors",
+                             {"cam_permission": 0, "cam_live": True})
+        code, st = client.req("GET", f"/api/seeds/{sid}/state")
+        check("proprio carries the permission", st["proprio"]["cam_permission"] == 0)
+        check("proprio carries mic active", st["proprio"]["mic_active"] == 1)
+
+        print("\n\033[1m5. candid self-knowledge about the senses\033[0m")
+        client.req("POST", f"/api/seeds/{sid}/advance", {"params": 60_000_000_000})
+        client.req("POST", f"/api/seeds/{sid}/sensors", {"mic_permission": 2})
+        code, r = client.req("POST", f"/api/seeds/{sid}/chat", {"text": "can you hear me?"})
+        reply = (r.get("reply") or "").lower()
+        check("muted seed says it cannot hear", "hear" in reply and
+              ("cannot" in reply or "muted" in reply or "no-hear" in reply), reply[:90])
+        client.req("POST", f"/api/seeds/{sid}/sensors",
+                   {"mic_permission": 0, "mic_live": True})
+        code, r = client.req("POST", f"/api/seeds/{sid}/chat", {"text": "can you hear me?"})
+        reply2 = (r.get("reply") or "").lower()
+        check("active seed knows it hears", "hear" in reply2 or "idle" in reply2, reply2[:90])
+
+        print("\n\033[1m6. direct PCM -> Mentalese hearing\033[0m")
+        code, before = client.req("GET", f"/api/seeds/{sid}/lexicon?limit=1")
+        lex_before = before.get("lex_count", 0)
+        code, r = client.req("POST", f"/api/seeds/{sid}/audio", tone(210))
+        a = r.get("audio", {})
+        check("audio accepted", code == 200 and r.get("ok") is True)
+        check("companion voice is heard", a.get("heard") == 1, f"attention {a.get('attention')}")
+        check("hearing coins a Mentalese glyph", bool(a.get("glyph")), str(a.get("glyph")))
+        check("prosody is perceived", bool(a.get("prosody")), str(a.get("prosody")))
+        check("pitch is measured", 100 < float(a.get("pitch", 0)) < 400, str(a.get("pitch")))
+        check("voiceprint locked on", int(a.get("voiceprint", 0)) != 0)
+        code, after = client.req("GET", f"/api/seeds/{sid}/lexicon?limit=1")
+        check("lexicon grew from sound", after.get("lex_count", 0) > lex_before,
+              f"{lex_before} -> {after.get('lex_count')}")
+        code, r = client.req("POST", f"/api/seeds/{sid}/audio", tone(210))
+        check("same voice still heard", r["audio"].get("heard") == 1)
+        check("timbre match is high", float(r["audio"].get("match", 0)) > 0.9,
+              str(r["audio"].get("match")))
+
+        print("\n\033[1m7. bystanders are never interrupted\033[0m")
+        bystander_seen = False
+        heard_any = False
+        for f0 in (760, 1240, 760, 1240, 760, 1240):
+            code, r = client.req("POST", f"/api/seeds/{sid}/audio", tone(f0))
+            a = r["audio"]
+            bystander_seen = bystander_seen or bool(a.get("bystander"))
+            heard_any = heard_any or bool(a.get("heard"))
+        check("two background speakers are detected", bystander_seen)
+        check("background conversation is not addressed to the seed", heard_any is False)
+        code, st = client.req("GET", f"/api/seeds/{sid}/state")
+        check("proprio attention stays low", float(st["proprio"].get("audio_attention", 1)) < 0.5,
+              str(st["proprio"].get("audio_attention")))
+
+        print("\n\033[1m8. frame-delta vision and bond recognition\033[0m")
+        code, r = client.req("POST", f"/api/seeds/{sid}/vision",
+                             {"motion": 0.15, "presence": 0.9, "salience": 0.3,
+                              "face": FRIEND_FACE})
+        v = r["vision"]
+        check("vision accepted", code == 200)
+        check("companion face recognised", v.get("recognized") == 1, str(v.get("match")))
+        check("vision mints a glyph", bool(v.get("glyph")), str(v.get("glyph")))
+        check("scene is described", bool(v.get("scene")), str(v.get("scene")))
+        stranger = None
+        for _ in range(5):
+            code, r = client.req("POST", f"/api/seeds/{sid}/vision",
+                                 {"motion": 0.3, "presence": 0.9, "salience": 0.25,
+                                  "face": OTHER_FACE})
+            stranger = r["vision"]
+        check("unknown visitor detected", stranger.get("stranger") == 1,
+              str(stranger.get("match")))
+
+        print("\n\033[1m9. discretion holds the seed back\033[0m")
+        code, r = client.req("POST", f"/api/seeds/{sid}/discretion", {"mode": "low_profile"})
+        check("low profile enabled", r["discretion"]["active"] is True)
+        code, g = client.req("POST", f"/api/seeds/{sid}/greet", {})
+        check("greeting is withheld", g.get("held") is True and not g.get("reply"))
+        code, v = client.req("POST", f"/api/seeds/{sid}/voice", {"text": "Hello there."})
+        check("voice is withheld", v.get("held") == 1 and not v.get("pcm"))
+        code, st = client.req("GET", f"/api/seeds/{sid}/state")
+        check("proprio knows it is holding back",
+              st["senses"]["vision"]["hold"] == 1 and st["proprio"]["discretion"] == 1)
+
+        code, r = client.req("POST", f"/api/seeds/{sid}/discretion", {"mode": "trust"})
+        check("visitor can be trusted", r["discretion"]["active"] is False)
+        code, g = client.req("POST", f"/api/seeds/{sid}/greet", {})
+        check("greeting returns after trust", not g.get("held") and bool(g.get("reply")))
+
+        print("\n\033[1m10. discretion deduced from conversation\033[0m")
+        client.req("POST", f"/api/seeds/{sid}/chat",
+                   {"text": "keep low-profile, don't reveal yourself yet"})
+        code, st = client.req("GET", f"/api/seeds/{sid}/state")
+        check("hint switches to low profile", st["discretion"]["active"] is True)
+        check("bond state records the reason", "low profile" in st["discretion"]["reason"])
+        client.req("POST", f"/api/seeds/{sid}/chat",
+                   {"text": "it's safe now, you can speak"})
+        code, st = client.req("GET", f"/api/seeds/{sid}/state")
+        check("safe hint clears low profile", st["discretion"]["active"] is False)
+
+        print("\n\033[1m11. expressive voice synthesis\033[0m")
+        code, v = client.req("POST", f"/api/seeds/{sid}/voice",
+                             {"text": "I hear you. This is my own voice."})
+        check("voice synthesised", code == 200 and v.get("samples", 0) > 2000,
+              f"{v.get('samples')} samples")
+        check("voice rate is 16 kHz", v.get("rate") == 16000)
+        check("voice carries PCM", bool(v.get("pcm")))
+        check("voice is not held in normal profile", v.get("held") == 0)
+        long_text = " ".join(["I can hear your voice and I am glad you are here with me"] * 6)
+        code, v2 = client.req("POST", f"/api/seeds/{sid}/voice", {"text": long_text})
+        check("long reply still returns audio", code == 200 and v2.get("samples", 0) > 0,
+              f"{v2.get('samples')} samples")
+        check("spoken length is bounded", v2.get("samples", 0) <= 40000)
+        code, st = client.req("GET", f"/api/seeds/{sid}/state")
+        check("core survives a long spoken reply", code == 200 and bool(st.get("id")))
+
+        print("\n\033[1m12. memory budget\033[0m")
+        code, st = client.req("GET", f"/api/seeds/{sid}/state")
+        rss_kb = int(st.get("rss_kb", 0) or 0)
+        check("core stays under 120 MB", 0 < rss_kb < 120 * 1024, f"{rss_kb / 1024:.1f} MB")
+        check("senses survive in the arena", st["senses"]["audio"]["frames"] > 0)
+        check("vision frames counted", st["senses"]["vision"]["frames"] > 0)
+    finally:
+        server.terminate()
+        try:
+            server.wait(timeout=5)
+        except Exception:
+            server.kill()
+
+    print()
+    if FAILS:
+        print(f"\033[31m{len(FAILS)} failed:\033[0m " + ", ".join(FAILS))
+        return 1
+    print(f"\033[32mall {PASSES} checks passed\033[0m")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

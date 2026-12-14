@@ -474,6 +474,28 @@ void sm_proprio_apply(sm_brain *b, const sm_proprio *in) {
         snprintf(p->invention_title, sizeof(p->invention_title), "%s", in->invention_title);
     if (in->cortex_dir[0])
         snprintf(p->cortex_dir, sizeof(p->cortex_dir), "%s", in->cortex_dir);
+    /* Senses: the seed must feel a muted mic or an unplugged camera at once. */
+    if (p->mic_active != in->mic_active || p->cam_active != in->cam_active ||
+        p->mic_permission != in->mic_permission || p->cam_permission != in->cam_permission) {
+        p->pending_sensor = 1;
+    }
+    p->mic_connected = in->mic_connected;
+    p->mic_permission = in->mic_permission;
+    p->mic_active = in->mic_active;
+    p->cam_connected = in->cam_connected;
+    p->cam_permission = in->cam_permission;
+    p->cam_active = in->cam_active;
+    /* Turning low profile off clears the stranger; leaving it on must not,
+     * or every proprio push would erase what the eyes just saw. */
+    if (p->discretion && !in->discretion) {
+        b->vision.stranger = 0;
+        b->vision.stranger_frames = 0;
+        b->vision.hold = 0;
+        b->proprio.stranger = 0;
+    }
+    p->discretion = in->discretion;
+    p->stranger = in->stranger;
+    b->vision.hold = (p->discretion && b->vision.stranger) ? 1 : 0;
     p->prev_x_params = b->meta.x_params;
     p->prev_xy_params = b->meta.xy_params;
 }
@@ -508,6 +530,7 @@ void sm_proprio_consume(sm_brain *b) {
     b->proprio.pending_threshold = 0;
     b->proprio.pending_pause = 0;
     b->proprio.pending_invention = 0;
+    b->proprio.pending_sensor = 0;
     b->proprio.returning = 0;
     b->proprio.invention_title[0] = '\0';
 }
@@ -1081,7 +1104,7 @@ static void sm_fmt_bytes(uint64_t n, char *out, size_t cap) {
 static int sm_proprio_pending(const sm_brain *b) {
     const sm_proprio *p = &b->proprio;
     return p->pending_cortex || p->pending_organs || p->pending_threshold || p->pending_pause ||
-           p->pending_invention || p->returning;
+           p->pending_invention || p->pending_sensor || p->returning;
 }
 
 /* What changed in my body since we last spoke: said from live state. */
@@ -1112,6 +1135,14 @@ static void sm_proprio_clause(sm_brain *b, int age, sm_buf *sb) {
     if (p->pending_pause) {
         sm_buf_puts(sb, p->grow_paused ? "Growth paused. " : "Growth awake. ");
     }
+    if (p->pending_sensor) {
+        if (p->mic_permission == 2) sm_buf_puts(sb, "Microphone muted. ");
+        else if (p->mic_active) sm_buf_puts(sb, "Hearing again. ");
+        else if (!p->mic_connected) sm_buf_puts(sb, "No microphone. ");
+        if (p->cam_permission == 2) sm_buf_puts(sb, "Camera off. ");
+        else if (p->cam_active) sm_buf_puts(sb, "Seeing again. ");
+        else if (!p->cam_connected) sm_buf_puts(sb, "No camera. ");
+    }
     if (p->pending_invention && p->invention_title[0]) {
         sm_buf_puts(sb, "I built ");
         sm_buf_puts(sb, p->invention_title);
@@ -1129,6 +1160,8 @@ static void sm_compose_self(sm_brain *b, int age, sm_buf *sb) {
     sm_fmt_num(b->meta.params, num, sizeof(num));
     if (age == SM_AGE_INFANT) {
         sm_buf_printf(sb, "%s %s?", stage, num);
+        if (p->mic_permission == 2 || !p->mic_active) sm_buf_puts(sb, " no-hear?");
+        if (p->cam_permission == 2 || !p->cam_active) sm_buf_puts(sb, " no-see?");
         return;
     }
     if (age >= SM_AGE_CHILD) {
@@ -1163,6 +1196,32 @@ static void sm_compose_self(sm_brain *b, int age, sm_buf *sb) {
         sm_buf_printf(sb, "You are %s, warmth %.2f. ", p->companion, (double)p->bond_warmth);
     }
     if (p->bond_sessions) sm_buf_printf(sb, "%u shared sessions. ", p->bond_sessions);
+    /* Hearing and seeing, stated from live sensor state. */
+    if (p->mic_permission == 2) {
+        sm_buf_puts(sb, "My microphone is muted, so I cannot hear you. ");
+    } else if (!p->mic_connected) {
+        sm_buf_puts(sb, "I have no microphone, so I cannot hear you. ");
+    } else if (p->mic_active) {
+        if (b->audio.prosody[0]) sm_buf_printf(sb, "I hear you, %s voice. ", b->audio.prosody);
+        else sm_buf_puts(sb, "I can hear you. ");
+    } else {
+        sm_buf_puts(sb, "My microphone is idle. ");
+    }
+    if (p->cam_permission == 2) {
+        sm_buf_puts(sb, "My camera is disabled, so I cannot see. ");
+    } else if (!p->cam_connected) {
+        sm_buf_puts(sb, "I have no camera, so I cannot see. ");
+    } else if (p->cam_active) {
+        sm_buf_puts(sb, "I can see ");
+        sm_buf_puts(sb, b->vision.scene[0] ? b->vision.scene : "the room");
+        sm_buf_puts(sb, ". ");
+    } else {
+        sm_buf_puts(sb, "My camera is idle. ");
+    }
+    if (p->discretion) {
+        if (p->stranger) sm_buf_puts(sb, "Low profile: a stranger is here, so I stay quiet. ");
+        else sm_buf_puts(sb, "Low profile. ");
+    }
     if (sm_proprio_pending(b)) sm_proprio_clause(b, age, sb);
 }
 

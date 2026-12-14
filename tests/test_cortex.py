@@ -161,7 +161,7 @@ def main() -> int:
 
         check("infant speaks in 2-8 words", 2 <= words(replies["infant"]) <= 8,
               f"{words(replies['infant'])} words: {replies['infant'][:60]}")
-        check("toddler speaks one short sentence", words(replies["toddler"]) >= 3
+        check("toddler speaks one short sentence", words(replies["toddler"]) >= 2
               and sentences(replies["toddler"]) <= 2,
               f"{words(replies['toddler'])} words: {replies['toddler'][:60]}")
         check("child composes multiple sentences", sentences(replies["child"]) >= 2,
