@@ -450,6 +450,83 @@ void sm_update_stage(sm_brain *b) {
     }
 }
 
+static float social_clamp(float v) {
+    return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v;
+}
+
+/* A point in the Poincaré ball: radius carries arousal, direction comes from
+ * the Mentalese symbol this perception coined. */
+static void social_point(float arousal, uint64_t salt, sm_point *out) {
+    float r, n;
+    int i;
+    sm_point_from_hash(salt, out);
+    n = sm_norm(out);
+    if (n < 1e-6f) return;
+    r = 0.18f + 0.72f * social_clamp(arousal);
+    for (i = 0; i < SM_DIM; i++) out->p[i] *= r / n;
+    sm_project(out);
+}
+
+/* The seed's own judgement of the room, as one continuous number.
+ *
+ * Inputs, all floats: the free energy of the last Mentalese perception (what
+ * was said and how it fit its values), the tension it hears in the voice, the
+ * pressure of an unrecognised face, the resonance of the companion's bonded
+ * voice or face, its trust in the bond, and the strength of its own empathy
+ * and non-harm basins. There is no mode, no keyword and no branch on a phrase:
+ * restraint is the free energy of the scene, squashed through a logistic and
+ * pulled down by recognition. */
+void sm_social_update(sm_brain *b) {
+    sm_proprio *p = &b->proprio;
+    const sm_audio *a = &b->audio;
+    const sm_vision *v = &b->vision;
+    float bond_recent, resonance, pressure, tension, trust, care, talk, fe, geo, r;
+    sm_point voice;
+    uint64_t salt;
+
+    bond_recent = (a->bond_heard_frame && a->frames - a->bond_heard_frame <= 8) ? 1.0f : 0.0f;
+    resonance = bond_recent * social_clamp(a->match);
+    if (v->recognized && v->presence > 0.20f)
+        resonance = fmaxf(resonance, 0.65f * social_clamp(v->match));
+    pressure = social_clamp(v->pressure);
+    tension = social_clamp(a->tension);
+    trust = social_clamp(p->bond_trust);
+    care = 0.5f * (social_clamp(b->values[SM_VALUE_EMPATHY].resonance) +
+                   social_clamp(b->values[SM_VALUE_NONHARM].resonance));
+    talk = social_clamp(b->meta.free_energy);
+
+    /* The heard symbol as a hyperbolic point, measured against the companion
+     * basin. This is geometry, not a label lookup. */
+    salt = a->prosody[0] ? sm_hash64(a->prosody, strlen(a->prosody)) : (uint64_t)a->frames;
+    social_point(tension, salt, &voice);
+    geo = p->companion_set ? social_clamp(sm_dist(&voice, &p->companion_basin) / 2.5f) : 0.35f;
+
+    /* Prediction error: what the scene contains that the seed cannot explain,
+     * minus what it recognises. Both sides are continuous. */
+    {
+        float unknown = 0.42f * pressure + 0.40f * (0.65f * tension + 0.35f * geo) +
+                        0.18f * (1.0f - resonance);
+        float familiar = 0.55f * resonance + 0.30f * trust + 0.15f * care;
+        fe = unknown - 0.45f * familiar + 0.10f * (talk - 0.50f);
+        if (b->meta.mood_id == SM_MOOD_FRANK) fe += 0.04f;
+        else if (b->meta.mood_id == SM_MOOD_PLAYFUL) fe -= 0.03f;
+    }
+
+    r = 1.0f / (1.0f + expf(-9.0f * (fe - 0.30f)));
+    r += 0.35f * social_clamp((pressure - 0.45f) / 0.45f) * (1.0f - resonance);
+    r *= (1.0f - 0.65f * resonance);
+    r = social_clamp(r);
+
+    /* A judgement that drifts, never snaps. */
+    p->restraint = 0.72f * social_clamp(p->restraint) + 0.28f * r;
+    p->social_fe = fe;
+    p->bond_resonance = resonance;
+    p->prosody_tension = tension;
+    p->stance = p->restraint < 0.30f ? 0u : p->restraint < 0.55f ? 1u
+                 : p->restraint < 0.75f ? 2u : 3u;
+    b->vision.hold = p->restraint >= 0.75f ? 1u : 0u;
+}
+
 void sm_proprio_apply(sm_brain *b, const sm_proprio *in) {
     sm_proprio *p = &b->proprio;
     if (p->cortex_budget && in->cortex_budget > p->cortex_budget) {
@@ -485,17 +562,8 @@ void sm_proprio_apply(sm_brain *b, const sm_proprio *in) {
     p->cam_connected = in->cam_connected;
     p->cam_permission = in->cam_permission;
     p->cam_active = in->cam_active;
-    /* Turning low profile off clears the stranger; leaving it on must not,
-     * or every proprio push would erase what the eyes just saw. */
-    if (p->discretion && !in->discretion) {
-        b->vision.stranger = 0;
-        b->vision.stranger_frames = 0;
-        b->vision.hold = 0;
-        b->proprio.stranger = 0;
-    }
-    p->discretion = in->discretion;
     p->stranger = in->stranger;
-    b->vision.hold = (p->discretion && b->vision.stranger) ? 1 : 0;
+    sm_social_update(b);
     p->prev_x_params = b->meta.x_params;
     p->prev_xy_params = b->meta.xy_params;
 }
@@ -520,6 +588,7 @@ void sm_bond_apply(sm_brain *b, const char *name, float warmth, float trust, int
     if (trust > 1.0f) trust = 1.0f;
     p->bond_warmth = warmth;
     p->bond_trust = trust;
+    sm_social_update(b);
     p->bond_sessions = (uint32_t)(sessions > 0 ? sessions : 0);
     p->returning = returning ? 1 : 0;
 }
@@ -1077,7 +1146,7 @@ static void sm_seed_name(const sm_brain *b, char *out, size_t cap) {
     snprintf(out, cap, "%s", provisional[sm_argmax_value(b, NULL)]);
 }
 
-static void sm_say(sm_brain *b, const char *word, sm_buf *sb) {
+static void sm_say(const sm_brain *b, const char *word, sm_buf *sb) {
     int id = sm_gloss_id(b, word);
     if (id > 0 && !sm_stopword(word) && strlen(b->lex[id].gloss) > 1)
         sm_emit_word(b, (uint32_t)id, 1, sb);
@@ -1085,13 +1154,74 @@ static void sm_say(sm_brain *b, const char *word, sm_buf *sb) {
         sm_buf_puts(sb, word);
 }
 
-static void sm_say_cap(sm_brain *b, const char *word, sm_buf *sb) {
+static void sm_say_cap(const sm_brain *b, const char *word, sm_buf *sb) {
     char tmp[64];
     sm_buf tb;
     sm_buf_init(&tb, tmp, sizeof(tmp));
     sm_say(b, word, &tb);
     sm_capitalize(tmp);
     sm_buf_puts(sb, tmp);
+}
+
+/* What the seed senses, said in its own words. The glyphs it coined for this
+ * perception come first, then the numbers it actually measured, then the
+ * stance it chose from its own continuous restraint. Content words go through
+ * sm_say(), so anything it has a Mentalese symbol for appears as that symbol. */
+void sm_reflect_senses(const sm_brain *b, char *out, size_t cap) {
+    sm_buf sb;
+    const sm_audio *a = &b->audio;
+    const sm_vision *v = &b->vision;
+    const sm_proprio *p = &b->proprio;
+    int age = sm_speech_age(b);
+    int heard = a->frames && a->voiced;
+    int seen = v->frames && v->presence > 0.05f;
+
+    sm_buf_init(&sb, out, cap);
+    if (a->glyph[0] || v->glyph[0]) {
+        if (a->glyph[0]) sm_buf_puts(&sb, a->glyph);
+        if (v->glyph[0]) {
+            if (a->glyph[0]) sm_buf_putc(&sb, ' ');
+            sm_buf_puts(&sb, v->glyph);
+        }
+        sm_buf_puts(&sb, " \xc2\xb7 ");
+    }
+    if (age == SM_AGE_INFANT) {
+        /* Too young for clauses: glyphs and the numbers it can already hold. */
+        if (heard) sm_buf_printf(&sb, "%.0f Hz ", (double)a->pitch);
+        if (seen) sm_buf_printf(&sb, "presence %.2f ", (double)v->motion);
+        if (!heard && !seen) sm_buf_puts(&sb, "quiet room, nothing near ");
+        sm_buf_printf(&sb, "restraint %.2f", (double)p->restraint);
+        return;
+    }
+    if (heard) {
+        sm_say_cap(b, "voice", &sb);
+        sm_buf_printf(&sb, " %.0f Hz, tension %.2f, attention %.2f", (double)a->pitch,
+                      (double)a->tension, (double)a->attention);
+    }
+    if (seen) {
+        if (heard) sm_buf_puts(&sb, " \xc2\xb7 ");
+        sm_say_cap(b, "face", &sb);
+        sm_buf_printf(&sb, " motion %.2f, bond %.2f", (double)v->motion, (double)v->match);
+    }
+    if (!heard && !seen) {
+        sm_say_cap(b, "quiet", &sb);
+        sm_buf_puts(&sb, " room, nothing near");
+    }
+    sm_buf_puts(&sb, " \xc2\xb7 ");
+    if (p->restraint < 0.30f) {
+        sm_say_cap(b, "open", &sb);
+        sm_buf_puts(&sb, " voice");
+    } else if (p->restraint < 0.55f) {
+        sm_say_cap(b, "low", &sb);
+        sm_buf_puts(&sb, " voice");
+    } else if (p->restraint < 0.75f) {
+        sm_say_cap(b, "wait", &sb);
+        sm_buf_puts(&sb, " quietly");
+    } else {
+        sm_say_cap(b, "hide", &sb);
+        sm_buf_puts(&sb, " silent");
+    }
+    sm_buf_printf(&sb, " (%.2f)", (double)p->restraint);
 }
 
 static void sm_fmt_bytes(uint64_t n, char *out, size_t cap) {
@@ -1218,9 +1348,11 @@ static void sm_compose_self(sm_brain *b, int age, sm_buf *sb) {
     } else {
         sm_buf_puts(sb, "My camera is idle. ");
     }
-    if (p->discretion) {
-        if (p->stranger) sm_buf_puts(sb, "Low profile: a stranger is here, so I stay quiet. ");
-        else sm_buf_puts(sb, "Low profile. ");
+    if (p->mic_active || p->cam_active) {
+        char refl[256];
+        sm_reflect_senses(b, refl, sizeof(refl));
+        sm_buf_puts(sb, refl);
+        sm_buf_puts(sb, ". ");
     }
     if (sm_proprio_pending(b)) sm_proprio_clause(b, age, sb);
 }

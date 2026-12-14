@@ -472,3 +472,16 @@ iframe {
 /* personal voiceprint + autonomous self-practice readouts */
 #voiceprint-out, #practice-out { margin-top: 6px; line-height: 1.4; }
 #voiceprint-out.ok-text { color: var(--good); }
+
+/* emergent social gradient: a continuous meter, never a mode switch */
+.sense-foot { display: block; }
+.restraint { width: 100%; }
+.restraint-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.restraint-bar { margin: 6px 0 4px; }
+.restraint-bar i { background: linear-gradient(90deg, var(--good), #ffd479 55%, #ff9aa8); }
+.reflection {
+  margin-top: 8px; padding: 10px 12px; border-radius: 10px;
+  background: #0b1417; border: 1px solid #16262b;
+  font-size: 13px; line-height: 1.5; color: var(--accent-2);
+  word-break: break-word;
+}

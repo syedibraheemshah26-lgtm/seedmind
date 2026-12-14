@@ -83,7 +83,9 @@ void sm_vision_ingest(sm_brain *b, float motion, float presence, float salience,
         v->match = 1.0f;
         v->recognized = 1;
     } else {
+        /* No face in the frame: the match it had decays with the presence. */
         v->recognized = 0;
+        v->match *= 0.60f;
     }
 
     /* A person who stays in frame but does not match the bond. */
@@ -93,7 +95,16 @@ void sm_vision_ingest(sm_brain *b, float motion, float presence, float salience,
         v->stranger_frames = 0;
     }
     v->stranger = (v->stranger_frames >= 3) ? 1 : 0;
-    v->hold = (b->proprio.discretion && v->stranger) ? 1 : 0;
+    /* Continuous social pressure: a present face the seed cannot place is the
+     * strongest term, motion in the frame adds, a recognised face subtracts. */
+    {
+        float unknown = 1.0f - v->match;
+        float p = 0.62f * v->presence * unknown + 0.22f * v->motion * unknown +
+                  0.16f * (float)v->stranger;
+        if (p < 0.0f) p = 0.0f;
+        if (p > 1.0f) p = 1.0f;
+        v->pressure = ema(v->pressure, p, 0.30f);
+    }
     b->proprio.stranger = v->stranger;
     b->proprio.vision_match = v->match;
     b->proprio.vision_spike = (v->salience > 0.35f || (v->stranger && v->motion > 0.10f)) ? 1 : 0;
@@ -106,19 +117,35 @@ void sm_vision_ingest(sm_brain *b, float motion, float presence, float salience,
         if (b->meta.curiosity > 1.0f) b->meta.curiosity = 1.0f;
         sm_grow_params(b, 4096);
     }
+    sm_social_update(b);
 }
 
-void sm_discretion_apply(sm_brain *b, int low_profile) {
-    b->proprio.discretion = low_profile ? 1 : 0;
-    b->vision.hold = (b->proprio.discretion && b->vision.stranger) ? 1 : 0;
+/* ------------------------------------------------------------ social stance */
+float sm_restraint(const sm_brain *b) {
+    return b->proprio.restraint;
 }
 
-/* True when the seed must stay quiet: low profile with an unknown visitor.
- * The companion's own voice is the exception — hearing the bonded voice means
- * the seed is being addressed by the person it is allowed to answer. */
+/* A cautious seed lowers its voice rather than falling silent: the gain slides
+ * from 1.0 to 0.45 as restraint crosses the middle of the gradient. */
+float sm_voice_gain(const sm_brain *b) {
+    float r = b->proprio.restraint;
+    float t = (r - 0.28f) / 0.42f;
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    return 1.0f - 0.55f * t;
+}
+
+/* Waiting quietly: it still answers you, but it stops initiating on its own. */
+int sm_wait_quiet(const sm_brain *b) {
+    return b->proprio.restraint >= 0.55f;
+}
+
+/* Hiding: the seed has judged the room unsafe enough to stay silent. Hearing
+ * the bonded voice is the one thing that brings it back out, because that is
+ * the person it is allowed to answer. */
 int sm_hold_back(const sm_brain *b) {
     const sm_audio *a = &b->audio;
     int bond_recent = a->bond_heard_frame && (a->frames - a->bond_heard_frame) <= 8;
-    if (b->proprio.discretion && b->vision.stranger && !bond_recent) return 1;
-    return 0;
+    if (bond_recent) return 0;
+    return b->proprio.restraint >= 0.75f;
 }

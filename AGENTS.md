@@ -78,11 +78,29 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   `bystander` (never `heard`). Vision consumes frame deltas only: motion,
   presence, salience, dx/dy and one 48-bit face hash. Never send or store
   frames or audio.
-* `sm_hold_back()` = `proprio.discretion && vision.stranger`, unless the bond
-  voice was heard in the last 8 audio frames (`bond_heard_frame`). It silences
-  greetings and voice (empty reply/PCM) in low profile. Turning low profile
-  off clears the stranger in `sm_proprio_apply`; every other proprio push must
-  preserve it, or the eyes forget what they just saw.
+* Social behaviour is one continuous float, `proprio.restraint`, computed by
+  `sm_social_update()` from visual `pressure`, vocal `tension`, the hyperbolic
+  `geo` distance between the heard symbol and the companion basin, bond
+  `resonance`, `bond_trust`, the empathy/non-harm basins and the last Mentalese
+  free energy. It is smoothed (0.72/0.28), so it drifts and never snaps. There
+  is no mode flag anywhere: do not add one back, and do not branch on chat
+  keywords — the old `DISCRETION_HINTS` parser is gone for that reason.
+* `sm_hold_back()` = `restraint >= 0.75` unless the bond voice was heard in the
+  last 8 audio frames (`bond_heard_frame`). `sm_wait_quiet()` = `>= 0.55` (it
+  still answers you, it stops initiating). `sm_voice_gain()` scales the
+  synthesiser from 1.0 down to 0.45, so a cautious seed lowers its voice
+  instead of falling silent.
+* `sm_social_update()` must run after every live perception: end of
+  `sm_vision_ingest`, `sm_audio_ingest_src` (except `SM_SRC_GENERAL`, so the
+  seed never grows wary of its own babble), `sm_proprio_apply` and
+  `sm_bond_apply`. Skipping one leaves restraint stale in that direction.
+* `snapshot()` must pass the live `st["senses"]` into `social_view()`; reading
+  `meta["senses"]` shows whatever the last `sync_from` wrote and goes stale
+  after audio-only frames.
+* `sm_reflect_senses()` writes the perception line: coined glyphs, measured
+  numbers, then the stance it chose. It must never emit a fixed status string
+  ("cool soft slow calm", "moving friend"). `sensors.telemetry()` only names
+  the stance number; it never derives behaviour.
 * Audio sources are gated: `SM_SRC_BOND` is the only live source that may
   write `audio.bond_band`, `SM_SRC_GENERAL` (self-practice, background) only
   writes `audio.general_band`, `SM_SRC_VISITOR` writes neither and is never

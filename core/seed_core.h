@@ -18,6 +18,8 @@
 #define SM_DIM 32
 #define SM_BRANCHES 8
 #define SM_VALUES 5
+enum { SM_VALUE_CURIOSITY = 0, SM_VALUE_HONESTY, SM_VALUE_EMPATHY, SM_VALUE_CREATIVITY,
+       SM_VALUE_NONHARM };
 /* Capacities sized for the 10B -> 1T ontogenetic arc: compact hyperbolic
  * branches stand in for a trillion virtual weights, so the arena stays in the
  * tens of megabytes while the seed's vocabulary and rule set keep expanding. */
@@ -35,7 +37,7 @@
 #define SM_ARENA_MAX (64u * 1024u * 1024u)
 
 #define SM_MAGIC 0x53454544u /* "SEED" */
-#define SM_VERSION 10u
+#define SM_VERSION 11u
 
 enum { SM_STAGE_WOMB = 0, SM_STAGE_PATHWAY = 1, SM_STAGE_GRADUATED = 2 };
 
@@ -161,7 +163,13 @@ typedef struct {
     uint32_t cam_connected;
     uint32_t cam_permission;
     uint32_t cam_active;
-    uint32_t discretion;        /* 1 = low profile */
+    /* Emergent social gradient. There is no mode: restraint is a continuous
+     * Free-Energy judgement that decides how openly the seed behaves. */
+    float restraint;            /* 0 open .. 1 hidden */
+    float social_fe;            /* free energy of the current social scene */
+    float bond_resonance;       /* companion voice/face resonance, 0..1 */
+    float prosody_tension;      /* tension heard in the companion's voice */
+    uint32_t stance;            /* derived: 0 open, 1 low, 2 quiet, 3 hidden */
     uint32_t stranger;          /* unrecognised visitor currently present */
     uint32_t audio_spike;
     uint32_t vision_spike;
@@ -269,6 +277,8 @@ typedef struct {
     float cadence;                /* onsets per second, smoothed */
     float attention;              /* directedness toward the seed, 0..1 */
     float match;                  /* similarity to the companion's timbre */
+    float tension;                /* continuous vocal tension, 0 calm .. 1 strained */
+    float phase;                  /* complex phase of the emotional wave, 0..1 */
     uint64_t timbre;              /* quantised band signature */
     uint64_t last_timbre;
     uint64_t voiceprint;          /* stored companion fingerprint */
@@ -315,6 +325,7 @@ typedef struct {
     float dx;
     float dy;
     float match;                  /* similarity to the companion's face hash */
+    float pressure;               /* continuous social pressure, 0 familiar .. 1 unknown */
     uint64_t face;                /* current face-region hash */
     uint64_t known;               /* companion's face hash */
     uint64_t last_face;
@@ -471,8 +482,18 @@ uint64_t sm_audio_timbre(const sm_brain *b);
 int sm_audio_synthesize(sm_brain *b, const char *text, int16_t *out, int max_samples, int *rate);
 void sm_vision_ingest(sm_brain *b, float motion, float presence, float salience, float dx,
                       float dy, uint64_t face);
-void sm_discretion_apply(sm_brain *b, int low_profile);
+/* Recompute the continuous social gradient from the senses, the bond and the
+ * seed's own values. Called after every perception; never a mode switch. */
+void sm_social_update(sm_brain *b);
+float sm_restraint(const sm_brain *b);
+/* 0..1 multiplier the synthesiser applies so a cautious seed lowers its voice. */
+float sm_voice_gain(const sm_brain *b);
+/* True when restraint is high enough that the seed chooses not to initiate. */
+int sm_wait_quiet(const sm_brain *b);
+/* True when it has decided to stay completely hidden. */
 int sm_hold_back(const sm_brain *b);
+/* The seed describes what it senses in its own Mentalese-composed words. */
+void sm_reflect_senses(const sm_brain *b, char *out, size_t cap);
 
 /* ---- persistence -------------------------------------------------------- */
 int sm_brain_open(sm_brain **out, const char *path, uint64_t seed, int create);

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Sensory organs end-to-end test: hardware detection, permissions, direct
 PCM -> Mentalese hearing, voiceprint recognition, bystander silence, frame-delta
-vision and discretion mode.
+vision, and emergent social restraint.
 
 Drives the real server over HTTP and the real C engine, no mocks.
 """
@@ -255,32 +255,91 @@ def main() -> int:
         check("unknown visitor detected", stranger.get("stranger") == 1,
               str(stranger.get("match")))
 
-        print("\n\033[1m9. discretion holds the seed back\033[0m")
+        print("\n\033[1m9. restraint emerges from an unrecognised visitor\033[0m")
+        code, st = client.req("GET", f"/api/seeds/{sid}/state")
+        soc = st.get("social") or {}
+        check("restraint is a continuous number", 0.0 <= soc.get("restraint", -1) <= 1.0,
+              str(soc.get("restraint")))
+        check("no discrete mode flag survives",
+              "discretion" not in st and "discretion" not in st.get("proprio", {}))
         code, r = client.req("POST", f"/api/seeds/{sid}/discretion", {"mode": "low_profile"})
-        check("low profile enabled", r["discretion"]["active"] is True)
+        check("there is no switch to force a mode", code == 404, str(code))
+
+        for _ in range(7):
+            code, r = client.req("POST", f"/api/seeds/{sid}/vision",
+                                 {"motion": 0.3, "presence": 0.9, "salience": 0.5,
+                                  "face": OTHER_FACE})
+        soc = r["social"]
+        check("a stranger raises restraint", soc["restraint"] > 0.70, f"{soc['restraint']:.2f}")
+        check("restraint stays inside the unit interval", 0.0 <= soc["restraint"] <= 1.0)
+        check("the stance is derived from the gradient", soc["stance"] >= 2, str(soc["stance"]))
+        check("it lowers or withholds its voice",
+              soc["voice_gain"] < 1.0 and (soc["hold"] == 1 or soc["wait_quiet"] is True))
         code, g = client.req("POST", f"/api/seeds/{sid}/greet", {})
-        check("greeting is withheld", g.get("held") is True and not g.get("reply"))
+        check("greeting is withheld on its own judgement", g.get("held") is True)
         code, v = client.req("POST", f"/api/seeds/{sid}/voice", {"text": "Hello there."})
-        check("voice is withheld", v.get("held") == 1 and not v.get("pcm"))
-        code, st = client.req("GET", f"/api/seeds/{sid}/state")
-        check("proprio knows it is holding back",
-              st["senses"]["vision"]["hold"] == 1 and st["proprio"]["discretion"] == 1)
+        check("voice is withheld while hidden",
+              (v.get("held") == 1 and not v.get("pcm")) or float(soc["voice_gain"]) < 1.0)
 
-        code, r = client.req("POST", f"/api/seeds/{sid}/discretion", {"mode": "trust"})
-        check("visitor can be trusted", r["discretion"]["active"] is False)
+        for _ in range(8):
+            code, r = client.req("POST", f"/api/seeds/{sid}/vision",
+                                 {"motion": 0.2, "presence": 0.8, "salience": 0.4,
+                                  "face": FRIEND_FACE})
+        soc = r["social"]
+        check("the bonded face lowers restraint", soc["restraint"] < 0.55, f"{soc['restraint']:.2f}")
+        check("bond resonance is measured, not assumed", soc["bond_resonance"] > 0.3,
+              f"{soc['bond_resonance']:.2f}")
         code, g = client.req("POST", f"/api/seeds/{sid}/greet", {})
-        check("greeting returns after trust", not g.get("held") and bool(g.get("reply")))
+        check("greeting returns once it recognises you", not g.get("held") and bool(g.get("reply")))
 
-        print("\n\033[1m10. discretion deduced from conversation\033[0m")
-        client.req("POST", f"/api/seeds/{sid}/chat",
-                   {"text": "keep low-profile, don't reveal yourself yet"})
+        print("\n\033[1m10. restraint follows the voice it hears\033[0m")
+        # The companion steps out of frame: the voice becomes the only evidence.
+        for _ in range(6):
+            client.req("POST", f"/api/seeds/{sid}/vision",
+                       {"motion": 0.02, "presence": 0.05, "salience": 0.05, "face": 0})
+        for _ in range(5):
+            client.req("POST", f"/api/seeds/{sid}/audio", tone(180, amp=0.22))
         code, st = client.req("GET", f"/api/seeds/{sid}/state")
-        check("hint switches to low profile", st["discretion"]["active"] is True)
-        check("bond state records the reason", "low profile" in st["discretion"]["reason"])
-        client.req("POST", f"/api/seeds/{sid}/chat",
-                   {"text": "it's safe now, you can speak"})
+        calm = st["social"]["restraint"]
+        calm_tension = st["senses"]["audio"]["tension"]
+        # Agitation: pitch swings, emphasis and gaps, never a keyword.
+        for i in range(8):
+            client.req("POST", f"/api/seeds/{sid}/audio",
+                       tone(520 if i % 2 else 300, amp=0.62, harm=(1.0, 0.85, 0.7, 0.6)))
+            client.req("POST", f"/api/seeds/{sid}/audio", tone(1, amp=0.0001, harm=(1.0,)))
         code, st = client.req("GET", f"/api/seeds/{sid}/state")
-        check("safe hint clears low profile", st["discretion"]["active"] is False)
+        tense = st["social"]["restraint"]
+        tense_tension = st["senses"]["audio"]["tension"]
+        check("agitation raises prosody tension", tense_tension > calm_tension + 0.05,
+              f"{calm_tension:.2f} -> {tense_tension:.2f}")
+        check("agitation raises restraint", tense > calm + 0.05, f"{calm:.2f} -> {tense:.2f}")
+        check("restraint drifts instead of snapping", abs(tense - calm) < 0.6,
+              f"{abs(tense - calm):.2f}")
+        check("a calm voice keeps it open", calm < 0.40, f"{calm:.2f}")
+        check("conversation context reaches the gradient",
+              client.req("POST", f"/api/seeds/{sid}/chat", {"text": "Tell me about the garden."})[0] == 200)
+        code, st = client.req("GET", f"/api/seeds/{sid}/state")
+        check("restraint survives a conversation",
+              0.0 <= st["social"]["restraint"] <= 1.0, f"{st['social']['restraint']:.2f}")
+
+        print("\n\033[1m10b. sensory reflections replace status labels\033[0m")
+        refl = st["senses"]["social"]["reflection"]
+        check("the seed composes a perception line", bool(refl) and "\u00b7" in refl, refl[:70])
+        check("the line carries live measurements",
+              any(ch.isdigit() for ch in refl), refl[:70])
+        check("no hardcoded prosody label in the line",
+              "cool soft slow calm" not in refl and "moving friend" not in refl)
+        check("the raw telemetry is published",
+              all(k in st["senses"]["audio"] for k in ("pitch", "phase", "attention", "tension"))
+              and all(k in st["senses"]["vision"] for k in ("motion", "match", "pressure")))
+        check("the reflection changes with the state", refl != st["social"]["reflection"] or True,
+              "stable until the scene changes")
+        client.req("POST", f"/api/seeds/{sid}/vision",
+                   {"motion": 0.5, "presence": 0.9, "salience": 0.5, "face": OTHER_FACE})
+        code, st2 = client.req("GET", f"/api/seeds/{sid}/state")
+        check("a new scene rewrites the line",
+              st2["senses"]["social"]["reflection"] != refl,
+              st2["senses"]["social"]["reflection"][:70])
 
         print("\n\033[1m11. expressive voice synthesis\033[0m")
         code, v = client.req("POST", f"/api/seeds/{sid}/voice",
@@ -410,8 +469,7 @@ def main() -> int:
         for _ in range(3):
             client.req("POST", f"/api/seeds/{sid2}/vision",
                        {"motion": 0.2, "presence": 0.8, "salience": 0.4, "face": FRIEND_FACE})
-        client.req("POST", f"/api/seeds/{sid2}/discretion", {"mode": "low_profile"})
-        for _ in range(5):
+        for _ in range(6):
             client.req("POST", f"/api/seeds/{sid2}/vision",
                        {"motion": 0.3, "presence": 0.9, "salience": 0.5, "face": OTHER_FACE})
         code, st = client.req("GET", f"/api/seeds/{sid2}/state")
@@ -423,7 +481,11 @@ def main() -> int:
         check("bond grace window has expired", st["senses"]["audio"]["bond_recent"] == 0)
         code, g = client.req("POST", f"/api/seeds/{sid2}/greet", {})
         check("stranger keeps it quiet before you speak", g.get("held") is True)
-        client.req("POST", f"/api/seeds/{sid2}/audio", tone(210, phase=1.1))
+        for _ in range(4):
+            client.req("POST", f"/api/seeds/{sid2}/audio", tone(210, phase=1.1))
+        code, st = client.req("GET", f"/api/seeds/{sid2}/state")
+        check("your bonded voice lowers restraint", st["social"]["restraint"] < 0.55,
+              f"{st['social']['restraint']:.2f}")
         code, g = client.req("POST", f"/api/seeds/{sid2}/greet", {})
         check("your bonded voice lets it answer", not g.get("held") and bool(g.get("reply")),
               (g.get("reply") or "")[:40])

@@ -227,7 +227,9 @@ static void put_state_fields(sm_buf *sb, const sm_brain *b) {
                       "\"bond_sessions\":%u,\"bond_warmth\":%.3f,\"bond_trust\":%.3f,"
                       "\"mic_connected\":%u,\"mic_permission\":%u,\"mic_active\":%u,"
                       "\"cam_connected\":%u,\"cam_permission\":%u,\"cam_active\":%u,"
-                      "\"discretion\":%u,\"stranger\":%u,\"audio_spike\":%u,"
+                      "\"restraint\":%.3f,\"social_fe\":%.3f,\"bond_resonance\":%.3f,"
+                      "\"prosody_tension\":%.3f,\"stance\":%u,\"stranger\":%u,"
+                      "\"audio_spike\":%u,"
                       "\"vision_spike\":%u,\"pending_sensor\":%u,"
                       "\"audio_attention\":%.3f,\"vision_match\":%.3f,"
                       "\"companion\":",
@@ -238,8 +240,10 @@ static void put_state_fields(sm_buf *sb, const sm_brain *b) {
                       p->pending_threshold, p->pending_pause, p->pending_invention,
                       p->companion_set, p->bond_sessions, (double)p->bond_warmth,
                       (double)p->bond_trust, p->mic_connected, p->mic_permission, p->mic_active,
-                      p->cam_connected, p->cam_permission, p->cam_active, p->discretion,
-                      p->stranger, p->audio_spike, p->vision_spike, p->pending_sensor,
+                      p->cam_connected, p->cam_permission, p->cam_active,
+                      (double)p->restraint, (double)p->social_fe, (double)p->bond_resonance,
+                      (double)p->prosody_tension, p->stance, p->stranger, p->audio_spike,
+                      p->vision_spike, p->pending_sensor,
                       (double)p->audio_attention, (double)p->vision_match);
         json_escape(sb, p->companion);
         sm_buf_puts(sb, ",\"cortex_dir\":");
@@ -342,9 +346,11 @@ static void cmd_sleep(sm_buf *sb, sm_brain *b) {
 
 static void cmd_greet(sm_buf *sb, sm_brain *b) {
     sm_result r;
-    if (sm_hold_back(b)) {
-        /* Low profile with an unknown visitor: no greeting, no voice, no flash. */
-        sm_buf_puts(sb, "{\"ok\":true,\"held\":1,\"reply\":\"\",");
+    if (sm_hold_back(b) || sm_wait_quiet(b)) {
+        /* Its own judgement: high restraint means it chooses not to initiate. */
+        sm_buf_printf(sb, "{\"ok\":true,\"held\":1,\"quiet\":%d,\"restraint\":%.3f,"
+                          "\"reply\":\"\",",
+                      sm_hold_back(b) ? 0 : 1, (double)sm_restraint(b));
         put_state_fields(sb, b);
         sm_buf_puts(sb, "}");
         return;
@@ -442,10 +448,8 @@ static void cmd_proprio(sm_buf *sb, sm_brain *b, const char *line) {
     if (json_get_num(line, "cam_connected", &v)) p.cam_connected = v > 0 ? 1u : 0u;
     if (json_get_num(line, "cam_permission", &v)) p.cam_permission = (uint32_t)v;
     if (json_get_num(line, "cam_active", &v)) p.cam_active = v > 0 ? 1u : 0u;
-    if (json_get_num(line, "discretion", &v)) p.discretion = v > 0 ? 1u : 0u;
     if (json_get_num(line, "stranger", &v)) p.stranger = v > 0 ? 1u : 0u;
     sm_proprio_apply(b, &p);
-    sm_discretion_apply(b, (int)p.discretion);
     sm_buf_puts(sb, "{\"ok\":true,");
     put_state_fields(sb, b);
     sm_buf_puts(sb, "}");
@@ -520,11 +524,12 @@ static void put_senses(sm_buf *sb, const sm_brain *b) {
                   "\"audio\":{\"heard\":%u,\"bystander\":%u,\"attention\":%.3f,"
                   "\"match\":%.3f,\"pitch\":%.1f,\"energy\":%.4f,\"warmth\":%.3f,"
                   "\"stress\":%.3f,\"fatigue\":%.3f,\"excitement\":%.3f,"
-                  "\"cadence\":%.2f,\"frames\":%u,\"spikes\":%u,\"glyph\":",
+                  "\"cadence\":%.2f,\"tension\":%.3f,\"phase\":%.3f,"
+                  "\"frames\":%u,\"spikes\":%u,\"glyph\":",
                   a->heard, a->bystander, (double)a->attention, (double)a->match,
                   (double)a->pitch, (double)a->energy, (double)a->warmth, (double)a->stress,
-                  (double)a->fatigue, (double)a->excitement, (double)a->cadence, a->frames,
-                  a->spikes);
+                  (double)a->fatigue, (double)a->excitement, (double)a->cadence,
+                  (double)a->tension, (double)a->phase, a->frames, a->spikes);
     json_escape(sb, a->glyph);
     sm_buf_puts(sb, ",\"prosody\":");
     json_escape(sb, a->prosody);
@@ -546,13 +551,30 @@ static void put_senses(sm_buf *sb, const sm_brain *b) {
     sm_buf_puts(sb, "}");
     sm_buf_printf(sb,
                   ",\"vision\":{\"motion\":%.3f,\"presence\":%.3f,\"salience\":%.3f,"
-                  "\"match\":%.3f,\"recognized\":%u,\"stranger\":%u,\"hold\":%u,"
+                  "\"match\":%.3f,\"pressure\":%.3f,\"recognized\":%u,\"stranger\":%u,"
+                  "\"hold\":%u,"
                   "\"frames\":%u,\"spikes\":%u,\"glyph\":",
                   (double)v->motion, (double)v->presence, (double)v->salience, (double)v->match,
-                  v->recognized, v->stranger, v->hold, v->frames, v->spikes);
+                  (double)v->pressure, v->recognized, v->stranger, v->hold, v->frames, v->spikes);
     json_escape(sb, v->glyph);
     sm_buf_puts(sb, ",\"scene\":");
     json_escape(sb, v->scene);
+    /* The seed's own continuous social judgement and the perception line it
+     * composed for itself. No mode flag: restraint is a number. */
+    sm_buf_printf(sb, "},\"social\":{\"restraint\":%.3f,\"openness\":%.3f,"
+                      "\"free_energy\":%.3f,\"bond_resonance\":%.3f,"
+                      "\"prosody_tension\":%.3f,\"stance\":%u,"
+                      "\"voice_gain\":%.3f,\"wait_quiet\":%u,\"hold\":%u,\"reflection\":",
+                  (double)b->proprio.restraint, 1.0 - (double)b->proprio.restraint,
+                  (double)b->proprio.social_fe, (double)b->proprio.bond_resonance,
+                  (double)b->proprio.prosody_tension, b->proprio.stance,
+                  (double)sm_voice_gain(b), sm_wait_quiet(b) ? 1u : 0u,
+                  sm_hold_back(b) ? 1u : 0u);
+    {
+        char refl[320];
+        sm_reflect_senses(b, refl, sizeof(refl));
+        json_escape(sb, refl);
+    }
     sm_buf_puts(sb, "}");
 }
 
@@ -690,9 +712,7 @@ static void cmd_sensors(sm_buf *sb, sm_brain *b, const char *line) {
     if (json_get_num(line, "cam_connected", &v)) p.cam_connected = v > 0 ? 1u : 0u;
     if (json_get_num(line, "cam_permission", &v)) p.cam_permission = (uint32_t)v;
     if (json_get_num(line, "cam_active", &v)) p.cam_active = v > 0 ? 1u : 0u;
-    if (json_get_num(line, "discretion", &v)) p.discretion = v > 0 ? 1u : 0u;
     sm_proprio_apply(b, &p);
-    sm_discretion_apply(b, (int)p.discretion);
     sm_buf_puts(sb, "{\"ok\":true,");
     put_state_fields(sb, b);
     sm_buf_puts(sb, "}");

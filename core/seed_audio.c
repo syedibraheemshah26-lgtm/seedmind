@@ -234,9 +234,18 @@ void sm_audio_ingest(sm_brain *b, const int16_t *pcm, int n, int rate) {
     sm_audio_ingest_src(b, pcm, n, rate, SM_SRC_MIC);
 }
 
+static void audio_analyse(sm_brain *b, const int16_t *pcm, int n, int rate, int source);
+
+/* Every live frame re-runs the social judgement; training audio does not,
+ * because the seed must not become wary of its own babble. */
+void sm_audio_ingest_src(sm_brain *b, const int16_t *pcm, int n, int rate, int source) {
+    audio_analyse(b, pcm, n, rate, source);
+    if (source != SM_SRC_GENERAL) sm_social_update(b);
+}
+
 /* Frame analysis shared by every source. The source only decides which
  * profile may learn from it and how much attention the frame earns. */
-void sm_audio_ingest_src(sm_brain *b, const int16_t *pcm, int n, int rate, int source) {
+static void audio_analyse(sm_brain *b, const int16_t *pcm, int n, int rate, int source) {
     sm_audio *a = &b->audio;
     float win[SM_ANALYZE_WIN];
     float pwin[SM_PITCH_WIN];
@@ -335,6 +344,23 @@ void sm_audio_ingest_src(sm_brain *b, const int16_t *pcm, int n, int rate, int s
                      ? 0.5f
                      : a->fatigue * 0.9f;
 
+    /* Continuous vocal tension: emphasis, pace, fatigue and pitch movement,
+     * smoothed so it drifts rather than flickering. */
+    {
+        float e = (a->stress - 1.0f) / 1.5f;
+        float c = a->cadence / 6.0f;
+        float t;
+        if (e < 0.0f) e = 0.0f;
+        if (e > 1.0f) e = 1.0f;
+        if (c > 1.0f) c = 1.0f;
+        t = 0.35f * e + 0.25f * c + 0.20f * a->fatigue + 0.20f * a->excitement;
+        if (t < 0.0f) t = 0.0f;
+        if (t > 1.0f) t = 1.0f;
+        a->tension = 0.65f * a->tension + 0.35f * t;
+        /* Phase of the emotional wave: warmth against tension, normalised. */
+        a->phase = 0.5f + 0.5f * atan2f(a->warmth - a->tension, a->excitement + 0.05f) /
+                              3.14159265f;
+    }
     a->timbre = timbre_hash(a->band);
 
     /* Training audio: synthetic self-practice and background speech. It grows
@@ -582,6 +608,8 @@ int sm_audio_synthesize(sm_brain *b, const char *text, int16_t *out, int max_sam
      * warmth toward what it actually produced. */
     if (b->audio.self_pitch > 1.0f) f0 = 0.70f * f0 + 0.30f * b->audio.self_pitch;
     if (b->audio.self_warmth > 0.0f) warmth = 0.65f * warmth + 0.35f * b->audio.self_warmth;
+    /* A cautious seed lowers its voice instead of speaking at full volume. */
+    amp *= sm_voice_gain(b);
 
     while (*p && o < max_samples) {
         char word[48];

@@ -166,8 +166,8 @@
     } else if (kind === "visitor" && data) {
       toast(data.stranger ? "An unrecognised visitor is in view — staying quiet." : "Visitor noted.");
       refreshState();
-    } else if (kind === "discretion" && data) {
-      if (S.snap) S.snap.discretion = data;
+    } else if (kind === "social" && data) {
+      if (S.snap) S.snap.social = data;
       renderSenses();
     } else if (kind === "sensors" && data) {
       if (S.snap) S.snap.sensors = data;
@@ -309,7 +309,7 @@
     const audio = senses.audio || S.hearing || {};
     const vision = senses.vision || {};
     const hw = sen.hardware || {};
-    const disc = s.discretion || sen.discretion || { mode: "normal" };
+    const soc = s.social || senses.social || {};
 
     const chip = $("#sense-chip");
     if (chip) {
@@ -352,63 +352,42 @@
 
     const bar = $("#bar-mic");
     if (bar) bar.style.width = Math.round(clamp((audio.energy || 0) * 260, 0, 100)) + "%";
+
+    /* Raw measurements only: the engine hands over numbers, not status words. */
+    const num = (v, d) => Number(v || 0).toFixed(d);
     const hearing = $("#hearing-out");
     if (hearing) {
-      if (audio.heard) {
-        hearing.textContent = `${audio.glyph || "✦"} ${audio.prosody || "voice"} · attention ${Number(audio.attention || 0).toFixed(2)} · ${Number(audio.pitch || 0).toFixed(0)} Hz`;
-      } else if (audio.bystander) {
-        hearing.textContent = "Background conversation — staying quiet, not interrupting.";
-      } else if (audio.frames) {
-        hearing.textContent = "Listening quietly. Nothing addressed to me yet.";
+      if (audio.frames) {
+        hearing.textContent = `${num(audio.pitch, 0)} Hz · phase ${num(audio.phase, 2)} · attention ${num(audio.attention, 2)} · tension ${num(audio.tension, 2)}`;
       } else {
         hearing.textContent = sen.mic_permission === 2
-          ? "My microphone is revoked, so I cannot hear."
-          : "Nothing heard yet.";
+          ? "Microphone revoked — no signal."
+          : "No signal in the frame.";
       }
-    }
-    const vp = $("#voiceprint-out");
-    if (vp) {
-      const voice = s.voice || {};
-      if (voice.enrolled) {
-        const when = voice.at ? new Date(voice.at * 1000).toLocaleString() : "earlier";
-        vp.textContent = `Bond voice anchored ${when} (${voice.source || "enrolled"}) · last match ${Number(voice.similarity || 0).toFixed(2)} · ${voice.role === "bond" ? "you" : voice.role === "visitor" ? "someone else" : "no one yet"}`;
-        vp.classList.add("ok-text");
-      } else {
-        vp.textContent = "Your voice is not bonded yet — the seed treats the mic as general speech until you bond it.";
-        vp.classList.remove("ok-text");
-      }
-    }
-    const pr = $("#practice-out");
-    if (pr) {
-      const practice = s.practice || {};
-      const count = (v, word) => `${v || 0} ${word}${(v || 0) === 1 ? "" : "s"}`;
-      pr.textContent = practice.cycles
-        ? `Self-practice: ${count(practice.cycles, "cycle")} · ${count(practice.total_syllables, "syllable")} · ${count(audio.general_frames, "general frame")} · own register ${Number(practice.pitch || 0).toFixed(0)} Hz`
-        : "Self-practice: not started (it babbles to itself in the womb, no mic needed).";
     }
     const visionOut = $("#vision-out");
     if (visionOut) {
       if (vision.frames) {
-        visionOut.textContent = `${vision.glyph || "✦"} ${vision.scene || "scene"} · motion ${Number(vision.motion || 0).toFixed(2)} · match ${Number(vision.match || 0).toFixed(2)}`;
+        visionOut.textContent = `motion ${num(vision.motion, 2)} · bond match ${num(vision.match, 2)} · pressure ${num(vision.pressure, 2)}`;
       } else {
-        visionOut.textContent = sen.cam_permission === 2 ? "My camera is disabled, so I cannot see." : "Nothing seen yet.";
+        visionOut.textContent = sen.cam_permission === 2 ? "Camera disabled — no signal." : "No frame yet.";
       }
     }
-    const scene = $("#cam-scene");
-    if (scene) scene.textContent = vision.stranger ? "stranger in view" : vision.recognized ? "companion in view" : "";
 
-    const dchip = $("#discretion-chip");
-    if (dchip) {
-      dchip.textContent = disc.active ? "low profile" : "normal";
-      dchip.classList.toggle("alert", !!disc.active);
+    /* The continuous social gradient the seed computed for itself. */
+    const restraint = clamp(Number(soc.restraint || 0), 0, 1);
+    const rbar = $("#bar-restraint");
+    if (rbar) rbar.style.width = Math.round(restraint * 100) + "%";
+    const rval = $("#restraint-value");
+    if (rval) rval.textContent = restraint.toFixed(2);
+    const rnote = $("#restraint-note");
+    if (rnote) {
+      rnote.textContent = `${soc.stance_word || "open"} · free energy ${num(soc.free_energy, 2)} · bond resonance ${num(soc.bond_resonance, 2)} · voice ${Math.round(Number(soc.voice_gain ?? 1) * 100)}%`;
     }
-    const dbtn = $("#discretion-btn");
-    if (dbtn) dbtn.textContent = disc.active ? "Normal profile" : "Low profile";
-    const dnote = $("#discretion-note");
-    if (dnote) {
-      if (disc.active && vision.stranger) dnote.textContent = "Holding back: an unrecognised visitor is present.";
-      else if (disc.active) dnote.textContent = disc.reason || "Staying low profile.";
-      else dnote.textContent = "";
+    const refl = $("#reflection-out");
+    if (refl) {
+      refl.textContent = soc.reflection || "Nothing perceived yet.";
+      refl.classList.toggle("hidden", !soc.reflection);
     }
   }
 
@@ -570,10 +549,14 @@
       if (r.vision) {
         const v = r.vision;
         const out = $("#vision-out");
-        if (out) out.textContent = `${v.glyph || "✦"} ${v.scene} · motion ${Number(v.motion).toFixed(2)} · match ${Number(v.match).toFixed(2)}`;
-        const scene = $("#cam-scene");
-        if (scene) scene.textContent = v.stranger ? "stranger in view" : v.recognized ? "companion in view" : "";
-        if (v.hold && S.snap) { S.snap.senses = { ...(S.snap.senses || {}), vision: v }; }
+        if (out) {
+          out.textContent = `motion ${Number(v.motion).toFixed(2)} · bond match ${Number(v.match).toFixed(2)} · pressure ${Number(v.pressure || 0).toFixed(2)}`;
+        }
+        if (S.snap) {
+          S.snap.senses = { ...(S.snap.senses || {}), vision: v };
+          if (r.social) S.snap.social = r.social;
+        }
+        renderSenses();
       }
     } catch (e) {
       if (String(e.message).includes("camera")) { stopCam(); toast("Camera is disabled."); }
@@ -637,7 +620,7 @@
     if (!S.id || !text) return;
     try {
       const r = await post(`/api/seeds/${S.id}/voice`, { text: String(text).slice(0, 400) });
-      if (r.held) { toast("Staying quiet — low profile."); return; }
+      if (r.held) { toast("Staying quiet — its restraint is high right now."); return; }
       if (r.pcm) playPcm(r.pcm, r.rate);
     } catch { /* keep the text reply even if voice fails */ }
   }
@@ -717,33 +700,7 @@
         renderSenses();
       };
     }
-    const dbtn = $("#discretion-btn");
-    if (dbtn) {
-      dbtn.onclick = async () => {
-        if (!S.id) return;
-        const active = !!(S.snap?.discretion?.active);
-        const r = await post(`/api/seeds/${S.id}/discretion`, {
-          mode: active ? "normal" : "low_profile",
-          reason: active ? "" : "set from the dashboard",
-        });
-        if (S.snap) S.snap.discretion = r.discretion;
-        renderSenses();
-        toast(active ? "Normal profile." : "Low profile — it will hold back around strangers.");
-      };
-    }
-    const tbtn = $("#trust-btn");
-    if (tbtn) {
-      tbtn.onclick = async () => {
-        if (!S.id) return;
-        const r = await post(`/api/seeds/${S.id}/discretion`, { mode: "trust" });
-        if (S.snap) S.snap.discretion = r.discretion;
-        renderSenses();
-        toast("It trusts this visitor now.");
-        await refreshState();
-      };
-    }
   }
-
   function stopSenses() {
     stopMic();
     stopCam();

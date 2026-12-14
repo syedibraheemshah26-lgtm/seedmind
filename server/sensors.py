@@ -341,3 +341,57 @@ def status(meta: dict) -> dict:
         "mic_active": resolve(mic_perm, mic_connected),
         "cam_active": resolve(cam_perm, cam_connected),
     }
+
+
+# ---------------------------------------------------------------- telemetry
+# The seed decides its own stance; these words only name the number it
+# published, so the dashboard can label a continuous value without inventing
+# a mode of its own.
+STANCE_WORDS = ("open", "low voice", "waiting", "hidden")
+
+
+def _f(value, default=0.0):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def telemetry(social: dict, audio: dict, vision: dict) -> dict:
+    """Continuous social state plus the perception line the seed composed.
+
+    Every field is a measurement. There is no mode to set: restraint is a
+    float in [0, 1] derived by the engine from free energy, prosody tension,
+    visitor pressure and bond resonance.
+    """
+    social = social or {}
+    audio = audio or {}
+    vision = vision or {}
+    restraint = max(0.0, min(1.0, _f(social.get("restraint"))))
+    stance = int(_f(social.get("stance")))
+    stance = max(0, min(len(STANCE_WORDS) - 1, stance))
+    return {
+        "restraint": round(restraint, 3),
+        "openness": round(1.0 - restraint, 3),
+        "free_energy": round(_f(social.get("free_energy")), 3),
+        "bond_resonance": round(_f(social.get("bond_resonance")), 3),
+        "prosody_tension": round(_f(social.get("prosody_tension")), 3),
+        "stance": stance,
+        "stance_word": STANCE_WORDS[stance],
+        "voice_gain": round(_f(social.get("voice_gain"), 1.0), 3),
+        "wait_quiet": bool(_f(social.get("wait_quiet"))),
+        "hold": bool(_f(social.get("hold"))),
+        "reflection": str(social.get("reflection") or ""),
+        "audio": {
+            "pitch": round(_f(audio.get("pitch")), 1),
+            "phase": round(_f(audio.get("phase")), 3),
+            "attention": round(_f(audio.get("attention")), 3),
+            "tension": round(_f(audio.get("tension")), 3),
+            "energy": round(_f(audio.get("energy")), 3),
+        },
+        "vision": {
+            "motion": round(_f(vision.get("motion")), 3),
+            "bond_match": round(_f(vision.get("match")), 3),
+            "pressure": round(_f(vision.get("pressure")), 3),
+        },
+    }

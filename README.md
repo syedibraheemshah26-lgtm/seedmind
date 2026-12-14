@@ -215,7 +215,7 @@ yours:
 
 | Fingerprint | Written by | Effect |
 |-------------|-----------|--------|
-| `bond_band` | a live mic frame the server attributes to you, or **Bond My Voice** | highest attention, deepens warmth, overrides discretion |
+| `bond_band` | a live mic frame the server attributes to you, or **Bond My Voice** | highest attention, deepens warmth, pulls social restraint down |
 | `general_band` | self-practice and background training audio | grows the acoustic decoder, never raises attention |
 | live `profile` | an unbound mic before any enrolment | lets the seed follow a conversation without claiming it is you |
 
@@ -226,15 +226,46 @@ or — if you have named yourself and set the microphone to *Always on* — when
 three consecutive mic frames agree on the same timbre. Everything else is
 `general` (training) or `visitor` (an unknown voice while a bond exists). A
 visitor is noticed but never answered and never moves the bond; a visitor's
-warmth gain is zero. Hearing *you* while a stranger is in frame is the
-discretion trigger: the seed may answer you even in low profile, and falls
-silent again once only visitors speak.
+warmth gain is zero. Hearing *you* while a stranger is in frame is what pulls
+its restraint down again, so it can answer you and fall quiet once only
+visitors speak.
 
-**Social discretion** — `POST /api/seeds/<id>/discretion` `{mode: normal |
-low_profile | trust}`. In low profile, an unrecognised visitor in view makes
-the seed hold back: greetings, speech and voice all return `held` with empty
-content instead of talking to a stranger. `trust` clears it. Saying *"keep
-low-profile"* or *"it's safe now, you can speak"* in chat moves it too.
+**Emergent social restraint** — there is no mode switch, in the UI or the API.
+`restraint ∈ [0.0, 1.0]` is a float the engine computes from its own free
+energy every time it perceives:
+
+```
+fe       = 0.42·pressure + 0.40·(0.65·tension + 0.35·geo) + 0.18·(1 − resonance)
+           − 0.45·(0.55·resonance + 0.30·trust + 0.15·care) + 0.10·(talk − 0.5)
+restraint ← 0.72·restraint + 0.28·σ(9·(fe − 0.30))
+           + 0.35·clamp((pressure − 0.45)/0.45)·(1 − resonance),  ×(1 − 0.65·resonance)
+```
+
+where `pressure` is the continuous visual social pressure of a face it cannot
+place, `tension` is the continuous tension in the voice it hears, `geo` is the
+hyperbolic distance between the heard symbol's Poincaré point and the companion
+basin, `resonance` is bond voice or recognised-face match, `trust` and `care`
+are its own bond and value basins, and `talk` is the free energy of the last
+Mentalese perception. Nothing is keyword-matched; every input is a float.
+
+What it does with the number is its own choice: below `0.30` it speaks openly,
+to `0.55` it lowers its voice (`voice_gain` scales the synthesiser), to `0.75`
+it waits quietly and stops initiating, and above that it hides. A stranger in
+frame reaches about `0.80`; your recognised face pulls it back to `0.10`; an
+agitated voice alone moves it from `0.25` to `0.43`. The dashboard shows the
+meter, the derived stance and the perception line the seed composed for itself.
+
+**Mentalese-composed perception** — the Sensory Organs card shows raw
+telemetry (`213 Hz · phase 0.42 · attention 0.75`, `motion 0.20 · bond match
+1.00`) and one line the seed wrote: the glyphs it coined for the frame, the
+numbers it measured, and the stance it chose, e.g.
+
+```
+✦DYN ✦PW6 · Voice 432 Hz, tension 0.27, attention 0.65 · Face motion 0.20, bond 1.00 · Low voice (0.36)
+```
+
+There are no status strings like `cool soft slow calm` or `moving friend`
+anywhere in the payload.
 
 ### Autonomous dream & invention
 
@@ -399,7 +430,6 @@ Three views, all fed by one SSE stream:
 | POST | `/api/seeds/<id>/sensors` | `{mic_permission?, cam_permission?, mic_live?, cam_live?}` |
 | POST | `/api/seeds/<id>/practice` | `{samples?}` autonomous phonetic self-practice, no mic |
 | POST | `/api/seeds/<id>/bond_voice` | `{pcm, rate}` bond my voice; `{clear:1}` to forget it |
-| POST | `/api/seeds/<id>/discretion` | `{mode:"normal"\|"low_profile"\|"trust", reason?}` |
 | GET | `/api/sensors` | detected hardware, permissions, browser capabilities |
 | POST | `/api/seeds/<id>/advance` | `{params}` jump the arc (test mode only) |
 | GET | `/api/seeds/<id>/lexicon` | Mentalese lexicon |
@@ -485,9 +515,11 @@ the 120 MB RAM ceiling.
 devices → permission overrides and `409 muted` → candid self-knowledge about
 what it can hear and see → raw PCM heard as prosody and Mentalese → voiceprint
 match → bystanders never interrupted → frame-delta vision and face
-recognition → discretion holding greetings and voice back → long spoken
+recognition → emergent restraint holding greetings and voice back with no mode
+switch → restraint following a tense voice and a recognised face → the
+Mentalese perception line replacing status labels → long spoken
 replies that keep the engine responsive → autonomous phonetic self-practice
 in a mic-less womb → **Bond My Voice** enrolment stored in `bond_state.json` →
 training audio leaving the bond print byte-identical → companion vs. visitor
-classification → the bond voice overriding discretion → automatic enrolment
+classification → the bond voice pulling restraint down → automatic enrolment
 from a named companion's always-on mic → the 120 MB ceiling.

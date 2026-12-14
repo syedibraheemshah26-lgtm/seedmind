@@ -146,25 +146,29 @@
               <div class="bar"><i id="bar-mic"></i></div>
               <div id="voiceprint-out" class="muted small">Your voice is not bonded yet — the seed treats the mic as general speech.</div>
               <div id="practice-out" class="muted small">Self-practice: not started.</div>
-              <div id="hearing-out" class="muted small">Nothing heard yet.</div>
+              <div id="hearing-out" class="muted small">213 Hz · phase 0.42 · attention 0.75</div>
             </div>
             <div class="sense-block">
               <div class="sense-head"><b>Vision</b><span id="cam-status" class="chip">idle</span></div>
               <div class="sense-actions">
                 <button id="cam-btn" class="btn small">Open eyes</button>
-                <span id="cam-scene" class="muted small"></span>
               </div>
               <canvas id="cam-preview" width="128" height="96" class="cam-preview"></canvas>
-              <div id="vision-out" class="muted small">Nothing seen yet.</div>
+              <div id="vision-out" class="muted small">motion 0.20 · bond match 1.00</div>
             </div>
           </div>
 
           <div class="sense-foot">
-            <span id="discretion-chip" class="chip">normal</span>
-            <button id="discretion-btn" class="btn small">Low profile</button>
-            <button id="trust-btn" class="btn small">It's safe</button>
-            <span id="discretion-note" class="muted small"></span>
+            <div class="restraint">
+              <div class="restraint-head">
+                <span class="muted small">Social restraint — its own judgement</span>
+                <span id="restraint-value" class="chip">0.00</span>
+              </div>
+              <div class="bar restraint-bar"><i id="bar-restraint"></i></div>
+              <div id="restraint-note" class="muted small">open</div>
+            </div>
           </div>
+          <div id="reflection-out" class="reflection">Nothing perceived yet.</div>
           <video id="cam-video" playsinline muted class="hidden"></video>
           <canvas id="cam-work" width="64" height="48" class="hidden"></canvas>
         </div>
