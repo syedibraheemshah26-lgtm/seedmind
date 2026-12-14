@@ -675,6 +675,45 @@ static void cmd_voice(sm_buf *sb, sm_brain *b, const char *line) {
     sm_buf_puts(sb, "}");
 }
 
+/* Streaming articulation: begin a plan, then pull 40 ms frames one at a time
+ * so the server can pace them and the ears stay open between frames. */
+static void cmd_voice_begin(sm_buf *sb, sm_brain *b, const char *line) {
+    char text[SM_REPLY_CAP];
+    int n;
+    if (!json_get_str(line, "text", text, sizeof(text)) || !text[0])
+        snprintf(text, sizeof(text), "%s", b->meta.dream);
+    if (sm_hold_back(b)) {
+        sm_buf_puts(sb, "{\"ok\":true,\"held\":1,\"plan\":0,\"samples\":0,\"pcm\":\"\",\"text\":");
+        json_escape(sb, text);
+        sm_buf_puts(sb, "}");
+        return;
+    }
+    n = sm_voice_begin(b, text);
+    sm_buf_printf(sb, "{\"ok\":true,\"held\":0,\"plan\":%d,\"artic\":%.3f,\"age\":%d,"
+                      "\"rate\":%d,\"frame_ms\":%d,\"glyphs\":%u,\"text\":",
+                  n, (double)sm_tract_articulation(b), sm_speech_age(b),
+                  SM_VOICE_RATE_HZ, SM_VOICE_FRAME_MS, b->tract.glyphs);
+    json_escape(sb, text);
+    sm_buf_puts(sb, "}");
+}
+
+static void cmd_voice_frame(sm_buf *sb, sm_brain *b) {
+    static int16_t pcm[SM_VOICE_FRAME_SAMPLES];
+    static char b64[4096];
+    int n, rate = SM_VOICE_RATE_HZ;
+    n = sm_voice_frame(b, pcm, SM_VOICE_FRAME_SAMPLES, &rate);
+    sm_b64_encode((const unsigned char *)pcm, (size_t)(n > 0 ? n : 0) * sizeof(int16_t), b64,
+                  sizeof(b64));
+    sm_buf_printf(sb, "{\"ok\":true,\"samples\":%d,\"rate\":%d,\"active\":%d,"
+                      "\"frame\":%u,\"glyphs\":%u,\"interjects\":%u,\"yields\":%u,"
+                      "\"yield\":%.3f,\"artic\":%.3f,\"pcm\":",
+                  n, rate, sm_voice_active(b), b->tract.frames, b->tract.glyphs,
+                  b->tract.interjects, b->tract.yields, (double)b->tract.yield,
+                  (double)b->tract.artic);
+    json_escape(sb, b64);
+    sm_buf_puts(sb, "}");
+}
+
 static void cmd_vision(sm_buf *sb, sm_brain *b, const char *line) {
     double motion = 0, presence = 0, salience = 0, dx = 0, dy = 0, face = 0;
     json_get_num(line, "motion", &motion);
@@ -773,6 +812,13 @@ static int serve(sm_brain *b) {
             cmd_practice(&sb, b, line);
         } else if (!strcmp(cmd, "bond_voice")) {
             cmd_bond_voice(&sb, b, line);
+        } else if (!strcmp(cmd, "voice_begin")) {
+            cmd_voice_begin(&sb, b, line);
+        } else if (!strcmp(cmd, "voice_frame")) {
+            cmd_voice_frame(&sb, b);
+        } else if (!strcmp(cmd, "voice_stop")) {
+            sm_voice_stop(b);
+            sm_buf_puts(&sb, "{\"ok\":true,\"active\":0}");
         } else if (!strcmp(cmd, "voice")) {
             cmd_voice(&sb, b, line);
         } else if (!strcmp(cmd, "vision")) {

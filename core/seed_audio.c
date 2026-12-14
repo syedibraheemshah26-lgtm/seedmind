@@ -158,22 +158,24 @@ static void classify_prosody(sm_audio *a) {
 
 /* A heard utterance becomes a symbol. One coin per prosody class, so the
  * lexicon grows with genuine acoustic discoveries rather than noise. */
-static void coin_acoustic(sm_brain *b, const char *prosody) {
+static uint32_t coin_acoustic(sm_brain *b, const char *prosody) {
     char gloss[SM_GLOSS_CAP];
     int i;
     snprintf(gloss, sizeof(gloss), "sound %s voice", prosody);
     for (i = 1; i < (int)b->meta.lex_count; i++) {
         if (b->lex[i].alive && !strcmp(b->lex[i].gloss, gloss)) {
             snprintf(b->audio.glyph, sizeof(b->audio.glyph), "%s", b->lex[i].glyph);
-            return;
+            return (uint32_t)i;
         }
     }
-    if (b->audio.coins >= 64) return;
+    if (b->audio.coins >= 64) return 0;
     if (sm_lex_coin(b, gloss, 0, NULL, 0) > 0) {
         b->audio.coins++;
         snprintf(b->audio.glyph, sizeof(b->audio.glyph), "%s",
                  b->lex[b->meta.lex_count - 1].glyph);
+        return b->meta.lex_count - 1;
     }
+    return 0;
 }
 
 static void band_normalise(float *band) {
@@ -238,6 +240,16 @@ static void audio_analyse(sm_brain *b, const int16_t *pcm, int n, int rate, int 
 
 /* Every live frame re-runs the social judgement; training audio does not,
  * because the seed must not become wary of its own babble. */
+/* Full duplex: mid-utterance, a voice it attends to makes the tract yield,
+ * absorb that sound's glyph and weave it into what is left to say. Its own
+ * babble (general) can never interrupt it. */
+static void maybe_interject(sm_brain *b, sm_audio *a, uint32_t id) {
+    if (!b->tract.active || id == 0 || a->attention <= 0.45f) return;
+    if (b->tract.clock - b->tract.last_yield_at < 0.60f) return;
+    sm_voice_interject(b, &id, 1, a->stress);
+    b->tract.last_yield_at = b->tract.clock;
+}
+
 void sm_audio_ingest_src(sm_brain *b, const int16_t *pcm, int n, int rate, int source) {
     audio_analyse(b, pcm, n, rate, source);
     if (source != SM_SRC_GENERAL) sm_social_update(b);
@@ -418,7 +430,10 @@ static void audio_analyse(sm_brain *b, const int16_t *pcm, int n, int rate, int 
         a->heard = 1;
         a->spikes++;
         classify_prosody(a);
-        coin_acoustic(b, a->prosody);
+        {
+            uint32_t id = coin_acoustic(b, a->prosody);
+            maybe_interject(b, a, id);
+        }
         b->meta.curiosity += 0.004f;
         if (b->meta.curiosity > 1.0f) b->meta.curiosity = 1.0f;
         sm_grow_params(b, 8192);
@@ -466,12 +481,14 @@ static void audio_analyse(sm_brain *b, const int16_t *pcm, int n, int rate, int 
     a->bystander = (a->speaker_changes >= 2 && a->match < 0.55f) ? 1 : 0;
     a->heard = (a->attention >= 0.5f && !a->bystander) ? 1 : 0;
     if (a->heard) {
+        uint32_t id;
         a->spikes++;
         classify_prosody(a);
-        coin_acoustic(b, a->prosody);
+        id = coin_acoustic(b, a->prosody);
         b->meta.curiosity += 0.004f;
         if (b->meta.curiosity > 1.0f) b->meta.curiosity = 1.0f;
         sm_grow_params(b, 8192);
+        maybe_interject(b, a, id);
     }
 }
 
@@ -585,97 +602,285 @@ static void vowel_formants(uint64_t h, float *f1, float *f2, float *f3) {
     *f3 = tab[k][2] * (1.0f + 0.06f * jitter);
 }
 
-/* Speak `text` as the seed's own voice: age sets the register, mood bends the
- * contour, harmony decides how warm and breathy it sounds. */
-int sm_audio_synthesize(sm_brain *b, const char *text, int16_t *out, int max_samples, int *rate) {
-    static const float base_pitch[4] = {380.0f, 310.0f, 255.0f, 200.0f};
-    const char *p = text;
+/* ------------------------------------------------------ articulatory tract
+ * The tract is the only synthesiser. A glyph's 32-D point and phase angle are
+ * mapped straight onto muscle targets; text never reaches this layer. */
+
+static float tract_noise(uint64_t *r) {
+    *r = *r * 6364136223846793005ull + 1442695040888963407ull;
+    return (float)((*r >> 33) & 0xFFFFFFu) / 8388607.5f - 1.0f;
+}
+
+static float tract01(float x) { return x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x); }
+
+/* Motor maturity: coos in the womb, fluent speech once grown and practised. */
+float sm_tract_articulation(const sm_brain *b) {
+    int age = sm_speech_age(b);
+    float a = 0.16f + 0.24f * (float)(age < 0 ? 0 : age > 3 ? 3 : age);
+    float p = (float)b->audio.practice_cycles / 40.0f;
+    if (b->meta.params < 20000000000ull) a *= 0.42f; /* under 20B: still cooing */
+    a += 0.30f * tract01(p);
+    return tract01(a);
+}
+
+static float tract_base_pitch(const sm_brain *b, float artic) {
+    static const float base[4] = {380.0f, 310.0f, 255.0f, 200.0f};
     int age = sm_speech_age(b);
     int mood = (int)b->meta.mood_id;
-    float f0 = base_pitch[age < 0 ? 0 : age > 3 ? 3 : age];
-    float amp = 0.26f, warmth = b->meta.harmony;
-    float a1 = 0.0f, a2 = 0.0f, b1 = 0.0f, b2 = 0.0f, c1 = 0.0f, c2 = 0.0f;
-    float phase = 0.0f;
-    uint64_t rng = b->meta.rng ^ (uint64_t)sm_hash64(text, strlen(text));
-    int o = 0;
-
-    if (rate) *rate = SM_VOICE_RATE;
+    float f0 = base[age < 0 ? 0 : age > 3 ? 3 : age];
     if (mood == SM_MOOD_PLAYFUL) f0 *= 1.10f;
     else if (mood == SM_MOOD_FRANK) f0 *= 0.94f;
     else if (mood == SM_MOOD_REFLECTIVE) f0 *= 0.97f;
-    if (b->meta.energy < 0.35f) amp *= 0.8f;
-    /* The voice it hears in self-practice gently pulls its own register and
-     * warmth toward what it actually produced. */
     if (b->audio.self_pitch > 1.0f) f0 = 0.70f * f0 + 0.30f * b->audio.self_pitch;
-    if (b->audio.self_warmth > 0.0f) warmth = 0.65f * warmth + 0.35f * b->audio.self_warmth;
-    /* A cautious seed lowers its voice instead of speaking at full volume. */
-    amp *= sm_voice_gain(b);
+    return f0 * (1.15f - 0.15f * artic);
+}
 
-    while (*p && o < max_samples) {
-        char word[48];
-        int wn = 0, syl, k;
-        int pause = 0;
-        while (*p == ' ') p++;
-        while (*p && *p != ' ' && wn < 47) {
-            char c = *p;
-            if (c == '.' || c == '?' || c == '!' || c == ',' || c == ';' || c == ':') pause = 1;
-            word[wn++] = c;
-            p++;
-        }
-        word[wn] = '\0';
-        if (wn == 0) break;
+/* Glyph -> muscle targets. p[0..3] place the tongue body and lip opening,
+ * p[4] opens the nasal port, theta bends pitch and breath, and the lexeme's
+ * energy becomes stress. A cooing tract only reaches F1/F2 with a wide
+ * bandwidth; a fluent one articulates all four formants tightly. */
+static void tract_targets(sm_brain *b, sm_tract *t, uint32_t id, float stress) {
+    sm_point pt;
+    float th, r, u, v, w, x, base, warmth = b->meta.harmony;
+    if (id > 0 && id < b->meta.lex_count) {
+        pt = b->lex[id].pos;
+        th = b->lex[id].phase * 6.2831853f;
+        stress *= 0.70f + 0.60f * b->lex[id].energy;
+    } else {
+        sm_point_from_hash(0x5EED5EEDu + id, &pt);
+        th = 1.7f;
+    }
+    r = sm_norm(&pt);
+    u = 0.5f + 0.5f * tanhf(2.2f * pt.p[0]);
+    v = 0.5f + 0.5f * tanhf(2.2f * pt.p[1]);
+    w = 0.5f + 0.5f * tanhf(2.2f * pt.p[2]);
+    x = 0.5f + 0.5f * tanhf(2.2f * pt.p[3]);
+    base = tract_base_pitch(b, t->artic);
+    t->t_f0 = base * (1.0f + 0.30f * (r - 0.5f)) * (1.0f + 0.05f * sinf(th)) *
+              (0.86f + 0.28f * stress);
+    t->t_f1 = 250.0f + 560.0f * (1.0f - u) + 45.0f * cosf(th);
+    t->t_f2 = 720.0f + 1500.0f * v + 70.0f * sinf(th);
+    t->t_f3 = 2350.0f + 620.0f * w;
+    t->t_f4 = 3300.0f + 380.0f * x;
+    t->t_breath = tract01(0.05f + 0.35f * (1.0f - t->artic) + 0.12f * fabsf(sinf(th)) +
+                          0.18f * (1.0f - warmth));
+    t->t_nasal = 0.30f * (0.5f + 0.5f * tanhf(3.0f * pt.p[4]));
+    t->t_amp = 0.30f * (0.80f + 0.40f * stress);
+}
 
-        syl = 1;
-        for (k = 0; k < wn; k++) {
-            char c = (char)(word[k] | 0x20);
-            if (c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u') {
-                if (k == 0 || !(word[k - 1] == 'a' || word[k - 1] == 'e' || word[k - 1] == 'i' ||
-                                word[k - 1] == 'o' || word[k - 1] == 'u'))
-                    syl++;
-            }
-        }
-        if (syl > 4) syl = 4;
+static void tract_next(sm_brain *b, sm_tract *t) {
+    uint32_t id;
+    float stress, frac;
+    if (t->at >= t->n_plan) {
+        t->active = 0;
+        t->phonating = 0;
+        return;
+    }
+    id = t->plan[t->at];
+    stress = t->stress[t->at];
+    t->at++;
+    if (id >= b->meta.lex_count) id = 0;
+    tract_targets(b, t, id, stress);
+    frac = (float)(((id * 2654435761u) >> 9) & 255u) / 255.0f;
+    t->seg_len = (0.215f - 0.115f * t->artic) * (0.85f + 0.30f * frac) *
+                 (stress > 1.05f ? 1.10f : 1.0f);
+    t->seg_t = 0.0f;
+    t->phonating = 1;
+    t->onset = 0.9f;
+    t->glyphs++;
+}
 
-        for (k = 0; k < syl && o < max_samples; k++) {
-            uint64_t h = sm_hash64(word, (size_t)wn) ^ (uint64_t)(k * 0x9E3779B1u) ^ (rng & 0xFFFFu);
-            float f1, f2, f3, dur_s, len, target;
-            int i, nsamp;
-            vowel_formants(h, &f1, &f2, &f3);
-            dur_s = (age == 0 ? 0.155f : age == 1 ? 0.135f : age == 2 ? 0.115f : 0.100f);
-            if (mood == SM_MOOD_FOCUSED) dur_s *= 0.94f;
-            len = dur_s * (0.85f + 0.3f * (float)((h >> 20) & 255u) / 255.0f);
-            nsamp = (int)(len * (float)SM_VOICE_RATE);
-            if (nsamp < 8) nsamp = 8;
-            target = f0 * (1.0f + 0.07f * (k == 0 ? 1.0f : 0.0f) - 0.05f * (float)k);
-            if (mood == SM_MOOD_PLAYFUL) target *= 1.0f + 0.04f * (float)k;
-            for (i = 0; i < nsamp && o < max_samples; i++) {
-                float t = (float)i / (float)nsamp;
-                float env = t < 0.12f ? t / 0.12f : (t > 0.75f ? (1.0f - t) / 0.25f : 1.0f);
-                float local = target * (1.0f - 0.06f * t);
-                float src, v, breath;
-                phase += local / (float)SM_VOICE_RATE;
-                if (phase >= 1.0f) phase -= 1.0f;
-                src = 2.0f * phase - 1.0f;
-                if (age == 0) {
-                    rng = rng * 6364136223846793005ull + 1ull;
-                    breath = ((float)((rng >> 33) & 0xFFFFu) / 32768.0f - 1.0f) * 0.10f;
-                } else {
-                    breath = 0.0f;
-                }
-                v = resonator(src * 0.6f + breath, &a1, &a2, f1, 80.0f, SM_VOICE_RATE);
-                v += resonator(src * 0.35f, &b1, &b2, f2, 110.0f, SM_VOICE_RATE) *
-                     (0.55f + 0.35f * warmth);
-                v += resonator(src * 0.18f, &c1, &c2, f3, 160.0f, SM_VOICE_RATE) * 0.22f;
-                v = v / (1.0f + fabsf(v));
-                out[o++] = (int16_t)(v * env * amp * 32767.0f);
-            }
-        }
-        /* Breath pauses: short between words, longer at punctuation. */
-        {
-            int gap = pause ? (int)(0.13f * SM_VOICE_RATE) : (int)(0.028f * SM_VOICE_RATE);
-            int i;
-            for (i = 0; i < gap && o < max_samples; i++) out[o++] = 0;
+void sm_voice_stop(sm_brain *b) {
+    float artic = b->tract.artic;
+    memset(&b->tract, 0, sizeof(b->tract));
+    b->tract.artic = artic;
+}
+
+int sm_voice_active(const sm_brain *b) { return b->tract.active ? 1 : 0; }
+
+int sm_voice_begin(sm_brain *b, const char *text) {
+    sm_tract *t = &b->tract;
+    int ids[64], n = 0, i, k, o = 0;
+    float artic = sm_tract_articulation(b);
+
+    memset(t, 0, sizeof(*t));
+    t->artic = artic;
+    t->rng = b->meta.rng ^ ((uint64_t)sm_hash64(text, strlen(text)) << 1);
+    if (text && text[0]) n = sm_mentalese_encode(b, text, ids, 64);
+    if (n <= 0) {
+        /* Nothing to say in words: articulate what it is currently holding. */
+        for (i = 0; i < (int)b->n_focus && o < 8; i++) ids[o++] = (int)b->focus[i];
+        if (o == 0 && b->meta.lex_count > 1) ids[o++] = 1;
+        n = o;
+        o = 0;
+    }
+    for (i = 0; i < n && o < SM_VOICE_PLAN; i++) {
+        const sm_lexeme *L;
+        int syl;
+        if (ids[i] <= 0 || ids[i] >= (int)b->meta.lex_count) continue;
+        L = &b->lex[ids[i]];
+        syl = 1 + (int)(L->amp * 2.0f);
+        if (syl > 3) syl = 3;
+        for (k = 0; k < syl && o < SM_VOICE_PLAN; k++) {
+            t->plan[o] = (uint32_t)ids[i];
+            t->stress[o] = (k == 0 ? 1.0f : 0.74f);
+            o++;
         }
     }
+    if (o == 0) return 0;
+    t->n_plan = (uint16_t)o;
+    t->active = 1;
+    t->phonating = 0;
+    t->gap_len = 0.03f;
+    t->f0 = tract_base_pitch(b, artic);
+    t->f1 = 500.0f;
+    t->f2 = 1200.0f;
+    t->f3 = 2400.0f;
+    t->f4 = 3300.0f;
+    t->breath = 0.2f;
+    t->amp = 0.3f;
+    t->last_yield_at = -10.0f;
+    tract_next(b, t);
+    return (int)t->n_plan;
+}
+
+/* One 40 ms frame of continuous articulation. */
+int sm_voice_frame(sm_brain *b, int16_t *out, int max_samples, int *rate) {
+    sm_tract *t = &b->tract;
+    const float dt = 1.0f / (float)SM_VOICE_RATE_HZ;
+    float glide = 1.0f - expf(-dt / (0.045f - 0.035f * t->artic));
+    float gain = sm_voice_gain(b);
+    int n = SM_VOICE_FRAME_SAMPLES, i;
+
+    if (rate) *rate = SM_VOICE_RATE_HZ;
+    if (n > max_samples) n = max_samples;
+    if (n <= 0) return 0;
+    if (!t->active) {
+        for (i = 0; i < n; i++) out[i] = 0;
+        return 0;
+    }
+    for (i = 0; i < n; i++) {
+        float env = 0.0f, src, asp, vib, jit, shim, v;
+        if (t->yield > 0.0f) {
+            t->yield -= dt;
+            t->clock += dt;
+            out[i] = (int16_t)(tract_noise(&t->rng) * 0.008f * 32767.0f);
+            continue;
+        }
+        if (!t->phonating) {
+            t->gap_t += dt;
+            if (t->gap_t >= t->gap_len) tract_next(b, t);
+            if (!t->phonating) {
+                out[i] = (int16_t)(tract_noise(&t->rng) * 0.004f * 32767.0f);
+                continue;
+            }
+        }
+        t->seg_t += dt;
+        if (t->seg_t >= t->seg_len) {
+            t->phonating = 0;
+            t->gap_t = 0.0f;
+            t->gap_len = 0.018f + 0.055f * (1.0f - t->artic);
+            out[i] = (int16_t)(tract_noise(&t->rng) * 0.004f * 32767.0f);
+            continue;
+        }
+        {
+            float u = t->seg_t / t->seg_len;
+            env = u < 0.12f ? u / 0.12f : (u > 0.84f ? (1.0f - u) / 0.16f : 1.0f);
+            if (env < 0.0f) env = 0.0f;
+        }
+        t->f0 += (t->t_f0 - t->f0) * glide;
+        t->f1 += (t->t_f1 - t->f1) * glide;
+        t->f2 += (t->t_f2 - t->f2) * glide;
+        t->f3 += (t->t_f3 - t->f3) * glide;
+        t->f4 += (t->t_f4 - t->f4) * glide;
+        t->breath += (t->t_breath - t->breath) * glide;
+        t->nasal += (t->t_nasal - t->nasal) * glide;
+        t->amp += (t->t_amp - t->amp) * glide;
+        t->clock += dt;
+        vib = 1.0f + (0.020f - 0.008f * t->artic) *
+                         sinf(6.2831853f * (4.6f + 1.4f * t->artic) * t->clock);
+        jit = 1.0f + (0.012f - 0.008f * t->artic) * tract_noise(&t->rng);
+        shim = 1.0f + (0.10f - 0.06f * t->artic) * tract_noise(&t->rng);
+        t->phase += t->f0 * vib * jit * dt;
+        if (t->phase >= 1.0f) t->phase -= floorf(t->phase);
+        src = 2.0f * t->phase - 1.0f;
+        src = src - 0.35f * src * src * src;
+        if (t->onset > 0.0f) {
+            /* consonant-like release: a noise burst just before the vowel */
+            src += tract_noise(&t->rng) * t->onset * (0.9f - 0.6f * t->artic);
+            t->onset -= dt * 90.0f;
+            if (t->onset < 0.0f) t->onset = 0.0f;
+        }
+        asp = tract_noise(&t->rng) * t->breath;
+        v = resonator(src * 0.62f + asp, &t->y1[0], &t->y2[0], t->f1,
+                      90.0f - 40.0f * t->artic, SM_VOICE_RATE_HZ);
+        v += resonator(src * 0.30f, &t->y1[1], &t->y2[1], t->f2,
+                       130.0f - 60.0f * t->artic, SM_VOICE_RATE_HZ) *
+             (0.55f + 0.35f * t->artic);
+        v += resonator(src * 0.14f, &t->y1[2], &t->y2[2], t->f3,
+                       220.0f - 100.0f * t->artic, SM_VOICE_RATE_HZ) *
+             (0.10f + 0.20f * t->artic);
+        v += resonator(src * 0.08f, &t->y1[3], &t->y2[3], t->f4,
+                       300.0f - 120.0f * t->artic, SM_VOICE_RATE_HZ) *
+             (0.04f + 0.14f * t->artic);
+        v += resonator(src * 0.18f, &t->y1[4], &t->y2[4], 260.0f, 200.0f,
+                       SM_VOICE_RATE_HZ) * t->nasal;
+        v = v / (1.0f + fabsf(v));
+        v *= env * t->amp * shim * gain;
+        out[i] = (int16_t)(v * 32767.0f);
+    }
+    t->frames++;
+    return n;
+}
+
+/* Full duplex: yield, absorb the heard glyph and weave it into what is left. */
+void sm_voice_interject(sm_brain *b, const uint32_t *ids, int n, float emphasis) {
+    sm_tract *t = &b->tract;
+    int i, room;
+    if (!t->active || !ids || n <= 0) return;
+    t->yield = 0.15f + 0.05f * (float)n;
+    t->yields++;
+    t->phonating = 0;
+    t->gap_t = 0.0f;
+    room = SM_VOICE_PLAN - (int)t->at;
+    if (n > room) n = room;
+    if (n <= 0) return;
+    memmove(&t->plan[t->at + n], &t->plan[t->at],
+            (size_t)(t->n_plan - t->at) * sizeof(uint32_t));
+    memmove(&t->stress[t->at + n], &t->stress[t->at],
+            (size_t)(t->n_plan - t->at) * sizeof(float));
+    for (i = 0; i < n; i++) {
+        uint32_t id = ids[i];
+        if (id >= b->meta.lex_count) id = 0;
+        t->plan[t->at + i] = id;
+        t->stress[t->at + i] = 0.90f + 0.50f * tract01(emphasis);
+        if (id > 0) {
+            /* absorb: the point lands in the liquid state and the focus */
+            int d;
+            for (d = 0; d < SM_DIM; d++)
+                b->pattern[d] = 0.85f * b->pattern[d] + 0.15f * b->lex[id].pos.p[d];
+            if (b->n_focus < 8) b->focus[b->n_focus++] = id;
+            else {
+                memmove(b->focus, b->focus + 1, 7 * sizeof(uint32_t));
+                b->focus[7] = id;
+            }
+        }
+    }
+    t->n_plan = (uint16_t)(t->n_plan + n);
+    t->interjects++;
+}
+
+/* Batch wrapper: the same tract, drained into one buffer. */
+int sm_audio_synthesize(sm_brain *b, const char *text, int16_t *out, int max_samples, int *rate) {
+    int o = 0, n, r = SM_VOICE_RATE_HZ;
+    if (rate) *rate = SM_VOICE_RATE_HZ;
+    if (max_samples <= 0) return 0;
+    if (sm_voice_begin(b, text) <= 0) return 0;
+    while (o < max_samples && sm_voice_active(b)) {
+        n = sm_voice_frame(b, out + o, max_samples - o, &r);
+        if (n <= 0) break;
+        o += n;
+    }
+    sm_voice_stop(b);
     return o;
 }

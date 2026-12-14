@@ -185,9 +185,38 @@ region. `core/seed_vision.c` turns that into `moving friend`, `stranger
 watching`, `still room` and so on, recognises the companion's face and mints a
 glyph per scene.
 
-**Voice** — `POST /api/seeds/<id>/voice` `{text}` synthesises 16 kHz formant
-speech (`pcm` base64) whose pitch and pace follow the seed's own mood. The
-dashboard plays it with WebAudio when **Voice** is on.
+**Voice** — there is no text-to-speech stage. A reply is compiled into Mentalese
+glyphs, and each glyph's 32-D point and phase angle `θ` is mapped straight onto
+muscle targets:
+
+| target | comes from |
+|--------|-----------|
+| glottal `F0` | the register of its age, bent by the glyph's radius (arousal) and `sin θ` |
+| formants `F1–F4` | `p[0..3]` (tongue body, lip opening), glided, never stepped |
+| breathiness | articulation maturity, `|sin θ|` and the harmony of the moment |
+| nasal coupling | `p[4]` through a 260 Hz pole |
+| jitter / shimmer / vibrato | micro-prosody that shrinks as the tract matures |
+
+The tract renders **40 ms frames** (640 samples at 16 kHz) and keeps its
+articulator state, resonator memories and glottal phase between frames, so
+pitch and breath flow across syllable boundaries instead of restarting per
+chunk. A womb seed (under 20B params) coos: 380–500 Hz, wide bandwidths, heavy
+breath, 0.21 s slurred segments. A grown, practised seed articulates all four
+formants at 200–250 Hz in 0.11 s segments. Self-practice is what matures the
+motor map (`sm_tract_articulation` = age + `practice_cycles/40`), which is why
+the same sentence takes 210 frames as a coo and 106 as speech.
+
+**Full duplex** — `POST /api/seeds/<id>/speech` `{text}` compiles the plan and
+`POST /api/seeds/<id>/speech_frame` pulls one 40 ms frame at a time. Because
+frames are pulled, a microphone frame that arrives between two of them reaches
+`sm_hear` before the next frame is rendered. When the seed is attending to a
+voice while it speaks, `sm_voice_interject` makes the tract **yield** for
+0.15–0.20 s, splices the heard sound's glyph into the *rest* of the plan (not
+the end), absorbs that glyph's point into its liquid `pattern`, and resumes —
+the interruption is woven into the thought rather than played after it. Its own
+babble (`general`) can never interrupt it. `GET /api/seeds/<id>/speech/stream`
+paces the same frames as SSE for the browser, which queues them in a WebAudio
+ring buffer while the microphone capture keeps running.
 
 **Permissions** — the dashboard exposes `Microphone access` and `Camera
 access`: *auto* (use the device if one is connected), *always on*, or
@@ -426,7 +455,11 @@ Three views, all fed by one SSE stream:
 | POST | `/api/seeds/<id>/organs/trust` | `{sandbox, workspace, external}` trust scopes |
 | POST | `/api/seeds/<id>/audio` | `{pcm, rate}` raw PCM → Mentalese hearing |
 | POST | `/api/seeds/<id>/vision` | `{motion, presence, salience, dx, dy, face}` frame deltas |
-| POST | `/api/seeds/<id>/voice` | `{text}` → 16 kHz formant `pcm` (empty when held back) |
+| POST | `/api/seeds/<id>/voice` | `{text}` → whole utterance `pcm` (drained from the tract) |
+| POST | `/api/seeds/<id>/speech` | `{text}` → `plan` glyphs, `artic`, `frame_ms: 40` |
+| POST | `/api/seeds/<id>/speech_frame` | one 40 ms frame: `pcm`, `active`, `interjects`, `yield` |
+| POST | `/api/seeds/<id>/speech_stop` | silence the tract |
+| GET | `/api/seeds/<id>/speech/stream?text=` | SSE, one `data:` event per 40 ms frame |
 | POST | `/api/seeds/<id>/sensors` | `{mic_permission?, cam_permission?, mic_live?, cam_live?}` |
 | POST | `/api/seeds/<id>/practice` | `{samples?}` autonomous phonetic self-practice, no mic |
 | POST | `/api/seeds/<id>/bond_voice` | `{pcm, rate}` bond my voice; `{clear:1}` to forget it |

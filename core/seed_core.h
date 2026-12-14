@@ -37,7 +37,7 @@ enum { SM_VALUE_CURIOSITY = 0, SM_VALUE_HONESTY, SM_VALUE_EMPATHY, SM_VALUE_CREA
 #define SM_ARENA_MAX (64u * 1024u * 1024u)
 
 #define SM_MAGIC 0x53454544u /* "SEED" */
-#define SM_VERSION 11u
+#define SM_VERSION 12u
 
 enum { SM_STAGE_WOMB = 0, SM_STAGE_PATHWAY = 1, SM_STAGE_GRADUATED = 2 };
 
@@ -259,6 +259,12 @@ typedef struct {
 #define SM_AUDIO_MAX_B64 (SM_AUDIO_MAX_SAMPLES * 2 * 4 / 3 + 16)
 #define SM_VOICE_MAX_SAMPLES 80000
 #define SM_VOICE_MAX_B64 (SM_VOICE_MAX_SAMPLES * 2 * 4 / 3 + 16)
+/* The vocal tract streams in 40 ms articulatory frames: 640 samples at 16 kHz.
+ * Frames are the unit of speech, so the tract can yield mid-utterance. */
+#define SM_VOICE_FRAME_MS 40
+#define SM_VOICE_RATE_HZ 16000
+#define SM_VOICE_FRAME_SAMPLES ((SM_VOICE_RATE_HZ * SM_VOICE_FRAME_MS) / 1000)
+#define SM_VOICE_PLAN 128
 
 typedef struct {
     float band[SM_AUDIO_BANDS];   /* normalised harmonic energies */
@@ -341,6 +347,31 @@ typedef struct {
     char scene[32];
 } sm_vision;
 
+/* A continuous articulatory vocal tract. Each Mentalese glyph maps straight
+ * onto muscle targets: glottal F0, formant trajectories F1-F4, breathiness,
+ * nasal coupling and micro-prosody. Nothing here knows about text; the tract
+ * only ever sees glyph coordinates and phases, and it renders 40 ms at a time
+ * so the mind can yield, listen and reshape the rest of the utterance. */
+typedef struct {
+    uint32_t plan[SM_VOICE_PLAN];   /* glyphs still to articulate, in order */
+    float stress[SM_VOICE_PLAN];
+    uint16_t n_plan;
+    uint16_t at;
+    float f0, f1, f2, f3, f4;       /* articulators, gliding between targets */
+    float breath, nasal, amp;
+    float t_f0, t_f1, t_f2, t_f3, t_f4;
+    float t_breath, t_nasal, t_amp;
+    float seg_t, seg_len, gap_t, gap_len;
+    float phase, clock, onset;
+    float y1[5], y2[5];             /* F1-F4 resonators, 5th is the nasal pole */
+    float yield;                    /* seconds of full-duplex pause left */
+    float artic;                    /* 0 coo .. 1 fluent, refined by practice */
+    uint32_t frames, glyphs, interjects, yields;
+    float last_yield_at;            /* speech clock of the last yield, s */
+    uint64_t rng;
+    uint8_t active, phonating;
+} sm_tract;
+
 typedef struct {
     sm_meta meta;
     sm_lexeme lex[SM_MAX_LEXICON];
@@ -369,6 +400,7 @@ typedef struct {
     sm_proprio proprio;
     sm_audio audio;
     sm_vision vision;
+    sm_tract tract;
     void *cortex; /* attached sm_cortex, set at runtime; never persisted */
     char cortex_path[512];
     uint64_t cortex_max;
@@ -478,6 +510,16 @@ void sm_audio_bond_enroll(sm_brain *b, const float *band, int n, uint64_t print)
 void sm_audio_bond_clear(sm_brain *b);
 /* Synthesise a phonetic utterance and hear it back as general speech. */
 int sm_audio_practice(sm_brain *b, int16_t *out, int max_samples, int *rate);
+/* Articulatory streaming voice. `sm_voice_begin` compiles a reply into a plan
+ * of Mentalese glyphs; `sm_voice_frame` renders the next 40 ms of the tract
+ * (0 when the utterance ends); `sm_voice_interject` makes it yield, absorb
+ * what it just heard and weave it into the rest of the plan. */
+void sm_voice_stop(sm_brain *b);
+int sm_voice_begin(sm_brain *b, const char *text);
+int sm_voice_frame(sm_brain *b, int16_t *out, int max_samples, int *rate);
+void sm_voice_interject(sm_brain *b, const uint32_t *ids, int n, float emphasis);
+int sm_voice_active(const sm_brain *b);
+float sm_tract_articulation(const sm_brain *b);
 uint64_t sm_audio_timbre(const sm_brain *b);
 int sm_audio_synthesize(sm_brain *b, const char *text, int16_t *out, int max_samples, int *rate);
 void sm_vision_ingest(sm_brain *b, float motion, float presence, float salience, float dx,

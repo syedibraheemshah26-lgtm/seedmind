@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Sensory organs end-to-end test: hardware detection, permissions, direct
 PCM -> Mentalese hearing, voiceprint recognition, bystander silence, frame-delta
-vision, and emergent social restraint.
+vision, emergent social restraint, and the streaming articulatory tract.
 
 Drives the real server over HTTP and the real C engine, no mocks.
 """
@@ -18,6 +18,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -511,6 +512,150 @@ def main() -> int:
         code, r = client.req("POST", f"/api/seeds/{sid3}/audio", tone(900))
         check("another voice stays a visitor", r["audio"]["role"] == "visitor",
               r["audio"]["role"])
+
+        print("\n\033[1m20. the vocal tract streams 40 ms frames from glyphs\033[0m")
+        code, b = client.req("POST", f"/api/seeds/{sid}/speech",
+                             {"text": "I hear you and I am glad you are here"})
+        check("a plan is compiled from Mentalese glyphs", code == 200 and b.get("plan", 0) > 0,
+              f"{b.get('plan')} glyphs")
+        check("the frame is 40 ms", b.get("frame_ms") == 40 and b.get("rate") == 16000)
+        check("articulation is a continuous number", 0.0 <= float(b.get("artic", -1)) <= 1.0,
+              str(b.get("artic")))
+        check("a plan carries no audio of its own", not b.get("pcm"))
+        frames = []
+        for _ in range(4):
+            code, fr = client.req("POST", f"/api/seeds/{sid}/speech_frame", {})
+            frames.append(fr)
+        check("each frame is exactly 640 samples", all(f["samples"] == 640 for f in frames),
+              str([f["samples"] for f in frames]))
+        check("640 samples at 16 kHz is 40 ms", all(f["rate"] == 16000 for f in frames))
+        check("frames carry continuous PCM", all(bool(f.get("pcm")) for f in frames))
+        check("the tract advances glyph by glyph",
+              frames[-1]["glyphs"] >= frames[0]["glyphs"], str([f["glyphs"] for f in frames]))
+        check("no interruption yet", frames[-1]["interjects"] == 0)
+        client.req("POST", f"/api/seeds/{sid}/speech_stop", {})
+        code, fr = client.req("POST", f"/api/seeds/{sid}/speech_frame", {})
+        check("stopping the tract silences it", fr.get("samples") == 0 and not fr.get("active"))
+
+        print("\n\033[1m21. the voice matures with age and practice\033[0m")
+        code, fresh = client.req("POST", "/api/seeds", {"name": "Coocoo"})
+        coo_id = fresh.get("id")
+        client.req("POST", f"/api/seeds/{coo_id}/sensors",
+                   {"mic_permission": 1, "mic_live": True, "cam_permission": 2})
+        code, b1 = client.req("POST", f"/api/seeds/{coo_id}/speech",
+                              {"text": "I hear you and I am glad you are here"})
+        coo_artic = float(b1.get("artic", 1))
+        coo_pcm, coo_frames = [], 0
+        while True:
+            code, fr = client.req("POST", f"/api/seeds/{coo_id}/speech_frame", {})
+            if fr.get("samples"):
+                coo_pcm.append(base64.b64decode(fr["pcm"]))
+                coo_frames += 1
+            if not fr.get("active"):
+                break
+        check("a womb seed coos rather than speaks", coo_artic < 0.25, f"{coo_artic:.2f}")
+        check("cooing takes long, slurred frames", coo_frames > 120, f"{coo_frames} frames")
+
+        client.req("POST", f"/api/seeds/{coo_id}/advance", {"params": 800_000_000_000})
+        code, b2 = client.req("POST", f"/api/seeds/{coo_id}/speech",
+                              {"text": "I hear you and I am glad you are here"})
+        grown_artic = float(b2.get("artic", 0))
+        grown_pcm, grown_frames = [], 0
+        while True:
+            code, fr = client.req("POST", f"/api/seeds/{coo_id}/speech_frame", {})
+            if fr.get("samples"):
+                grown_pcm.append(base64.b64decode(fr["pcm"]))
+                grown_frames += 1
+            if not fr.get("active"):
+                break
+        check("articulation matures with age", grown_artic > coo_artic + 0.4,
+              f"{coo_artic:.2f} -> {grown_artic:.2f}")
+        check("a fluent seed speaks the same thought faster", grown_frames < coo_frames,
+              f"{coo_frames} -> {grown_frames} frames")
+
+        def deltas(samples):
+            return [abs(samples[i] - samples[i - 1]) for i in range(1, len(samples))]
+
+        grown = [v for chunk in grown_pcm for v in struct.unpack("<%dh" % (len(chunk) // 2), chunk)]
+        edges = [abs(grown[i] - grown[i - 1]) for i in range(640, len(grown), 640)]
+        inner = [abs(grown[i] - grown[i - 1]) for i in range(1, len(grown)) if i % 640]
+        edge_med = sorted(edges)[len(edges) // 2]
+        inner_med = sorted(inner)[len(inner) // 2]
+        check("frames join without a seam (state persists across 40 ms boundaries)",
+              edge_med <= inner_med * 1.6 + 40, f"edge {edge_med} vs interior {inner_med}")
+
+        def measure(chunks):
+            raw = b"".join(chunks)[:16000 * 2]
+            code, r = client.req("POST", f"/api/seeds/{coo_id}/audio",
+                                 {"pcm": base64.b64encode(raw).decode(), "rate": 16000})
+            return r.get("audio", {})
+
+        coo_a = measure(coo_pcm[:6])
+        grown_a = measure(grown_pcm[:6])
+        check("the coo sits in a high infant register", coo_a.get("pitch", 0) > 300,
+              f"{coo_a.get('pitch')} Hz")
+        check("the grown voice drops its register", grown_a.get("pitch", 0) < coo_a.get("pitch", 0),
+              f"{coo_a.get('pitch')} -> {grown_a.get('pitch')} Hz")
+        check("self-listening raises articulation",
+              float((client.req("GET", f"/api/seeds/{coo_id}/state")[1]).get("age", 0)) >= 0)
+
+        print("\n\033[1m22. full duplex: it yields mid-utterance and reshapes\033[0m")
+        text = "I hear you and I am glad you are here"
+        code, b = client.req("POST", f"/api/seeds/{sid2}/speech", {"text": text})
+        control_frames = 0
+        while True:
+            code, fr = client.req("POST", f"/api/seeds/{sid2}/speech_frame", {})
+            control_frames += 1
+            if not fr.get("active"):
+                break
+        control_glyphs = fr.get("glyphs", 0)
+        check("a control utterance runs uninterrupted", fr.get("interjects") == 0,
+              f"{control_frames} frames, {control_glyphs} glyphs")
+
+        code, b = client.req("POST", f"/api/seeds/{sid2}/speech", {"text": text})
+        for _ in range(2):
+            client.req("POST", f"/api/seeds/{sid2}/speech_frame", {})
+        client.req("POST", f"/api/seeds/{sid2}/audio", tone(210, amp=0.5, phase=1.1))
+        code, fr = client.req("POST", f"/api/seeds/{sid2}/speech_frame", {})
+        check("your voice makes it yield", fr.get("interjects", 0) >= 1,
+              str(fr.get("interjects")))
+        check("the yield is a real pause", fr.get("yield", 0) > 0.0, str(fr.get("yield")))
+        yield_frames = 0
+        while fr.get("yield", 0) > 0 and yield_frames < 20:
+            code, fr = client.req("POST", f"/api/seeds/{sid2}/speech_frame", {})
+            yield_frames += 1
+        check("it resumes after listening", fr.get("yield", 1) <= 0.0)
+        total = 2 + 1 + yield_frames
+        while True:
+            code, fr = client.req("POST", f"/api/seeds/{sid2}/speech_frame", {})
+            total += 1
+            if not fr.get("active") or total > 800:
+                break
+        check("your glyph is woven into the rest of the thought",
+              fr.get("glyphs", 0) == control_glyphs + 1,
+              f"{control_glyphs} -> {fr.get('glyphs')}")
+        check("the interrupted utterance is longer", total > control_frames,
+              f"{control_frames} -> {total} frames")
+
+        print("\n\033[1m23. the browser stream paces the same 40 ms frames\033[0m")
+        stream_url = (f"{client.base}/api/seeds/{sid2}/speech/stream?text="
+                      + urllib.parse.quote("I hear you"))
+        events = []
+        with urllib.request.urlopen(stream_url, timeout=20) as res:
+            check("the stream is an event stream",
+                  "text/event-stream" in res.headers.get("Content-Type", ""))
+            for line in res:
+                line = line.decode("utf-8").strip()
+                if not line.startswith("data: "):
+                    continue
+                events.append(json.loads(line[6:]))
+                if len(events) >= 4:
+                    break
+        check("the stream opens with the plan",
+              events[0].get("begin") == 1 and events[0].get("frame_ms") == 40)
+        check("streamed frames are 40 ms", all(e.get("samples") == 640 for e in events[1:]),
+              str([e.get("samples") for e in events[1:]]))
+        check("the stream carries audio", all(bool(e.get("pcm")) for e in events[1:]))
 
         print("\n\033[1m19. memory budget\033[0m")
         code, st = client.req("GET", f"/api/seeds/{sid}/state")

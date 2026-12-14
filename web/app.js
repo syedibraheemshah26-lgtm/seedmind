@@ -616,13 +616,94 @@
     } catch { /* audio unavailable */ }
   }
 
+  /* The tract streams 40 ms frames. They go into a small WebAudio ring buffer
+   * so pitch, breath and warmth run continuously across frames instead of
+   * restarting at every chunk boundary. The microphone stays open throughout. */
+  function tractCtx() {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!S.tractCtx) { S.tractCtx = new Ctx(); S.tractNext = 0; S.tractNodes = []; }
+    if (S.tractCtx.state === "suspended") S.tractCtx.resume();
+    return S.tractCtx;
+  }
+
+  function tractPush(b64, rate) {
+    if (!b64) return;
+    const ctx = tractCtx();
+    const bin = atob(b64);
+    if (!bin.length) return;
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const i16 = new Int16Array(bytes.buffer);
+    const buf = ctx.createBuffer(1, i16.length, rate || 16000);
+    const ch = buf.getChannelData(0);
+    for (let i = 0; i < i16.length; i++) ch[i] = i16[i] / 32768;
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(ctx.destination);
+    const at = Math.max(ctx.currentTime + 0.05, S.tractNext || 0);
+    src.start(at);
+    S.tractNext = at + buf.duration;
+    S.tractNodes.push(src);
+    src.onended = () => { S.tractNodes = S.tractNodes.filter((n) => n !== src); };
+  }
+
+  function stopSpeech() {
+    if (S.tractStream) { try { S.tractStream.close(); } catch { /* already gone */ } S.tractStream = null; }
+    (S.tractNodes || []).forEach((n) => { try { n.stop(); } catch { /* not started */ } });
+    S.tractNodes = [];
+    S.tractNext = 0;
+    if (S.id) post(`/api/seeds/${S.id}/speech/stop`, {}).catch(() => {});
+  }
+
+  function tractOut(text) {
+    const el = $("#tract-out");
+    if (el) el.textContent = text;
+  }
+
   async function speak(text) {
     if (!S.id || !text) return;
-    try {
-      const r = await post(`/api/seeds/${S.id}/voice`, { text: String(text).slice(0, 400) });
-      if (r.held) { toast("Staying quiet — its restraint is high right now."); return; }
-      if (r.pcm) playPcm(r.pcm, r.rate);
-    } catch { /* keep the text reply even if voice fails */ }
+    const trimmed = String(text).slice(0, 400);
+    stopSpeech();
+    const url = `/api/seeds/${S.id}/speech/stream?text=${encodeURIComponent(trimmed)}`;
+    const es = new EventSource(url);
+    S.tractStream = es;
+    S.tractFrames = 0;
+    S.tractInterjects = 0;
+    es.onmessage = (ev) => {
+      let d;
+      try { d = JSON.parse(ev.data); } catch { return; }
+      if (d.held) {
+        toast("Staying quiet — its restraint is high right now.");
+        tractOut("Vocal tract: held back.");
+        es.close();
+        S.tractStream = null;
+        return;
+      }
+      if (d.begin) {
+        S.tractNext = 0;
+        tractOut(`Vocal tract: ${d.plan} glyphs · articulation ${Number(d.artic || 0).toFixed(2)} · ${d.frame_ms || 40} ms frames`);
+        return;
+      }
+      if (d.pcm) { tractPush(d.pcm, d.rate); S.tractFrames++; }
+      if (d.interjects) S.tractInterjects = d.interjects;
+      if (d.pcm || d.interjects) {
+        const bits = [`frame ${S.tractFrames}`, `${d.glyphs || 0} glyphs articulated`];
+        if (S.tractInterjects) bits.push(`yielded ${S.tractInterjects}× to your voice`);
+        tractOut(`Vocal tract: ${bits.join(" · ")}`);
+      }
+      if (d.done) {
+        es.close();
+        S.tractStream = null;
+        tractOut(`Vocal tract: silent · ${S.tractFrames} frames (${(S.tractFrames * 40 / 1000).toFixed(1)} s)` +
+                 (S.tractInterjects ? ` · wove your voice in ${S.tractInterjects}×` : ""));
+        if (S.tractInterjects) toast("It paused mid-thought to hear you, then wove your voice in.");
+      }
+    };
+    es.onerror = () => {
+      es.close();
+      S.tractStream = null;
+      tractOut("Vocal tract: stream closed.");
+    };
   }
 
   /* Record 2.5 s of the user's own voice and anchor it to the bond. */

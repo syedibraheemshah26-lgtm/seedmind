@@ -97,6 +97,25 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
 * `snapshot()` must pass the live `st["senses"]` into `social_view()`; reading
   `meta["senses"]` shows whatever the last `sync_from` wrote and goes stale
   after audio-only frames.
+* The vocal tract is the only synthesiser. `sm_audio_synthesize()` is a batch
+  wrapper that begins a plan and drains frames; nothing else may generate
+  speech, and the tract must never receive text — it reads `sm_lexeme.pos` and
+  `.phase` only. If you need new articulation, add a target in `tract_targets()`.
+* Frames are `SM_VOICE_FRAME_SAMPLES` (640 = 40 ms). Articulator state,
+  resonator memories (`y1/y2`), glottal phase and the plan cursor must persist
+  across frames; resetting any of them per frame reintroduces the chunk-boundary
+  clicks the tract exists to remove. `make test` asserts boundary deltas match
+  interior deltas.
+* `sm_voice_interject()` splices the heard glyph at `plan[at]`, ahead of what is
+  left, and sets `yield` so the tract pauses first. Appending at `n_plan` would
+  turn a mid-thought interruption into a postscript.
+* Interjection throttling uses the speech clock (`tract.clock - last_yield_at >
+  0.60`), not the audio frame counter: the counter is tiny early in an utterance
+  and would swallow the first interruption.
+* `sm_tract_articulation()` is recomputed in `sm_voice_begin()`. Caching it in
+  the tract makes a seed that just grew keep cooing.
+* Adding fields to `sm_brain` (like `sm_tract`) changes the mmap arena layout:
+  bump `SM_VERSION`, or a stale `brain.mmap` is read with the wrong offsets.
 * `sm_reflect_senses()` writes the perception line: coined glyphs, measured
   numbers, then the stance it chose. It must never emit a fixed status string
   ("cool soft slow calm", "moving friend"). `sensors.telemetry()` only names

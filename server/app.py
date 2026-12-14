@@ -38,6 +38,9 @@ SEEDS_DIR = RUNTIME / "seeds"
 CORE = ROOT / "bin" / "seedmind-core"
 HOST = os.environ.get("SEEDMIND_HOST", "127.0.0.1")
 PORT = int(os.environ.get("SEEDMIND_PORT", "8430"))
+# The vocal tract streams 40 ms frames; the server paces them to real time.
+SM_FRAME_SECONDS = 0.040
+SPEECH_MAX_FRAMES = 1500
 # Developmental arc: 1M seed -> 50B womb exit -> 1T graduation.
 DEFAULT_X = int(os.environ.get("SEEDMIND_X_PARAMS", "50000000000"))
 DEFAULT_XY = int(os.environ.get("SEEDMIND_XY_PARAMS", "1000000000000"))
@@ -579,6 +582,28 @@ class Seed:
             return {"ok": True, "vision": vision, "audio": r.get("audio", {}),
                     "social": sensors.telemetry(r.get("social", {}), r.get("audio", {}),
                                                 vision)}
+
+    def speech_begin(self, text: str) -> dict:
+        """Compile a reply into a plan of Mentalese glyphs for the vocal tract."""
+        with self.lock:
+            self.start()
+            self.sync_proprio()
+            r = self.core.call(cmd="voice_begin", text=str(text)[:400])  # type: ignore[union-attr]
+            if r.get("held"):
+                BUS.emit(self.id, "voice", {"held": True})
+            else:
+                BUS.emit(self.id, "speech", {"start": True, "plan": int(r.get("plan", 0)),
+                                             "artic": float(r.get("artic", 0) or 0)})
+            return r
+
+    def speech_frame(self) -> dict:
+        """One 40 ms articulatory frame. Cheap, so it can run while ears are open."""
+        with self.lock:
+            return self.core.call(cmd="voice_frame")  # type: ignore[union-attr]
+
+    def speech_stop(self) -> dict:
+        with self.lock:
+            return self.core.call(cmd="voice_stop")  # type: ignore[union-attr]
 
     def speak_aloud(self, text: str) -> dict:
         with self.lock:
@@ -1375,6 +1400,11 @@ class Handler(BaseHTTPRequestHandler):
                 "browser": {"webaudio": True, "mediadevices": True},
             })
             return
+        m = re.fullmatch(r"/api/seeds/([0-9a-f]+)/speech/stream", path)
+        if m:
+            text = unquote(query.get("text", [""])[0])
+            self._speech_stream(m.group(1), text)
+            return
         if path == "/api/seeds":
             out = []
             for seed in MANAGER.all():
@@ -1452,7 +1482,7 @@ class Handler(BaseHTTPRequestHandler):
             r"/api/seeds/([0-9a-f]+)/"
             r"(chat|sleep|config|nurture|body|rename|greet|pause|resume|cortexcap|advance|"
             r"bond|invention|invent|organs/forge|organs/run|organs/trust|"
-            r"sensors|audio|vision|voice|practice|bond_voice)",
+            r"sensors|audio|vision|voice|practice|bond_voice|speech|speech_frame|speech_stop)",
             path,
         )
         if not m:
@@ -1571,6 +1601,15 @@ class Handler(BaseHTTPRequestHandler):
                 BUS.emit(sid, "voice", {"held": True})
             self._json(200, result)
             return
+        if action == "speech":
+            self._json(200, seed.speech_begin(str(body.get("text", ""))))
+            return
+        if action == "speech_frame":
+            self._json(200, seed.speech_frame())
+            return
+        if action == "speech_stop":
+            self._json(200, seed.speech_stop())
+            return
         if action == "invention":
             seed.meta["invention"] = bool(body.get("enabled", True))
             seed.save()
@@ -1658,6 +1697,53 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"ok": True, "paused": seed.meta["paused"]})
             return
         self._json(404, {"error": "not found"})
+
+    def _speech_stream(self, sid: str, text: str) -> None:
+        """Stream the vocal tract in 40 ms frames, paced to real time.
+
+        The frames are pulled one at a time, so a mic frame arriving between two
+        of them reaches the engine before the next one is rendered: the tract
+        can yield and reshape the rest of the utterance.
+        """
+        seed = MANAGER.get(sid)
+        if not seed:
+            self._json(404, {"error": "no such seed"})
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-transform")
+        self.send_header("Connection", "keep-alive")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+
+        def send(payload: dict) -> None:
+            self.wfile.write(f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8"))
+            self.wfile.flush()
+
+        try:
+            meta = seed.speech_begin(text)
+            if meta.get("held"):
+                send({"held": True, "done": 1})
+                return
+            send({"begin": 1, "plan": int(meta.get("plan", 0)),
+                  "artic": float(meta.get("artic", 0) or 0),
+                  "rate": int(meta.get("rate", 16000)),
+                  "frame_ms": int(meta.get("frame_ms", 40))})
+            for i in range(SPEECH_MAX_FRAMES):
+                frame = seed.speech_frame()
+                frame["i"] = i
+                frame["done"] = 0 if frame.get("active") else 1
+                send(frame)
+                if not frame.get("active"):
+                    break
+                time.sleep(SM_FRAME_SECONDS)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            pass
+        finally:
+            try:
+                seed.speech_stop()
+            except Exception:
+                pass
 
     def _sse(self, sid: str) -> None:
         q = BUS.subscribe(sid)
