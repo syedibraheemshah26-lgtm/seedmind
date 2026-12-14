@@ -1,0 +1,50 @@
+# SeedMind - portable C11 build. No external dependencies.
+CC      ?= cc
+CSTD    ?= -std=c11
+OPT     ?= -O3
+WARN    := -Wall -Wextra
+OPENMP  ?= 0
+LDLIBS  := -lm
+PREFIX  ?= $(HOME)/.local
+
+SRC := core/seed_mentalese.c core/seed_brain.c core/seed_stream.c core/main.c
+OBJ := $(SRC:.c=.o)
+BIN := bin/seedmind-core
+
+ifeq ($(OPENMP),1)
+  CFLAGS += -fopenmp -DSM_OPENMP
+  LDLIBS += -fopenmp
+endif
+
+CFLAGS += $(CSTD) $(OPT) $(WARN) -D_DEFAULT_SOURCE -Icore
+PYTHON ?= python3
+
+.PHONY: all run test clean install bench selftest
+
+all: $(BIN)
+
+$(BIN): $(OBJ)
+	@mkdir -p bin
+	$(CC) $(CFLAGS) -o $@ $(OBJ) $(LDLIBS)
+
+core/%.o: core/%.c core/seed_core.h
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+run: $(BIN)
+	$(PYTHON) server/app.py --open
+
+test: $(BIN)
+	$(PYTHON) tests/smoke_test.py
+
+selftest: $(BIN)
+	./$(BIN) --selftest
+
+bench: $(BIN)
+	./$(BIN) --bench 500
+
+install: $(BIN)
+	bash install.sh
+
+clean:
+	rm -f $(OBJ) $(BIN)
+	rm -rf bin

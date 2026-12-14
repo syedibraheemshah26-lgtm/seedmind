@@ -1,0 +1,14 @@
+bin/
+core/*.o
+*.o
+
+# runtime memory and test scratch (seeds live here, never in git)
+runtime/
+*.mmap
+
+# python
+__pycache__/
+*.pyc
+
+# os noise
+.DS_Store

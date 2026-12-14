@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SeedMind — developmental seed brain</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <aside id="sidebar">
+    <div class="brand">
+      <span class="brand-mark">✶</span>
+      <div>
+        <h1>SeedMind</h1>
+        <p>developmental seed brain</p>
+      </div>
+    </div>
+
+    <button id="new-seed" class="btn primary wide">+ New Seed</button>
+    <ul id="seed-list" class="seed-list"></ul>
+
+    <div class="sidebar-foot">
+      <div class="mini-row"><span>core</span><span id="core-status" class="muted">…</span></div>
+      <div class="mini-row"><span>ram</span><span id="rss" class="muted">–</span></div>
+      <div class="mini-row"><span>port</span><span class="muted">8430</span></div>
+    </div>
+  </aside>
+
+  <main>
+    <header id="topbar">
+      <div class="seed-head">
+        <span id="stage-icon" class="stage-icon">🥚</span>
+        <div>
+          <h2 id="seed-name">—</h2>
+          <p id="seed-sub" class="muted">womb</p>
+        </div>
+      </div>
+
+      <nav class="tabs" id="tabs">
+        <button data-view="growth" class="active">Growth &amp; Pathway</button>
+        <button data-view="chat">Living Conversation</button>
+        <button data-view="body">Seed Body &amp; Creations</button>
+      </nav>
+
+      <div class="head-right">
+        <span id="mood-chip" class="chip">curious</span>
+        <div class="menu">
+          <button id="menu-btn" class="btn ghost" title="Seed actions">⋯</button>
+          <div id="menu" class="menu-panel hidden">
+            <button data-act="rename">Rename</button>
+            <button data-act="export">Export</button>
+            <button data-act="sleep">Sleep now</button>
+            <button data-act="delete" class="danger">Delete</button>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <section id="view-growth" class="view active">
+      <div class="grid growth-grid">
+        <div class="panel span2">
+          <div class="panel-head">
+            <h3>Growth &amp; Pathway</h3>
+            <span id="stage-blurb" class="muted"></span>
+          </div>
+
+          <div class="timeline">
+            <div class="track"><div id="track-fill" class="track-fill"></div></div>
+            <div class="stops">
+              <div class="stop" data-stage="0"><b>🥚 Womb</b><span id="stop-x">0</span></div>
+              <div class="stop" data-stage="1"><b>🌱 Guided Pathway</b><span id="stop-xy">X</span></div>
+              <div class="stop" data-stage="2"><b>✨ Graduated</b><span id="stop-end">XY</span></div>
+            </div>
+          </div>
+
+          <div class="sliders">
+            <label>Womb exit X <output id="x-out">50M</output>
+              <input id="x-slider" type="range" min="0" max="1000" value="500">
+            </label>
+            <label>Graduation XY <output id="xy-out">500M</output>
+              <input id="xy-slider" type="range" min="0" max="1000" value="800">
+            </label>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head"><h3>Mind radar</h3><span class="muted">hyperbolic value basins</span></div>
+          <canvas id="radar" width="320" height="240"></canvas>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head"><h3>Scaffolding filter</h3><span id="scaf-label" class="chip">100%</span></div>
+          <div class="scaf-bar"><div id="scaf-fill"></div></div>
+          <p class="muted small" id="scaf-note">Strong value hints on tricky scenarios.</p>
+          <div class="stat-row">
+            <div class="stat"><span id="stat-lex">0</span><label>Mentalese words</label></div>
+            <div class="stat"><span id="stat-coined">0</span><label>invented symbols</label></div>
+            <div class="stat"><span id="stat-rules">0</span><label>causal rules</label></div>
+          </div>
+        </div>
+
+        <div class="panel span2">
+          <div class="panel-head"><h3>Living state</h3>
+            <span class="muted" id="cycle-indicator">awake</span></div>
+          <div class="meters">
+            <div class="meter"><label>free energy <b id="m-fe">0.50</b></label><div class="bar"><i id="bar-fe"></i></div></div>
+            <div class="meter"><label>harmony <b id="m-harm">0.50</b></label><div class="bar"><i id="bar-harm"></i></div></div>
+            <div class="meter"><label>curiosity <b id="m-cur">0.70</b></label><div class="bar"><i id="bar-cur"></i></div></div>
+            <div class="meter"><label>energy <b id="m-en">0.70</b></label><div class="bar"><i id="bar-en"></i></div></div>
+            <div class="meter"><label>sleep pressure <b id="m-sp">0.00</b></label><div class="bar"><i id="bar-sp"></i></div></div>
+            <div class="meter"><label>params <b id="m-params">1.0M</b></label><div class="bar"><i id="bar-params"></i></div></div>
+          </div>
+          <div class="actions">
+            <button id="sleep-btn" class="btn">Sleep &amp; consolidate</button>
+            <button id="nurture-btn" class="btn">Feed one batch</button>
+            <span id="dream" class="dream"></span>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head"><h3>Mentalese lexicon</h3><span class="muted">self-invented</span></div>
+          <ul id="lexicon" class="lexicon"></ul>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head"><h3>Autonomous choices</h3><span class="muted">topics vs. refusals</span></div>
+          <ul id="choices" class="choices"></ul>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-chat" class="view">
+      <div class="chat-wrap">
+        <div id="chat-log" class="chat-log"></div>
+        <div class="chat-controls">
+          <label class="toggle"><input type="checkbox" id="show-mentalese"> Show Mentalese Thought Stream</label>
+          <button id="greet-btn" class="btn ghost small">Ask it to greet you</button>
+        </div>
+        <form id="chat-form" class="chat-form">
+          <input id="chat-input" placeholder="Speak to your seed…" autocomplete="off">
+          <button class="btn primary" type="submit">Send</button>
+        </form>
+      </div>
+    </section>
+
+    <section id="view-body" class="view">
+      <div class="grid body-grid">
+        <div class="panel">
+          <div class="panel-head"><h3>Living body</h3><span id="body-mood" class="muted"></span></div>
+          <iframe id="body-frame" sandbox="allow-scripts" title="seed body"></iframe>
+          <div class="actions">
+            <button id="regen-btn" class="btn">Ask the seed to redesign</button>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h3>Mini-app it wrote for you</h3><span class="muted">sandboxed</span></div>
+          <iframe id="toy-frame" sandbox="allow-scripts" title="seed mini-app"></iframe>
+        </div>
+        <div class="panel span2">
+          <div class="panel-head"><h3>Creations gallery</h3><span class="muted">past bodies &amp; toys</span></div>
+          <div id="gallery" class="gallery"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+<div id="toast" class="toast"></div>
+<script src="app.js"></script>
+</body>
+</html>

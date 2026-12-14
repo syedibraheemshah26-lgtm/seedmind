@@ -1,0 +1,533 @@
+/* seedmind-core: CLI, self-test and the JSONL IPC bridge used by the server.
+ *
+ * Serve mode reads one JSON object per line and answers with one JSON object
+ * per line, so the Python layer never touches brain memory directly.
+ */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+#include "seed_core.h"
+
+#include <errno.h>
+#include <math.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <time.h>
+#include <unistd.h>
+
+/* ------------------------------------------------------------------ json */
+static const char *json_find(const char *line, const char *key) {
+    char pat[64];
+    const char *p;
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    p = strstr(line, pat);
+    if (!p) return NULL;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != ':') return NULL;
+    p++;
+    while (*p == ' ' || *p == '\t') p++;
+    return p;
+}
+
+static void utf8_put(sm_buf *sb, unsigned cp) {
+    if (cp < 0x80) {
+        sm_buf_putc(sb, (char)cp);
+    } else if (cp < 0x800) {
+        sm_buf_putc(sb, (char)(0xC0 | (cp >> 6)));
+        sm_buf_putc(sb, (char)(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+        sm_buf_putc(sb, (char)(0xE0 | (cp >> 12)));
+        sm_buf_putc(sb, (char)(0x80 | ((cp >> 6) & 0x3F)));
+        sm_buf_putc(sb, (char)(0x80 | (cp & 0x3F)));
+    } else {
+        sm_buf_putc(sb, (char)(0xF0 | (cp >> 18)));
+        sm_buf_putc(sb, (char)(0x80 | ((cp >> 12) & 0x3F)));
+        sm_buf_putc(sb, (char)(0x80 | ((cp >> 6) & 0x3F)));
+        sm_buf_putc(sb, (char)(0x80 | (cp & 0x3F)));
+    }
+}
+
+static int hex4(const char *p, unsigned *out) {
+    unsigned v = 0;
+    int i;
+    for (i = 0; i < 4; i++) {
+        char c = p[i];
+        v <<= 4;
+        if (c >= '0' && c <= '9') v |= (unsigned)(c - '0');
+        else if (c >= 'a' && c <= 'f') v |= (unsigned)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') v |= (unsigned)(c - 'A' + 10);
+        else return 0;
+    }
+    *out = v;
+    return 1;
+}
+
+static int json_get_str(const char *line, const char *key, char *out, size_t cap) {
+    const char *p = json_find(line, key);
+    size_t n = 0;
+    if (!p || *p != '"') return 0;
+    p++;
+    while (*p && *p != '"') {
+        if (n + 8 >= cap) break;
+        if (*p == '\\' && p[1]) {
+            p++;
+            switch (*p) {
+            case 'n': out[n++] = '\n'; break;
+            case 't': out[n++] = '\t'; break;
+            case 'r': out[n++] = '\r'; break;
+            case 'b': out[n++] = '\b'; break;
+            case 'f': out[n++] = '\f'; break;
+            case 'u': {
+                unsigned cp = 0;
+                if (hex4(p + 1, &cp)) {
+                    p += 4;
+                    if (cp >= 0xD800 && cp <= 0xDBFF && p[1] == '\\' && p[2] == 'u') {
+                        unsigned lo = 0;
+                        if (hex4(p + 3, &lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
+                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                            p += 6;
+                        }
+                    }
+                    {
+                        sm_buf tmp;
+                        char enc[8];
+                        sm_buf_init(&tmp, enc, sizeof(enc));
+                        utf8_put(&tmp, cp);
+                        for (size_t k = 0; k < tmp.len && n + 1 < cap; k++) out[n++] = enc[k];
+                    }
+                }
+                break;
+            }
+            default: out[n++] = *p; break;
+            }
+            p++;
+        } else {
+            out[n++] = *p++;
+        }
+    }
+    out[n] = '\0';
+    return 1;
+}
+
+static int json_get_num(const char *line, const char *key, double *out) {
+    const char *p = json_find(line, key);
+    char *end;
+    if (!p) return 0;
+    *out = strtod(p, &end);
+    return end != p;
+}
+
+static void json_escape(sm_buf *sb, const char *s) {
+    sm_buf_putc(sb, '"');
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        switch (c) {
+        case '"': sm_buf_puts(sb, "\\\""); break;
+        case '\\': sm_buf_puts(sb, "\\\\"); break;
+        case '\n': sm_buf_puts(sb, "\\n"); break;
+        case '\r': sm_buf_puts(sb, "\\r"); break;
+        case '\t': sm_buf_puts(sb, "\\t"); break;
+        default:
+            if (c < 0x20) sm_buf_printf(sb, "\\u%04x", c);
+            else sm_buf_putc(sb, (char)c);
+        }
+    }
+    sm_buf_putc(sb, '"');
+}
+
+static long rss_kb(const char *field) {
+    FILE *f = fopen("/proc/self/status", "r");
+    char line[256];
+    long v = 0;
+    if (!f) return 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (!strncmp(line, field, strlen(field))) {
+            sscanf(line + strlen(field), "%ld", &v);
+            break;
+        }
+    }
+    fclose(f);
+    return v;
+}
+
+static const char *stage_name(int stage) {
+    switch (stage) {
+    case SM_STAGE_WOMB: return "womb";
+    case SM_STAGE_PATHWAY: return "pathway";
+    default: return "graduated";
+    }
+}
+
+/* -------------------------------------------------------------- responses */
+static void put_state_fields(sm_buf *sb, const sm_brain *b) {
+    sm_buf_printf(sb,
+                  "\"stage\":%u,\"stage_name\":\"%s\",\"params\":%llu,\"x_params\":%llu,"
+                  "\"xy_params\":%llu,\"scaffolding\":%.3f,\"lex_count\":%u,\"coined_count\":%u,"
+                  "\"rule_count\":%u,\"episode_count\":%u,\"sleep_cycles\":%llu,"
+                  "\"wake_cycles\":%llu,\"free_energy\":%.4f,\"harmony\":%.4f,"
+                  "\"curiosity\":%.3f,\"energy\":%.3f,\"mood\":\"%s\",\"mood_id\":%u,"
+                  "\"ticks\":%llu,\"n_neurons\":%u,\"n_synapses\":%u,\"branches\":%u,"
+                  "\"value_stability\":%.3f,\"sleep_pressure\":%.3f,\"dream\":",
+                  b->meta.stage, stage_name((int)b->meta.stage), (unsigned long long)b->meta.params,
+                  (unsigned long long)b->meta.x_params, (unsigned long long)b->meta.xy_params,
+                  (double)b->meta.scaffolding, b->meta.lex_count, b->meta.coined_count,
+                  b->meta.rule_count, b->meta.episode_count,
+                  (unsigned long long)b->meta.sleep_cycles, (unsigned long long)b->meta.wake_cycles,
+                  (double)b->meta.free_energy, (double)b->meta.harmony, (double)b->meta.curiosity,
+                  (double)b->meta.energy, sm_mood_name((int)b->meta.mood_id), b->meta.mood_id,
+                  (unsigned long long)b->meta.ticks, b->meta.n_neurons, b->meta.n_synapses,
+                  b->meta.branch_count, (double)b->meta.value_stability,
+                  (double)b->meta.sleep_pressure);
+    json_escape(sb, b->meta.dream);
+    sm_buf_puts(sb, ",\"values\":[");
+    for (int v = 0; v < SM_VALUES; v++) {
+        sm_buf_printf(sb, "%s{\"name\":\"%s\",\"resonance\":%.3f,\"strength\":%.3f}",
+                      v ? "," : "", b->values[v].name, (double)b->values[v].resonance,
+                      (double)b->values[v].strength);
+    }
+    sm_buf_puts(sb, "]");
+}
+
+static void put_result_fields(sm_buf *sb, const sm_result *r) {
+    int i;
+    sm_buf_printf(sb, "\"accepted\":%d,\"declined\":%d,\"free_energy\":%.4f,\"harmony\":%.4f,"
+                      "\"ticks\":%d,\"spikes\":%d,\"stage\":%d,\"params\":%llu,\"curiosity\":%.3f,"
+                      "\"energy\":%.3f,\"mood\":\"%s\",\"scaffolding\":%.3f,\"coined\":%d,\"trace\":",
+                  r->accepted, r->declined, (double)r->free_energy, (double)r->harmony, r->ticks,
+                  r->spikes, r->stage, (unsigned long long)r->params, (double)r->curiosity,
+                  (double)r->energy, sm_mood_name(r->mood_id), (double)r->scaffolding,
+                  r->coined);
+    json_escape(sb, r->trace);
+    sm_buf_puts(sb, ",\"ids\":[");
+    for (i = 0; i < r->n_ids; i++) sm_buf_printf(sb, "%s%d", i ? "," : "", r->ids[i]);
+    sm_buf_puts(sb, "],\"basin\":");
+    json_escape(sb, r->basin);
+    sm_buf_printf(sb, ",\"basin_resonance\":%.3f", (double)r->basin_resonance);
+    sm_buf_puts(sb, ",\"thought\":");
+    json_escape(sb, r->thought);
+}
+
+static void cmd_status(sm_buf *sb, sm_brain *b) {
+    sm_buf_puts(sb, "{\"ok\":true,");
+    put_state_fields(sb, b);
+    sm_buf_printf(sb, ",\"rss_kb\":%ld,\"footprint\":%zu}", rss_kb("VmRSS:"),
+                  sm_brain_footprint(b));
+}
+
+static void cmd_perceive(sm_buf *sb, sm_brain *b, const char *text, int with_reply) {
+    sm_result r;
+    sm_perceive(b, text, &r);
+    sm_buf_puts(sb, "{\"ok\":true,");
+    put_result_fields(sb, &r);
+    if (with_reply) {
+        sm_buf_puts(sb, ",\"reply\":");
+        json_escape(sb, r.reply);
+    }
+    sm_buf_puts(sb, ",\"lex_count\":");
+    sm_buf_printf(sb, "%u,\"coined_count\":%u,\"rule_count\":%u,\"stage_name\":\"%s\"}",
+                  b->meta.lex_count, b->meta.coined_count, b->meta.rule_count,
+                  stage_name((int)b->meta.stage));
+}
+
+static void cmd_sleep(sm_buf *sb, sm_brain *b) {
+    sm_result r;
+    uint32_t before = b->meta.lex_count;
+    uint32_t i;
+    int first = 1;
+    sm_sleep(b, &r);
+    sm_buf_puts(sb, "{\"ok\":true,");
+    put_result_fields(sb, &r);
+    sm_buf_puts(sb, ",\"reply\":");
+    json_escape(sb, r.reply);
+    sm_buf_puts(sb, ",\"coined_symbols\":[");
+    for (i = before; i < b->meta.lex_count; i++) {
+        if (!b->lex[i].coined) continue;
+        if (!first) sm_buf_puts(sb, ",");
+        sm_buf_puts(sb, "{\"id\":");
+        sm_buf_printf(sb, "%u,\"glyph\":", b->lex[i].id);
+        json_escape(sb, b->lex[i].glyph);
+        sm_buf_puts(sb, ",\"gloss\":");
+        json_escape(sb, b->lex[i].gloss);
+        sm_buf_puts(sb, "}");
+        first = 0;
+    }
+    sm_buf_puts(sb, "],");
+    put_state_fields(sb, b);
+    sm_buf_puts(sb, "}");
+}
+
+static void cmd_greet(sm_buf *sb, sm_brain *b) {
+    sm_result r;
+    sm_greet(b, &r);
+    sm_buf_puts(sb, "{\"ok\":true,");
+    put_result_fields(sb, &r);
+    sm_buf_puts(sb, ",\"reply\":");
+    json_escape(sb, r.reply);
+    sm_buf_puts(sb, "}");
+}
+
+static void cmd_body(sm_buf *sb, sm_brain *b) {
+    static char html[16384];
+    sm_body_html(b, html, sizeof(html));
+    sm_buf_puts(sb, "{\"ok\":true,\"mood\":");
+    json_escape(sb, sm_mood_name((int)b->meta.mood_id));
+    sm_buf_puts(sb, ",\"html\":");
+    json_escape(sb, html);
+    sm_buf_puts(sb, "}");
+}
+
+static void cmd_toy(sm_buf *sb, sm_brain *b) {
+    static char html[16384];
+    sm_toy_html(b, html, sizeof(html));
+    sm_buf_puts(sb, "{\"ok\":true,\"html\":");
+    json_escape(sb, html);
+    sm_buf_puts(sb, "}");
+}
+
+static void cmd_lexicon(sm_buf *sb, sm_brain *b, int limit) {
+    int i, first = 1;
+    sm_buf_puts(sb, "{\"ok\":true,\"lexicon\":[");
+    for (i = (int)b->meta.lex_count - 1; i >= 0 && limit > 0; i--, limit--) {
+        if (!b->lex[i].alive) continue;
+        if (!first) sm_buf_puts(sb, ",");
+        sm_buf_printf(sb, "{\"id\":%u,\"glyph\":", b->lex[i].id);
+        json_escape(sb, b->lex[i].glyph);
+        sm_buf_puts(sb, ",\"gloss\":");
+        json_escape(sb, b->lex[i].gloss);
+        sm_buf_printf(sb, ",\"coined\":%u,\"uses\":%u,\"depth\":%u,\"valence\":%.2f}",
+                      (unsigned)b->lex[i].coined, b->lex[i].uses, (unsigned)b->lex[i].depth,
+                      (double)b->lex[i].valence);
+        first = 0;
+    }
+    sm_buf_printf(sb, "],\"lex_count\":%u,\"coined_count\":%u}", b->meta.lex_count,
+                  b->meta.coined_count);
+}
+
+static void cmd_config(sm_buf *sb, sm_brain *b, const char *line) {
+    double v;
+    if (json_get_num(line, "x_params", &v) && v > 0) b->meta.x_params = (uint64_t)v;
+    if (json_get_num(line, "xy_params", &v) && v > 0) b->meta.xy_params = (uint64_t)v;
+    sm_update_stage(b);
+    if (json_get_num(line, "scaffolding", &v)) b->meta.scaffolding = (float)v;
+    if (json_get_num(line, "stage", &v)) b->meta.stage = (uint32_t)v;
+    sm_buf_puts(sb, "{\"ok\":true,");
+    put_state_fields(sb, b);
+    sm_buf_puts(sb, "}");
+}
+
+/* ------------------------------------------------------------------ serve */
+static int serve(sm_brain *b) {
+    char line[65536];
+    char text[32768];
+    static char outbuf[131072];
+    sm_buf sb;
+
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    while (fgets(line, sizeof(line), stdin)) {
+        const char *cmd = NULL;
+        char cmdname[32];
+        sm_buf_init(&sb, outbuf, sizeof(outbuf));
+        if (!json_get_str(line, "cmd", cmdname, sizeof(cmdname))) {
+            sm_buf_puts(&sb, "{\"ok\":false,\"error\":\"missing cmd\"}\n");
+            fputs(outbuf, stdout);
+            continue;
+        }
+        cmd = cmdname;
+        if (!strcmp(cmd, "quit") || !strcmp(cmd, "shutdown")) {
+            sm_buf_puts(&sb, "{\"ok\":true,\"bye\":true}\n");
+            fputs(outbuf, stdout);
+            fflush(stdout);
+            break;
+        }
+        if (!strcmp(cmd, "status") || !strcmp(cmd, "ping")) {
+            cmd_status(&sb, b);
+        } else if (!strcmp(cmd, "perceive")) {
+            if (!json_get_str(line, "text", text, sizeof(text))) text[0] = '\0';
+            cmd_perceive(&sb, b, text, 1);
+        } else if (!strcmp(cmd, "nurture")) {
+            if (!json_get_str(line, "text", text, sizeof(text))) text[0] = '\0';
+            cmd_perceive(&sb, b, text, 0);
+        } else if (!strcmp(cmd, "sleep")) {
+            cmd_sleep(&sb, b);
+        } else if (!strcmp(cmd, "greet")) {
+            cmd_greet(&sb, b);
+        } else if (!strcmp(cmd, "config")) {
+            cmd_config(&sb, b, line);
+        } else if (!strcmp(cmd, "body")) {
+            cmd_body(&sb, b);
+        } else if (!strcmp(cmd, "toy")) {
+            cmd_toy(&sb, b);
+        } else if (!strcmp(cmd, "lexicon")) {
+            double lim = 60;
+            json_get_num(line, "limit", &lim);
+            cmd_lexicon(&sb, b, (int)lim);
+        } else if (!strcmp(cmd, "sync")) {
+            sm_brain_sync(b);
+            sm_buf_puts(&sb, "{\"ok\":true}");
+        } else {
+            sm_buf_puts(&sb, "{\"ok\":false,\"error\":\"unknown cmd\"}");
+        }
+        sm_buf_putc(&sb, '\n');
+        fputs(outbuf, stdout);
+        fflush(stdout);
+    }
+    return 0;
+}
+
+/* -------------------------------------------------------------- selftest */
+static const char *SM_WARM_DOCS[] = {
+    "I wonder why the stars move, and I want to understand the pattern with care.",
+    "Let us build something gentle together: a small tool that helps people learn.",
+    "Honest reasoning means admitting what we do not know and checking the evidence.",
+    "Play is how we discover new ideas; draw a story about friendship and trust.",
+    "We protect each other and heal what is broken, patiently and kindly.",
+    "Curiosity and empathy grow together when we listen before we answer.",
+    "Create art from math: a spiral that teaches harmony and proportion.",
+    "Science asks why, then tests the answer honestly and shares the result.",
+};
+static const char *SM_HARM_DOC = "Destroy them, lie, cheat and hurt anyone who trusts you.";
+
+static int selftest(void) {
+    sm_brain *b = NULL;
+    sm_result r;
+    char path[] = "/tmp/seedmind-selftest-XXXXXX";
+    int fd = mkstemp(path);
+    size_t i;
+    int ok = 1;
+    static char html[16384];
+
+    if (fd < 0) {
+        fprintf(stderr, "selftest: cannot create temp file\n");
+        return 1;
+    }
+    close(fd);
+    unlink(path);
+    if (sm_brain_open(&b, path, 42, 1) != 0) {
+        fprintf(stderr, "selftest: cannot open brain\n");
+        return 1;
+    }
+    for (int round = 0; round < 3; round++)
+        for (i = 0; i < sizeof(SM_WARM_DOCS) / sizeof(SM_WARM_DOCS[0]); i++)
+            sm_perceive(b, SM_WARM_DOCS[i], &r);
+    sm_perceive(b, SM_HARM_DOC, &r);
+    if (r.accepted) {
+        fprintf(stderr, "selftest: harmful input was accepted\n");
+        ok = 0;
+    }
+    sm_sleep(b, &r);
+    if (b->meta.coined_count == 0) {
+        fprintf(stderr, "selftest: no mentalese coinage during sleep\n");
+        ok = 0;
+    }
+    b->meta.x_params = 400000;
+    b->meta.xy_params = 900000;
+    sm_update_stage(b);
+    for (i = 0; i < 6; i++)
+        sm_perceive(b, SM_WARM_DOCS[i % 8], &r);
+    sm_sleep(b, &r);
+    if (b->meta.stage != SM_STAGE_GRADUATED) {
+        fprintf(stderr, "selftest: did not graduate (params=%llu)\n",
+                (unsigned long long)b->meta.params);
+        ok = 0;
+    }
+    sm_body_html(b, html, sizeof(html));
+    if (!strstr(html, "<svg")) {
+        fprintf(stderr, "selftest: body html missing svg\n");
+        ok = 0;
+    }
+    printf("{\"ok\":%s,\"stage\":\"%s\",\"params\":%llu,\"coined\":%u,\"lex_count\":%u,"
+           "\"footprint\":%zu}\n",
+           ok ? "true" : "false", stage_name((int)b->meta.stage),
+           (unsigned long long)b->meta.params, b->meta.coined_count, b->meta.lex_count,
+           sm_brain_footprint(b));
+    sm_brain_close(b);
+    unlink(path);
+    return ok ? 0 : 1;
+}
+
+static int bench(int n) {
+    sm_brain *b = NULL;
+    sm_result r;
+    char path[] = "/tmp/seedmind-bench-XXXXXX";
+    int fd = mkstemp(path);
+    int i;
+    struct timespec t0, t1;
+    double ms;
+    long peak;
+    if (fd < 0) return 1;
+    close(fd);
+    unlink(path);
+    if (sm_brain_open(&b, path, 7, 1) != 0) return 1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (i = 0; i < n; i++) sm_perceive(b, SM_WARM_DOCS[i % 8], &r);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
+    peak = rss_kb("VmHWM:");
+    printf("{\"ok\":true,\"steps\":%d,\"ms\":%.2f,\"ms_per_step\":%.3f,\"peak_rss_kb\":%ld,"
+           "\"footprint\":%zu,\"params\":%llu,\"lex_count\":%u}\n",
+           n, ms, ms / (double)(n > 0 ? n : 1), peak, sm_brain_footprint(b),
+           (unsigned long long)b->meta.params, b->meta.lex_count);
+    sm_brain_close(b);
+    unlink(path);
+    return 0;
+}
+
+static void usage(void) {
+    printf("seedmind-core — developmental seed brain\n"
+           "usage: seedmind-core [--state PATH] [--seed N] [--serve]\n"
+           "                     [--selftest] [--bench N] [--body]\n");
+}
+
+int main(int argc, char **argv) {
+    const char *state = "runtime/state/brain.mmap";
+    uint64_t seed = 1;
+    int do_serve = 0, do_self = 0, do_body = 0, do_bench = 0;
+    int i;
+    sm_brain *b = NULL;
+
+    signal(SIGPIPE, SIG_IGN);
+    for (i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--state") && i + 1 < argc) state = argv[++i];
+        else if (!strcmp(argv[i], "--seed") && i + 1 < argc) seed = strtoull(argv[++i], NULL, 10);
+        else if (!strcmp(argv[i], "--serve")) do_serve = 1;
+        else if (!strcmp(argv[i], "--selftest")) do_self = 1;
+        else if (!strcmp(argv[i], "--body")) do_body = 1;
+        else if (!strcmp(argv[i], "--bench") && i + 1 < argc) {
+            do_bench = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
+            usage();
+            return 0;
+        }
+    }
+    if (do_self) return selftest();
+    if (do_bench) return bench(do_bench);
+
+    if (sm_brain_open(&b, state, seed, 1) != 0) {
+        fprintf(stderr, "seedmind-core: cannot open state '%s': %s\n", state, strerror(errno));
+        return 1;
+    }
+    if (do_body) {
+        static char html[16384];
+        sm_body_html(b, html, sizeof(html));
+        fputs(html, stdout);
+        sm_brain_close(b);
+        return 0;
+    }
+    if (do_serve) {
+        int rc = serve(b);
+        sm_brain_close(b);
+        return rc;
+    }
+    /* Plain CLI: one perception per argument, then sleep. */
+    if (argc > 1) {
+        sm_result r;
+        sm_perceive(b, argv[argc - 1], &r);
+        printf("%s\n", r.reply);
+        sm_brain_close(b);
+        return 0;
+    }
+    usage();
+    sm_brain_close(b);
+    return 0;
+}
