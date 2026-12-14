@@ -22,6 +22,7 @@
   /* ---------------------------------------------------------------- utils */
   const fmt = (n) => {
     n = Number(n) || 0;
+    if (n >= 1e12) return (n / 1e12).toFixed(2).replace(/\.00$/, "") + "T";
     if (n >= 1e9) return (n / 1e9).toFixed(2).replace(/\.00$/, "") + "B";
     if (n >= 1e6) return (n / 1e6).toFixed(2).replace(/\.00$/, "") + "M";
     if (n >= 1e3) return (n / 1e3).toFixed(1).replace(/\.0$/, "") + "k";
@@ -72,9 +73,9 @@
         <span class="icon">${s.stage_icon}</span>
         <div>
           <div class="name">${esc(s.name)}</div>
-          <div class="meta">${s.stage_name} · ${fmt(s.params)} params</div>
+          <div class="meta">${s.paused ? "paused · " : ""}${s.stage_name} · ${fmt(s.params)} params</div>
         </div>
-        <span class="meta">${s.coined || 0}✶</span>`;
+        <span class="meta">${s.paused ? "⏸" : (s.coined || 0) + "✶"}</span>`;
       li.onclick = () => selectSeed(s.id, true);
       ul.appendChild(li);
     }
@@ -238,6 +239,14 @@
       s.sleep_pressure > 0.7
         ? "sleepy — consolidation near"
         : `awake · ${s.wake_cycles} wakes · ${s.sleep_cycles} sleeps`;
+    const paused = !!s.paused;
+    const pauseBtn = $("#pause-btn");
+    if (pauseBtn) {
+      pauseBtn.textContent = paused ? "Resume growth" : "Pause growth";
+      pauseBtn.classList.toggle("primary", paused);
+    }
+    const badge = $("#growth-badge");
+    if (badge) badge.classList.toggle("hidden", !paused);
     $("#dream").textContent = s.dream || s.last_thought || "";
     $("#nurture-btn").textContent = s.stage === 0 ? "Feed womb batch" : "Feed pathway batch";
 
@@ -251,12 +260,15 @@
     if (el) el.style.width = clamp(Number(v) || 0, 0, 1) * 100 + "%";
   }
 
+  /* Slider spans 1M .. 2T on a log scale. */
+  const SLIDER_LO = 6;
+  const SLIDER_HI = Math.log10(2e12);
   function paramsToSlider(p) {
-    p = Math.max(10_000, Number(p) || 10_000);
-    return clamp(Math.round(((Math.log10(p) - 4) / 5) * 1000), 0, 1000);
+    p = Math.max(1e6, Number(p) || 1e6);
+    return clamp(Math.round(((Math.log10(p) - SLIDER_LO) / (SLIDER_HI - SLIDER_LO)) * 1000), 0, 1000);
   }
   function sliderToParams(v) {
-    return Math.round(Math.pow(10, 4 + (Number(v) / 1000) * 5));
+    return Math.round(Math.pow(10, SLIDER_LO + (Number(v) / 1000) * (SLIDER_HI - SLIDER_LO)));
   }
 
   function renderChoices() {
@@ -544,6 +556,17 @@
         await refreshState();
       } catch (e) { toast("sleep failed: " + e.message); }
       btn.disabled = false;
+    };
+
+    $("#pause-btn").onclick = async () => {
+      if (!S.id) return;
+      const paused = !!S.snap?.paused;
+      try {
+        await post(`/api/seeds/${S.id}/${paused ? "resume" : "pause"}`);
+        toast(paused ? "Growth resumed" : "Growth paused — chat still works");
+        await refreshState();
+        await loadSeeds();
+      } catch (e) { toast("pause failed: " + e.message); }
     };
 
     $("#nurture-btn").onclick = async () => {

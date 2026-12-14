@@ -43,7 +43,16 @@ int sm_brain_open(sm_brain **out, const char *path, uint64_t seed, int create) {
     if (base == MAP_FAILED) return -1;
 
     b = (sm_brain *)base;
-    if (fresh || b->meta.magic != SM_MAGIC || b->meta.version != SM_VERSION) {
+    if (fresh) {
+        /* ftruncate guarantees a zero-filled arena: no need to touch every
+         * page, which keeps startup RSS in the kilobytes. */
+        sm_brain_setup(b, seed);
+        b->mapped = 1;
+        b->map_base = base;
+        b->map_len = sizeof(sm_brain);
+        snprintf(b->path, sizeof(b->path), "%s", path);
+        msync(base, sizeof(sm_meta), MS_SYNC);
+    } else if (b->meta.magic != SM_MAGIC || b->meta.version != SM_VERSION) {
         sm_brain_zero(b);
         sm_brain_setup(b, seed);
         b->mapped = 1;

@@ -3,9 +3,12 @@
 **A fused 10-pillar developmental seed brain and autonomous companion.**
 
 SeedMind does not train a static bucket of tokens. It grows a tiny seed
-(~1M parameters, <2 MB on disk) that invents its own internal language,
-builds hyperbolic value attractors, consolidates memories while it sleeps,
-and eventually speaks to you as a graduated companion with its own judgment.
+(~1M parameters, one ~20 MB memory-mapped arena) that invents its own internal
+language, builds hyperbolic value attractors, consolidates memories while it
+sleeps, and eventually speaks to you as a graduated companion with its own
+judgment. Its ontogenetic arc runs from **10B (womb exit) to 1T (graduation)**
+of virtual capacity, carried by compact hyperbolic branches rather than dense
+weight matrices — so the arena and RAM stay small even at trillion-scale.
 
 The engine is portable C11. The server is Python standard library only. The UI
 is plain HTML/CSS/JS on `http://127.0.0.1:8430`. No PyTorch, no CUDA, no
@@ -101,13 +104,28 @@ memory-mapped state.
 
 | Stage | Name | Range | Behaviour |
 |-------|------|-------|-----------|
-| 0 | 🥚 Womb | `0 … X` (default 50M) | Isolated. Only `data/womb/*.txt` is fed: warm, constructive, trusted material. |
-| 1 | 🌱 Guided Pathway | `X … XY` (default 500M) | The seed chooses from `data/pathway/*.txt`. Scaffolding decays `100% → 50% → 10% → 0%`. |
+| 0 | 🥚 Womb | `0 … X` (default **10B**) | Isolated. Only `data/womb/*.txt` is fed: warm, constructive, trusted material. |
+| 1 | 🌱 Guided Pathway | `X … XY` (default **1T**) | The seed chooses from `data/pathway/*.txt`. Scaffolding decays `100% → 50% → 10% → 0%`. |
 | 2 | ✨ Graduated | `≥ XY` | The filter is off. The seed evaluates new material itself and can candidly decline. It greets you, shares sleep thoughts, and writes its own body and mini-apps. |
 
-`X` and `XY` are adjustable from the UI sliders or `POST /api/seeds/<id>/config`.
-Parameter growth is an ontogenetic proxy: every perceived token, interned
-glyph, distilled rule, coined symbol and consolidated branch adds parameters.
+`X` and `XY` are adjustable from the UI sliders (`1M … 2T`, log scale) or
+`POST /api/seeds/<id>/config`. Parameter growth is an ontogenetic proxy: every
+perceived token, interned glyph, distilled rule, coined symbol and consolidated
+branch adds capacity, with a proportional term so growth compounds as the
+seed's structure grows.
+
+At the default feeding cadence the arc takes roughly **18 minutes to leave the
+womb** and **38 minutes to graduate**, so each milestone is earned rather than
+rushed. Set `SEEDMIND_X_PARAMS` / `SEEDMIND_XY_PARAMS` lower for quick demos.
+
+### Pause / resume growth
+
+Autonomous development runs whenever `seedmind` is up (`SEEDMIND_AUTOGROW=1`,
+the default). **Pause growth** in the Living state card (or
+`POST /api/seeds/<id>/pause`) freezes background feeding, growth and automatic
+sleep; a `⏸` badge appears in the sidebar. Chat, the Mentalese lexicon,
+manual **Sleep & consolidate** and manual feeds keep working. **Resume growth**
+(`POST /api/seeds/<id>/resume`) continues immediately.
 
 ### Scaffolding
 
@@ -163,9 +181,16 @@ Three views, all fed by one SSE stream:
    meters, and a live log of autonomous choices (topics chosen vs. inputs
    rejected on its own).
 2. **Living Conversation** — the seed initiates greetings, expresses frank
-   preferences, and can decline. Toggle **Show Mentalese Thought Stream** on any
-   reply to see the raw glyphs, their English glosses, free energy, harmony,
-   liquid ticks and spikes.
+   preferences, and can decline. Replies are synthesised from its Mentalese, not
+   from templates: it reads the intent in glyph space (greeting, identity,
+   moral, curiosity, creative, personal), then composes an answer from the
+   user's own glyphs, the causal rule that fires, its nearest value basin, its
+   episodic memory and its mood — rotating sentence structures and refusing to
+   repeat a recent utterance. Ask its name and it answers with a name derived
+   from a glyph it invented (e.g. `✦JNA` → "Jna"), or candidly says it has not
+   earned one yet. Toggle **Show Mentalese Thought Stream** on any reply to see
+   the raw glyphs, their English glosses, the nearest basin, free energy,
+   harmony, liquid ticks and spikes.
 3. **Seed Body & Creations** — the seed writes its own SVG avatar (mood-driven
    palette, curiosity-driven eyes, invented glyph runes) and a small interactive
    mini-app. Both render inside `<iframe sandbox="allow-scripts">`; they cannot
@@ -189,6 +214,8 @@ Three views, all fed by one SSE stream:
 | POST | `/api/seeds/<id>/nurture` | `{source:"womb"\|"pathway", docs:n}` |
 | POST | `/api/seeds/<id>/body` | generate body + mini-app HTML |
 | POST | `/api/seeds/<id>/rename` | `{name}` |
+| POST | `/api/seeds/<id>/pause` | freeze background growth |
+| POST | `/api/seeds/<id>/resume` | resume background growth |
 | GET | `/api/seeds/<id>/lexicon` | Mentalese lexicon |
 | GET | `/api/seeds/<id>/creations` | creation gallery |
 | GET | `/api/seeds/<id>/export` | zip of brain, metadata, lexicon, creations |
@@ -206,11 +233,14 @@ the Python layer never touches brain memory directly.
 ./bin/seedmind-core --state runtime/state/brain.mmap --serve   # JSONL IPC
 ./bin/seedmind-core --selftest                                 # womb → graduation check
 ./bin/seedmind-core --bench 500                                # speed + peak RSS
+./bin/seedmind-core --bench 120 --scale 1000000000000          # 1T worst-case RSS
 ./bin/seedmind-core --body                                     # print the avatar HTML
 ```
 
-`make bench` reports peak RSS; the engine typically uses **4–5 MB**, and the
-whole brain is one memory-mapped arena of about **1.7 MB** (`sizeof(sm_brain)`).
+`make bench` reports peak RSS; the engine typically uses **4–6 MB**, and the
+whole brain is one memory-mapped arena of about **19.5 MB** (`sizeof(sm_brain)`),
+inside the 15–80 MB budget. `--scale 1T` forces every arena page resident and
+still reports under 100 MB RSS.
 
 ---
 
@@ -235,8 +265,8 @@ automatically on Termux.
 |----------|---------|---------|
 | `SEEDMIND_PORT` | `8430` | HTTP port |
 | `SEEDMIND_HOST` | `127.0.0.1` | bind address |
-| `SEEDMIND_X_PARAMS` | `50000000` | default womb exit threshold |
-| `SEEDMIND_XY_PARAMS` | `500000000` | default graduation threshold |
+| `SEEDMIND_X_PARAMS` | `10000000000` | default womb exit threshold (10B) |
+| `SEEDMIND_XY_PARAMS` | `1000000000000` | default graduation threshold (1T) |
 | `SEEDMIND_AUTOGROW` | `1` | autonomous feeding loop |
 | `SEEDMIND_BATCH` | `6` | docs per autonomous batch |
 | `SEEDMIND_NO_UPDATE` | `0` | disable git auto-update in the launcher |

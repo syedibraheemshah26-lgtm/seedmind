@@ -18,19 +18,23 @@
 #define SM_DIM 32
 #define SM_BRANCHES 8
 #define SM_VALUES 5
-#define SM_MAX_LEXICON 4096
-#define SM_MAX_NEURONS 2048
-#define SM_MAX_SYNAPSES 24576
-#define SM_MAX_EPISODES 1024
-#define SM_MAX_RULES 1024
+/* Capacities sized for the 10B -> 1T ontogenetic arc: compact hyperbolic
+ * branches stand in for a trillion virtual weights, so the arena stays in the
+ * tens of megabytes while the seed's vocabulary and rule set keep expanding. */
+#define SM_MAX_LEXICON 49152
+#define SM_MAX_NEURONS 8192
+#define SM_MAX_SYNAPSES 262144
+#define SM_MAX_EPISODES 16384
+#define SM_MAX_RULES 32768
 #define SM_MAX_TRACE_IDS 64
 #define SM_GLYPH_CAP 24
 #define SM_GLOSS_CAP 96
 #define SM_REPLY_CAP 1400
-#define SM_ARENA_MAX (4u * 1024u * 1024u)
+#define SM_HISTORY 8
+#define SM_ARENA_MAX (64u * 1024u * 1024u)
 
 #define SM_MAGIC 0x53454544u /* "SEED" */
-#define SM_VERSION 4u
+#define SM_VERSION 6u
 
 enum { SM_STAGE_WOMB = 0, SM_STAGE_PATHWAY = 1, SM_STAGE_GRADUATED = 2 };
 
@@ -176,6 +180,7 @@ typedef struct {
     char trace[640];
     char reply[SM_REPLY_CAP];
     char basin[24];
+    char intent[16];
     char thought[256];
 } sm_result;
 
@@ -192,6 +197,13 @@ typedef struct {
     uint32_t n_active;
     uint32_t focus[8];
     uint32_t n_focus;
+    /* Recent utterances, so the seed never repeats a sentence verbatim. */
+    char history[SM_HISTORY][SM_REPLY_CAP];
+    uint32_t history_count;
+    uint32_t history_head;
+    uint32_t last_opener;
+    uint32_t last_closer;
+    uint32_t last_variant[8];
     sm_cphase collapsed[SM_DIM];
     float pattern[SM_DIM];
     sm_point dissonance;

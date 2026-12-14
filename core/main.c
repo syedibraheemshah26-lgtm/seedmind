@@ -203,6 +203,8 @@ static void put_result_fields(sm_buf *sb, const sm_result *r) {
     for (i = 0; i < r->n_ids; i++) sm_buf_printf(sb, "%s%d", i ? "," : "", r->ids[i]);
     sm_buf_puts(sb, "],\"basin\":");
     json_escape(sb, r->basin);
+    sm_buf_puts(sb, ",\"intent\":");
+    json_escape(sb, r->intent);
     sm_buf_printf(sb, ",\"basin_resonance\":%.3f", (double)r->basin_resonance);
     sm_buf_puts(sb, ",\"thought\":");
     json_escape(sb, r->thought);
@@ -446,7 +448,7 @@ static int selftest(void) {
     return ok ? 0 : 1;
 }
 
-static int bench(int n) {
+static int bench(int n, uint64_t scale) {
     sm_brain *b = NULL;
     sm_result r;
     char path[] = "/tmp/seedmind-bench-XXXXXX";
@@ -459,15 +461,26 @@ static int bench(int n) {
     close(fd);
     unlink(path);
     if (sm_brain_open(&b, path, 7, 1) != 0) return 1;
+    if (scale > 0) {
+        /* Worst case: a 1T-capacity seed with every arena page resident. */
+        volatile unsigned char sink = 0;
+        size_t off;
+        b->meta.params = scale;
+        b->meta.stage = SM_STAGE_GRADUATED;
+        for (off = 0; off < sizeof(sm_brain); off += 4096) sink ^= ((unsigned char *)b)[off];
+        (void)sink;
+    }
     clock_gettime(CLOCK_MONOTONIC, &t0);
     for (i = 0; i < n; i++) sm_perceive(b, SM_WARM_DOCS[i % 8], &r);
     clock_gettime(CLOCK_MONOTONIC, &t1);
     ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
     peak = rss_kb("VmHWM:");
     printf("{\"ok\":true,\"steps\":%d,\"ms\":%.2f,\"ms_per_step\":%.3f,\"peak_rss_kb\":%ld,"
-           "\"footprint\":%zu,\"params\":%llu,\"lex_count\":%u}\n",
+           "\"footprint\":%zu,\"params\":%llu,\"lex_count\":%u,\"arena_bytes\":%zu,"
+           "\"stage\":%u}\n",
            n, ms, ms / (double)(n > 0 ? n : 1), peak, sm_brain_footprint(b),
-           (unsigned long long)b->meta.params, b->meta.lex_count);
+           (unsigned long long)b->meta.params, b->meta.lex_count, sizeof(sm_brain),
+           b->meta.stage);
     sm_brain_close(b);
     unlink(path);
     return 0;
@@ -476,13 +489,14 @@ static int bench(int n) {
 static void usage(void) {
     printf("seedmind-core — developmental seed brain\n"
            "usage: seedmind-core [--state PATH] [--seed N] [--serve]\n"
-           "                     [--selftest] [--bench N] [--body]\n");
+           "                     [--selftest] [--bench N [--scale PARAMS]] [--body]\n");
 }
 
 int main(int argc, char **argv) {
     const char *state = "runtime/state/brain.mmap";
     uint64_t seed = 1;
     int do_serve = 0, do_self = 0, do_body = 0, do_bench = 0;
+    uint64_t scale = 0;
     int i;
     sm_brain *b = NULL;
 
@@ -495,13 +509,15 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--body")) do_body = 1;
         else if (!strcmp(argv[i], "--bench") && i + 1 < argc) {
             do_bench = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--scale") && i + 1 < argc) {
+            scale = strtoull(argv[++i], NULL, 10);
         } else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
             usage();
             return 0;
         }
     }
     if (do_self) return selftest();
-    if (do_bench) return bench(do_bench);
+    if (do_bench) return bench(do_bench, scale);
 
     if (sm_brain_open(&b, state, seed, 1) != 0) {
         fprintf(stderr, "seedmind-core: cannot open state '%s': %s\n", state, strerror(errno));

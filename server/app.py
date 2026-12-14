@@ -34,8 +34,9 @@ SEEDS_DIR = RUNTIME / "seeds"
 CORE = ROOT / "bin" / "seedmind-core"
 HOST = os.environ.get("SEEDMIND_HOST", "127.0.0.1")
 PORT = int(os.environ.get("SEEDMIND_PORT", "8430"))
-DEFAULT_X = int(os.environ.get("SEEDMIND_X_PARAMS", "50000000"))
-DEFAULT_XY = int(os.environ.get("SEEDMIND_XY_PARAMS", "500000000"))
+# Developmental arc: 1M seed -> 10B womb exit -> 1T graduation.
+DEFAULT_X = int(os.environ.get("SEEDMIND_X_PARAMS", "10000000000"))
+DEFAULT_XY = int(os.environ.get("SEEDMIND_XY_PARAMS", "1000000000000"))
 AUTO_GROW = os.environ.get("SEEDMIND_AUTOGROW", "1") == "1"
 BATCH = int(os.environ.get("SEEDMIND_BATCH", "6"))
 
@@ -398,7 +399,7 @@ class Seed:
 
     # -- autonomous development -------------------------------------------
     def auto_step(self) -> None:
-        if not AUTO_GROW:
+        if not AUTO_GROW or self.meta.get("paused"):
             return
         with self.lock:
             if not self.core or not self.core.alive():
@@ -468,6 +469,8 @@ class Seed:
             "last_thought": self.meta.get("last_thought", ""),
             "last_greeting": self.meta.get("last_greeting", ""),
             "auto_grow": AUTO_GROW,
+            "paused": bool(self.meta.get("paused", False)),
+            "running": bool(AUTO_GROW and not self.meta.get("paused", False)),
             "pathway": pathway.corpus_stats(),
         }
 
@@ -515,6 +518,7 @@ class Manager:
                 "creations": [],
                 "cursor_womb": 0,
                 "cursor_pathway": 0,
+                "paused": False,
             }
             seed = Seed(sid, meta)
             seed.save()
@@ -672,6 +676,7 @@ class Handler(BaseHTTPRequestHandler):
                     "stage": stage, "stage_name": name, "stage_icon": icon,
                     "params": int(seed.meta.get("params", 0)),
                     "coined": int(seed.meta.get("coined", 0)),
+                    "paused": bool(seed.meta.get("paused", False)),
                     "created": seed.meta.get("created", 0),
                     "last_active": seed.meta.get("last_active", 0),
                 })
@@ -721,7 +726,7 @@ class Handler(BaseHTTPRequestHandler):
             seed = MANAGER.create(str(body.get("name", "Seed")))
             self._json(200, {"ok": True, "id": seed.id, "name": seed.meta["name"]})
             return
-        m = re.fullmatch(r"/api/seeds/([0-9a-f]+)/(chat|sleep|config|nurture|body|rename|greet)", path)
+        m = re.fullmatch(r"/api/seeds/([0-9a-f]+)/(chat|sleep|config|nurture|body|rename|greet|pause|resume)", path)
         if not m:
             self._json(404, {"error": "not found"})
             return
@@ -748,9 +753,9 @@ class Handler(BaseHTTPRequestHandler):
             x = body.get("x_params")
             xy = body.get("xy_params")
             if x is not None:
-                seed.meta["x_params"] = max(10_000, min(int(x), 10**10))
+                seed.meta["x_params"] = max(1_000_000, min(int(x), 2 * 10**12))
             if xy is not None:
-                seed.meta["xy_params"] = max(20_000, min(int(xy), 10**11))
+                seed.meta["xy_params"] = max(2_000_000, min(int(xy), 4 * 10**12))
             if seed.meta["xy_params"] <= seed.meta["x_params"]:
                 seed.meta["xy_params"] = seed.meta["x_params"] + 1
             seed._last_config = None
@@ -772,6 +777,13 @@ class Handler(BaseHTTPRequestHandler):
         if action == "rename":
             MANAGER.rename(sid, str(body.get("name", "")))
             self._json(200, {"ok": True, "name": seed.meta["name"]})
+            return
+        if action in ("pause", "resume"):
+            seed.meta["paused"] = action == "pause"
+            seed.save()
+            BUS.emit(sid, "paused" if seed.meta["paused"] else "resumed",
+                     {"paused": seed.meta["paused"]})
+            self._json(200, {"ok": True, "paused": seed.meta["paused"]})
             return
         self._json(404, {"error": "not found"})
 
