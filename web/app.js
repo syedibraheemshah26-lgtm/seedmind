@@ -279,7 +279,7 @@
   }
 
   const CX_LO = 7;              // 10 MB
-  const CX_HI = Math.log10(4e9); // 4 GB
+  const CX_HI = Math.log10(10e9); // 10 GB
   function bytesToSlider(b) {
     b = Math.max(1e7, Number(b) || 1e7);
     return clamp(Math.round(((Math.log10(b) - CX_LO) / (CX_HI - CX_LO)) * 1000), 0, 1000);
