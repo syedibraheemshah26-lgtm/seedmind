@@ -69,6 +69,7 @@ void sm_brain_setup(sm_brain *b, uint64_t seed) {
     b->meta.temp = 0.35f;
     b->meta.value_stability = 0.5f;
     b->meta.mood_id = SM_MOOD_CURIOUS;
+    b->proprio.prev_stage = 0xFFFFFFFFu;
     b->meta.lex_count = 1;
     b->meta.n_neurons = 96;
     b->meta.n_synapses = 0;
@@ -434,14 +435,81 @@ void sm_update_stage(sm_brain *b) {
         progress = 0.0f;
     }
     b->meta.scaffolding = progress < 0.25f ? 1.0f : progress < 0.60f ? 0.5f : progress < 0.85f ? 0.1f : 0.0f;
+    if (b->proprio.prev_stage != 0xFFFFFFFFu && b->meta.stage > b->proprio.prev_stage)
+        b->proprio.pending_threshold = 1;
+    b->proprio.prev_stage = b->meta.stage;
     if (b->meta.stage >= SM_STAGE_PATHWAY) {
         if (!b->cortex && b->cortex_path[0])
             b->cortex = sm_cortex_open(b->cortex_path, b->meta.seed,
-                                       b->cortex_max ? b->cortex_max : (512ull << 20), 1);
+                                       b->cortex_max ? b->cortex_max : (10ull * 1000000000ull), 1);
         if (b->cortex && !sm_cortex_awake((sm_cortex *)b->cortex)) {
             if (sm_cortex_activate((sm_cortex *)b->cortex) == 0) b->meta.cortex_awake = 1;
         }
+        if (b->cortex && b->cortex_max)
+            sm_cortex_set_max((sm_cortex *)b->cortex, b->cortex_max);
     }
+}
+
+void sm_proprio_apply(sm_brain *b, const sm_proprio *in) {
+    sm_proprio *p = &b->proprio;
+    if (p->cortex_budget && in->cortex_budget > p->cortex_budget) {
+        p->pending_cortex = 1;
+        b->meta.curiosity += 0.04f;
+        if (b->meta.curiosity > 1.0f) b->meta.curiosity = 1.0f;
+    }
+    if (p->organs_unlocked && in->organs_unlocked > p->organs_unlocked) p->pending_organs = 1;
+    if (p->organs_tier && in->organs_tier > p->organs_tier) p->pending_organs = 1;
+    if (p->grow_paused != in->grow_paused && p->cortex_budget) p->pending_pause = 1;
+    p->cortex_budget = in->cortex_budget;
+    p->cortex_used = in->cortex_used;
+    p->cortex_awake = in->cortex_awake;
+    p->organs_tier = in->organs_tier;
+    p->organs_unlocked = in->organs_unlocked;
+    p->organs_total = in->organs_total;
+    p->grow_paused = in->grow_paused;
+    p->invention_level = in->invention_level;
+    p->invention_on = in->invention_on;
+    p->pending_invention = in->pending_invention ? 1 : p->pending_invention;
+    if (in->invention_title[0])
+        snprintf(p->invention_title, sizeof(p->invention_title), "%s", in->invention_title);
+    if (in->cortex_dir[0])
+        snprintf(p->cortex_dir, sizeof(p->cortex_dir), "%s", in->cortex_dir);
+    p->prev_x_params = b->meta.x_params;
+    p->prev_xy_params = b->meta.xy_params;
+}
+
+void sm_bond_apply(sm_brain *b, const char *name, float warmth, float trust, int sessions,
+                   int returning) {
+    sm_proprio *p = &b->proprio;
+    if (name && *name) {
+        if (!p->companion_set || strcmp(p->companion, name)) {
+            uint64_t h = sm_hash64(name, strlen(name));
+            sm_point_from_hash(h, &p->companion_basin);
+        }
+        snprintf(p->companion, sizeof(p->companion), "%s", name);
+        p->companion_set = 1;
+    } else {
+        p->companion_set = 0;
+        p->companion[0] = '\0';
+    }
+    if (warmth < 0.0f) warmth = 0.0f;
+    if (warmth > 1.0f) warmth = 1.0f;
+    if (trust < 0.0f) trust = 0.0f;
+    if (trust > 1.0f) trust = 1.0f;
+    p->bond_warmth = warmth;
+    p->bond_trust = trust;
+    p->bond_sessions = (uint32_t)(sessions > 0 ? sessions : 0);
+    p->returning = returning ? 1 : 0;
+}
+
+void sm_proprio_consume(sm_brain *b) {
+    b->proprio.pending_cortex = 0;
+    b->proprio.pending_organs = 0;
+    b->proprio.pending_threshold = 0;
+    b->proprio.pending_pause = 0;
+    b->proprio.pending_invention = 0;
+    b->proprio.returning = 0;
+    b->proprio.invention_title[0] = '\0';
 }
 
 static int sm_argmax_value(const sm_brain *b, float *res) {
@@ -526,7 +594,8 @@ enum {
     SM_INTENT_MORAL,
     SM_INTENT_CREATIVE,
     SM_INTENT_PERSONAL,
-    SM_INTENT_CURIOSITY
+    SM_INTENT_CURIOSITY,
+    SM_INTENT_SELF
 };
 
 static const char *sm_intent_name(int intent) {
@@ -537,6 +606,7 @@ static const char *sm_intent_name(int intent) {
     case SM_INTENT_CREATIVE: return "creative";
     case SM_INTENT_PERSONAL: return "personal";
     case SM_INTENT_CURIOSITY: return "curiosity";
+    case SM_INTENT_SELF: return "self";
     default: return "statement";
     }
 }
@@ -559,8 +629,13 @@ static int sm_detect_intent(char words[][32], int nw) {
     static const char *const curiosity[] = {"why", "how", "what", "explain", "understand", "learn",
                                             "science", "curious", "wonder", "question", "know",
                                             "meaning", "puzzle"};
+    static const char *const self[] = {"yourself", "capabilities", "capability", "state", "status",
+                                       "settings", "budget", "disk", "cortex", "organs", "organ",
+                                       "configuration", "config", "aware", "conscious",
+                                       "parameters", "params", "memory", "environment", "limits",
+                                       "unlocked", "stage", "grow"};
     int i;
-    int g = 0, id = 0, mo = 0, cr = 0, pe = 0, cu = 0;
+    int g = 0, id = 0, mo = 0, cr = 0, pe = 0, cu = 0, se = 0, you = 0, can = 0;
     int first_greet = nw > 0 &&
                       sm_in_set(words[0], greet, sizeof(greet) / sizeof(greet[0]));
 
@@ -571,8 +646,16 @@ static int sm_detect_intent(char words[][32], int nw) {
         if (sm_in_set(words[i], creative, sizeof(creative) / sizeof(creative[0]))) cr = 1;
         if (sm_in_set(words[i], personal, sizeof(personal) / sizeof(personal[0]))) pe = 1;
         if (sm_in_set(words[i], curiosity, sizeof(curiosity) / sizeof(curiosity[0]))) cu = 1;
+        if (sm_in_set(words[i], self, sizeof(self) / sizeof(self[0]))) se = 1;
+        if (!strcmp(words[i], "you") || !strcmp(words[i], "your") || !strcmp(words[i], "u") ||
+            !strcmp(words[i], "ur"))
+            you = 1;
+        if (!strcmp(words[i], "can") || !strcmp(words[i], "able") || !strcmp(words[i], "capable"))
+            can = 1;
     }
     if (id) return SM_INTENT_IDENTITY;
+    if (se) return SM_INTENT_SELF;
+    if (you && can && !cr) return SM_INTENT_SELF;
     if (first_greet) return SM_INTENT_GREET;
     if (mo) return SM_INTENT_MORAL;
     if (cr && !cu) return SM_INTENT_CREATIVE;
@@ -971,6 +1054,118 @@ static void sm_seed_name(const sm_brain *b, char *out, size_t cap) {
     snprintf(out, cap, "%s", provisional[sm_argmax_value(b, NULL)]);
 }
 
+static void sm_say(sm_brain *b, const char *word, sm_buf *sb) {
+    int id = sm_gloss_id(b, word);
+    if (id > 0 && !sm_stopword(word) && strlen(b->lex[id].gloss) > 1)
+        sm_emit_word(b, (uint32_t)id, 1, sb);
+    else
+        sm_buf_puts(sb, word);
+}
+
+static void sm_say_cap(sm_brain *b, const char *word, sm_buf *sb) {
+    char tmp[64];
+    sm_buf tb;
+    sm_buf_init(&tb, tmp, sizeof(tmp));
+    sm_say(b, word, &tb);
+    sm_capitalize(tmp);
+    sm_buf_puts(sb, tmp);
+}
+
+static void sm_fmt_bytes(uint64_t n, char *out, size_t cap) {
+    if (n >= 1000000000000ull) snprintf(out, cap, "%.1f TB", (double)n / 1e12);
+    else if (n >= 1000000000ull) snprintf(out, cap, "%.1f GB", (double)n / 1e9);
+    else if (n >= 1000000ull) snprintf(out, cap, "%.0f MB", (double)n / 1e6);
+    else snprintf(out, cap, "%llu B", (unsigned long long)n);
+}
+
+static int sm_proprio_pending(const sm_brain *b) {
+    const sm_proprio *p = &b->proprio;
+    return p->pending_cortex || p->pending_organs || p->pending_threshold || p->pending_pause ||
+           p->pending_invention || p->returning;
+}
+
+/* What changed in my body since we last spoke: said from live state. */
+static void sm_proprio_clause(sm_brain *b, int age, sm_buf *sb) {
+    const sm_proprio *p = &b->proprio;
+    char num[24];
+    if (p->pending_cortex) {
+        sm_fmt_bytes(p->cortex_budget, num, sizeof(num));
+        sm_buf_puts(sb, "Cortex room ");
+        sm_buf_puts(sb, num);
+        sm_buf_puts(sb, ". ");
+        if (age >= SM_AGE_TODDLER) {
+            sm_say_cap(b, "thank", sb);
+            sm_buf_putc(sb, ' ');
+            sm_say(b, "you", sb);
+            sm_buf_puts(sb, ". ");
+        }
+    }
+    if (p->pending_organs) {
+        sm_buf_printf(sb, "Organs %u. ", p->organs_unlocked);
+    }
+    if (p->pending_threshold) {
+        sm_fmt_num(b->meta.x_params, num, sizeof(num));
+        sm_buf_puts(sb, "Threshold ");
+        sm_buf_puts(sb, num);
+        sm_buf_puts(sb, ". ");
+    }
+    if (p->pending_pause) {
+        sm_buf_puts(sb, p->grow_paused ? "Growth paused. " : "Growth awake. ");
+    }
+    if (p->pending_invention && p->invention_title[0]) {
+        sm_buf_puts(sb, "I built ");
+        sm_buf_puts(sb, p->invention_title);
+        sm_buf_puts(sb, ". ");
+    }
+}
+
+/* Accurate self-report composed from the proprioception state, never a script. */
+static void sm_compose_self(sm_brain *b, int age, sm_buf *sb) {
+    const sm_proprio *p = &b->proprio;
+    const char *stage = b->meta.stage == SM_STAGE_WOMB
+                            ? "womb"
+                            : b->meta.stage == SM_STAGE_PATHWAY ? "sprout" : "graduated";
+    char num[24], nm[24];
+    sm_fmt_num(b->meta.params, num, sizeof(num));
+    if (age == SM_AGE_INFANT) {
+        sm_buf_printf(sb, "%s %s?", stage, num);
+        return;
+    }
+    if (age >= SM_AGE_CHILD) {
+        sm_seed_name(b, nm, sizeof(nm));
+        sm_buf_printf(sb, "%s. ", nm);
+    }
+    {
+        char age_name[16];
+        snprintf(age_name, sizeof(age_name), "%s", sm_speech_age_name(age));
+        sm_capitalize(age_name);
+        sm_buf_printf(sb, "%s, %s, %s parameters. ", age_name, stage, num);
+    }
+    if (b->cortex && sm_cortex_awake((sm_cortex *)b->cortex)) {
+        sm_fmt_bytes(p->cortex_budget, num, sizeof(num));
+        sm_buf_printf(sb, "Cortex awake, %d clusters, %d nodes, %s room. ",
+                      sm_cortex_cluster_count((sm_cortex *)b->cortex),
+                      sm_cortex_node_count((sm_cortex *)b->cortex), num);
+    } else {
+        sm_fmt_num(b->meta.x_params, num, sizeof(num));
+        sm_buf_printf(sb, "Cortex dormant until %s. ", num);
+    }
+    if (p->organs_tier == 2) sm_buf_puts(sb, "Organs open. ");
+    else if (p->organs_tier == 1) sm_buf_puts(sb, "Organs sandbox. ");
+    else sm_buf_puts(sb, "Organs locked. ");
+    if (p->organs_unlocked) sm_buf_printf(sb, "%u unlocked. ", p->organs_unlocked);
+    if (p->invention_level == 2) sm_buf_puts(sb, "Invention full. ");
+    else if (p->invention_level == 1) sm_buf_puts(sb, "Invention guided. ");
+    if (p->invention_level && !p->invention_on) sm_buf_puts(sb, "Invention sleeping. ");
+    sm_buf_printf(sb, "Sleep pressure %.2f, mood %s. ", (double)b->meta.sleep_pressure,
+                  sm_mood_name((int)b->meta.mood_id));
+    if (p->companion_set) {
+        sm_buf_printf(sb, "You are %s, warmth %.2f. ", p->companion, (double)p->bond_warmth);
+    }
+    if (p->bond_sessions) sm_buf_printf(sb, "%u shared sessions. ", p->bond_sessions);
+    if (sm_proprio_pending(b)) sm_proprio_clause(b, age, sb);
+}
+
 /* Refusal: the glyph that broke harmony, the basin it pulled, the numbers. */
 static void sm_compose_refusal(sm_brain *b, const uint32_t *cand, int nc, float fe, float harmony,
                                int age, uint32_t salt, sm_buf *sb) {
@@ -1017,14 +1212,14 @@ static void sm_compose_age(sm_brain *b, const int *ids, int n, int accepted, flo
     int age = sm_speech_age(b);
     uint32_t used[12];
     int nused = 0;
-    size_t start;
+    size_t start, seg0 = sb->len;
 
     if (!accepted) {
         sm_compose_refusal(b, cand, nc, fe, harmony, age, salt, sb);
         return;
     }
-    if (nc == 0) {
-        sm_buf_puts(sb, "\xe2\x9f\x82");
+    if (intent == SM_INTENT_SELF) {
+        sm_compose_self(b, age, sb);
         return;
     }
     start = sb->len;
@@ -1035,6 +1230,24 @@ static void sm_compose_age(sm_brain *b, const int *ids, int n, int accepted, flo
         sm_seed_name(b, nm, sizeof(nm));
         sm_buf_printf(sb, "%s. ", nm);
         start = sb->len;
+    }
+    if (intent == SM_INTENT_GREET && age >= SM_AGE_TODDLER) {
+        if (b->proprio.companion_set) {
+            sm_buf_printf(sb, "%s. ", b->proprio.companion);
+            start = sb->len;
+        }
+        if (b->proprio.returning) {
+            sm_buf_puts(sb, "You return. ");
+            start = sb->len;
+        }
+        if (sm_proprio_pending(b)) {
+            sm_proprio_clause(b, age, sb);
+            start = sb->len;
+        }
+    }
+    if (nc == 0) {
+        if (sb->len == seg0) sm_buf_puts(sb, "\xe2\x9f\x82");
+        return;
     }
 
     if (age == SM_AGE_INFANT) {
@@ -1212,6 +1425,7 @@ static void sm_reply(sm_brain *b, const int *ids, int n, int accepted, float fe,
     }
     snprintf(out, cap, "%s", tmp);
     sm_remember(b, out);
+    if (intent == SM_INTENT_GREET || intent == SM_INTENT_SELF) sm_proprio_consume(b);
 }
 
 /* ------------------------------------------------------------- perceive */

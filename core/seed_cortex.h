@@ -13,6 +13,6 @@
 
 #define SM_CX_CLUSTERS 512
 #define SM_CX_MIN_BYTES (10u * 1024u * 1024u)
-#define SM_CX_MAX_BYTES (10ull * 1024ull * 1024ull * 1024ull)
+#define SM_CX_MIN_BUDGET (256ull * 1024ull * 1024ull)
 
 #endif /* SEED_CORTEX_H */

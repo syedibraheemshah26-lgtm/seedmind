@@ -383,3 +383,65 @@ iframe {
   color: var(--text);
 }
 .forge-row input:disabled { opacity: 0.5; }
+
+/* companion bond, invention loop and cortex budget */
+.bond-row,
+.cap-row,
+.invent-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 8px 0 2px;
+}
+.bond-row input,
+.cap-row input {
+  flex: 1 1 130px;
+  min-width: 0;
+  background: var(--panel-2, #0e141c);
+  color: var(--text, #d7e6f5);
+  border: 1px solid var(--line, #243244);
+  border-radius: 8px;
+  padding: 6px 8px;
+  font: inherit;
+  font-size: 12px;
+}
+.bond-glyphs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 8px 0 4px;
+}
+.bond-glyphs span {
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: rgba(255, 196, 107, 0.12);
+  color: #ffc46b;
+  font-size: 13px;
+}
+#bond-chip.ok,
+#inv-chip.ok {
+  color: #8be6a8;
+  border-color: rgba(139, 230, 168, 0.4);
+}
+#invention-list .card .kind {
+  color: #ffc46b;
+}
+.inv-link {
+  display: inline-block;
+  margin-top: 6px;
+  font-size: 12px;
+  color: #7fd0ff;
+  text-decoration: none;
+  border-bottom: 1px dotted rgba(127, 208, 255, 0.5);
+}
+.inv-link:hover { color: #b8e6ff; }
+#bond-projects { margin-top: 6px; }
+#bond-projects li { grid-template-columns: 68px 1fr; }
+#bond-projects li span {
+  color: var(--muted);
+  font-size: 9px;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+#bond-projects li b { font-weight: 500; }

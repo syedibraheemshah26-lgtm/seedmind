@@ -25,6 +25,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import invention  # noqa: E402
 import organs  # noqa: E402
 import pathway  # noqa: E402
 
@@ -42,6 +43,11 @@ DEFAULT_Z = int(os.environ.get("SEEDMIND_Z_PARAMS", "1000000000000"))
 TEST_MODE = os.environ.get("SEEDMIND_TEST_MODE", "0") == "1"
 AUTO_GROW = os.environ.get("SEEDMIND_AUTOGROW", "1") == "1"
 BATCH = int(os.environ.get("SEEDMIND_BATCH", "6"))
+# Cortex disk budget: 10 GB by default, custom above that, bounded only by the
+# free space of the drive the user picks.
+DEFAULT_CORTEX_MAX = int(os.environ.get("SEEDMIND_CORTEX_MAX", "10000000000"))
+CORTEX_MIN_BUDGET = 256 * 1024 * 1024
+BOND_RETURN_GAP = 1800  # seconds away before a visit counts as a return
 
 STAGE_META = {
     0: ("womb", "\U0001f95a", "Protected nurture"),
@@ -112,10 +118,16 @@ class CoreError(RuntimeError):
 class Core:
     """One seedmind-core process speaking JSONL over stdin/stdout."""
 
-    def __init__(self, state_path: Path, seed: int) -> None:
+    def __init__(self, state_path: Path, seed: int, cortex_path: Path | None = None,
+                 cortex_max: int | None = None) -> None:
         self.state_path = state_path
+        argv = [str(CORE), "--state", str(state_path), "--seed", str(seed), "--serve"]
+        if cortex_path:
+            argv += ["--cortex", str(cortex_path)]
+        if cortex_max:
+            argv += ["--cortex-max", str(int(cortex_max))]
         self.proc = subprocess.Popen(
-            [str(CORE), "--state", str(state_path), "--seed", str(seed), "--serve"],
+            argv,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -179,6 +191,11 @@ class Seed:
         self._last_sleep_emit = 0.0
         self._tick = 0
         self.organs = organs.Organs(self.dir)
+        self.meta.setdefault("cortex_max", DEFAULT_CORTEX_MAX)
+        self.meta.setdefault("cortex_path", "")
+        self.meta.setdefault("invention", True)
+        self.meta.setdefault("inventions", [])
+        self.bond = self._load_bond()
 
     # -- persistence ------------------------------------------------------
     @property
@@ -188,6 +205,41 @@ class Seed:
     @property
     def brain_path(self) -> Path:
         return self.dir / "brain.mmap"
+
+    @property
+    def cortex_file(self) -> Path:
+        custom = str(self.meta.get("cortex_path") or "").strip()
+        return Path(custom) if custom else self.dir / "cortex.mmap"
+
+    @property
+    def bond_path(self) -> Path:
+        return self.dir / "bond_state.json"
+
+    def _load_bond(self) -> dict:
+        base = {
+            "callsign": "",
+            "warmth": 0.35,
+            "trust": 0.30,
+            "sessions": 0,
+            "last_seen": 0.0,
+            "shared_glyphs": [],
+            "projects": [],
+            "created": now(),
+        }
+        try:
+            data = json.loads(self.bond_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                base.update({k: data[k] for k in data if k in base})
+                base["shared_glyphs"] = list(base.get("shared_glyphs") or [])[-80:]
+                base["projects"] = list(base.get("projects") or [])[-40:]
+        except Exception:
+            pass
+        return base
+
+    def save_bond(self) -> None:
+        tmp = self.bond_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.bond, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(self.bond_path)
 
     def save(self) -> None:
         tmp = self.meta_path.with_suffix(".tmp")
@@ -199,8 +251,15 @@ class Seed:
         with self.lock:
             if self.core and self.core.alive():
                 return
-            self.core = Core(self.brain_path, int(self.meta.get("seed_value", 1)))
+            self.core = Core(
+                self.brain_path,
+                int(self.meta.get("seed_value", 1)),
+                self.cortex_file,
+                int(self.meta.get("cortex_max", DEFAULT_CORTEX_MAX)),
+            )
             self._apply_config()
+            self.sync_proprio()
+            self.sync_bond()
 
     def stop(self) -> None:
         with self.lock:
@@ -214,6 +273,7 @@ class Seed:
             int(self.meta["x_params"]),
             int(self.meta["xy_params"]),
             round(float(self.meta.get("scaffolding", 1.0)), 3),
+            int(self.meta.get("cortex_max", DEFAULT_CORTEX_MAX)),
         )
         if cfg == self._last_config:
             return
@@ -222,14 +282,161 @@ class Seed:
             x_params=cfg[0],
             xy_params=cfg[1],
             scaffolding=cfg[2],
+            cortex_max=cfg[3],
         )
         self._last_config = cfg
+
+    # -- proprioception & bond -------------------------------------------
+    def invention_level(self) -> int:
+        return invention.level(
+            int(self.meta.get("params", 0)),
+            int(self.meta["x_params"]),
+            int(self.meta["xy_params"]),
+        )
+
+    def sync_proprio(self) -> None:
+        """Tell the Heart what its body and settings look like right now."""
+        if not self.core or not self.core.alive():
+            return
+        params = int(self.meta.get("params", 0))
+        x = int(self.meta["x_params"])
+        z = int(self.meta.get("z_params", DEFAULT_Z))
+        view = self.organs.summary(params, x, z)
+        cortex = self.meta.get("cortex", {}) or {}
+        lv = self.invention_level()
+        pending = self.meta.get("pending_invention") or None
+        try:
+            self.core.call(
+                cmd="proprio",
+                cortex_budget=int(self.meta.get("cortex_max", DEFAULT_CORTEX_MAX)),
+                cortex_used=int(cortex.get("disk_bytes", 0) or 0),
+                cortex_awake=1 if cortex.get("awake") else 0,
+                organs_tier={"locked": 0, "sandbox": 1, "open": 2}.get(view["tier"], 0),
+                organs_unlocked=sum(1 for o in view["organs"] if o.get("enabled")),
+                organs_total=len(view["organs"]),
+                grow_paused=1 if self.meta.get("paused") else 0,
+                invention_level=lv,
+                invention_on=1 if self.meta.get("invention", True) else 0,
+                pending_invention=1 if pending else 0,
+                invention_title=str((pending or {}).get("title", ""))[:60],
+                cortex_dir=str(self.cortex_file.parent),
+            )
+        except CoreError:
+            return
+
+    def sync_bond(self, returning: bool = False) -> None:
+        if not self.core or not self.core.alive():
+            return
+        try:
+            self.core.call(
+                cmd="bond",
+                name=str(self.bond.get("callsign", "")),
+                warmth=float(self.bond.get("warmth", 0.35)),
+                trust=float(self.bond.get("trust", 0.30)),
+                sessions=int(self.bond.get("sessions", 0)),
+                returning=1 if returning else 0,
+            )
+        except CoreError:
+            return
+
+    def note_visit(self) -> bool:
+        last = float(self.bond.get("last_seen") or 0)
+        returning = bool(last and now() - last > BOND_RETURN_GAP)
+        if returning:
+            self.bond["sessions"] = int(self.bond.get("sessions", 0)) + 1
+        self.bond["last_seen"] = now()
+        self.save_bond()
+        return returning
+
+    def bond_view(self) -> dict:
+        return {
+            "callsign": self.bond.get("callsign", ""),
+            "warmth": round(float(self.bond.get("warmth", 0.35)), 3),
+            "trust": round(float(self.bond.get("trust", 0.30)), 3),
+            "sessions": int(self.bond.get("sessions", 0)),
+            "shared_glyphs": list(self.bond.get("shared_glyphs", []))[-12:],
+            "projects": list(self.bond.get("projects", []))[-8:],
+            "last_seen": self.bond.get("last_seen", 0),
+        }
+
+    def set_callsign(self, name: str) -> dict:
+        clean = " ".join(str(name or "").split())[:40]
+        self.bond["callsign"] = clean
+        if clean:
+            projects = self.bond.setdefault("projects", [])
+            if not any(p.get("kind") == "bond" for p in projects):
+                projects.append({"kind": "bond", "t": now(), "title": f"bond with {clean}"})
+        self.save_bond()
+        self.sync_bond()
+        self.sync_proprio()
+        return self.bond_view()
+
+    def _bond_after_chat(self, accepted: bool) -> None:
+        b = self.bond
+        if accepted:
+            b["warmth"] = min(1.0, float(b.get("warmth", 0.35)) + 0.012)
+            b["trust"] = min(1.0, float(b.get("trust", 0.30)) + 0.006)
+        else:
+            b["warmth"] = max(0.0, float(b.get("warmth", 0.35)) - 0.010)
+            b["trust"] = max(0.0, float(b.get("trust", 0.30)) - 0.008)
+        b["last_seen"] = now()
+        self.save_bond()
+
+    def _bond_project(self, kind: str, title: str) -> None:
+        projects = self.bond.setdefault("projects", [])
+        projects.append({"kind": kind, "t": now(), "title": title[:80]})
+        del projects[:-40]
+        self.bond["trust"] = min(1.0, float(self.bond.get("trust", 0.30)) + 0.02)
+        self.save_bond()
+
+    def set_cortex(self, max_bytes: int | None = None, directory: str | None = None) -> dict:
+        """Resize the cortex budget and/or move cortex.mmap to another drive."""
+        with self.lock:
+            target_dir = Path(directory).expanduser() if directory else self.dir
+            target_dir.mkdir(parents=True, exist_ok=True)
+            free = shutil.disk_usage(target_dir).free
+            if free < CORTEX_MIN_BUDGET:
+                raise ValueError("not enough free disk space for a cortex")
+            want = int(max_bytes) if max_bytes else int(
+                self.meta.get("cortex_max", DEFAULT_CORTEX_MAX)
+            )
+            budget = max(CORTEX_MIN_BUDGET, min(want, free))
+            new_file = (
+                target_dir / "cortex.mmap"
+                if target_dir.resolve() == self.dir.resolve()
+                else target_dir / f"seedmind-{self.id}-cortex.mmap"
+            )
+            moved = False
+            if new_file.resolve() != self.cortex_file.resolve():
+                self.stop()
+                old = self.cortex_file
+                if old.is_file():
+                    shutil.move(str(old), str(new_file))
+                    moved = True
+                self.meta["cortex_path"] = "" if new_file == self.dir / "cortex.mmap" else str(new_file)
+            self.meta["cortex_max"] = budget
+            self._last_config = None
+            self.start()
+            if int(self.meta.get("stage", 0)) >= 1:
+                self.core.call(cmd="cortexcap", bytes=budget)  # type: ignore[union-attr]
+            self.sync_proprio()
+            self.save()
+            return {
+                "ok": True,
+                "budget": budget,
+                "free": free,
+                "path": str(new_file),
+                "moved": moved,
+                "clamped": budget < want,
+            }
 
     def sync_from(self, st: dict) -> None:
         self.meta["params"] = int(st.get("params", self.meta.get("params", 0)))
         self.meta["stage"] = int(st.get("stage", self.meta.get("stage", 0)))
         self.meta["coined"] = int(st.get("coined_count", self.meta.get("coined", 0)))
         self.meta["lex_count"] = int(st.get("lex_count", self.meta.get("lex_count", 0)))
+        if isinstance(st.get("cortex"), dict):
+            self.meta["cortex"] = st["cortex"]
         self.meta["last_active"] = now()
         stage = self.meta["stage"]
         if stage != self.meta.get("milestone_stage", -1):
@@ -281,8 +488,11 @@ class Seed:
             self.start()
             self.refresh_scaffolding()
             self._apply_config()
+            self.sync_proprio()
+            self.sync_bond()
             r = self.core.call(cmd="perceive", text=text)  # type: ignore[union-attr]
             self.sync_from(r)
+            self._bond_after_chat(bool(r["accepted"]))
             self.log_choice(text, bool(r["accepted"]), "conversation", r.get("thought", ""))
             if not r["accepted"]:
                 BUS.emit(self.id, "choice", {"topic": text[:80], "accepted": False,
@@ -297,6 +507,10 @@ class Seed:
             self.sync_from(r)
             self.write_lexicon()
             self.meta["last_thought"] = r.get("reply", "")
+            self._absorb_shared_glyphs(r.get("coined_symbols", []))
+            inv = self._dream_invent()
+            if inv:
+                r["invention"] = inv
             self.save()
             BUS.emit(self.id, "sleep", {"thought": r.get("reply", ""),
                                         "coined": r.get("coined_symbols", []),
@@ -306,9 +520,16 @@ class Seed:
     def greet(self) -> dict:
         with self.lock:
             self.start()
+            returning = self.note_visit()
+            self.sync_bond(returning=returning)
+            self.sync_proprio()
             r = self.core.call(cmd="greet")  # type: ignore[union-attr]
             self.sync_from(r)
             self.meta["last_greeting"] = r.get("reply", "")
+            pending = self.meta.pop("pending_invention", None)
+            if pending:
+                r["invention"] = pending
+                self.meta["pending_invention"] = None
             self.save()
             return r
 
@@ -343,6 +564,101 @@ class Seed:
         choices.append(choice)
         del choices[:-200]
         BUS.emit(self.id, "choice", choice)
+
+    def _absorb_shared_glyphs(self, symbols: list) -> None:
+        if not symbols:
+            return
+        shared = self.bond.setdefault("shared_glyphs", [])
+        added = 0
+        for sym in symbols:
+            glyph = str(sym.get("glyph", "")).strip()
+            if glyph and glyph not in shared:
+                shared.append(glyph)
+                added += 1
+        del shared[:-80]
+        if added:
+            self.bond["trust"] = min(
+                1.0, float(self.bond.get("trust", 0.30)) + 0.004 * added
+            )
+        self.save_bond()
+
+    def _dream_invent(self) -> dict | None:
+        """Sleep-time invention, gated by maturity and the user's toggle."""
+        if not self.meta.get("invention", True) or self.invention_level() < 1:
+            return None
+        try:
+            result = self.invent()
+        except Exception as exc:  # never let a failed dream break sleep
+            log(f"invention {self.id}: {exc}")
+            return None
+        return result.get("invention") if result.get("ok") else None
+
+    def invent(self) -> dict:
+        """Conceive, test and save one original artefact, unprompted."""
+        with self.lock:
+            self.start()
+            params = int(self.meta.get("params", 0))
+            x = int(self.meta["x_params"])
+            xy = int(self.meta["xy_params"])
+            lv = invention.level(params, x, xy)
+            if lv < 1:
+                return {"ok": False, "locked": True, "level": 0,
+                        "reason": "invention unlocks at womb exit"}
+            if not self.meta.get("invention", True):
+                return {"ok": False, "off": True, "level": lv}
+            st = self.core.call(cmd="status")  # type: ignore[union-attr]
+            self.sync_from(st)
+            lex = self.lexicon(limit=200).get("lexicon", [])
+            salt = int(now()) ^ (self._tick * 2654435761) ^ int(self.meta.get("coined", 0))
+            sp = invention.spark(lex, st.get("cortex", {}), int(st.get("mood_id", 0)),
+                                 salt, params)
+            verdict = self.judge(sp["concept"])
+            if not verdict.get("accepted", False):
+                self.log_choice(sp["concept"], False, "invention", "value gate refused")
+                return {"ok": False, "refused": True, "spark": sp["glyph"],
+                        "reason": "value gate", "harmony": verdict.get("harmony")}
+            art = invention.compose(
+                sp, lv, lambda code: self.organs.sandbox_run(code, self.judge, sp["concept"])
+            )
+            if not art.get("ok"):
+                self.log_choice(sp["concept"], False, "invention",
+                                art.get("reason", "sandbox tests failed"))
+                return {"ok": False, "spark": sp["glyph"], **art}
+            stamp = int(now() * 1000)
+            name = f"{stamp}-invention.html"
+            (self.dir / "creations" / name).write_text(art["html"], encoding="utf-8")
+            entry = {
+                "id": f"{stamp}-invention",
+                "kind": "invention",
+                "file": name,
+                "created": now(),
+                "mood": st.get("mood", ""),
+                "title": art["title"],
+                "spark": art["spark"],
+                "domain": art["domain"],
+                "motif": art["motif"],
+                "level": lv,
+                "level_name": invention.level_name(lv),
+                "tests": art["tests"],
+                "attempts": art["attempts"],
+            }
+            if art.get("code"):
+                code_name = f"{stamp}-invention.py"
+                (self.dir / "creations" / code_name).write_text(art["code"], encoding="utf-8")
+                entry["code_file"] = code_name
+            self.meta.setdefault("creations", []).append(entry)
+            self.meta["creations"] = self.meta["creations"][-40:]
+            self.meta.setdefault("inventions", []).append(entry)
+            self.meta["inventions"] = self.meta["inventions"][-40:]
+            self.meta["pending_invention"] = entry
+            self._bond_project("invention", entry["title"])
+            self.log_choice(entry["title"], True, "invention",
+                            f"level {lv}, tests {entry['tests']}")
+            self.sync_proprio()
+            self.save()
+            BUS.emit(self.id, "invention", entry)
+            BUS.emit(self.id, "creation", entry)
+            return {"ok": True, "invention": entry, "sequence": art.get("sequence", [])}
 
     def feed(self, kind: str, count: int) -> dict:
         docs = pathway.WOMB_DOCS if kind == "womb" else pathway.PATHWAY_DOCS
@@ -440,6 +756,7 @@ class Seed:
                 entries.append(entry)
             self.meta.setdefault("creations", []).extend(entries)
             self.meta["creations"] = self.meta["creations"][-24:]
+            self._bond_project("body", "visual body and mini-toy")
             self.save()
             for e in entries:
                 BUS.emit(self.id, "creation", e)
@@ -474,6 +791,8 @@ class Seed:
             self._apply_config()
             stage = int(self.meta.get("stage", 0))
             self._tick += 1
+            if self._tick % 4 == 0:
+                self.sync_proprio()
             if stage < 2:
                 self.feed_auto(BATCH)
             elif self._tick % 4 == 0:
@@ -483,6 +802,19 @@ class Seed:
                 self.sleep()
             if self._tick % 3 == 0:
                 BUS.emit(self.id, "growth", self.snapshot(st))
+            if self._tick % 48 == 0:
+                self._dream_invent()
+
+    def _cortex_view(self, st: dict) -> dict:
+        view = dict(st.get("cortex", {"awake": False}) or {"awake": False})
+        view["budget_bytes"] = int(self.meta.get("cortex_max", DEFAULT_CORTEX_MAX))
+        view["dir"] = str(self.cortex_file.parent)
+        view["file"] = str(self.cortex_file)
+        try:
+            view["free_bytes"] = shutil.disk_usage(self.cortex_file.parent).free
+        except OSError:
+            view["free_bytes"] = 0
+        return view
 
     def snapshot(self, st: dict | None = None) -> dict:
         if st is None:
@@ -540,8 +872,19 @@ class Seed:
             "age_name": st.get("age_name", "infant"),
             "phrase_count": int(st.get("phrase_count", 0)),
             "amnesia_cycles": int(st.get("amnesia_cycles", 0)),
-            "cortex": st.get("cortex", {"awake": False}),
+            "cortex": self._cortex_view(st),
             "cortex_awake": bool(st.get("cortex_awake", 0)),
+            "proprio": st.get("proprio", {}),
+            "bond": self.bond_view(),
+            "invention": {
+                "level": self.invention_level(),
+                "level_name": invention.level_name(self.invention_level()),
+                "enabled": bool(self.meta.get("invention", True)),
+                "active": self.invention_level() > 0 and bool(self.meta.get("invention", True)),
+                "count": len(self.meta.get("inventions", [])),
+                "inventions": self.meta.get("inventions", [])[-8:],
+                "latest": (self.meta.get("inventions") or [None])[-1],
+            },
             "organs": self.organ_view(),
             "z_params": int(self.meta.get("z_params", DEFAULT_Z)),
             "blend": pathway.blend_plan(int(self.meta.get("params", 0)), x, xy),
@@ -593,6 +936,10 @@ class Manager:
                 "cursor_womb": 0,
                 "cursor_pathway": 0,
                 "paused": False,
+                "cortex_max": DEFAULT_CORTEX_MAX,
+                "cortex_path": "",
+                "invention": True,
+                "inventions": [],
             }
             seed = Seed(sid, meta)
             seed.save()
@@ -769,7 +1116,20 @@ class Handler(BaseHTTPRequestHandler):
         if action == "state":
             snap = seed.snapshot()
             if query.get("greet", ["0"])[0] == "1":
-                snap["greeting"] = seed.greet().get("reply", "")
+                greeting = seed.greet()
+                snap["greeting"] = greeting.get("reply", "")
+                if greeting.get("invention"):
+                    snap["greeting_invention"] = greeting["invention"]
+                    snap["creations"] = seed.meta.get("creations", [])[-12:]
+                    snap["invention"] = {
+                        "level": seed.invention_level(),
+                        "level_name": invention.level_name(seed.invention_level()),
+                        "enabled": bool(seed.meta.get("invention", True)),
+                        "active": seed.invention_level() > 0
+                        and bool(seed.meta.get("invention", True)),
+                        "count": len(seed.meta.get("inventions", [])),
+                        "latest": greeting["invention"],
+                    }
             self._json(200, snap)
             return
         if action == "lexicon":
@@ -804,7 +1164,7 @@ class Handler(BaseHTTPRequestHandler):
         m = re.fullmatch(
             r"/api/seeds/([0-9a-f]+)/"
             r"(chat|sleep|config|nurture|body|rename|greet|pause|resume|cortexcap|advance|"
-            r"organs/forge|organs/run|organs/trust)",
+            r"bond|invention|invent|organs/forge|organs/run|organs/trust)",
             path,
         )
         if not m:
@@ -859,10 +1219,34 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, seed.feed(kind, count))
             return
         if action == "cortexcap":
-            seed.start()
-            seed.core.call(cmd="cortexcap", bytes=int(body.get("max_bytes", 512 * 1024 * 1024)))  # type: ignore[union-attr]
+            try:
+                result = seed.set_cortex(body.get("max_bytes"), body.get("dir") or None)
+            except ValueError as exc:
+                self._json(400, {"error": str(exc)})
+                return
+            BUS.emit(sid, "cortex", result)
+            self._json(200, {**result, "cortex": seed.snapshot().get("cortex", {})})
+            return
+        if action == "bond":
+            view = seed.set_callsign(str(body.get("callsign", "")))
+            BUS.emit(sid, "bond", view)
+            self._json(200, {"ok": True, "bond": view})
+            return
+        if action == "invention":
+            seed.meta["invention"] = bool(body.get("enabled", True))
             seed.save()
-            self._json(200, {"ok": True, "cortex": seed.snapshot().get("cortex", {})})
+            seed.sync_proprio()
+            lv = seed.invention_level()
+            self._json(200, {"ok": True, "invention": {
+                "level": lv, "level_name": invention.level_name(lv),
+                "enabled": bool(seed.meta["invention"]),
+                "active": lv > 0 and bool(seed.meta["invention"]),
+                "count": len(seed.meta.get("inventions", [])),
+            }})
+            return
+        if action == "invent":
+            result = seed.invent()
+            self._json(200 if result.get("ok") else 409, result)
             return
         if action == "advance":
             if not TEST_MODE:

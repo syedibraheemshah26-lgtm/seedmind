@@ -217,8 +217,7 @@ sm_cortex *sm_cortex_open(const char *path, uint64_t seed, uint64_t max_bytes, i
     int fresh = 0;
 
     if (!create && stat(path, &st) != 0) return NULL;
-    if (max_bytes < SM_CX_MIN_BYTES) max_bytes = SM_CX_MIN_BYTES;
-    if (max_bytes > SM_CX_MAX_BYTES) max_bytes = SM_CX_MAX_BYTES;
+    if (max_bytes < SM_CX_MIN_BUDGET) max_bytes = SM_CX_MIN_BUDGET;
     cx = (sm_cortex *)calloc(1, sizeof(*cx));
     if (!cx) return NULL;
     cx->fd = open(path, create ? (O_RDWR | O_CREAT) : O_RDWR, 0644);
@@ -427,8 +426,7 @@ int sm_cortex_sleep(sm_cortex *cx) {
 
 int sm_cortex_set_max(sm_cortex *cx, uint64_t max_bytes) {
     if (!cx) return -1;
-    if (max_bytes < SM_CX_MIN_BYTES) max_bytes = SM_CX_MIN_BYTES;
-    if (max_bytes > SM_CX_MAX_BYTES) max_bytes = SM_CX_MAX_BYTES;
+    if (max_bytes < SM_CX_MIN_BUDGET) max_bytes = SM_CX_MIN_BUDGET;
     cx->max_bytes = max_bytes;
     cx->h->max_bytes = max_bytes;
     if (max_bytes <= cx->cap_bytes) return 0;
@@ -443,6 +441,11 @@ int sm_cortex_set_max(sm_cortex *cx, uint64_t max_bytes) {
 int sm_cortex_cluster_count(const sm_cortex *cx) {
     if (!cx || !cx->h) return 0;
     return (int)cx->h->cluster_count;
+}
+
+int sm_cortex_node_count(const sm_cortex *cx) {
+    if (!cx || !cx->h) return 0;
+    return (int)cx->h->node_count;
 }
 
 int sm_cortex_pick(const sm_cortex *cx, uint32_t salt, char *label, size_t cap, uint32_t *ids,
@@ -474,7 +477,8 @@ void sm_cortex_stats(const sm_cortex *cx, char *out, size_t cap) {
     if (!cx || !cx->h) {
         snprintf(out, cap,
                  "{\"awake\":false,\"clusters\":0,\"nodes\":0,\"cap_bytes\":0,"
-                 "\"max_bytes\":0,\"disk_bytes\":0,\"learned\":0,\"pruned\":0,\"sleeps\":0}");
+                 "\"max_bytes\":0,\"disk_bytes\":0,\"learned\":0,\"pruned\":0,"
+                 "\"sleeps\":0,\"path\":\"\"}");
         return;
     }
     snprintf(out, cap,

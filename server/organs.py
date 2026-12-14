@@ -265,6 +265,30 @@ class Organs:
         self.save()
         return {"ok": code == 0, "output": out, "exit": code, "organ": name}
 
+    def sandbox_run(self, code: str, judge, label: str = "invention") -> dict:
+        """Run a short self-authored snippet after the value gate and policy.
+
+        Used by the autonomous invention loop. The same guard rails as a
+        normal organ run apply: the Heart judges it, the sandbox policy scans
+        it, and the process is isolated with a hard timeout.
+        """
+        verdict = judge(label + " " + code[:600])
+        if not verdict.get("accepted", False):
+            return {
+                "ok": False,
+                "refused": True,
+                "reason": "value gate: free energy too high",
+                "harmony": verdict.get("harmony"),
+                "free_energy": verdict.get("free_energy"),
+            }
+        bad = _dangerous(code)
+        if bad:
+            return {"ok": False, "refused": True, "reason": f"sandbox policy: {bad}"}
+        self.data["runs"] = int(self.data.get("runs", 0)) + 1
+        rc, out = self._exec(["python3", "-I", "-c", code])
+        self.save()
+        return {"ok": rc == 0, "output": out, "exit": rc, "organ": "code_sandbox"}
+
     # -- forging ----------------------------------------------------------
     def _generated_source(self, purpose: str, lexicon: list[dict]) -> str:
         pairs = {}

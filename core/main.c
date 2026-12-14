@@ -194,6 +194,31 @@ static void put_state_fields(sm_buf *sb, const sm_brain *b) {
                       sm_speech_age(b), sm_speech_age_name(sm_speech_age(b)), b->phrase_count,
                       b->meta.amnesia_cycles, b->meta.cortex_awake, cstats);
     }
+    {
+        const sm_proprio *p = &b->proprio;
+        sm_buf_printf(sb,
+                      ",\"proprio\":{\"cortex_budget\":%llu,\"cortex_used\":%llu,"
+                      "\"cortex_awake\":%u,\"organs_tier\":%u,\"organs_unlocked\":%u,"
+                      "\"organs_total\":%u,\"grow_paused\":%u,\"invention_level\":%u,"
+                      "\"invention_on\":%u,"
+                      "\"pending_cortex\":%u,\"pending_organs\":%u,\"pending_threshold\":%u,"
+                      "\"pending_pause\":%u,\"pending_invention\":%u,\"companion_set\":%u,"
+                      "\"bond_sessions\":%u,\"bond_warmth\":%.3f,\"bond_trust\":%.3f,"
+                      "\"companion\":",
+                      (unsigned long long)p->cortex_budget, (unsigned long long)p->cortex_used,
+                      p->cortex_awake, p->organs_tier, p->organs_unlocked, p->organs_total,
+                      p->grow_paused, p->invention_level, p->invention_on, p->pending_cortex,
+                      p->pending_organs,
+                      p->pending_threshold, p->pending_pause, p->pending_invention,
+                      p->companion_set, p->bond_sessions, (double)p->bond_warmth,
+                      (double)p->bond_trust);
+        json_escape(sb, p->companion);
+        sm_buf_puts(sb, ",\"cortex_dir\":");
+        json_escape(sb, p->cortex_dir);
+        sm_buf_puts(sb, ",\"invention_title\":");
+        json_escape(sb, p->invention_title);
+        sm_buf_puts(sb, "}");
+    }
     sm_buf_puts(sb, ",\"values\":[");
     for (int v = 0; v < SM_VALUES; v++) {
         sm_buf_printf(sb, "%s{\"name\":\"%s\",\"resonance\":%.3f,\"strength\":%.3f}",
@@ -345,10 +370,57 @@ static void cmd_cortexcap(sm_buf *sb, sm_brain *b, uint64_t bytes) {
     sm_buf_puts(sb, "}");
 }
 
+static void cmd_proprio(sm_buf *sb, sm_brain *b, const char *line) {
+    sm_proprio p = b->proprio;
+    char text[256];
+    double v;
+    if (json_get_num(line, "cortex_budget", &v)) p.cortex_budget = (uint64_t)v;
+    if (json_get_num(line, "cortex_used", &v)) p.cortex_used = (uint64_t)v;
+    if (json_get_num(line, "cortex_awake", &v)) p.cortex_awake = v > 0 ? 1u : 0u;
+    if (json_get_num(line, "organs_tier", &v)) p.organs_tier = (uint32_t)v;
+    if (json_get_num(line, "organs_unlocked", &v)) p.organs_unlocked = (uint32_t)v;
+    if (json_get_num(line, "organs_total", &v)) p.organs_total = (uint32_t)v;
+    if (json_get_num(line, "grow_paused", &v)) p.grow_paused = v > 0 ? 1u : 0u;
+    if (json_get_num(line, "invention_level", &v)) p.invention_level = (uint32_t)v;
+    if (json_get_num(line, "invention_on", &v)) p.invention_on = v > 0 ? 1u : 0u;
+    if (json_get_num(line, "pending_invention", &v)) p.pending_invention = v > 0 ? 1u : 0u;
+    if (json_get_str(line, "invention_title", text, sizeof(text)))
+        snprintf(p.invention_title, sizeof(p.invention_title), "%.63s", text);
+    if (json_get_str(line, "cortex_dir", text, sizeof(text)))
+        snprintf(p.cortex_dir, sizeof(p.cortex_dir), "%.191s", text);
+    sm_proprio_apply(b, &p);
+    sm_buf_puts(sb, "{\"ok\":true,");
+    put_state_fields(sb, b);
+    sm_buf_puts(sb, "}");
+}
+
+static void cmd_bond(sm_buf *sb, sm_brain *b, const char *line) {
+    char name[48] = "";
+    double v;
+    float warmth = b->proprio.bond_warmth, trust = b->proprio.bond_trust;
+    int sessions = (int)b->proprio.bond_sessions, returning = 0;
+    json_get_str(line, "name", name, sizeof(name));
+    if (json_get_num(line, "warmth", &v)) warmth = (float)v;
+    if (json_get_num(line, "trust", &v)) trust = (float)v;
+    if (json_get_num(line, "sessions", &v)) sessions = (int)v;
+    if (json_get_num(line, "returning", &v)) returning = v > 0;
+    sm_bond_apply(b, name, warmth, trust, sessions, returning);
+    sm_buf_puts(sb, "{\"ok\":true,");
+    put_state_fields(sb, b);
+    sm_buf_puts(sb, "}");
+}
+
 static void cmd_config(sm_buf *sb, sm_brain *b, const char *line) {
     double v;
+    if (json_get_num(line, "cortex_max", &v) && v > 0) b->cortex_max = (uint64_t)v;
     if (json_get_num(line, "x_params", &v) && v > 0) b->meta.x_params = (uint64_t)v;
     if (json_get_num(line, "xy_params", &v) && v > 0) b->meta.xy_params = (uint64_t)v;
+    if (b->proprio.prev_x_params &&
+        (b->proprio.prev_x_params != b->meta.x_params ||
+         b->proprio.prev_xy_params != b->meta.xy_params))
+        b->proprio.pending_threshold = 1;
+    b->proprio.prev_x_params = b->meta.x_params;
+    b->proprio.prev_xy_params = b->meta.xy_params;
     sm_update_stage(b);
     if (json_get_num(line, "scaffolding", &v)) b->meta.scaffolding = (float)v;
     if (json_get_num(line, "stage", &v)) b->meta.stage = (uint32_t)v;
@@ -402,6 +474,10 @@ static int serve(sm_brain *b) {
             double v = 0;
             json_get_num(line, "params", &v);
             cmd_setparams(&sb, b, v > 0 ? (uint64_t)v : b->meta.params);
+        } else if (!strcmp(cmd, "proprio")) {
+            cmd_proprio(&sb, b, line);
+        } else if (!strcmp(cmd, "bond")) {
+            cmd_bond(&sb, b, line);
         } else if (!strcmp(cmd, "cortexcap")) {
             double v = 0;
             json_get_num(line, "bytes", &v);
@@ -557,7 +633,7 @@ int main(int argc, char **argv) {
     int do_serve = 0, do_self = 0, do_body = 0, do_bench = 0;
     uint64_t scale = 0;
     const char *cortex_path = NULL;
-    uint64_t cortex_max = 512ull * 1024ull * 1024ull;
+    uint64_t cortex_max = 10ull * 1000000000ull;
     char cortex_buf[512];
     int i;
     sm_brain *b = NULL;

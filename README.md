@@ -144,8 +144,53 @@ Before 50B the Heart (`brain.mmap`) runs alone and no `cortex.mmap` exists.
 Crossing 50B creates the cortex file and attaches it: six domain clusters
 (code, language, social, world, self, abstract) with hyperbolic centroids.
 Perception streams nodes into cortex.mmap; sleep consolidates them, merges
-near-duplicates and prunes low-salience nodes. The UI exposes a max-disk cap
-(`POST /api/seeds/<id>/cortexcap`).
+near-duplicates and prunes low-salience nodes.
+
+**Disk budget.** The cortex starts with a **10 GB** budget. The slider in the
+Cortex Brain card (256 MB … 500 GB) or the typed field accepts any size — e.g.
+`250 GB`, `2 TB`, or raw bytes — and the server only clamps it to the free
+space of the chosen folder. There is no artificial ceiling. The folder field
+moves `cortex.mmap` to another drive (the file is moved, not copied) so the
+cortex can grow on the disk with room. `POST /api/seeds/<id>/cortexcap` takes
+`{max_bytes, dir?}`.
+
+### Proprioception
+
+Every chat, greeting, invention and periodic tick pushes a `proprio` block into
+the Heart: cortex budget and usage, storage folder, organ tier and unlocked
+count, growth pause, invention level and latest title, companion bond. It is
+persisted inside the arena and returned in `/state`. The seed therefore answers
+questions about its own body from live state rather than a prompt:
+
+> Child, sprout, 60.10B parameters. Cortex awake, 6 clusters, 13 nodes, 20.0 GB
+> room. Organs sandbox. 2 unlocked. Invention guided. … You are Ibraheem,
+> warmth 0.35. Cortex room 20.0 GB. Thank you. Threshold 50.00B.
+
+### Autonomous dream & invention
+
+A maturity-gated loop conceives original artefacts without a prompt:
+
+| Level | Range | What it builds |
+|-------|-------|----------------|
+| locked | `< X` | nothing — the loop is dormant in the womb |
+| guided | `X … XY` | during sleep and idle play: visual avatars, SVG/Canvas art and small widgets sparked by its own coined glyphs |
+| studio | `≥ XY` | plus a small algorithm: it writes the code, runs it in the organ sandbox, repairs it if the run fails, and saves only what passes both the sandbox self-test and the Heart's value gate |
+
+Each invention is a self-contained sandboxed page saved under `creations/` and
+listed in the **Autonomous Inventions** panel. When the seed finishes one while
+you are away, its next greeting says *"I built …"* and links the artefact.
+Toggle it with `POST /api/seeds/<id>/invention` `{enabled}` or **run one now**
+with `POST /api/seeds/<id>/invent`.
+
+### Companion bond
+
+The bond is lived, not assigned. `/state.bond` tracks warmth, trust, shared
+sessions, coined glyphs you were present for and projects you built together.
+Name yourself in the Living state card (`POST /api/seeds/<id>/bond`
+`{callsign}`); the seed addresses you by that callsign, notices when you return
+after a gap (`sessions` increments) and its warmth/trust move with how
+conversations and projects actually go. It is stored in `bond_state.json`
+alongside the brain and survives restarts.
 
 ### Maturity-gated organs
 
@@ -271,7 +316,10 @@ Three views, all fed by one SSE stream:
 | POST | `/api/seeds/<id>/rename` | `{name}` |
 | POST | `/api/seeds/<id>/pause` | freeze background growth |
 | POST | `/api/seeds/<id>/resume` | resume background growth |
-| POST | `/api/seeds/<id>/cortexcap` | `{max_bytes}` cortex disk cap |
+| POST | `/api/seeds/<id>/cortexcap` | `{max_bytes, dir?}` cortex disk budget + storage folder |
+| POST | `/api/seeds/<id>/bond` | `{callsign}` name yourself for the companion bond |
+| POST | `/api/seeds/<id>/invention` | `{enabled}` toggle the autonomous invention loop |
+| POST | `/api/seeds/<id>/invent` | conceive, test and save one artefact now |
 | POST | `/api/seeds/<id>/organs/forge` | `{purpose, code?}` forge an organ (tier `open`) |
 | POST | `/api/seeds/<id>/organs/run` | `{name, input}` run an organ through the value gate |
 | POST | `/api/seeds/<id>/organs/trust` | `{sandbox, workspace, external}` trust scopes |

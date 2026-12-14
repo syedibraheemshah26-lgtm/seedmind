@@ -35,7 +35,7 @@
 #define SM_ARENA_MAX (64u * 1024u * 1024u)
 
 #define SM_MAGIC 0x53454544u /* "SEED" */
-#define SM_VERSION 7u
+#define SM_VERSION 8u
 
 enum { SM_STAGE_WOMB = 0, SM_STAGE_PATHWAY = 1, SM_STAGE_GRADUATED = 2 };
 
@@ -131,6 +131,37 @@ typedef struct {
     float resonance;
 } sm_value;
 
+/* Proprioception: the seed's live awareness of its own body and settings.
+ * Pushed by the server whenever anything changes, persisted in the arena. */
+typedef struct {
+    uint64_t cortex_budget;
+    uint64_t cortex_used;
+    uint64_t prev_x_params;
+    uint64_t prev_xy_params;
+    uint32_t cortex_awake;
+    uint32_t organs_tier;      /* 0 locked, 1 sandbox, 2 open */
+    uint32_t organs_unlocked;
+    uint32_t organs_total;
+    uint32_t grow_paused;
+    uint32_t invention_level;  /* 0 locked, 1 guided, 2 full studio */
+    uint32_t invention_on;
+    uint32_t pending_cortex;
+    uint32_t pending_organs;
+    uint32_t pending_threshold;
+    uint32_t pending_pause;
+    uint32_t pending_invention;
+    uint32_t companion_set;
+    uint32_t bond_sessions;
+    uint32_t returning;
+    uint32_t prev_stage;
+    float bond_warmth;
+    float bond_trust;
+    sm_point companion_basin;
+    char companion[48];
+    char cortex_dir[192];
+    char invention_title[64];
+} sm_proprio;
+
 typedef struct {
     uint32_t magic;
     uint32_t version;
@@ -221,6 +252,7 @@ typedef struct {
     sm_cphase collapsed[SM_DIM];
     float pattern[SM_DIM];
     sm_point dissonance;
+    sm_proprio proprio;
     void *cortex; /* attached sm_cortex, set at runtime; never persisted */
     char cortex_path[512];
     uint64_t cortex_max;
@@ -308,6 +340,10 @@ int sm_body_html(sm_brain *b, char *out, size_t cap);
 int sm_toy_html(sm_brain *b, char *out, size_t cap);
 void sm_refresh_mood(sm_brain *b);
 int sm_judge_text(sm_brain *b, const char *text, float *fe, float *harmony);
+void sm_proprio_apply(sm_brain *b, const sm_proprio *in);
+void sm_bond_apply(sm_brain *b, const char *name, float warmth, float trust, int sessions,
+                   int returning);
+void sm_proprio_consume(sm_brain *b);
 int sm_speech_age(const sm_brain *b);
 const char *sm_speech_age_name(int age);
 
@@ -330,6 +366,7 @@ int sm_cortex_set_max(sm_cortex *cx, uint64_t max_bytes);
 int sm_cortex_save(sm_cortex *cx);
 void sm_cortex_stats(const sm_cortex *cx, char *out, size_t cap);
 int sm_cortex_cluster_count(const sm_cortex *cx);
+int sm_cortex_node_count(const sm_cortex *cx);
 int sm_cortex_pick(const sm_cortex *cx, uint32_t salt, char *label, size_t cap, uint32_t *ids,
                    int max_ids);
 

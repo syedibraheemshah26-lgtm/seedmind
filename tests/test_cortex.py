@@ -242,8 +242,14 @@ def main() -> int:
               f"{c2['rss_kb'] / 1024:.1f} MB")
         code, cap = client.req("POST", f"/api/seeds/{sid3}/cortexcap",
                                {"max_bytes": 64 * 1024 * 1024})
-        check("cortex max disk cap adjustable", code == 200
-              and cap["cortex"]["max_bytes"] == 64 * 1024 * 1024,
+        check("cortex budget floors at 256 MB", code == 200
+              and cap["cortex"]["max_bytes"] == 256 * 1024 * 1024,
+              str(cap.get("cortex", {}).get("max_bytes")))
+        code, cap = client.req("POST", f"/api/seeds/{sid3}/cortexcap",
+                               {"max_bytes": 1024 ** 3})
+        check("cortex budget adjustable upward", code == 200
+              and cap["cortex"]["max_bytes"] == 1024 ** 3
+              and cap["cortex"]["budget_bytes"] == 1024 ** 3,
               str(cap.get("cortex", {}).get("max_bytes")))
         _, slept3 = client.req("POST", f"/api/seeds/{sid3}/sleep")
         check("cortex consolidation runs on sleep",

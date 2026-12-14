@@ -100,6 +100,18 @@
           </div>
         </div>
 
+        <div class="panel" id="bond-card">
+          <div class="panel-head"><h3>Companion bond</h3><span id="bond-chip" class="chip">unbound</span></div>
+          <p class="muted small" id="bond-note">A bond forms from lived experience, never a forced role.</p>
+          <div class="stat-row">
+            <div class="stat"><span id="bond-warmth">0.35</span><label>warmth</label></div>
+            <div class="stat"><span id="bond-trust">0.30</span><label>trust</label></div>
+            <div class="stat"><span id="bond-sessions">0</span><label>shared sessions</label></div>
+          </div>
+          <div id="bond-glyphs" class="bond-glyphs"></div>
+          <ul id="bond-projects" class="choices"></ul>
+        </div>
+
         <div class="panel span2">
           <div class="panel-head"><h3>Living state</h3>
             <span class="muted" id="cycle-indicator">awake</span></div>
@@ -111,6 +123,15 @@
             <div class="meter"><label>energy <b id="m-en">0.70</b></label><div class="bar"><i id="bar-en"></i></div></div>
             <div class="meter"><label>sleep pressure <b id="m-sp">0.00</b></label><div class="bar"><i id="bar-sp"></i></div></div>
             <div class="meter"><label>params <b id="m-params">1.0M</b></label><div class="bar"><i id="bar-params"></i></div></div>
+          </div>
+          <div class="bond-row">
+            <input id="callsign" placeholder="Your name / callsign" autocomplete="off" maxlength="40">
+            <button id="bond-save" class="btn small">Bond</button>
+          </div>
+          <div class="invent-row">
+            <label class="toggle"><input type="checkbox" id="invention-toggle">
+              Autonomous Dream &amp; Invention</label>
+            <span id="invention-note" class="muted small">locked until womb exit</span>
           </div>
           <div class="actions">
             <button id="sleep-btn" class="btn">Sleep &amp; consolidate</button>
@@ -128,9 +149,15 @@
             <div class="stat"><span id="cx-nodes">0</span><label>indexed nodes</label></div>
             <div class="stat"><span id="cx-disk">0 MB</span><label>disk footprint</label></div>
           </div>
-          <label class="cx-cap">Max disk cap <output id="cx-cap-out">512 MB</output>
+          <label class="cx-cap">Disk budget <output id="cx-cap-out">10 GB</output>
             <input id="cx-cap" type="range" min="0" max="1000" value="720">
           </label>
+          <div class="cap-row">
+            <input id="cx-budget" placeholder="250 GB" inputmode="numeric" autocomplete="off">
+            <input id="cx-dir" placeholder="storage folder (optional)" autocomplete="off">
+            <button id="cx-apply" class="btn small">Apply</button>
+          </div>
+          <span id="cx-free" class="muted small"></span>
           <div class="actions">
             <button id="cx-sleep" class="btn small">Consolidate cortex</button>
             <span class="muted small" id="cx-learned">0 nodes learned</span>
@@ -197,8 +224,13 @@
           <div class="panel-head"><h3>Mini-app it wrote for you</h3><span class="muted">sandboxed</span></div>
           <iframe id="toy-frame" sandbox="allow-scripts" title="seed mini-app"></iframe>
         </div>
+        <div class="panel span2" id="invention-card">
+          <div class="panel-head"><h3>Autonomous inventions</h3><span id="inv-chip" class="chip">locked</span></div>
+          <p class="muted small" id="inv-note">Unlocks at womb exit (50B).</p>
+          <div id="invention-list" class="gallery"></div>
+        </div>
         <div class="panel span2">
-          <div class="panel-head"><h3>Creations gallery</h3><span class="muted">past bodies &amp; toys</span></div>
+          <div class="panel-head"><h3>Creations gallery</h3><span class="muted">past bodies, toys &amp; inventions</span></div>
           <div id="gallery" class="gallery"></div>
         </div>
       </div>

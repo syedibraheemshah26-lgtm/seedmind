@@ -405,7 +405,39 @@ def main() -> int:
             except subprocess.TimeoutExpired:
                 server2.kill()
 
-        print("\n\033[1m12. export and delete\033[0m")
+        print("\n\033[1m12. proprioception, bond and autonomous invention\033[0m")
+        code, bond = client.req("POST", f"/api/seeds/{sid}/bond", {"callsign": "Ada"})
+        check("bond callsign recorded", code == 200
+              and bond.get("bond", {}).get("callsign") == "Ada", str(bond))
+        _, sb = client.req("GET", f"/api/seeds/{sid}/state")
+        check("bond surfaces in state", sb.get("bond", {}).get("callsign") == "Ada")
+        check("proprioception reports the cortex budget",
+              int(sb.get("proprio", {}).get("cortex_budget", 0)) > 0,
+              str(sb.get("proprio", {}).get("cortex_budget")))
+        check("proprioception reports organs and invention",
+              int(sb.get("proprio", {}).get("organs_total", 0)) >= 2
+              and int(sb.get("proprio", {}).get("invention_level", 0)) == 2,
+              str(sb.get("proprio")))
+        code, off = client.req("POST", f"/api/seeds/{sid}/invention", {"enabled": False})
+        check("invention toggle off", code == 200
+              and off.get("invention", {}).get("enabled") is False, str(off))
+        code, blocked = client.req("POST", f"/api/seeds/{sid}/invent")
+        check("invention loop obeys the toggle", code == 409 and not blocked.get("ok"),
+              str(blocked))
+        client.req("POST", f"/api/seeds/{sid}/invention", {"enabled": True})
+        code, made_inv = client.req("POST", f"/api/seeds/{sid}/invent")
+        inv = made_inv.get("invention") or {}
+        check("seed invents on its own", code == 200 and bool(inv.get("file")), str(inv))
+        check("invention passed its sandbox tests", inv.get("tests") == "passed",
+              str(inv.get("tests")))
+        check("invention html exists",
+              (RUNTIME / "seeds" / sid / "creations" / str(inv.get("file", ""))).is_file())
+        code, greet_inv = client.req("POST", f"/api/seeds/{sid}/greet")
+        check("greeting shares the new invention",
+              (greet_inv.get("invention") or {}).get("file") == inv.get("file"),
+              str(greet_inv.get("invention")))
+
+        print("\n\033[1m13. export and delete\033[0m")
         code, blob = client.req("GET", f"/api/seeds/{sid}/export", raw=True)
         ok_zip = False
         names: list[str] = []

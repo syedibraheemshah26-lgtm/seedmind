@@ -103,7 +103,10 @@
     S.greeted[id] = true;
     renderAll();
     if (S.snap.greeting && !S.chat.length) {
-      pushSeedMessage(S.snap.greeting, null);
+      pushSeedMessage(
+        S.snap.greeting,
+        S.snap.greeting_invention ? { invention: S.snap.greeting_invention } : null,
+      );
     }
     if (S.view === "body") ensureBody();
   }
@@ -143,6 +146,9 @@
       refreshState();
     } else if (kind === "stage" && data) {
       toast(`Stage change → ${data.name} at ${fmt(data.params)} params`);
+      refreshState();
+    } else if (kind === "invention" && data) {
+      toast("It invented: " + (data.title || "something new"));
       refreshState();
     } else if (kind === "creation") {
       if (S.snap) S.snap.creations = (S.snap.creations || []).concat([data]).slice(-12);
@@ -190,7 +196,9 @@
     if (!s) return;
     $("#stage-icon").textContent = s.stage_icon;
     $("#seed-name").textContent = s.name;
-    $("#seed-sub").textContent = `${s.stage_name} · ${s.age_name || "infant"} · ${s.stage_blurb}`;
+    $("#seed-sub").textContent =
+      `${s.stage_name} · ${s.age_name || "infant"} · ${s.stage_blurb}` +
+      (s.bond && s.bond.callsign ? ` · with ${s.bond.callsign}` : "");
     $("#mood-chip").textContent = s.mood;
     $("#stage-blurb").textContent = s.stage_blurb;
 
@@ -252,6 +260,8 @@
 
     renderCortex();
     renderOrgans();
+    renderBond();
+    renderInvention();
     renderChoices();
     loadLexicon();
     drawRadar();
@@ -271,15 +281,24 @@
     $("#cx-nodes").textContent = c.nodes || 0;
     $("#cx-disk").textContent = fmtBytes(c.disk_bytes || 0);
     $("#cx-learned").textContent = `${c.learned || 0} learned · ${c.pruned || 0} pruned · ${c.sleeps || 0} sleeps`;
+    const budget = Number(c.budget_bytes || c.max_bytes || 10e9);
     const cap = $("#cx-cap");
-    if (cap && document.activeElement !== cap) cap.value = String(bytesToSlider(c.max_bytes || 512 * 1024 * 1024));
-    $("#cx-cap-out").textContent = fmtBytes(c.max_bytes || 512 * 1024 * 1024);
+    if (cap && document.activeElement !== cap) cap.value = String(bytesToSlider(budget));
+    $("#cx-cap-out").textContent = fmtBytes(budget);
+    const typed = $("#cx-budget");
+    if (typed && document.activeElement !== typed) {
+      typed.value = "";
+      typed.placeholder = "e.g. " + fmtBytes(budget);
+    }
+    const dirInput = $("#cx-dir");
+    if (dirInput && document.activeElement !== dirInput) dirInput.placeholder = c.dir || "storage folder (optional)";
+    $("#cx-free").textContent = `free ${fmtBytes(c.free_bytes || 0)} · ${c.dir || ""}`;
     const btn = $("#cx-sleep");
     if (btn) btn.disabled = !awake;
   }
 
-  const CX_LO = 7;              // 10 MB
-  const CX_HI = Math.log10(10e9); // 10 GB
+  const CX_LO = Math.log10(256e6);   // 256 MB
+  const CX_HI = Math.log10(500e9);   // 500 GB (typed budgets may go higher)
   function bytesToSlider(b) {
     b = Math.max(1e7, Number(b) || 1e7);
     return clamp(Math.round(((Math.log10(b) - CX_LO) / (CX_HI - CX_LO)) * 1000), 0, 1000);
@@ -293,6 +312,99 @@
     if (b >= 1e6) return (b / 1e6).toFixed(1).replace(/\.0$/, "") + " MB";
     if (b >= 1e3) return (b / 1e3).toFixed(0) + " KB";
     return b + " B";
+  }
+
+  /* ---------------------------------------------------------------- bond */
+  function renderBond() {
+    const s = S.snap;
+    const b = s?.bond || {};
+    const chip = $("#bond-chip");
+    chip.textContent = b.callsign || "unbound";
+    chip.classList.toggle("ok", !!b.callsign);
+    $("#bond-warmth").textContent = Number(b.warmth || 0).toFixed(2);
+    $("#bond-trust").textContent = Number(b.trust || 0).toFixed(2);
+    $("#bond-sessions").textContent = b.sessions || 0;
+    $("#bond-note").textContent = b.callsign
+      ? `Recognised across sessions. ${b.sessions || 0} return(s) remembered.`
+      : "A bond forms from lived experience, never a forced role.";
+    const input = $("#callsign");
+    if (input && document.activeElement !== input) input.value = b.callsign || "";
+    const glyphs = $("#bond-glyphs");
+    glyphs.innerHTML = (b.shared_glyphs || [])
+      .map((g) => `<span>${esc(g)}</span>`)
+      .join("");
+    const ul = $("#bond-projects");
+    ul.innerHTML = "";
+    for (const p of (b.projects || []).slice().reverse()) {
+      const li = document.createElement("li");
+      li.innerHTML = `<span>${esc(p.kind)}</span><b>${esc(p.title || "")}</b>`;
+      ul.appendChild(li);
+    }
+  }
+
+  /* ----------------------------------------------------------- inventions */
+  function renderInvention() {
+    const s = S.snap;
+    const inv = s?.invention || {};
+    const lv = Number(inv.level || 0);
+    const chip = $("#inv-chip");
+    chip.textContent = inv.level_name || "locked";
+    chip.classList.toggle("ok", lv > 0);
+    $("#inv-note").textContent =
+      lv === 0
+        ? `Locked until womb exit (${fmt(s?.x_params || 0)}). The loop stays dormant in the womb.`
+        : lv === 1
+        ? "Guided play: it experiments with visual bodies, SVG/Canvas art and widgets while it sleeps."
+        : "Full studio: it conceives, codes, runs, repairs and saves its own mini-apps.";
+    const toggle = $("#invention-toggle");
+    if (toggle && document.activeElement !== toggle) toggle.checked = !!inv.enabled;
+    if (toggle) toggle.disabled = lv === 0;
+    $("#invention-note").textContent = lv === 0
+      ? "locked until womb exit"
+      : inv.enabled
+      ? `on · ${inv.count || 0} built`
+      : "off";
+    const list = $("#invention-list");
+    list.innerHTML = "";
+    for (const c of (inv.inventions || []).slice().reverse()) {
+      list.appendChild(creationCard(c, true));
+    }
+    if (!list.children.length) {
+      list.innerHTML = `<div class="muted small">${
+        lv === 0 ? "Nothing yet. It is still forming its first language." : "No inventions yet — give it a sleep."
+      }</div>`;
+    }
+  }
+
+  function creationCard(c, openInTab) {
+    const card = document.createElement("div");
+    card.className = "card";
+    const label = c.kind === "invention" ? (c.title || "invention") : c.kind;
+    card.innerHTML = `<div class="kind">${esc(label)}</div>
+      <div>${esc(c.mood || "")}${c.tests ? " · " + esc(c.tests) : ""}</div>
+      <div class="when">${timeAgo(c.created)}</div>`;
+    card.onclick = async () => {
+      const url = `/api/seeds/${S.id}/creations/${encodeURIComponent(c.file)}`;
+      if (openInTab || c.kind === "invention") {
+        window.open(url, "_blank", "noopener");
+        return;
+      }
+      try {
+        const res = await fetch(url);
+        const html = await res.text();
+        if (c.kind === "toy") $("#toy-frame").srcdoc = html;
+        else $("#body-frame").srcdoc = html;
+        toast("Loaded creation from " + timeAgo(c.created));
+      } catch (e) { toast("load failed"); }
+    };
+    return card;
+  }
+
+  function parseBytes(text) {
+    const m = String(text || "").trim().toLowerCase().match(/^([\d.]+)\s*(tb|gb|mb|kb|t|g|m|k|b)?$/);
+    if (!m) return 0;
+    const mult = { b: 1, k: 1e3, kb: 1e3, m: 1e6, mb: 1e6, g: 1e9, gb: 1e9, t: 1e12, tb: 1e12 };
+    return Math.round(parseFloat(m[1]) * (mult[m[2] || "b"] || 1));
   }
 
   /* --------------------------------------------------------------- organs */
@@ -510,6 +622,15 @@
       div.className = "msg " + m.role + (m.meta && m.meta.accepted === 0 ? " declined" : "");
       const who = m.role === "seed" ? (S.snap ? S.snap.name : "seed") : "you";
       div.innerHTML = `<div class="who">${esc(who)}</div><div class="text">${esc(m.text)}</div>`;
+      if (m.meta && m.meta.invention && m.meta.invention.file) {
+        const a = document.createElement("a");
+        a.className = "inv-link";
+        a.href = `/api/seeds/${S.id}/creations/${encodeURIComponent(m.meta.invention.file)}`;
+        a.target = "_blank";
+        a.rel = "noopener";
+        a.textContent = `Open invention → ${m.meta.invention.title || ""}`;
+        div.appendChild(a);
+      }
       if (m.meta && S.showMentalese) div.appendChild(buildXray(m.meta));
       log.appendChild(div);
     }
@@ -586,23 +707,7 @@
       g.innerHTML = `<div class="muted small">No creations yet.</div>`;
       return;
     }
-    for (const c of list) {
-      const card = document.createElement("div");
-      card.className = "card";
-      card.innerHTML = `<div class="kind">${esc(c.kind)}</div>
-        <div>${esc(c.mood || "")}</div>
-        <div class="when">${timeAgo(c.created)}</div>`;
-      card.onclick = async () => {
-        try {
-          const res = await fetch(`/api/seeds/${S.id}/creations/${encodeURIComponent(c.file)}`);
-          const html = await res.text();
-          if (c.kind === "toy") $("#toy-frame").srcdoc = html;
-          else $("#body-frame").srcdoc = html;
-          toast("Loaded creation from " + timeAgo(c.created));
-        } catch (e) { toast("load failed"); }
-      };
-      g.appendChild(card);
-    }
+    for (const c of list) g.appendChild(creationCard(c, false));
   }
 
   /* --------------------------------------------------------------- wiring */
@@ -631,12 +736,14 @@
       if (!S.id) return;
       try {
         const r = await post(`/api/seeds/${S.id}/greet`);
-        pushSeedMessage(r.reply, {
+        const meta = {
           trace: r.trace, free_energy: r.free_energy, harmony: r.harmony,
           ticks: r.ticks, spikes: r.spikes, accepted: 1, stage: r.stage,
           basin: r.basin, basin_resonance: r.basin_resonance,
           stage_name: r.stage === 0 ? "womb" : r.stage === 1 ? "pathway" : "graduated",
-        });
+        };
+        if (r.invention) meta.invention = r.invention;
+        pushSeedMessage(r.reply, meta);
       } catch (e) { toast("greet failed"); }
     };
 
@@ -675,16 +782,47 @@
 
     $("#regen-btn").onclick = () => ensureBody(true);
 
-    const commitCortexCap = debounce(async () => {
+    const applyCortex = async () => {
+      if (!S.id) return;
+      const typed = $("#cx-budget").value.trim();
+      const bytes = typed ? parseBytes(typed) : sliderToBytes($("#cx-cap").value);
+      if (!bytes) { toast("could not read that disk size"); return; }
+      try {
+        const r = await post(`/api/seeds/${S.id}/cortexcap`, {
+          max_bytes: bytes,
+          dir: $("#cx-dir").value.trim() || null,
+        });
+        toast(`Cortex budget: ${fmtBytes(r.budget)}${r.clamped ? " (limited by free disk)" : ""}`);
+        await refreshState();
+      } catch (e) { toast("cortex budget failed: " + e.message); }
+    };
+    $("#cx-cap").oninput = () => {
+      $("#cx-cap-out").textContent = fmtBytes(sliderToBytes($("#cx-cap").value));
+      $("#cx-budget").value = "";
+    };
+    $("#cx-cap").onchange = applyCortex;
+    $("#cx-apply").onclick = applyCortex;
+    $("#cx-budget").onkeydown = (e) => { if (e.key === "Enter") applyCortex(); };
+    $("#cx-dir").onkeydown = (e) => { if (e.key === "Enter") applyCortex(); };
+
+    $("#bond-save").onclick = async () => {
       if (!S.id) return;
       try {
-        await post(`/api/seeds/${S.id}/cortexcap`, { max_bytes: sliderToBytes($("#cx-cap").value) });
-        toast("Cortex cap: " + fmtBytes(sliderToBytes($("#cx-cap").value)));
+        const r = await post(`/api/seeds/${S.id}/bond`, { callsign: $("#callsign").value });
+        toast(r.bond.callsign ? `Bonded as ${r.bond.callsign}` : "Bond cleared");
         await refreshState();
-      } catch (e) { toast("cortex cap failed: " + e.message); }
-    }, 450);
-    $("#cx-cap").oninput = () => { $("#cx-cap-out").textContent = fmtBytes(sliderToBytes($("#cx-cap").value)); };
-    $("#cx-cap").onchange = commitCortexCap;
+      } catch (e) { toast("bond failed: " + e.message); }
+    };
+    $("#callsign").onkeydown = (e) => { if (e.key === "Enter") $("#bond-save").click(); };
+
+    $("#invention-toggle").onchange = async (e) => {
+      if (!S.id) return;
+      try {
+        await post(`/api/seeds/${S.id}/invention`, { enabled: e.target.checked });
+        toast(e.target.checked ? "Autonomous invention on" : "Autonomous invention off");
+        await refreshState();
+      } catch (err) { toast("toggle failed: " + err.message); }
+    };
 
     $("#cx-sleep").onclick = async () => {
       if (!S.id) return;
