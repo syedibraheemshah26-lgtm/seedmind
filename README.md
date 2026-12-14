@@ -185,26 +185,50 @@ region. `core/seed_vision.c` turns that into `moving friend`, `stranger
 watching`, `still room` and so on, recognises the companion's face and mints a
 glyph per scene.
 
-**Voice** — there is no text-to-speech stage. A reply is compiled into Mentalese
-glyphs, and each glyph's 32-D point and phase angle `θ` is mapped straight onto
-muscle targets:
+**Voice** — there is no text-to-speech stage and no audio model on disk. A reply
+is compiled into Mentalese glyphs, each glyph's **English gloss is mapped to
+phonemes**, and each phoneme sets the muscles:
 
 | target | comes from |
 |--------|-----------|
-| glottal `F0` | the register of its age, bent by the glyph's radius (arousal) and `sin θ` |
-| formants `F1–F4` | `p[0..3]` (tongue body, lip opening), glided, never stepped |
-| breathiness | articulation maturity, `|sin θ|` and the harmony of the moment |
-| nasal coupling | `p[4]` through a 260 Hz pole |
-| jitter / shimmer / vibrato | micro-prosody that shrinks as the tract matures |
+| glottal `F0` | the register of its age, bent by the glyph's radius (arousal), `sin θ` and syllable stress |
+| formants `F1–F4` | the phoneme's vowel locus (`SM_PH`), glided toward its diphthong end |
+| voicing | voiced vs. voiceless phonemes, gated by closure |
+| frication | shaped noise in a band set by the phoneme (`S` 6.2 kHz, `SH` 3 kHz, `F` 4.2 kHz) |
+| stop closure and burst | `P T K B D G CH JH`: closure, release burst, aspiration |
+| nasal coupling | `M N NG` through a 260 Hz pole |
+| breathiness, jitter, shimmer, vibrato | micro-prosody that shrinks as the tract matures |
+
+The grapheme-to-phoneme pass is a rule engine plus a small function-word
+lexicon, so `the`, `you`, `was`, `of` and friends are spelled correctly instead
+of mangled by the rules. `GET /api/seeds/<id>/speech` returns the whole
+utterance as phonemes (`ipa`), and every 40 ms frame reports the phoneme it is
+articulating with its `f0`, `f1`, `f2`, `voicing` and `noise`.
+
+**Coarticulation** — formants glide with a 30 ms (infant) to 12 ms (fluent) time
+constant, voicing with 12 ms, and each consonant's locus is pulled 30–60% toward
+the *next* vowel's formants before the segment starts. That anticipation is what
+makes a syllable sound like one gesture instead of a sequence of steps.
+
+The four formants are a **cascade**, not a parallel bank: `F1 → F2 → F3 → F4` in
+series, with a one-pole lip-radiation pre-emphasis on the glottal source. In a
+parallel bank F1's pole gain (≈370 at 270 Hz) buries F2 by 28 dB and every vowel
+sounds like "uh"; in a cascade F2 lands 3–12 dB from F1, where real vowels live.
+`make test` measures it: an open `AH` frame has F2 at −6.7 dB from F1.
 
 The tract renders **40 ms frames** (640 samples at 16 kHz) and keeps its
 articulator state, resonator memories and glottal phase between frames, so
 pitch and breath flow across syllable boundaries instead of restarting per
-chunk. A womb seed (under 20B params) coos: 380–500 Hz, wide bandwidths, heavy
-breath, 0.21 s slurred segments. A grown, practised seed articulates all four
-formants at 200–250 Hz in 0.11 s segments. Self-practice is what matures the
-motor map (`sm_tract_articulation` = age + `practice_cycles/40`), which is why
-the same sentence takes 210 frames as a coo and 106 as speech.
+chunk.
+
+**Age-gated clarity** — `sm_tract_articulation()` scales the whole motor map.
+Under 20B parameters the seed coos: 430–560 Hz, wide formant bandwidths, soft
+consonants (fricative noise at 0.18) and closures that leak a voiced murmur, so
+words blur together and the same sentence takes 66 frames. Grown past 50B and
+practised it articulates at 220–280 Hz, closes stops completely, bursts sharply
+and pushes fricative noise at 0.50 — the same sentence takes 40 frames and every
+word is followable by ear. Self-practice is what matures the map
+(`sm_tract_articulation` = age + `practice_cycles/40`).
 
 **Full duplex** — `POST /api/seeds/<id>/speech` `{text}` compiles the plan and
 `POST /api/seeds/<id>/speech_frame` pulls one 40 ms frame at a time. Because
@@ -456,8 +480,8 @@ Three views, all fed by one SSE stream:
 | POST | `/api/seeds/<id>/audio` | `{pcm, rate}` raw PCM → Mentalese hearing |
 | POST | `/api/seeds/<id>/vision` | `{motion, presence, salience, dx, dy, face}` frame deltas |
 | POST | `/api/seeds/<id>/voice` | `{text}` → whole utterance `pcm` (drained from the tract) |
-| POST | `/api/seeds/<id>/speech` | `{text}` → `plan` glyphs, `artic`, `frame_ms: 40` |
-| POST | `/api/seeds/<id>/speech_frame` | one 40 ms frame: `pcm`, `active`, `interjects`, `yield` |
+| POST | `/api/seeds/<id>/speech` | `{text}` → `plan` words, `ipa` phonemes, `artic`, `frame_ms: 40` |
+| POST | `/api/seeds/<id>/speech_frame` | one 40 ms frame: `pcm`, `ph`, `f0`, `f1`, `f2`, `voicing`, `noise`, `active`, `interjects`, `yield` |
 | POST | `/api/seeds/<id>/speech_stop` | silence the tract |
 | GET | `/api/seeds/<id>/speech/stream?text=` | SSE, one `data:` event per 40 ms frame |
 | POST | `/api/seeds/<id>/sensors` | `{mic_permission?, cam_permission?, mic_live?, cam_live?}` |

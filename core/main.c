@@ -694,6 +694,12 @@ static void cmd_voice_begin(sm_buf *sb, sm_brain *b, const char *line) {
                   n, (double)sm_tract_articulation(b), sm_speech_age(b),
                   SM_VOICE_RATE_HZ, SM_VOICE_FRAME_MS, b->tract.glyphs);
     json_escape(sb, text);
+    sm_buf_puts(sb, ",\"ipa\":");
+    {
+        static char ipa[768];
+        sm_voice_ipa(b, text, ipa, (int)sizeof(ipa));
+        json_escape(sb, ipa);
+    }
     sm_buf_puts(sb, "}");
 }
 
@@ -706,10 +712,14 @@ static void cmd_voice_frame(sm_buf *sb, sm_brain *b) {
                   sizeof(b64));
     sm_buf_printf(sb, "{\"ok\":true,\"samples\":%d,\"rate\":%d,\"active\":%d,"
                       "\"frame\":%u,\"glyphs\":%u,\"interjects\":%u,\"yields\":%u,"
-                      "\"yield\":%.3f,\"artic\":%.3f,\"pcm\":",
+                      "\"yield\":%.3f,\"artic\":%.3f,\"ph\":\"%s\",\"ph_i\":%u,"
+                      "\"f0\":%.0f,\"f1\":%.0f,\"f2\":%.0f,\"voicing\":%.2f,"
+                      "\"noise\":%.2f,\"pcm\":",
                   n, rate, sm_voice_active(b), b->tract.frames, b->tract.glyphs,
                   b->tract.interjects, b->tract.yields, (double)b->tract.yield,
-                  (double)b->tract.artic);
+                  (double)b->tract.artic, sm_ph_name(b->tract.cur_ph), b->tract.ph_at,
+                  (double)b->tract.f0, (double)b->tract.f1, (double)b->tract.f2,
+                  (double)b->tract.voicing, (double)b->tract.noise);
     json_escape(sb, b64);
     sm_buf_puts(sb, "}");
 }

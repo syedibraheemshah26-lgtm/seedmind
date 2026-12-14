@@ -73,6 +73,13 @@ class Client:
             return exc.code, parsed
 
 
+VOWELS = {"IY", "IH", "EH", "AE", "AA", "AO", "UH", "UW", "AH", "ER",
+          "EY", "AY", "OY", "OW", "AW"}
+CONS = {"P", "B", "T", "D", "K", "G", "F", "V", "TH", "DH", "S", "Z", "SH", "ZH",
+        "HH", "CH", "JH", "M", "N", "NG", "L", "R", "W", "Y"}
+PHONEMES = VOWELS | CONS | {"_"}
+
+
 def tone(f0: float, dur: float = 0.32, amp: float = 0.32, rate: int = 16000,
          harm: tuple = (1.0, 0.5, 0.3, 0.12), phase: float = 0.0) -> dict:
     """A synthetic voice: fundamental plus harmonics with an attack/decay."""
@@ -513,70 +520,125 @@ def main() -> int:
         check("another voice stays a visitor", r["audio"]["role"] == "visitor",
               r["audio"]["role"])
 
-        print("\n\033[1m20. the vocal tract streams 40 ms frames from glyphs\033[0m")
-        code, b = client.req("POST", f"/api/seeds/{sid}/speech",
-                             {"text": "I hear you and I am glad you are here"})
+        def speak_all(sid_, text):
+            code, meta = client.req("POST", f"/api/seeds/{sid_}/speech", {"text": text})
+            got = []
+            while True:
+                code, fr = client.req("POST", f"/api/seeds/{sid_}/speech_frame", {})
+                got.append(fr)
+                if not fr.get("active") or len(got) > 900:
+                    break
+            return meta, [f for f in got if f.get("samples")]
+
+        print("\n\033[1m20. the vocal tract streams 40 ms frames from English phonemes\033[0m")
+        code, b = client.req("POST", f"/api/seeds/{sid}/speech", {"text": "see saw please stop music"})
         check("a plan is compiled from Mentalese glyphs", code == 200 and b.get("plan", 0) > 0,
               f"{b.get('plan')} glyphs")
         check("the frame is 40 ms", b.get("frame_ms") == 40 and b.get("rate") == 16000)
         check("articulation is a continuous number", 0.0 <= float(b.get("artic", -1)) <= 1.0,
               str(b.get("artic")))
+        ipa = str(b.get("ipa", "")).split()
+        check("the gloss is mapped to English phonemes", len(ipa) >= 10, " ".join(ipa[:12]))
+        check("phonemes come from a real inventory",
+              all(tok in PHONEMES for tok in ipa), " ".join(sorted(set(ipa) - set(PHONEMES))))
+        check("vowels and consonants are both present",
+              any(tok in VOWELS for tok in ipa) and any(tok in CONS for tok in ipa))
         check("a plan carries no audio of its own", not b.get("pcm"))
-        frames = []
-        for _ in range(4):
-            code, fr = client.req("POST", f"/api/seeds/{sid}/speech_frame", {})
-            frames.append(fr)
-        check("each frame is exactly 640 samples", all(f["samples"] == 640 for f in frames),
-              str([f["samples"] for f in frames]))
-        check("640 samples at 16 kHz is 40 ms", all(f["rate"] == 16000 for f in frames))
-        check("frames carry continuous PCM", all(bool(f.get("pcm")) for f in frames))
-        check("the tract advances glyph by glyph",
-              frames[-1]["glyphs"] >= frames[0]["glyphs"], str([f["glyphs"] for f in frames]))
-        check("no interruption yet", frames[-1]["interjects"] == 0)
+
+        spoken = []
+        for phrase in ("see saw please stop music", "You are my good friend"):
+            meta, frs = speak_all(sid, phrase)
+            spoken += frs
+        check("each frame is exactly 640 samples", all(f["samples"] == 640 for f in spoken),
+              str(sorted({f["samples"] for f in spoken})))
+        check("640 samples at 16 kHz is 40 ms", all(f["rate"] == 16000 for f in spoken))
+        check("frames carry continuous PCM", all(bool(f.get("pcm")) for f in spoken))
+        seen = {f["ph"] for f in spoken}
+        check("the tract articulates many distinct phonemes", len(seen) >= 8, " ".join(sorted(seen)))
+        check("the phoneme index advances inside a word",
+              max(f.get("ph_i", 0) for f in spoken) > 3)
+
+        by_vowel = {}
+        for f in spoken:
+            if f["ph"] in VOWELS:
+                by_vowel.setdefault(f["ph"], []).append(f)
+
+        def vmean(ph, key):
+            vals = [f[key] for f in by_vowel[ph]]
+            return sum(vals) / len(vals)
+
+        f2s = {ph: vmean(ph, "f2") for ph in by_vowel}
+        f1s = {ph: vmean(ph, "f1") for ph in by_vowel}
+        wide = max(f2s.values()) - min(f2s.values())
+        check("vowels occupy a real formant space", len(by_vowel) >= 3 and wide > 350,
+              f"{len(by_vowel)} vowels, F2 spread {wide:.0f} Hz")
+        if "IY" in by_vowel and "AA" in by_vowel:
+            check("front and open vowels have distinct formants",
+                  f2s["IY"] > f2s["AA"] and f1s["AA"] > f1s["IY"],
+                  f"IY {f1s['IY']:.0f}/{f2s['IY']:.0f} vs AA {f1s['AA']:.0f}/{f2s['AA']:.0f}")
+
+        ah = [f for f in spoken if f["ph"] == "AH"]
+        if ah:
+            fr = ah[-1]
+            x = struct.unpack("<%dh" % (len(base64.b64decode(fr["pcm"])) // 2),
+                              base64.b64decode(fr["pcm"]))
+
+            def hm(hz):
+                k = round(hz * len(x) / 16000)
+                re = sum(v * math.cos(2 * math.pi * k * i / len(x)) for i, v in enumerate(x))
+                im = sum(v * math.sin(2 * math.pi * k * i / len(x)) for i, v in enumerate(x))
+                return math.hypot(re, im)
+
+            rel = 20 * math.log10(max(hm(fr["f2"]), 1) / max(hm(fr["f1"]), 1))
+            check("the formant cascade keeps F2 audible", rel > -14,
+                  f"F2 is {rel:.1f} dB from F1 at {fr['f2']:.0f} Hz")
+
+        stops = [f for f in spoken if f["ph"] in ("P", "T", "K", "B", "D", "G")]
+        frics = [f for f in spoken if f["ph"] in ("S", "SH", "F", "TH", "Z", "V")]
+        check("stops close the vocal tract", stops and min(f["voicing"] for f in stops) < 0.12,
+              f"min voicing {min((f['voicing'] for f in stops), default=-1):.2f}")
+        check("fricatives push shaped noise", frics and max(f["noise"] for f in frics) > 0.30,
+              f"max noise {max((f['noise'] for f in frics), default=-1):.2f}")
+        check("plosives release with a burst",
+              any(f["noise"] > 0.30 and f["voicing"] < 0.25 for f in stops), "burst frame found")
+
         client.req("POST", f"/api/seeds/{sid}/speech_stop", {})
         code, fr = client.req("POST", f"/api/seeds/{sid}/speech_frame", {})
         check("stopping the tract silences it", fr.get("samples") == 0 and not fr.get("active"))
 
-        print("\n\033[1m21. the voice matures with age and practice\033[0m")
+        print("\n\033[1m21. clarity sharpens from infant coo to fluent speech\033[0m")
         code, fresh = client.req("POST", "/api/seeds", {"name": "Coocoo"})
         coo_id = fresh.get("id")
         client.req("POST", f"/api/seeds/{coo_id}/sensors",
                    {"mic_permission": 1, "mic_live": True, "cam_permission": 2})
-        code, b1 = client.req("POST", f"/api/seeds/{coo_id}/speech",
-                              {"text": "I hear you and I am glad you are here"})
-        coo_artic = float(b1.get("artic", 1))
-        coo_pcm, coo_frames = [], 0
-        while True:
-            code, fr = client.req("POST", f"/api/seeds/{coo_id}/speech_frame", {})
-            if fr.get("samples"):
-                coo_pcm.append(base64.b64decode(fr["pcm"]))
-                coo_frames += 1
-            if not fr.get("active"):
-                break
+
+        coo_meta, coo_frames = speak_all(coo_id, "You are my good friend")
+        coo_artic = float(coo_meta.get("artic", 1))
+        coo_f0 = max(f["f0"] for f in coo_frames)
+        coo_noise = max(f["noise"] for f in coo_frames)
         check("a womb seed coos rather than speaks", coo_artic < 0.25, f"{coo_artic:.2f}")
-        check("cooing takes long, slurred frames", coo_frames > 120, f"{coo_frames} frames")
+        check("the coo sits in the infant register", 430 <= coo_f0 <= 620, f"{coo_f0:.0f} Hz")
+        check("womb consonants are soft", coo_noise < 0.35, f"noise {coo_noise:.2f}")
 
         client.req("POST", f"/api/seeds/{coo_id}/advance", {"params": 800_000_000_000})
-        code, b2 = client.req("POST", f"/api/seeds/{coo_id}/speech",
-                              {"text": "I hear you and I am glad you are here"})
-        grown_artic = float(b2.get("artic", 0))
-        grown_pcm, grown_frames = [], 0
-        while True:
-            code, fr = client.req("POST", f"/api/seeds/{coo_id}/speech_frame", {})
-            if fr.get("samples"):
-                grown_pcm.append(base64.b64decode(fr["pcm"]))
-                grown_frames += 1
-            if not fr.get("active"):
-                break
+        grown_meta, grown_frames = speak_all(coo_id, "You are my good friend")
+        grown_artic = float(grown_meta.get("artic", 0))
+        grown_f0 = max(f["f0"] for f in grown_frames)
+        grown_noise = max(f["noise"] for f in grown_frames)
         check("articulation matures with age", grown_artic > coo_artic + 0.4,
               f"{coo_artic:.2f} -> {grown_artic:.2f}")
-        check("a fluent seed speaks the same thought faster", grown_frames < coo_frames,
-              f"{coo_frames} -> {grown_frames} frames")
+        check("the voice settles into a warm register", 190 <= grown_f0 <= 330, f"{grown_f0:.0f} Hz")
+        check("consonants sharpen with maturity", grown_noise > coo_noise + 0.15,
+              f"{coo_noise:.2f} -> {grown_noise:.2f}")
+        check("a fluent seed speaks the same thought faster", len(grown_frames) < len(coo_frames),
+              f"{len(coo_frames)} -> {len(grown_frames)} frames")
 
         def deltas(samples):
             return [abs(samples[i] - samples[i - 1]) for i in range(1, len(samples))]
 
-        grown = [v for chunk in grown_pcm for v in struct.unpack("<%dh" % (len(chunk) // 2), chunk)]
+        grown = [v for chunk in grown_frames for v in
+                 struct.unpack("<%dh" % (len(base64.b64decode(chunk["pcm"])) // 2),
+                               base64.b64decode(chunk["pcm"]))]
         edges = [abs(grown[i] - grown[i - 1]) for i in range(640, len(grown), 640)]
         inner = [abs(grown[i] - grown[i - 1]) for i in range(1, len(grown)) if i % 640]
         edge_med = sorted(edges)[len(edges) // 2]
@@ -584,20 +646,15 @@ def main() -> int:
         check("frames join without a seam (state persists across 40 ms boundaries)",
               edge_med <= inner_med * 1.6 + 40, f"edge {edge_med} vs interior {inner_med}")
 
-        def measure(chunks):
-            raw = b"".join(chunks)[:16000 * 2]
-            code, r = client.req("POST", f"/api/seeds/{coo_id}/audio",
-                                 {"pcm": base64.b64encode(raw).decode(), "rate": 16000})
-            return r.get("audio", {})
-
-        coo_a = measure(coo_pcm[:6])
-        grown_a = measure(grown_pcm[:6])
-        check("the coo sits in a high infant register", coo_a.get("pitch", 0) > 300,
-              f"{coo_a.get('pitch')} Hz")
-        check("the grown voice drops its register", grown_a.get("pitch", 0) < coo_a.get("pitch", 0),
-              f"{coo_a.get('pitch')} -> {grown_a.get('pitch')} Hz")
-        check("self-listening raises articulation",
-              float((client.req("GET", f"/api/seeds/{coo_id}/state")[1]).get("age", 0)) >= 0)
+        # self-listening is what matures the motor map
+        before = float(client.req("POST", f"/api/seeds/{coo_id}/speech",
+                                  {"text": "ah"})[1].get("artic", 0))
+        for _ in range(12):
+            client.req("POST", f"/api/seeds/{coo_id}/practice", {"samples": 4000})
+        after = float(client.req("POST", f"/api/seeds/{coo_id}/speech",
+                                 {"text": "ah"})[1].get("artic", 0))
+        check("self-practice refines the articulatory motor map", after > before + 0.05,
+              f"{before:.2f} -> {after:.2f}")
 
         print("\n\033[1m22. full duplex: it yields mid-utterance and reshapes\033[0m")
         text = "I hear you and I am glad you are here"
@@ -653,6 +710,8 @@ def main() -> int:
                     break
         check("the stream opens with the plan",
               events[0].get("begin") == 1 and events[0].get("frame_ms") == 40)
+        check("the stream announces the phoneme string",
+              len(str(events[0].get("ipa", "")).split()) >= 4, str(events[0].get("ipa"))[:60])
         check("streamed frames are 40 ms", all(e.get("samples") == 640 for e in events[1:]),
               str([e.get("samples") for e in events[1:]]))
         check("the stream carries audio", all(bool(e.get("pcm")) for e in events[1:]))

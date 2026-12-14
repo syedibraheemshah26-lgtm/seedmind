@@ -1728,7 +1728,8 @@ class Handler(BaseHTTPRequestHandler):
             send({"begin": 1, "plan": int(meta.get("plan", 0)),
                   "artic": float(meta.get("artic", 0) or 0),
                   "rate": int(meta.get("rate", 16000)),
-                  "frame_ms": int(meta.get("frame_ms", 40))})
+                  "frame_ms": int(meta.get("frame_ms", 40)),
+                  "ipa": str(meta.get("ipa", ""))})
             for i in range(SPEECH_MAX_FRAMES):
                 frame = seed.speech_frame()
                 frame["i"] = i

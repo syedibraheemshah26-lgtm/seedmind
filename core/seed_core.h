@@ -37,7 +37,7 @@ enum { SM_VALUE_CURIOSITY = 0, SM_VALUE_HONESTY, SM_VALUE_EMPATHY, SM_VALUE_CREA
 #define SM_ARENA_MAX (64u * 1024u * 1024u)
 
 #define SM_MAGIC 0x53454544u /* "SEED" */
-#define SM_VERSION 12u
+#define SM_VERSION 13u
 
 enum { SM_STAGE_WOMB = 0, SM_STAGE_PATHWAY = 1, SM_STAGE_GRADUATED = 2 };
 
@@ -352,24 +352,34 @@ typedef struct {
  * nasal coupling and micro-prosody. Nothing here knows about text; the tract
  * only ever sees glyph coordinates and phases, and it renders 40 ms at a time
  * so the mind can yield, listen and reshape the rest of the utterance. */
+#define SM_PH_MAX 96
+
 typedef struct {
     uint32_t plan[SM_VOICE_PLAN];   /* glyphs still to articulate, in order */
     float stress[SM_VOICE_PLAN];
     uint16_t n_plan;
     uint16_t at;
+    /* the current glyph's English gloss, compiled to phonemes */
+    uint8_t ph[SM_PH_MAX];
+    float ph_stress[SM_PH_MAX];
+    uint16_t n_ph;
+    uint16_t ph_at;
+    uint8_t cur_ph, kind, voiced_ph;
     float f0, f1, f2, f3, f4;       /* articulators, gliding between targets */
-    float breath, nasal, amp;
+    float g1, g2;                   /* diphthong glide within a vowel */
+    float breath, nasal, amp, voicing, noise, noise_hz;
     float t_f0, t_f1, t_f2, t_f3, t_f4;
-    float t_breath, t_nasal, t_amp;
+    float t_breath, t_nasal, t_amp, t_voicing, t_noise, t_noise_hz;
+    float pros_f0, pros_breath, pros_pace; /* the glyph's own prosody */
     float seg_t, seg_len, gap_t, gap_len;
-    float phase, clock, onset;
-    float y1[5], y2[5];             /* F1-F4 resonators, 5th is the nasal pole */
+    float phase, clock, src_prev;
+    float y1[7], y2[7];             /* F1-F4, nasal pole, frication band */
     float yield;                    /* seconds of full-duplex pause left */
     float artic;                    /* 0 coo .. 1 fluent, refined by practice */
-    uint32_t frames, glyphs, interjects, yields;
+    uint32_t frames, glyphs, interjects, yields, phonemes;
     float last_yield_at;            /* speech clock of the last yield, s */
     uint64_t rng;
-    uint8_t active, phonating;
+    uint8_t active, phonating, question;
 } sm_tract;
 
 typedef struct {
@@ -520,6 +530,8 @@ int sm_voice_frame(sm_brain *b, int16_t *out, int max_samples, int *rate);
 void sm_voice_interject(sm_brain *b, const uint32_t *ids, int n, float emphasis);
 int sm_voice_active(const sm_brain *b);
 float sm_tract_articulation(const sm_brain *b);
+const char *sm_ph_name(int ph);
+int sm_voice_ipa(sm_brain *b, const char *text, char *out, int cap);
 uint64_t sm_audio_timbre(const sm_brain *b);
 int sm_audio_synthesize(sm_brain *b, const char *text, int16_t *out, int max_samples, int *rate);
 void sm_vision_ingest(sm_brain *b, float motion, float presence, float salience, float dx,

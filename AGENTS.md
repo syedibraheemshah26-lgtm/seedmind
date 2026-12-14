@@ -106,6 +106,25 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   across frames; resetting any of them per frame reintroduces the chunk-boundary
   clicks the tract exists to remove. `make test` asserts boundary deltas match
   interior deltas.
+* `SM_PH[]` in `seed_audio.c` is the single source of articulation. Its order
+  must match the `PH_*` enum; a new sound is a new row plus a new enum entry, and
+  `sm_ph_name()` (used by the UI and tests) reads it. Vowel rows carry both a
+  locus (`f1..f4`) and a diphthong end (`g1,g2`).
+* The grapheme-to-phoneme pass (`g2p_word` + `SM_SMALL`) runs once per glyph, in
+  `compile_gloss()`, when the phoneme queue empties. The sample loop must never
+  look at text: it only reads `t->kind`, `t->t_f*`, `t->t_voicing`, `t->t_noise`.
+* Coarticulation is two things and both must stay: the per-sample glide
+  (`glide`, `vglide`) and the locus anticipation in `phon_targets()`. Removing
+  either turns syllables back into beeps.
+* The formant bank is a **cascade** (`v = R(v, f2); v = R(v, f3); ...`). Do not
+  turn it back into a parallel sum: F1's pole gain is ~370 at 270 Hz and would
+  bury F2 by ~28 dB. `make test` guards this ("the formant cascade keeps F2
+  audible"); the lip-radiation pre-emphasis (`src - 0.92*src_prev`) must stay
+  too or the voice goes dark.
+* Clarity is age-gated through `t->artic`: closure leak, burst amplitude,
+  fricative noise and formant bandwidths all scale with it. If you add a
+  consonant, wire its noise/closure through `artic` too or the womb will sound
+  like an adult.
 * `sm_voice_interject()` splices the heard glyph at `plan[at]`, ahead of what is
   left, and sets `yield` so the tract pauses first. Appending at `n_plan` would
   turn a mid-thought interruption into a postscript.

@@ -681,13 +681,16 @@
       }
       if (d.begin) {
         S.tractNext = 0;
-        tractOut(`Vocal tract: ${d.plan} glyphs · articulation ${Number(d.artic || 0).toFixed(2)} · ${d.frame_ms || 40} ms frames`);
+        const ipa = String(d.ipa || "").trim();
+        const shown = ipa.length > 72 ? ipa.slice(0, 72) + "…" : ipa;
+        tractOut(`Vocal tract: ${d.plan} words · /${shown}/ · articulation ${Number(d.artic || 0).toFixed(2)}`);
         return;
       }
       if (d.pcm) { tractPush(d.pcm, d.rate); S.tractFrames++; }
       if (d.interjects) S.tractInterjects = d.interjects;
       if (d.pcm || d.interjects) {
-        const bits = [`frame ${S.tractFrames}`, `${d.glyphs || 0} glyphs articulated`];
+        const bits = [`frame ${S.tractFrames}`];
+        if (d.ph) bits.push(`/${d.ph}/ ${Math.round(d.f0 || 0)} Hz`);
         if (S.tractInterjects) bits.push(`yielded ${S.tractInterjects}× to your voice`);
         tractOut(`Vocal tract: ${bits.join(" · ")}`);
       }

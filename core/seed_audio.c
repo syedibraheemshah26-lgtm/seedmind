@@ -603,8 +603,77 @@ static void vowel_formants(uint64_t h, float *f1, float *f2, float *f3) {
 }
 
 /* ------------------------------------------------------ articulatory tract
- * The tract is the only synthesiser. A glyph's 32-D point and phase angle are
- * mapped straight onto muscle targets; text never reaches this layer. */
+ * The tract is the only synthesiser. A reply is compiled into Mentalese
+ * glyphs; each glyph's English gloss is mapped to phonemes by a rule-based
+ * grapheme-to-phoneme pass, and every phoneme sets the muscles: formants,
+ * voicing, frication band, nasal port and stop closure. Coarticulation is the
+ * glide between them plus anticipation of the next vowel's locus. The sample
+ * loop never sees text. */
+
+enum {
+    PH_SIL, PH_P, PH_B, PH_T, PH_D, PH_K, PH_G,
+    PH_F, PH_V, PH_TH, PH_DH, PH_S, PH_Z, PH_SH, PH_ZH, PH_HH, PH_CH, PH_JH,
+    PH_M, PH_N, PH_NG, PH_L, PH_R, PH_W, PH_Y,
+    PH_IY, PH_IH, PH_EH, PH_AE, PH_AA, PH_AO, PH_UH, PH_UW, PH_AH, PH_ER,
+    PH_EY, PH_AY, PH_OY, PH_OW, PH_AW, PH_COUNT
+};
+
+enum { K_SIL, K_STOP, K_FRIC, K_NASAL, K_LIQ, K_VOWEL };
+
+typedef struct {
+    const char *name;
+    float f1, f2, f3, f4; /* formant locus */
+    float g1, g2;         /* end-of-segment glide (diphthongs) */
+    float voiced, noise, noise_hz, nasal;
+    float dur;
+    uint8_t kind;
+} sm_phon;
+
+static const sm_phon SM_PH[PH_COUNT] = {
+    /* name   F1    F2    F3    F4    g1    g2   vc    noise  nzHz  nasal  dur    kind */
+    {"_",     500, 1500, 2500, 3500,  500, 1500, 0.00f, 0.00f, 1000, 0.00f, 0.055f, K_SIL},
+    {"P",     400, 1100, 2300, 3400,  400, 1100, 0.00f, 0.95f,  900, 0.00f, 0.085f, K_STOP},
+    {"B",     380, 1050, 2250, 3400,  380, 1050, 1.00f, 0.55f,  800, 0.00f, 0.075f, K_STOP},
+    {"T",     420, 1700, 2600, 3400,  420, 1700, 0.00f, 0.95f, 3600, 0.00f, 0.080f, K_STOP},
+    {"D",     400, 1650, 2550, 3400,  400, 1650, 1.00f, 0.50f, 3000, 0.00f, 0.070f, K_STOP},
+    {"K",     450, 1900, 2500, 3400,  450, 1900, 0.00f, 0.90f, 2200, 0.00f, 0.085f, K_STOP},
+    {"G",     430, 1850, 2450, 3400,  430, 1850, 1.00f, 0.50f, 1800, 0.00f, 0.075f, K_STOP},
+    {"F",     480, 1400, 2400, 3500,  480, 1400, 0.00f, 0.55f, 4200, 0.00f, 0.095f, K_FRIC},
+    {"V",     470, 1350, 2350, 3500,  470, 1350, 1.00f, 0.38f, 3600, 0.00f, 0.080f, K_FRIC},
+    {"TH",    480, 1450, 2500, 3500,  480, 1450, 0.00f, 0.48f, 5200, 0.00f, 0.090f, K_FRIC},
+    {"DH",    470, 1400, 2450, 3500,  470, 1400, 1.00f, 0.32f, 4200, 0.00f, 0.070f, K_FRIC},
+    {"S",     500, 1600, 2600, 3600,  500, 1600, 0.00f, 0.90f, 6200, 0.00f, 0.100f, K_FRIC},
+    {"Z",     490, 1550, 2550, 3600,  490, 1550, 1.00f, 0.55f, 5200, 0.00f, 0.090f, K_FRIC},
+    {"SH",    520, 1800, 2500, 3500,  520, 1800, 0.00f, 0.85f, 3000, 0.00f, 0.105f, K_FRIC},
+    {"ZH",    510, 1750, 2450, 3500,  510, 1750, 1.00f, 0.55f, 2800, 0.00f, 0.095f, K_FRIC},
+    {"HH",    500, 1500, 2500, 3500,  500, 1500, 0.00f, 0.55f, 1600, 0.00f, 0.070f, K_FRIC},
+    {"CH",    500, 1700, 2500, 3500,  500, 1700, 0.00f, 0.85f, 3000, 0.00f, 0.115f, K_STOP},
+    {"JH",    490, 1700, 2450, 3500,  490, 1700, 1.00f, 0.62f, 2600, 0.00f, 0.100f, K_STOP},
+    {"M",     260, 1100, 2200, 3300,  260, 1100, 1.00f, 0.00f, 1000, 1.00f, 0.075f, K_NASAL},
+    {"N",     260, 1600, 2500, 3300,  260, 1600, 1.00f, 0.00f, 1000, 1.00f, 0.070f, K_NASAL},
+    {"NG",    260, 2000, 2600, 3300,  260, 2000, 1.00f, 0.00f, 1000, 1.00f, 0.078f, K_NASAL},
+    {"L",     380, 1300, 2700, 3400,  380, 1300, 1.00f, 0.00f, 1000, 0.18f, 0.070f, K_LIQ},
+    {"R",     440, 1200, 1600, 3300,  440, 1200, 1.00f, 0.00f, 1000, 0.10f, 0.070f, K_LIQ},
+    {"W",     320,  700, 2200, 3200,  320,  700, 1.00f, 0.00f, 1000, 0.00f, 0.060f, K_LIQ},
+    {"Y",     290, 2200, 3000, 3400,  290, 2200, 1.00f, 0.00f, 1000, 0.00f, 0.055f, K_LIQ},
+    {"IY",    270, 2290, 3010, 3500,  300, 2200, 1.00f, 0.00f, 1000, 0.00f, 0.135f, K_VOWEL},
+    {"IH",    390, 1990, 2550, 3400,  400, 1900, 1.00f, 0.00f, 1000, 0.00f, 0.105f, K_VOWEL},
+    {"EH",    530, 1840, 2480, 3400,  540, 1780, 1.00f, 0.00f, 1000, 0.00f, 0.115f, K_VOWEL},
+    {"AE",    660, 1720, 2410, 3400,  640, 1650, 1.00f, 0.00f, 1000, 0.00f, 0.135f, K_VOWEL},
+    {"AA",    730, 1090, 2440, 3400,  700, 1150, 1.00f, 0.00f, 1000, 0.00f, 0.145f, K_VOWEL},
+    {"AO",    570,  840, 2410, 3400,  560,  880, 1.00f, 0.00f, 1000, 0.00f, 0.140f, K_VOWEL},
+    {"UH",    440, 1020, 2240, 3300,  450, 1050, 1.00f, 0.00f, 1000, 0.00f, 0.105f, K_VOWEL},
+    {"UW",    300,  870, 2240, 3300,  320,  900, 1.00f, 0.00f, 1000, 0.00f, 0.125f, K_VOWEL},
+    {"AH",    640, 1190, 2390, 3400,  620, 1250, 1.00f, 0.00f, 1000, 0.00f, 0.095f, K_VOWEL},
+    {"ER",    490, 1350, 1690, 3300,  480, 1400, 1.00f, 0.00f, 1000, 0.00f, 0.120f, K_VOWEL},
+    {"EY",    400, 1900, 2550, 3400,  350, 2250, 1.00f, 0.00f, 1000, 0.00f, 0.150f, K_VOWEL},
+    {"AY",    700, 1200, 2500, 3400,  400, 2100, 1.00f, 0.00f, 1000, 0.00f, 0.155f, K_VOWEL},
+    {"OY",    520,  900, 2400, 3400,  360, 1900, 1.00f, 0.00f, 1000, 0.00f, 0.155f, K_VOWEL},
+    {"OW",    470,  820, 2400, 3400,  340,  900, 1.00f, 0.00f, 1000, 0.00f, 0.150f, K_VOWEL},
+    {"AW",    700, 1100, 2400, 3400,  450,  850, 1.00f, 0.00f, 1000, 0.00f, 0.155f, K_VOWEL},
+};
+
+const char *sm_ph_name(int ph) { return (ph >= 0 && ph < PH_COUNT) ? SM_PH[ph].name : "_"; }
 
 static float tract_noise(uint64_t *r) {
     *r = *r * 6364136223846793005ull + 1442695040888963407ull;
@@ -613,7 +682,9 @@ static float tract_noise(uint64_t *r) {
 
 static float tract01(float x) { return x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x); }
 
-/* Motor maturity: coos in the womb, fluent speech once grown and practised. */
+static char tract_lower(char c) { return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c; }
+
+/* Motor maturity: coos in the womb, crisp consonants once grown and practised. */
 float sm_tract_articulation(const sm_brain *b) {
     int age = sm_speech_age(b);
     float a = 0.16f + 0.24f * (float)(age < 0 ? 0 : age > 3 ? 3 : age);
@@ -624,70 +695,446 @@ float sm_tract_articulation(const sm_brain *b) {
 }
 
 static float tract_base_pitch(const sm_brain *b, float artic) {
-    static const float base[4] = {380.0f, 310.0f, 255.0f, 200.0f};
+    static const float base[4] = {430.0f, 380.0f, 300.0f, 235.0f};
     int age = sm_speech_age(b);
     int mood = (int)b->meta.mood_id;
     float f0 = base[age < 0 ? 0 : age > 3 ? 3 : age];
-    if (mood == SM_MOOD_PLAYFUL) f0 *= 1.10f;
-    else if (mood == SM_MOOD_FRANK) f0 *= 0.94f;
+    if (mood == SM_MOOD_PLAYFUL) f0 *= 1.08f;
+    else if (mood == SM_MOOD_FRANK) f0 *= 0.95f;
     else if (mood == SM_MOOD_REFLECTIVE) f0 *= 0.97f;
-    if (b->audio.self_pitch > 1.0f) f0 = 0.70f * f0 + 0.30f * b->audio.self_pitch;
-    return f0 * (1.15f - 0.15f * artic);
+    if (b->audio.self_pitch > 1.0f) f0 = 0.75f * f0 + 0.25f * b->audio.self_pitch;
+    return f0 * (1.14f - 0.14f * artic);
 }
 
-/* Glyph -> muscle targets. p[0..3] place the tongue body and lip opening,
- * p[4] opens the nasal port, theta bends pitch and breath, and the lexeme's
- * energy becomes stress. A cooing tract only reaches F1/F2 with a wide
- * bandwidth; a fluent one articulates all four formants tightly. */
-static void tract_targets(sm_brain *b, sm_tract *t, uint32_t id, float stress) {
+/* --------------------------------------------------- grapheme to phoneme
+ * A compact rule pass: trigraphs and digraphs first, then silent e, magic e,
+ * r-coloured vowels, then single letters. It is not a dictionary, but it is
+ * enough to make the seed's glosses followable by ear. */
+
+static int ph_emit(uint8_t *ph, float *st, int o, int max, int p, float s) {
+    if (o < max) {
+        ph[o] = (uint8_t)p;
+        st[o] = s;
+        return o + 1;
+    }
+    return max;
+}
+
+static int is_vow(char c) { return c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u'; }
+static int is_cons(char c) { return c >= 'a' && c <= 'z' && !is_vow(c); }
+
+static int long_vowel(char v) {
+    switch (v) {
+    case 'a': return PH_EY;
+    case 'e': return PH_IY;
+    case 'i': return PH_AY;
+    case 'o': return PH_OW;
+    case 'u': return PH_UW;
+    default: return PH_AH;
+    }
+}
+
+static int short_vowel(char v) {
+    switch (v) {
+    case 'a': return PH_AE;
+    case 'e': return PH_EH;
+    case 'i': return PH_IH;
+    case 'o': return PH_AA;
+    case 'u': return PH_AH;
+    default: return PH_IH;
+    }
+}
+
+static int ph_id(const char *code) {
+    int i;
+    for (i = 0; i < PH_COUNT; i++)
+        if (!strcmp(SM_PH[i].name, code)) return i;
+    return -1;
+}
+
+/* The function words and greetings that carry most of a sentence's rhythm.
+ * A rule pass cannot get these right (the, of, you, was), so they are spelled
+ * out once, in phonemes. */
+static const struct { const char *w; const char *p; } SM_SMALL[] = {
+    {"a", "AH"},         {"an", "AE N"},       {"the", "DH AH"},
+    {"of", "AH V"},      {"to", "T UW"},       {"is", "IH Z"},
+    {"are", "AA R"},     {"was", "W AH Z"},    {"were", "W ER"},
+    {"you", "Y UW"},     {"i", "AY"},          {"and", "AE N D"},
+    {"in", "IH N"},      {"it", "IH T"},       {"that", "DH AE T"},
+    {"this", "DH IH S"}, {"for", "F AO R"},    {"on", "AA N"},
+    {"with", "W IH DH"}, {"he", "HH IY"},      {"she", "SH IY"},
+    {"we", "W IY"},      {"they", "DH EY"},    {"my", "M AY"},
+    {"your", "Y AO R"},  {"do", "D UW"},       {"be", "B IY"},
+    {"not", "N AA T"},   {"but", "B AH T"},    {"or", "AO R"},
+    {"as", "AE Z"},      {"at", "AE T"},       {"by", "B AY"},
+    {"from", "F R AH M"},{"have", "HH AE V"},  {"has", "HH AE Z"},
+    {"me", "M IY"},      {"so", "S OW"},       {"no", "N OW"},
+    {"yes", "Y EH S"},   {"hello", "HH AH L OW"}, {"hi", "HH AY"},
+    {"what", "W AH T"},  {"why", "W AY"},      {"how", "HH AW"},
+    {"there", "DH EH R"},{"here", "HH IY R"},  {"glad", "G L AE D"},
+    {"friend", "F R EH N D"}, {"good", "G UH D"}, {"see", "S IY"},
+    {"love", "L AH V"},  {"thank", "TH AE NG K"}, {"saw", "S AO"},
+};
+
+static int small_word(const char *w, int n, uint8_t *ph, float *st, int o, int max, float ws) {
+    size_t k;
+    for (k = 0; k < sizeof(SM_SMALL) / sizeof(SM_SMALL[0]); k++) {
+        const char *p;
+        int syl = 0;
+        if ((int)strlen(SM_SMALL[k].w) != n) continue;
+        if (strncmp(SM_SMALL[k].w, w, (size_t)n)) continue;
+        p = SM_SMALL[k].p;
+        while (*p && o < max) {
+            char code[4];
+            int id, len = 0;
+            while (*p == ' ') p++;
+            while (*p && *p != ' ' && len < 3) code[len++] = *p++;
+            code[len] = '\0';
+            id = ph_id(code);
+            if (id > 0) {
+                o = ph_emit(ph, st, o, max, id, syl ? ws * 0.7f : ws);
+                if (SM_PH[id].kind == K_VOWEL) syl++;
+            }
+        }
+        return o;
+    }
+    return -1;
+}
+
+static int g2p_word(const char *src, int n, uint8_t *ph, float *st, int o, int max, float ws) {
+    int i = 0, syl = 0, hit;
+    char buf[40];
+    const char *w;
+    if (n > (int)sizeof(buf) - 1) n = (int)sizeof(buf) - 1;
+    for (i = 0; i < n; i++) buf[i] = tract_lower(src[i]);
+    buf[n] = '\0';
+    w = buf;
+    hit = small_word(w, n, ph, st, o, max, ws);
+    if (hit >= 0) return hit;
+    i = 0;
+    while (i < n && o < max) {
+        char c = w[i];
+        char c1 = (i + 1 < n) ? w[i + 1] : '\0';
+        char c2 = (i + 2 < n) ? w[i + 2] : '\0';
+        char c3 = (i + 3 < n) ? w[i + 3] : '\0';
+        float s = (syl == 0) ? ws : ws * 0.62f;
+        int adv = 1, p = -1;
+
+        if (c == 't' && c1 == 'i' && c2 == 'o' && c3 == 'n') {
+            o = ph_emit(ph, st, o, max, PH_SH, s);
+            o = ph_emit(ph, st, o, max, PH_AH, s * 0.6f);
+            p = PH_N; adv = 4;
+        } else if (c == 's' && c1 == 'i' && c2 == 'o' && c3 == 'n') {
+            o = ph_emit(ph, st, o, max, PH_ZH, s);
+            o = ph_emit(ph, st, o, max, PH_AH, s * 0.6f);
+            p = PH_N; adv = 4;
+        } else if (c == 't' && c1 == 'u' && c2 == 'r' && c3 == 'e') {
+            o = ph_emit(ph, st, o, max, PH_CH, s);
+            p = PH_ER; adv = 4;
+        } else if (c == 't' && c1 == 'c' && c2 == 'h') {
+            p = PH_CH; adv = 3;
+        } else if (c == 'd' && c1 == 'g' && c2 == 'e') {
+            p = PH_JH; adv = 3;
+        } else if (c == 'e' && c1 == 'i' && c2 == 'g' && c3 == 'h') {
+            p = PH_EY; adv = 4;
+        } else if (c == 'i' && c1 == 'g' && c2 == 'h') {
+            p = PH_AY; adv = 3;
+        } else if ((c == 'a' || c == 'o') && c1 == 'u' && c2 == 'g' && c3 == 'h') {
+            p = PH_AO; adv = 4;
+        } else if (c == 'c' && c1 == 'k') {
+            p = PH_K; adv = 2;
+        } else if (c == 's' && c1 == 'h') {
+            p = PH_SH; adv = 2;
+        } else if (c == 'c' && c1 == 'h') {
+            p = PH_CH; adv = 2;
+        } else if (c == 't' && c1 == 'h') {
+            p = (n <= 4 && c == 't' && i == 0) ? PH_DH : PH_TH;
+            adv = 2;
+        } else if (c == 'p' && c1 == 'h') {
+            p = PH_F; adv = 2;
+        } else if (c == 'w' && c1 == 'h') {
+            p = PH_W; adv = 2;
+        } else if (c == 'n' && c1 == 'g') {
+            if (c2 == 'e') {
+                o = ph_emit(ph, st, o, max, PH_N, s);
+                p = PH_JH; adv = 3;
+            } else {
+                p = PH_NG; adv = 2;
+            }
+        } else if (c == 'q' && c1 == 'u') {
+            o = ph_emit(ph, st, o, max, PH_K, s);
+            p = PH_W; adv = 2;
+        } else if (i == 0 && c == 'k' && c1 == 'n') {
+            p = PH_N; adv = 2;
+        } else if (i == 0 && c == 'w' && c1 == 'r') {
+            p = PH_R; adv = 2;
+        } else if (c == 'g' && c1 == 'h') {
+            adv = 2; /* silent */
+        } else if (c == 'e' && c1 == 'e') {
+            p = PH_IY; adv = 2;
+        } else if (c == 'e' && c1 == 'a' && c2 == 'r') {
+            o = ph_emit(ph, st, o, max, PH_IY, s);
+            p = PH_R; adv = 3;
+        } else if (c == 'e' && c1 == 'a') {
+            p = (c2 == 'd' || c2 == 't') ? PH_EH : PH_IY;
+            adv = 2;
+        } else if (c == 'a' && (c1 == 'i' || c1 == 'y')) {
+            p = PH_EY; adv = 2;
+        } else if (c == 'o' && c1 == 'a') {
+            p = PH_OW; adv = 2;
+        } else if (c == 'o' && c1 == 'o') {
+            p = PH_UW; adv = 2;
+        } else if (c == 'o' && c1 == 'u') {
+            p = (i + 2 == n) ? PH_UW : PH_AW; /* you, soup vs. out, house */
+            adv = 2;
+        } else if (c == 'o' && c1 == 'w') {
+            p = PH_OW; adv = 2;
+        } else if (c == 'o' && (c1 == 'i' || c1 == 'y')) {
+            p = PH_OY; adv = 2;
+        } else if (c == 'a' && (c1 == 'u' || c1 == 'w')) {
+            p = PH_AO; adv = 2;
+        } else if (c == 'e' && c1 == 'i') {
+            p = PH_EY; adv = 2;
+        } else if (c == 'i' && c1 == 'e') {
+            p = PH_IY; adv = 2;
+        } else if (c == 'u' && (c1 == 'e' || c1 == 'i')) {
+            p = PH_UW; adv = 2;
+        } else if (c == 'a' && c1 == 'r') {
+            o = ph_emit(ph, st, o, max, PH_AA, s);
+            p = PH_R; adv = 2;
+        } else if ((c == 'e' || c == 'i' || c == 'u') && c1 == 'r') {
+            p = PH_ER; adv = 2;
+        } else if (c == 'o' && c1 == 'r') {
+            o = ph_emit(ph, st, o, max, PH_AO, s);
+            p = PH_R; adv = 2;
+        } else if (c == 'e' && i == n - 1 && n > 2) {
+            adv = 1; /* silent final e */
+        } else if (is_vow(c) && is_cons(c1) && c1 != 'r' && c1 != 'w' && c1 != 'y' && c2 == 'e' &&
+                   i + 3 == n) {
+            p = long_vowel(c);
+            adv = 1;
+        } else if (is_vow(c)) {
+            p = short_vowel(c);
+            adv = 1;
+        } else if (c == 'y') {
+            if (i == 0) p = PH_Y;
+            else if (i == n - 1) p = PH_IY;
+            else p = PH_IH;
+            adv = 1;
+        } else if (c == 'b') {
+            p = PH_B;
+        } else if (c == 'c') {
+            p = (c1 == 'e' || c1 == 'i' || c1 == 'y') ? PH_S : PH_K;
+        } else if (c == 'd') {
+            p = PH_D;
+        } else if (c == 'f') {
+            p = PH_F;
+        } else if (c == 'g') {
+            p = (c1 == 'e' || c1 == 'i' || c1 == 'y') ? PH_JH : PH_G;
+        } else if (c == 'h') {
+            p = PH_HH;
+        } else if (c == 'j') {
+            p = PH_JH;
+        } else if (c == 'k') {
+            p = PH_K;
+        } else if (c == 'l') {
+            p = PH_L;
+        } else if (c == 'm') {
+            p = PH_M;
+        } else if (c == 'n') {
+            p = PH_N;
+        } else if (c == 'p') {
+            p = PH_P;
+        } else if (c == 'q') {
+            p = PH_K;
+        } else if (c == 'r') {
+            p = PH_R;
+        } else if (c == 's') {
+            p = PH_S;
+        } else if (c == 't') {
+            p = PH_T;
+        } else if (c == 'v') {
+            p = PH_V;
+        } else if (c == 'w') {
+            p = PH_W;
+        } else if (c == 'x') {
+            o = ph_emit(ph, st, o, max, PH_K, s);
+            p = PH_S;
+        } else if (c == 'z') {
+            p = PH_Z;
+        }
+        if (p >= 0) {
+            if (SM_PH[p].kind == K_VOWEL || SM_PH[p].kind == K_NASAL || SM_PH[p].kind == K_LIQ)
+                syl++;
+            o = ph_emit(ph, st, o, max, p, s);
+        }
+        i += adv;
+    }
+    return o;
+}
+
+/* One glyph's English gloss -> the phoneme queue of the current word. */
+static void compile_gloss(sm_brain *b, sm_tract *t, uint32_t id, float stress) {
+    char text[SM_GLOSS_CAP];
+    int i = 0, o = 0, len;
     sm_point pt;
-    float th, r, u, v, w, x, base, warmth = b->meta.harmony;
+    float th, r;
+
     if (id > 0 && id < b->meta.lex_count) {
+        snprintf(text, sizeof(text), "%s", b->lex[id].gloss);
         pt = b->lex[id].pos;
         th = b->lex[id].phase * 6.2831853f;
-        stress *= 0.70f + 0.60f * b->lex[id].energy;
+        stress *= 0.75f + 0.50f * b->lex[id].energy;
     } else {
+        snprintf(text, sizeof(text), "ah");
         sm_point_from_hash(0x5EED5EEDu + id, &pt);
         th = 1.7f;
     }
     r = sm_norm(&pt);
-    u = 0.5f + 0.5f * tanhf(2.2f * pt.p[0]);
-    v = 0.5f + 0.5f * tanhf(2.2f * pt.p[1]);
-    w = 0.5f + 0.5f * tanhf(2.2f * pt.p[2]);
-    x = 0.5f + 0.5f * tanhf(2.2f * pt.p[3]);
-    base = tract_base_pitch(b, t->artic);
-    t->t_f0 = base * (1.0f + 0.30f * (r - 0.5f)) * (1.0f + 0.05f * sinf(th)) *
-              (0.86f + 0.28f * stress);
-    t->t_f1 = 250.0f + 560.0f * (1.0f - u) + 45.0f * cosf(th);
-    t->t_f2 = 720.0f + 1500.0f * v + 70.0f * sinf(th);
-    t->t_f3 = 2350.0f + 620.0f * w;
-    t->t_f4 = 3300.0f + 380.0f * x;
-    t->t_breath = tract01(0.05f + 0.35f * (1.0f - t->artic) + 0.12f * fabsf(sinf(th)) +
-                          0.18f * (1.0f - warmth));
-    t->t_nasal = 0.30f * (0.5f + 0.5f * tanhf(3.0f * pt.p[4]));
-    t->t_amp = 0.30f * (0.80f + 0.40f * stress);
+    t->pros_f0 = tract_base_pitch(b, t->artic) * (1.0f + 0.28f * (r - 0.5f)) *
+                 (1.0f + 0.05f * sinf(th));
+    t->pros_breath = tract01(0.05f + 0.30f * (1.0f - t->artic) + 0.10f * fabsf(sinf(th)) +
+                             0.15f * (1.0f - b->meta.harmony));
+    t->pros_pace = 1.0f + 0.16f * cosf(th) - 0.10f * t->artic;
+
+    t->n_ph = 0;
+    t->ph_at = 0;
+    len = (int)strlen(text);
+    while (i < len && o < SM_PH_MAX) {
+        int start, wlen;
+        while (i < len && !((text[i] >= 'a' && text[i] <= 'z') || (text[i] >= 'A' && text[i] <= 'Z')))
+            i++;
+        start = i;
+        while (i < len && ((text[i] >= 'a' && text[i] <= 'z') || (text[i] >= 'A' && text[i] <= 'Z')))
+            i++;
+        wlen = i - start;
+        if (wlen <= 0) continue;
+        if (o > 0) o = ph_emit(t->ph, t->ph_stress, o, SM_PH_MAX, PH_SIL, 0.0f);
+        o = g2p_word(text + start, wlen, t->ph, t->ph_stress, o, SM_PH_MAX, stress);
+    }
+    if (o == 0) o = ph_emit(t->ph, t->ph_stress, 0, SM_PH_MAX, PH_AH, stress);
+    t->n_ph = (uint16_t)o;
+}
+/* ------------------------------------------------------------ sequencing */
+
+static const sm_phon *next_vowel(const sm_tract *t) {
+    int i;
+    for (i = t->ph_at; i < (int)t->n_ph && i < t->ph_at + 8; i++)
+        if (SM_PH[t->ph[i]].kind == K_VOWEL) return &SM_PH[t->ph[i]];
+    return NULL;
+}
+
+/* Phoneme -> muscle targets, with anticipation of the following vowel. */
+static void phon_targets(sm_brain *b, sm_tract *t, uint8_t ph, float stress) {
+    const sm_phon *P = &SM_PH[ph];
+    const sm_phon *N = (P->kind == K_VOWEL) ? NULL : next_vowel(t);
+    float art = t->artic, blend = 0.30f + 0.30f * art;
+    float f1 = P->f1, f2 = P->f2, f3 = P->f3, f4 = P->f4;
+    float prog = t->n_plan ? (float)t->at / (float)t->n_plan : 0.0f;
+    float f0;
+
+    (void)b;
+    if (N) {
+        f1 = (1.0f - blend) * P->f1 + blend * N->f1;
+        f2 = (1.0f - blend) * P->f2 + blend * N->f2;
+        f3 = (1.0f - blend) * P->f3 + blend * N->f3;
+        f4 = (1.0f - blend) * P->f4 + blend * N->f4;
+    }
+    t->t_f1 = f1;
+    t->t_f2 = f2;
+    t->t_f3 = f3;
+    t->t_f4 = f4;
+    t->g1 = (P->kind == K_VOWEL) ? P->g1 : f1;
+    t->g2 = (P->kind == K_VOWEL) ? P->g2 : f2;
+
+    f0 = t->pros_f0 * (0.88f + 0.24f * stress);
+    if (t->question && t->at + 1 >= t->n_plan) f0 *= 1.16f; /* rising question tail */
+    else f0 *= 1.0f - 0.10f * prog;                        /* statement falls */
+    t->t_f0 = f0;
+
+    t->t_voicing = P->voiced * (0.60f + 0.40f * art);
+    t->t_noise = P->noise * (0.28f + 0.72f * art); /* soft consonants in the womb */
+    t->t_noise_hz = P->noise_hz;
+    t->t_nasal = P->nasal;
+    t->t_breath = t->pros_breath;
+    t->t_amp = (P->kind == K_VOWEL ? 0.34f : 0.29f) * (0.82f + 0.30f * stress);
+    t->kind = P->kind;
+    t->voiced_ph = P->voiced > 0.5f ? 1 : 0;
+    t->cur_ph = ph;
+    t->seg_len = P->dur * (1.45f - 0.45f * art) * t->pros_pace * (0.85f + 0.35f * stress);
 }
 
 static void tract_next(sm_brain *b, sm_tract *t) {
-    uint32_t id;
-    float stress, frac;
-    if (t->at >= t->n_plan) {
+    int guard = 0;
+    while (t->ph_at >= t->n_ph && guard++ < 64) {
+        uint32_t id;
+        float stress;
+        if (t->at >= t->n_plan) {
+            t->active = 0;
+            t->phonating = 0;
+            return;
+        }
+        id = t->plan[t->at];
+        stress = t->stress[t->at];
+        t->at++;
+        if (id >= b->meta.lex_count) id = 0;
+        compile_gloss(b, t, id, stress);
+        t->glyphs++;
+    }
+    if (t->ph_at >= t->n_ph) {
         t->active = 0;
         t->phonating = 0;
         return;
     }
-    id = t->plan[t->at];
-    stress = t->stress[t->at];
-    t->at++;
-    if (id >= b->meta.lex_count) id = 0;
-    tract_targets(b, t, id, stress);
-    frac = (float)(((id * 2654435761u) >> 9) & 255u) / 255.0f;
-    t->seg_len = (0.215f - 0.115f * t->artic) * (0.85f + 0.30f * frac) *
-                 (stress > 1.05f ? 1.10f : 1.0f);
+    {
+        uint8_t ph = t->ph[t->ph_at];
+        float stress = t->ph_stress[t->ph_at];
+        t->ph_at++;
+        phon_targets(b, t, ph, stress);
+        t->phonemes++;
+    }
     t->seg_t = 0.0f;
     t->phonating = 1;
-    t->onset = 0.9f;
-    t->glyphs++;
+}
+
+/* The phoneme string a reply compiles to, for the UI and for tests. */
+int sm_voice_ipa(sm_brain *b, const char *text, char *out, int cap) {
+    int ids[64], n, i, k, o = 0;
+    uint8_t ph[SM_PH_MAX];
+    float st[SM_PH_MAX];
+    if (cap <= 0) return 0;
+    out[0] = '\0';
+    n = (text && text[0]) ? sm_mentalese_encode(b, text, ids, 64) : 0;
+    for (i = 0; i < n && o < cap - 8; i++) {
+        char gloss[SM_GLOSS_CAP];
+        int len, p = 0;
+        if (ids[i] <= 0 || ids[i] >= (int)b->meta.lex_count) continue;
+        snprintf(gloss, sizeof(gloss), "%s", b->lex[ids[i]].gloss);
+        len = (int)strlen(gloss);
+        while (p < len) {
+            int start, wlen, np;
+            while (p < len && !((gloss[p] >= 'a' && gloss[p] <= 'z') ||
+                                (gloss[p] >= 'A' && gloss[p] <= 'Z')))
+                p++;
+            start = p;
+            while (p < len && ((gloss[p] >= 'a' && gloss[p] <= 'z') ||
+                               (gloss[p] >= 'A' && gloss[p] <= 'Z')))
+                p++;
+            wlen = p - start;
+            if (wlen <= 0) continue;
+            np = g2p_word(gloss + start, wlen, ph, st, 0, SM_PH_MAX, 1.0f);
+            for (k = 0; k < np && o < cap - 8; k++) {
+                const char *nm = sm_ph_name(ph[k]);
+                int l = (int)strlen(nm);
+                if (o && out[o - 1] != ' ') out[o++] = ' ';
+                memcpy(out + o, nm, (size_t)l);
+                o += l;
+                out[o++] = ' ';
+            }
+        }
+    }
+    out[o] = '\0';
+    return o;
 }
 
 void sm_voice_stop(sm_brain *b) {
@@ -700,32 +1147,25 @@ int sm_voice_active(const sm_brain *b) { return b->tract.active ? 1 : 0; }
 
 int sm_voice_begin(sm_brain *b, const char *text) {
     sm_tract *t = &b->tract;
-    int ids[64], n = 0, i, k, o = 0;
+    int ids[64], n = 0, i, o = 0;
     float artic = sm_tract_articulation(b);
 
     memset(t, 0, sizeof(*t));
     t->artic = artic;
     t->rng = b->meta.rng ^ ((uint64_t)sm_hash64(text, strlen(text)) << 1);
+    t->question = (text && strchr(text, '?')) ? 1 : 0;
     if (text && text[0]) n = sm_mentalese_encode(b, text, ids, 64);
     if (n <= 0) {
-        /* Nothing to say in words: articulate what it is currently holding. */
         for (i = 0; i < (int)b->n_focus && o < 8; i++) ids[o++] = (int)b->focus[i];
         if (o == 0 && b->meta.lex_count > 1) ids[o++] = 1;
         n = o;
         o = 0;
     }
     for (i = 0; i < n && o < SM_VOICE_PLAN; i++) {
-        const sm_lexeme *L;
-        int syl;
         if (ids[i] <= 0 || ids[i] >= (int)b->meta.lex_count) continue;
-        L = &b->lex[ids[i]];
-        syl = 1 + (int)(L->amp * 2.0f);
-        if (syl > 3) syl = 3;
-        for (k = 0; k < syl && o < SM_VOICE_PLAN; k++) {
-            t->plan[o] = (uint32_t)ids[i];
-            t->stress[o] = (k == 0 ? 1.0f : 0.74f);
-            o++;
-        }
+        t->plan[o] = (uint32_t)ids[i];
+        t->stress[o] = 1.0f;
+        o++;
     }
     if (o == 0) return 0;
     t->n_plan = (uint16_t)o;
@@ -734,11 +1174,12 @@ int sm_voice_begin(sm_brain *b, const char *text) {
     t->gap_len = 0.03f;
     t->f0 = tract_base_pitch(b, artic);
     t->f1 = 500.0f;
-    t->f2 = 1200.0f;
-    t->f3 = 2400.0f;
-    t->f4 = 3300.0f;
+    t->f2 = 1500.0f;
+    t->f3 = 2500.0f;
+    t->f4 = 3400.0f;
     t->breath = 0.2f;
     t->amp = 0.3f;
+    t->voicing = 1.0f;
     t->last_yield_at = -10.0f;
     tract_next(b, t);
     return (int)t->n_plan;
@@ -748,7 +1189,10 @@ int sm_voice_begin(sm_brain *b, const char *text) {
 int sm_voice_frame(sm_brain *b, int16_t *out, int max_samples, int *rate) {
     sm_tract *t = &b->tract;
     const float dt = 1.0f / (float)SM_VOICE_RATE_HZ;
-    float glide = 1.0f - expf(-dt / (0.045f - 0.035f * t->artic));
+    float gtau = 0.030f - 0.018f * t->artic; /* formant glide 30 -> 12 ms */
+    float glide = 1.0f - expf(-dt / gtau);
+    float vtau = 0.012f - 0.005f * t->artic;
+    float vglide = 1.0f - expf(-dt / vtau);
     float gain = sm_voice_gain(b);
     int n = SM_VOICE_FRAME_SAMPLES, i;
 
@@ -760,7 +1204,7 @@ int sm_voice_frame(sm_brain *b, int16_t *out, int max_samples, int *rate) {
         return 0;
     }
     for (i = 0; i < n; i++) {
-        float env = 0.0f, src, asp, vib, jit, shim, v;
+        float env = 1.0f, u, voic, nz, amp, src, exc, v, vib, jit, shim, f1t, f2t, band, nzr;
         if (t->yield > 0.0f) {
             t->yield -= dt;
             t->clock += dt;
@@ -779,54 +1223,93 @@ int sm_voice_frame(sm_brain *b, int16_t *out, int max_samples, int *rate) {
         if (t->seg_t >= t->seg_len) {
             t->phonating = 0;
             t->gap_t = 0.0f;
-            t->gap_len = 0.018f + 0.055f * (1.0f - t->artic);
+            t->gap_len = 0.010f + 0.030f * (1.0f - t->artic);
             out[i] = (int16_t)(tract_noise(&t->rng) * 0.004f * 32767.0f);
             continue;
         }
-        {
-            float u = t->seg_t / t->seg_len;
-            env = u < 0.12f ? u / 0.12f : (u > 0.84f ? (1.0f - u) / 0.16f : 1.0f);
-            if (env < 0.0f) env = 0.0f;
-        }
+        u = t->seg_t / t->seg_len;
+
+        /* coarticulation: formants and voicing glide, they never step */
+        f1t = t->t_f1 + (t->g1 - t->t_f1) * u;
+        f2t = t->t_f2 + (t->g2 - t->t_f2) * u;
         t->f0 += (t->t_f0 - t->f0) * glide;
-        t->f1 += (t->t_f1 - t->f1) * glide;
-        t->f2 += (t->t_f2 - t->f2) * glide;
+        t->f1 += (f1t - t->f1) * glide;
+        t->f2 += (f2t - t->f2) * glide;
         t->f3 += (t->t_f3 - t->f3) * glide;
         t->f4 += (t->t_f4 - t->f4) * glide;
+        t->voicing += (t->t_voicing - t->voicing) * vglide;
+        t->noise += (t->t_noise - t->noise) * vglide;
+        t->noise_hz += (t->t_noise_hz - t->noise_hz) * vglide;
         t->breath += (t->t_breath - t->breath) * glide;
         t->nasal += (t->t_nasal - t->nasal) * glide;
         t->amp += (t->t_amp - t->amp) * glide;
+
+        voic = t->voicing;
+        nz = t->noise;
+        amp = t->amp;
+        if (t->kind == K_STOP) {
+            /* A mature tract closes completely and releases sharply. A cooing
+             * one leaks a voiced murmur through the closure and bursts softly. */
+            float leak = 0.04f + 0.16f * (1.0f - t->artic);
+            if (u < 0.40f) { /* closure */
+                voic *= t->voiced_ph ? (0.30f + 0.25f * (1.0f - t->artic)) : 0.0f;
+                voic += leak * 0.6f; /* an infant hums through its closures */
+                nz = 0.0f;
+                amp *= 0.55f;
+            } else if (u < 0.58f) { /* release burst */
+                voic *= t->voiced_ph ? 0.40f : leak * 2.0f;
+                amp *= 1.0f + 0.30f * t->artic;
+            } else { /* aspiration into the vowel */
+                float r = (u - 0.58f) / 0.42f;
+                voic *= 1.0f - 0.5f * r;
+                nz *= 0.55f * (1.0f - r);
+            }
+        } else if (t->kind == K_FRIC) {
+            env = u < 0.15f ? u / 0.15f : (u > 0.85f ? (1.0f - u) / 0.15f : 1.0f);
+            voic *= 0.85f;
+        } else if (t->kind == K_SIL) {
+            voic = 0.0f;
+            nz = 0.0f;
+            amp = 0.0f;
+        } else {
+            env = u < 0.12f ? u / 0.12f : (u > 0.84f ? (1.0f - u) / 0.16f : 1.0f);
+        }
+        if (env < 0.0f) env = 0.0f;
+
         t->clock += dt;
-        vib = 1.0f + (0.020f - 0.008f * t->artic) *
+        vib = 1.0f + (0.020f - 0.010f * t->artic) *
                          sinf(6.2831853f * (4.6f + 1.4f * t->artic) * t->clock);
-        jit = 1.0f + (0.012f - 0.008f * t->artic) * tract_noise(&t->rng);
-        shim = 1.0f + (0.10f - 0.06f * t->artic) * tract_noise(&t->rng);
+        jit = 1.0f + (0.010f - 0.007f * t->artic) * tract_noise(&t->rng);
+        shim = 1.0f + (0.08f - 0.05f * t->artic) * tract_noise(&t->rng);
         t->phase += t->f0 * vib * jit * dt;
         if (t->phase >= 1.0f) t->phase -= floorf(t->phase);
         src = 2.0f * t->phase - 1.0f;
         src = src - 0.35f * src * src * src;
-        if (t->onset > 0.0f) {
-            /* consonant-like release: a noise burst just before the vowel */
-            src += tract_noise(&t->rng) * t->onset * (0.9f - 0.6f * t->artic);
-            t->onset -= dt * 90.0f;
-            if (t->onset < 0.0f) t->onset = 0.0f;
-        }
-        asp = tract_noise(&t->rng) * t->breath;
-        v = resonator(src * 0.62f + asp, &t->y1[0], &t->y2[0], t->f1,
+        /* lip radiation: one-pole pre-emphasis lifts F2-F4 back into hearing */
+        exc = src - 0.92f * t->src_prev;
+        t->src_prev = src;
+        src = exc;
+
+        nzr = tract_noise(&t->rng);
+        band = resonator(nzr, &t->y1[5], &t->y2[5], t->noise_hz,
+                         800.0f + 700.0f * (1.0f - t->artic), SM_VOICE_RATE_HZ);
+        exc = (src * voic + band * nz * 1.6f + nzr * t->breath * 0.25f) * 0.02f;
+
+        /* A cascade, not a parallel bank: each formant is a pole in series, so
+         * F2 keeps its own peak instead of being buried under F1's. */
+        v = resonator(exc, &t->y1[0], &t->y2[0], t->f1,
                       90.0f - 40.0f * t->artic, SM_VOICE_RATE_HZ);
-        v += resonator(src * 0.30f, &t->y1[1], &t->y2[1], t->f2,
-                       130.0f - 60.0f * t->artic, SM_VOICE_RATE_HZ) *
-             (0.55f + 0.35f * t->artic);
-        v += resonator(src * 0.14f, &t->y1[2], &t->y2[2], t->f3,
-                       220.0f - 100.0f * t->artic, SM_VOICE_RATE_HZ) *
-             (0.10f + 0.20f * t->artic);
-        v += resonator(src * 0.08f, &t->y1[3], &t->y2[3], t->f4,
-                       300.0f - 120.0f * t->artic, SM_VOICE_RATE_HZ) *
-             (0.04f + 0.14f * t->artic);
-        v += resonator(src * 0.18f, &t->y1[4], &t->y2[4], 260.0f, 200.0f,
-                       SM_VOICE_RATE_HZ) * t->nasal;
+        v = resonator(v, &t->y1[1], &t->y2[1], t->f2,
+                      130.0f - 60.0f * t->artic, SM_VOICE_RATE_HZ);
+        v = resonator(v, &t->y1[2], &t->y2[2], t->f3,
+                      220.0f - 100.0f * t->artic, SM_VOICE_RATE_HZ);
+        v = resonator(v, &t->y1[3], &t->y2[3], t->f4,
+                      300.0f - 120.0f * t->artic, SM_VOICE_RATE_HZ);
+        v += resonator(exc, &t->y1[4], &t->y2[4], 260.0f, 200.0f, SM_VOICE_RATE_HZ) *
+             t->nasal * 0.35f;
+        v *= 0.70f;
         v = v / (1.0f + fabsf(v));
-        v *= env * t->amp * shim * gain;
+        v *= env * amp * shim * gain;
         out[i] = (int16_t)(v * 32767.0f);
     }
     t->frames++;
@@ -840,8 +1323,6 @@ void sm_voice_interject(sm_brain *b, const uint32_t *ids, int n, float emphasis)
     if (!t->active || !ids || n <= 0) return;
     t->yield = 0.15f + 0.05f * (float)n;
     t->yields++;
-    t->phonating = 0;
-    t->gap_t = 0.0f;
     room = SM_VOICE_PLAN - (int)t->at;
     if (n > room) n = room;
     if (n <= 0) return;
@@ -855,7 +1336,6 @@ void sm_voice_interject(sm_brain *b, const uint32_t *ids, int n, float emphasis)
         t->plan[t->at + i] = id;
         t->stress[t->at + i] = 0.90f + 0.50f * tract01(emphasis);
         if (id > 0) {
-            /* absorb: the point lands in the liquid state and the focus */
             int d;
             for (d = 0; d < SM_DIM; d++)
                 b->pattern[d] = 0.85f * b->pattern[d] + 0.15f * b->lex[id].pos.p[d];
