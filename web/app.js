@@ -242,6 +242,11 @@
     $("#x-out").textContent = fmt(s.x_params);
     $("#xy-out").textContent = fmt(s.xy_params);
 
+    if (s.pace != null && document.activeElement !== $("#pace-slider")) {
+      $("#pace-slider").value = String(paceToSlider(s.pace));
+      $("#pace-out").textContent = fmtPace(s.pace);
+    }
+
     const scaf = Math.round((s.scaffolding || 0) * 100);
     $("#scaf-fill").style.width = scaf + "%";
     $("#scaf-label").textContent = scaf + "%";
@@ -1000,6 +1005,21 @@
     return Math.round(Math.pow(10, SLIDER_LO + (Number(v) / 1000) * (SLIDER_HI - SLIDER_LO)));
   }
 
+  const PACE_LO = Math.log(0.25);
+  const PACE_HI = Math.log(5);
+  function sliderToPace(v) {
+    const t = clamp(Number(v) / 100, 0, 1);
+    return Math.round(Math.exp(PACE_LO + t * (PACE_HI - PACE_LO)) * 100) / 100;
+  }
+  function paceToSlider(p) {
+    const t = (Math.log(clamp(Number(p) || 1, 0.25, 5)) - PACE_LO) / (PACE_HI - PACE_LO);
+    return clamp(Math.round(t * 100), 0, 100);
+  }
+  function fmtPace(p) {
+    const n = Number(p) || 1;
+    return (n < 1 ? n.toFixed(2) : n.toFixed(1)).replace(/\.0$/, "") + "x";
+  }
+
   function renderChoices() {
     const ul = $("#choices");
     const list = (S.snap?.choices || []).slice(-18).reverse();
@@ -1406,6 +1426,19 @@
         toast(`Thresholds: womb exit ${fmt(x)}, graduation ${fmt(xy)}`);
       } catch (e) { toast("config failed: " + e.message); }
     }, 450);
+
+    $("#pace-slider").oninput = () => {
+      $("#pace-out").textContent = fmtPace(sliderToPace($("#pace-slider").value));
+    };
+    $("#pace-slider").onchange = debounce(async () => {
+      if (!S.id) return;
+      const pace = sliderToPace($("#pace-slider").value);
+      try {
+        await post(`/api/seeds/${S.id}/pace`, { pace });
+        toast(`Growth pace ${fmtPace(pace)}`);
+        await refreshState();
+      } catch (e) { toast("pace failed: " + e.message); }
+    }, 300);
 
     ["#x-slider", "#xy-slider"].forEach((sel) => {
       const el = $(sel);

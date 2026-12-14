@@ -287,8 +287,15 @@ static void put_result_fields(sm_buf *sb, const sm_result *r) {
 }
 
 static void cmd_status(sm_buf *sb, sm_brain *b) {
+    int i;
     sm_buf_puts(sb, "{\"ok\":true,");
     put_state_fields(sb, b);
+    sm_buf_puts(sb, ",\"focus\":[");
+    for (i = 0; i < (int)b->n_focus; i++)
+        sm_buf_printf(sb, "%s%u", i ? "," : "", b->focus[i]);
+    sm_buf_printf(sb, "],\"lex_capacity\":%u,\"lex_recycled\":%u,"
+                      "\"rules_recycled\":%u,\"rule_capacity\":%u",
+                  SM_MAX_LEXICON, b->meta.lex_recycled, b->meta.rules_recycled, SM_MAX_RULES);
     sm_buf_printf(sb, ",\"rss_kb\":%ld,\"footprint\":%zu}", rss_kb("VmRSS:"),
                   sm_brain_footprint(b));
 }
@@ -386,6 +393,9 @@ static void cmd_lexicon(sm_buf *sb, sm_brain *b, int limit) {
     sm_buf_puts(sb, "{\"ok\":true,\"lexicon\":[");
     for (i = (int)b->meta.lex_count - 1; i >= 0 && limit > 0; i--, limit--) {
         if (!b->lex[i].alive) continue;
+        /* Never overrun the response buffer: a truncated line would swallow the
+         * newline the JSONL bridge waits for, and the client would hang. */
+        if (sb->len + 512 >= sb->cap) break;
         if (!first) sm_buf_puts(sb, ",");
         sm_buf_printf(sb, "{\"id\":%u,\"glyph\":", b->lex[i].id);
         json_escape(sb, b->lex[i].glyph);
@@ -438,10 +448,14 @@ static void cmd_proprio(sm_buf *sb, sm_brain *b, const char *line) {
     if (json_get_num(line, "invention_level", &v)) p.invention_level = (uint32_t)v;
     if (json_get_num(line, "invention_on", &v)) p.invention_on = v > 0 ? 1u : 0u;
     if (json_get_num(line, "pending_invention", &v)) p.pending_invention = v > 0 ? 1u : 0u;
-    if (json_get_str(line, "invention_title", text, sizeof(text)))
+    if (json_get_str(line, "invention_title", text, sizeof(text))) {
         snprintf(p.invention_title, sizeof(p.invention_title), "%.63s", text);
-    if (json_get_str(line, "cortex_dir", text, sizeof(text)))
+        sm_utf8_trim(p.invention_title);
+    }
+    if (json_get_str(line, "cortex_dir", text, sizeof(text))) {
         snprintf(p.cortex_dir, sizeof(p.cortex_dir), "%.191s", text);
+        sm_utf8_trim(p.cortex_dir);
+    }
     if (json_get_num(line, "mic_connected", &v)) p.mic_connected = v > 0 ? 1u : 0u;
     if (json_get_num(line, "mic_permission", &v)) p.mic_permission = (uint32_t)v;
     if (json_get_num(line, "mic_active", &v)) p.mic_active = v > 0 ? 1u : 0u;
@@ -855,7 +869,15 @@ static int serve(sm_brain *b) {
         } else {
             sm_buf_puts(&sb, "{\"ok\":false,\"error\":\"unknown cmd\"}");
         }
-        sm_buf_putc(&sb, '\n');
+        /* The line terminator is mandatory: without it the peer's readline()
+         * never returns. Force it in even if the payload filled the buffer. */
+        if (sb.len + 2 < sb.cap) {
+            sm_buf_putc(&sb, '\n');
+        } else {
+            sb.buf[sb.cap - 2] = '\n';
+            sb.buf[sb.cap - 1] = '\0';
+            sb.len = sb.cap - 1;
+        }
         fputs(outbuf, stdout);
         fflush(stdout);
     }

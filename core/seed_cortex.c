@@ -14,7 +14,7 @@
 #include <unistd.h>
 
 #define CX_MAGIC 0x534d4358u /* "SMCX" */
-#define CX_VERSION 1u
+#define CX_VERSION 2u
 #define CX_HEADER_BYTES 4096u
 #define CX_CLUSTER_OFF CX_HEADER_BYTES
 #define CX_CLUSTER_BYTES (SM_CX_CLUSTERS * sizeof(sm_cx_cluster))
@@ -52,6 +52,7 @@ typedef struct {
     uint64_t seed;
     uint64_t learned;
     uint64_t pruned;
+    uint64_t cluster_evictions;
     uint64_t sleeps;
     uint64_t tick;
     uint64_t hash_seed;
@@ -285,10 +286,26 @@ static int cx_cluster_slot(const sm_cortex *cx, uint64_t hash) {
     return -1;
 }
 
+/* The table is a hardware bound: when every slot is taken the weakest cluster
+ * (fewest nodes, then lowest strength) is folded away to make room. */
+static int cx_cluster_evict(sm_cortex *cx) {
+    uint64_t i, best = 0;
+    for (i = 1; i < SM_CX_CLUSTERS; i++) {
+        if (cx->clusters[i].node_count < cx->clusters[best].node_count ||
+            (cx->clusters[i].node_count == cx->clusters[best].node_count &&
+             cx->clusters[i].strength < cx->clusters[best].strength))
+            best = i;
+    }
+    memset(&cx->clusters[best], 0, sizeof(cx->clusters[best]));
+    cx->h->cluster_evictions++;
+    return (int)best;
+}
+
 static int cx_cluster_get(sm_cortex *cx, const char *label, int create) {
     uint64_t hash = sm_hash64(label, strlen(label));
     int slot = cx_cluster_slot(cx, hash);
     sm_cx_cluster *c;
+    if (slot < 0 && create) slot = cx_cluster_evict(cx);
     if (slot < 0) return -1;
     c = &cx->clusters[slot];
     if (c->alive) return slot;

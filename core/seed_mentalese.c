@@ -231,8 +231,32 @@ int sm_lex_find(const sm_brain *b, uint64_t hash) {
     return -1;
 }
 
+/* The table is a hardware bound, not a learning limit: when it is full the
+ * least-used ordinary glyph is recycled so the seed never stops coining. The
+ * value anchors (its character) and the newest coined symbols are kept. */
+static int sm_lex_recycle(sm_brain *b) {
+    uint32_t i, best = 0, best_uses = 0xFFFFFFFFu;
+    for (i = 1; i < b->meta.lex_count; i++) {
+        if (!b->lex[i].alive) return (int)i;
+        if (b->lex[i].coined || b->lex[i].valence != 0.0f) continue;
+        if (b->lex[i].uses < best_uses) {
+            best_uses = b->lex[i].uses;
+            best = i;
+        }
+    }
+    if (best == 0) {
+        for (i = 1; i < b->meta.lex_count; i++)
+            if (!b->lex[i].coined && b->lex[i].uses < best_uses) {
+                best_uses = b->lex[i].uses;
+                best = i;
+            }
+    }
+    if (best) b->meta.lex_recycled++;
+    return best ? (int)best : -1;
+}
+
 static int sm_lex_alloc(sm_brain *b) {
-    if (b->meta.lex_count >= SM_MAX_LEXICON) return -1;
+    if (b->meta.lex_count >= SM_MAX_LEXICON) return sm_lex_recycle(b);
     return (int)b->meta.lex_count++;
 }
 
@@ -286,7 +310,6 @@ int sm_lex_coin(sm_brain *b, const char *gloss, uint32_t parent, const uint32_t 
     uint64_t h;
     sm_lexeme *lx;
     sm_point acc;
-    if (b->meta.lex_count >= SM_MAX_LEXICON) return -1;
     h = sm_hash64(gloss, strlen(gloss)) ^ 0xC0FFEE1234ull;
     id = sm_lex_alloc(b);
     if (id < 0) return -1;

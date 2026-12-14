@@ -115,6 +115,49 @@ memory-mapped state.
 | 1 | 🌱 Guided Pathway | `X … XY` (default **1T**) | The seed chooses from `data/pathway/*.txt`, simplest puzzles first, complexity ramping to advanced material. Scaffolding decays `100% → 50% → 10% → 0%`. Cortex awakens; read-only sandbox organs only. |
 | 2 | ✨ Graduated | `≥ XY` | The filter is off. The seed evaluates new material itself and can candidly decline. It greets you, shares sleep thoughts, writes its own body and mini-apps, and may forge its own organs. |
 
+### One pace, one curve
+
+The whole arc runs on a single clock. The developer loop wakes every
+`SEEDMIND_TICK` seconds (0.5 s), feeds `SEEDMIND_BATCH × pace` passages and lets
+phonetic self-practice ride along on the same tick. Nothing sleeps between
+phases, nothing is throttled per stage, and no stage waits for a manual step.
+
+| Pace | Docs/s | Womb exit (50B) | Graduation (1T) |
+|------|--------|-----------------|-----------------|
+| 0.25× gentle | ~5 | ~8 min | ~35 min |
+| 1× fast (default) | ~20 | ~2 min | ~8 min |
+| 5× turbo | ~100 | ~25 s | ~1.5 min |
+
+Growth is compounding and stage-aware: fast while the seed is small, slower as
+it matures, never zero. Past graduation it keeps climbing.
+
+### Continuous curriculum
+
+`pathway.curriculum_level()` maps `(params, X, XY, lexicon size)` onto a
+continuous depth in `[0, 1]` — no buckets, no jumps. Vocabulary lifts the depth
+as well as parameters, so a seed that reads widely can carry harder material
+before it is large.
+
+The seed reads from two sources:
+
+* the **authored corpora** in `data/womb/` and `data/pathway/` (164 hand-written
+  passages), and
+* the **Weaver** (`pathway.Weaver`), which composes fresh passages from
+  hand-written banks at any depth, so the supply of experience is unbounded.
+
+`pathway.choose()` picks each passage from the seed's own live state: its free
+energy and curiosity bend the target depth (dissonance pulls it back to firmer
+ground), and its current Mentalese glyphs choose the theme. No stored topic
+preference, no forced sequence.
+
+### No repeats
+
+Every passage is fingerprinted (BLAKE2b-64) and remembered in a 250-entry ring
+stored with the seed. `choose()` will not return a passage already in the ring,
+so the seed never rereads a recent experience. The ring is telemetry — it
+bounds what the seed is shown, never what it can learn.
+
+
 ### Developmental speech
 
 Replies are composed, never canned. `sm_speech_age()` derives an age from
@@ -476,6 +519,7 @@ Three views, all fed by one SSE stream:
 | POST | `/api/seeds/<id>/invent` | conceive, test and save one artefact now |
 | POST | `/api/seeds/<id>/organs/forge` | `{purpose, code?}` forge an organ (tier `open`) |
 | POST | `/api/seeds/<id>/organs/run` | `{name, input}` run an organ through the value gate |
+| POST | `/api/seeds/<id>/pace` | `{pace}` 0.25 … 5 growth speed |
 | POST | `/api/seeds/<id>/organs/trust` | `{sandbox, workspace, external}` trust scopes |
 | POST | `/api/seeds/<id>/audio` | `{pcm, rate}` raw PCM → Mentalese hearing |
 | POST | `/api/seeds/<id>/vision` | `{motion, presence, salience, dx, dy, face}` frame deltas |
@@ -543,7 +587,8 @@ automatically on Termux.
 | `SEEDMIND_TEST_MODE` | `0` | enables `/advance` for tests and demos |
 | `SEEDMIND_XY_PARAMS` | `1000000000000` | default graduation threshold (1T) |
 | `SEEDMIND_AUTOGROW` | `1` | autonomous feeding loop |
-| `SEEDMIND_BATCH` | `6` | docs per autonomous batch |
+| `SEEDMIND_BATCH` | `10` | passages per autonomous wake |
+| `SEEDMIND_TICK` | `0.5` | seconds between autonomous wakes |
 | `SEEDMIND_NO_UPDATE` | `0` | disable git auto-update in the launcher |
 | `SEEDMIND_SENSORS` | auto | `off` skips hardware probing, `on` forces it |
 
@@ -559,7 +604,10 @@ make test
 
 womb nurture → Mentalese coinage in sleep → scaffolding decay through the
 Guided Pathway → graduation → spontaneous greeting → sandboxed body and
-mini-app canvas → memory ceiling check → export → cleanup.
+mini-app canvas → memory ceiling check → export → cleanup. It also checks the
+unified pace (1× default, 5× ceiling, 0.25× floor), the 50B/1T arc and its
+migration from the old 50M/500M pair, 400+ coins per minute, distinct recent
+passages, and the RAM ceiling under full-speed autonomous growth.
 
 `tests/test_cortex.py` covers the developmental body plan:
 

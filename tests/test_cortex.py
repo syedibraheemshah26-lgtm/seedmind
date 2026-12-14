@@ -172,29 +172,49 @@ def main() -> int:
               f"{words(replies['fluent'])} vs {words(replies['infant'])}")
         check("all four ages differ", len(set(replies.values())) == 4)
 
-        print("\n\033[1m2. smooth curriculum blending\033[0m")
+        print("\n\033[1m2. continuous curriculum, infinite weaver, no repeats\033[0m")
         x, xy = 50_000_000_000, 1_000_000_000_000
-        p0 = pathway.blend_plan(10_000_000, x, xy)
-        p1 = pathway.blend_plan(25_000_000_000, x, xy)
-        p2 = pathway.blend_plan(45_000_000_000, x, xy)
-        p3 = pathway.blend_plan(60_000_000_000, x, xy)
-        p4 = pathway.blend_plan(500_000_000_000, x, xy)
-        p5 = pathway.blend_plan(1_000_000_000_000, x, xy)
-        check("early womb is 100% womb", len(p0) == 1 and p0[0]["source"] == "womb"
-              and p0[0]["weight"] == 1.0, str(p0))
-        check("late womb blends 80/20", len(p2) == 2
-              and abs(p2[0]["weight"] - 0.8) < 1e-9 and abs(p2[1]["weight"] - 0.2) < 1e-9,
-              str(p2))
-        check("pathway ramps complexity", p3[0]["complexity"] < p4[0]["complexity"]
-              <= p5[0]["complexity"], f"{p3[0]['complexity']:.2f} -> {p4[0]['complexity']:.2f}")
-        check("mid-pathway starts simple (<=0.35)", p3[0]["complexity"] <= 0.35,
-              f"{p3[0]['complexity']:.2f}")
-        check("graduation reaches full complexity", abs(p5[0]["complexity"] - 1.0) < 1e-9)
-        check("blend weights sum to one", all(abs(sum(s["weight"] for s in p) - 1.0) < 1e-9
-                                              for p in (p0, p1, p2, p3, p4, p5)))
         ranked = pathway.PATHWAY_RANKED
         check("pathway docs are ranked by complexity",
               pathway._complexity(ranked[0]) <= pathway._complexity(ranked[-1]))
+        levels = [pathway.curriculum_level(int(1e6 * (1.01 ** i)), x, xy, 0)
+                  for i in range(0, 1600)]
+        check("curriculum depth never decreases",
+              all(levels[i] <= levels[i + 1] + 1e-12 for i in range(len(levels) - 1)))
+        check("curriculum depth is continuous (no jumps)",
+              all(abs(levels[i + 1] - levels[i]) < 0.01 for i in range(len(levels) - 1)),
+              f"max step {max(abs(levels[i + 1] - levels[i]) for i in range(len(levels) - 1)):.4f}")
+        check("curriculum spans womb to graduated",
+              levels[0] < 0.05 and levels[-1] > 0.95, f"{levels[0]:.2f} -> {levels[-1]:.2f}")
+        check("vocabulary widens the curriculum", 
+              pathway.curriculum_level(10**9, x, xy, 20000)
+              > pathway.curriculum_level(10**9, x, xy, 0))
+
+        weaver = pathway.Weaver(1234)
+        texts = [weaver.passage(0.2 + 0.7 * (i % 11) / 10.0)["text"] for i in range(400)]
+        check("weaver never repeats a passage", len(set(texts)) == len(texts),
+              f"{len(set(texts))}/{len(texts)} unique")
+
+        window: list = []
+        state = {"params": 10**7, "x_params": x, "xy_params": xy, "lex_count": 400,
+                 "curiosity": 0.7, "free_energy": 0.2, "focus": [7, 31, 900]}
+        picked = []
+        for i in range(300):
+            doc = pathway.choose(state, window, rng_seed=i)
+            pathway.remember(window, pathway.fingerprint(doc["text"]))
+            picked.append(doc["text"])
+            state["params"] = min(xy * 2, int(state["params"] * 1.35))
+            state["lex_count"] += 3
+        check("feeder never rereads the last 250 passages",
+              len(set(picked)) == len(picked), f"{len(set(picked))}/{len(picked)}")
+        check("dedup ring stays bounded", len(window) <= pathway.DEDUP_WINDOW,
+              str(len(window)))
+
+        curious = pathway.choose({**state, "curiosity": 0.95, "free_energy": 0.1}, [], 7)
+        rattled = pathway.choose({**state, "curiosity": 0.1, "free_energy": 0.9}, [], 7)
+        check("dissonance pulls the seed back to firmer ground",
+              rattled["complexity"] < curious["complexity"],
+              f"{rattled['complexity']:.2f} vs {curious['complexity']:.2f}")
 
         print("\n\033[1m3. infantile amnesia\033[0m")
         _, made2 = client.req("POST", "/api/seeds", {"name": "Amnesia"})

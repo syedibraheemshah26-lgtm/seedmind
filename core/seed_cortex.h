@@ -11,7 +11,7 @@
 
 #include "seed_core.h"
 
-#define SM_CX_CLUSTERS 512
+#define SM_CX_CLUSTERS 8192
 #define SM_CX_MIN_BYTES (10u * 1024u * 1024u)
 #define SM_CX_MIN_BUDGET (256ull * 1024ull * 1024ull)
 

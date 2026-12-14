@@ -296,6 +296,8 @@ class Organs:
             gloss = str(e.get("gloss", "")).strip()
             glyph = str(e.get("glyph", "")).strip()
             if gloss and glyph and " " not in gloss and len(gloss) < 24:
+                if _dangerous(gloss):  # never embed a word its own sandbox rejects
+                    continue
                 pairs[gloss] = glyph
         body = json.dumps(dict(list(pairs.items())[:64]), ensure_ascii=False)
         return (

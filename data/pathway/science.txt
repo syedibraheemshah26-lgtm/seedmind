@@ -1,12 +1,9 @@
-Science begins with a small, sharp question and a willingness to be surprised. A researcher writes
-down what she expects, then measures what actually happens, and treats the difference as the most
-interesting part of the day. Instruments are honest in a way people sometimes are not: they report
-what they see.
+A hypothesis predicts rain tomorrow. It does not rain. The scientist writes the failed prediction down and the next one is better.
 
-Good experiments are designed so that a wrong idea can fail clearly. That is not cruelty to the
-idea; it is respect for the truth. When results are shared openly, other people can check them,
-repeat them, and build on them. Knowledge becomes a shared structure that no single mind could
-raise alone.
+Two labs repeat an experiment and get different results. They discover a difference in the water. The disagreement was a measurement.
 
-There is beauty in a clean explanation, but beauty is not proof. The work is to keep testing,
-to keep the record clear, and to change our minds when the evidence asks us to.
+A physicist measures a particle by bouncing light off it. The light changes the particle. Some knowledge costs the thing it describes.
+
+Penicillin is discovered because a dish was left dirty. The prepared mind saw the accident, and the accident became medicine.
+
+A vaccine is tested against a placebo because feeling better is not evidence. The design of the test is the real invention.

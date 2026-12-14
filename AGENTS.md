@@ -7,7 +7,7 @@ Python-stdlib server, and a vanilla-JS dashboard on 127.0.0.1:8430.
 
 ```bash
 make                 # -O3 -Wall -Wextra -std=c11, no external deps
-make test            # smoke_test.py + test_cortex.py (147 checks, real server + engine)
+make test            # smoke + cortex + sensors (349 checks, real server + engine)
 make selftest        # C-level womb -> coinage -> graduation check
 make bench           # speed + peak RSS
 bash install.sh      # builds, installs the global `seedmind` launcher
@@ -30,6 +30,21 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   `bin/seedmind-core --serve --state <mmap>`. One core process per seed.
 * Mentalese is the only internal representation. Human text is compiled at the
   boundary (`sm_mentalese_encode`) and decoded only for output (`sm_reply`).
+* Growth has **no ceiling and no stall**. `sm_growth_rate()` is stage-aware
+  (0.0040 womb / 0.0004 pathway / 0.00012 graduated per passage) and always
+  positive; the server feeds `SEEDMIND_BATCH * pace` passages every
+  `SEEDMIND_TICK` seconds with no per-stage throttle. Pace is 0.25x - 5x.
+* Capacity caps must **recycle, never refuse**. Lexicon, rules, phrases and
+  cortex clusters evict the weakest entry and keep learning; returning -1 when
+  full is a bug (it stops the seed forever).
+* The curriculum is one continuous function, `pathway.curriculum_level()`.
+  Never reintroduce buckets, fixed doc lists or forced ordering.
+* Every experience is fingerprinted into a 250-entry ring in
+  `seed_meta["feed_window"]`; `pathway.choose()` must never return a passage
+  already in the ring. Pass a *varying* `rng_seed` per call - a fixed seed
+  replays the same candidate sequence and defeats the ring.
+* `data/*.txt` are authored corpora; `pathway.Weaver` composes the unbounded
+  remainder. Both are fed through the same value filter.
 * Values are hyperbolic attractor basins. Judgment is free energy, not prompt
   rules. Harmful input must produce low harmony / high free energy and be
   declined by the seed itself.

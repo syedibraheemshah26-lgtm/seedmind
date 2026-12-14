@@ -1,10 +1,9 @@
-A program is a careful set of instructions that a machine can follow without guessing. Good code
-is written for the next person who will read it, not only for the machine that will run it. Clear
-names, small functions, and honest error handling save more time than clever tricks.
+A test passes alone and fails in the suite. The cause is a shared cache. The fix is to give each test its own state, not to run them in a lucky order.
 
-When a test fails, the failure is a gift: it points at the exact place where our understanding and
-reality disagree. We read the error, we form a hypothesis, and we change one thing at a time. Then
-we run the test again. Slowly the system becomes trustworthy.
+A function grows to two hundred lines. The author splits it, keeps the tests green, and deletes more than was added.
 
-Building software together is a social act. We review each other's work with kindness, we ask
-questions without shame, and we leave the code a little clearer than we found it.
+A retry loop has no cap. The service melts down during an outage. The loop gets a limit and a delay, and the outage becomes a slow afternoon.
+
+An off-by-one error hides in a loop bound for months. The fix is one character. The lesson is to write the test that would have caught it.
+
+A team argues about tabs and spaces for a week. The formatter settles it in a minute, and the week is spent on the actual bug.

@@ -385,6 +385,31 @@ iframe {
 .forge-row input:disabled { opacity: 0.5; }
 
 /* companion bond, invention loop and cortex budget */
+.pace-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+.pace-row label {
+  display: flex;
+  white-space: nowrap;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 200px;
+  font-size: 11px;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.pace-row input[type="range"] { flex: 1 1 120px; min-width: 0; }
+.pace-row output {
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  font-size: 12px;
+  min-width: 38px;
+}
 .bond-row,
 .cap-row,
 .invent-row {

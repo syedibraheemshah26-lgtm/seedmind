@@ -405,6 +405,94 @@ def main() -> int:
             except subprocess.TimeoutExpired:
                 server2.kill()
 
+        print("\n\033[1m11c. unified pace, continuous curriculum and coinage\033[0m")
+        pace_rt = RUNTIME / "pace"
+        legacy_dir = pace_rt / "seeds" / "legacy0001"
+        legacy_dir.mkdir(parents=True, exist_ok=True)
+        (legacy_dir / "seed_meta.json").write_text(json.dumps({
+            "id": "legacy0001", "name": "Legacy", "created": time.time(),
+            "params": 1_000_000, "x_params": 50_000_000, "xy_params": 500_000_000,
+        }), encoding="utf-8")
+        pace_port = free_port(0)
+        env3 = dict(env)
+        env3["SEEDMIND_PORT"] = str(pace_port)
+        env3["SEEDMIND_AUTOGROW"] = "1"
+        env3["SEEDMIND_RUNTIME"] = str(pace_rt)
+        pace_log = pace_rt / "server.log"
+        log_fh = open(pace_log, "wb")
+        server3 = subprocess.Popen([PY, str(ROOT / "server" / "app.py")], env=env3,
+                                   stdout=subprocess.DEVNULL, stderr=log_fh)
+        c3 = Client(f"http://127.0.0.1:{pace_port}")
+        try:
+            check("pace server boots", wait_health(c3, server3, 15.0))
+            _, lst3 = c3.req("GET", "/api/seeds")
+            check("legacy 50M/500M arc migrates to 50B/1T",
+                  any(x.get("id") == "legacy0001" and int(x.get("x_params", 0)) == 50 * 10**9
+                      for x in lst3.get("seeds", [])), str(lst3)[:120])
+            _, made3 = c3.req("POST", "/api/seeds", {"name": "Sprinter"})
+            sid3 = made3.get("id", "")
+            _, s0 = c3.req("GET", f"/api/seeds/{sid3}/state")
+            check("new seeds start on the 50B/1T arc",
+                  int(s0.get("x_params", 0)) == 50 * 10**9
+                  and int(s0.get("xy_params", 0)) == 10**12, str(s0.get("x_params")))
+            check("default pace is 1x fast", abs(float(s0.get("pace", 0)) - 1.0) < 1e-6,
+                  str(s0.get("pace")))
+            code, p5 = c3.req("POST", f"/api/seeds/{sid3}/pace", {"pace": 5})
+            check("pace can be raised to 5x turbo", code == 200
+                  and abs(float(p5.get("pace", 0)) - 5.0) < 1e-6, str(p5))
+            code, pclamp = c3.req("POST", f"/api/seeds/{sid3}/pace", {"pace": 99})
+            check("pace clamps to the turbo ceiling", float(pclamp.get("pace", 0)) <= 5.0,
+                  str(pclamp))
+            c3.req("POST", f"/api/seeds/{sid3}/pace", {"pace": 0.25})
+            _, sq = c3.req("GET", f"/api/seeds/{sid3}/state")
+            check("pace 0.25x gentle accepted", abs(float(sq.get("pace", 0)) - 0.25) < 1e-6,
+                  str(sq.get("pace")))
+            c3.req("POST", f"/api/seeds/{sid3}/pace", {"pace": 1})
+
+            _, a = c3.req("GET", f"/api/seeds/{sid3}/state")
+            time.sleep(12.0)
+            _, b = c3.req("GET", f"/api/seeds/{sid3}/state")
+            made = int(b.get("lex_count", 0)) - int(a.get("lex_count", 0))
+            check("coins 400+ Mentalese symbols per minute at 1x", made * 5 >= 400,
+                  f"{made} symbols in 12 s ({made * 5}/min)")
+            check("growth climbs briskly at 1x",
+                  int(b.get("params", 0)) > int(a.get("params", 0)) * 1.5,
+                  f"{a.get('params')} -> {b.get('params')}")
+            check("curriculum depth rises with maturity",
+                  float(b.get("curriculum_level", 0)) >= float(a.get("curriculum_level", 0)),
+                  f"{a.get('curriculum_level')} -> {b.get('curriculum_level')}")
+            code, big = c3.req("GET", f"/api/seeds/{sid3}/lexicon?limit=50000")
+            check("a huge lexicon request stays a complete JSON line",
+                  code == 200 and isinstance(big.get("lexicon"), list)
+                  and len(big["lexicon"]) > 100,
+                  f"{len(big.get('lexicon', []))} entries")
+            log_fh.flush()
+            tail = pace_log.read_text(encoding="utf-8", errors="replace")
+            check("no UTF-8 or traceback noise in the autonomous loop",
+                  "codec can't decode" not in tail and "Traceback" not in tail,
+                  tail.strip().splitlines()[-1][:90] if tail.strip() else "")
+            win = int(b.get("feed_window", 0))
+            uniq = int(b.get("feed_window_unique", 0))
+            check("recent passages are all distinct", win >= 100 and uniq == win,
+                  f"{uniq}/{win} unique")
+            texts = [c.get("topic", "") for c in b.get("choices", [])]
+            dupes = sum(1 for i in range(1, len(texts)) if texts[i] and texts[i] == texts[i - 1])
+            check("no back-to-back repeated passages", dupes == 0, f"{dupes} repeats")
+            check("dedup window is bounded telemetry",
+                  int(b.get("feed_window", 0)) <= int(b.get("dedup_window", 0)) <= 400,
+                  f"{b.get('feed_window')}/{b.get('dedup_window')}")
+            rss3 = int(b.get("rss_kb", 0) or 0)
+            check("engine stays under 120 MB at full speed", 0 < rss3 < 120 * 1024,
+                  f"{rss3 / 1024:.1f} MB")
+            c3.req("DELETE", f"/api/seeds/{sid3}")
+        finally:
+            server3.terminate()
+            log_fh.close()
+            try:
+                server3.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                server3.kill()
+
         print("\n\033[1m12. proprioception, bond and autonomous invention\033[0m")
         code, bond = client.req("POST", f"/api/seeds/{sid}/bond", {"callsign": "Ada"})
         check("bond callsign recorded", code == 200

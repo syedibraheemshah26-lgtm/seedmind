@@ -9,9 +9,18 @@
 #include <stdlib.h>
 
 #define SM_DT 0.16f
-/* Ontogenetic pacing: 1M -> 10B (womb) -> 1T (graduation) over a long arc. */
+/* Ontogenetic pacing: 1M -> 50B (womb exit) -> 1T (graduation). */
 #define SM_GROWTH_PER_TOKEN 4096ull
-#define SM_GROWTH_RATE 0.0016
+
+/* Compounding growth per experienced passage. Early life compounds fast and
+ * maturity compounds slowly, which is what puts the 50B womb exit a couple of
+ * minutes away and 1T a handful of minutes after it - and keeps the curve
+ * rising forever instead of stopping at a threshold. */
+static double sm_growth_rate(const sm_brain *b) {
+    if (b->meta.stage == SM_STAGE_WOMB) return 0.0040;
+    if (b->meta.stage == SM_STAGE_PATHWAY) return 0.0004;
+    return 0.00012;
+}
 #define SM_MAX_TICKS 96
 #define SM_EPS 0.020f
 
@@ -382,16 +391,26 @@ static void sm_rules_observe(sm_brain *b, const int *ids, int n) {
             if (idx >= 0) {
                 b->rules[idx].support++;
                 b->rules[idx].strength = 1.0f - 1.0f / (float)(b->rules[idx].support + 1);
-            } else if (b->meta.rule_count < SM_MAX_RULES) {
-                sm_rule *r = &b->rules[b->meta.rule_count];
-                r->id = b->meta.rule_count;
+            } else {
+                uint32_t slot = b->meta.rule_count;
+                sm_rule *r;
+                if (slot >= SM_MAX_RULES) {
+                    /* recycle the weakest rule instead of refusing to learn */
+                    uint32_t k;
+                    slot = 0;
+                    for (k = 1; k < SM_MAX_RULES; k++)
+                        if (b->rules[k].support < b->rules[slot].support) slot = k;
+                    b->meta.rules_recycled++;
+                }
+                r = &b->rules[slot];
+                r->id = slot;
                 r->cause = (uint32_t)a;
                 r->effect = (uint32_t)c;
                 r->support = 1;
                 r->strength = 0.5f;
                 r->alive = 1;
                 r->coined = 0;
-                b->meta.rule_count++;
+                if (slot == b->meta.rule_count) b->meta.rule_count++;
                 sm_grow_params(b, 4096);
             }
         }
@@ -1615,6 +1634,7 @@ static void sm_reply(sm_brain *b, const int *ids, int n, int accepted, float fe,
         break;
     }
     snprintf(out, cap, "%s", tmp);
+    sm_utf8_trim(out);
     sm_remember(b, out);
     if (intent == SM_INTENT_GREET || intent == SM_INTENT_SELF) sm_proprio_consume(b);
 }
@@ -1678,10 +1698,9 @@ int sm_perceive(sm_brain *b, const char *text, sm_result *out) {
     sm_refresh_mood(b);
 
     /* Ontogenetic growth from lived experience: a per-token floor plus a
-     * proportional expansion, so the 10B -> 1T arc takes a long, steady climb
-     * instead of finishing in a minute. */
+     * proportional expansion whose rate falls as the seed matures. */
     sm_grow_params(b, (uint64_t)n * SM_GROWTH_PER_TOKEN +
-                          (uint64_t)((double)b->meta.params * SM_GROWTH_RATE) +
+                          (uint64_t)((double)b->meta.params * sm_growth_rate(b)) +
                           (uint64_t)(b->meta.lex_count - before_lex) * 16384ull);
 
     /* Keep the last concepts in focus for spontaneous thoughts. */
@@ -1732,6 +1751,7 @@ void sm_greet(sm_brain *b, sm_result *out) {
     sm_reply(b, NULL, 0, 1, b->meta.free_energy, b->meta.harmony, SM_INTENT_GREET, NULL,
              out->reply, sizeof(out->reply));
     snprintf(out->thought, sizeof(out->thought), "%.250s", b->meta.dream);
+    sm_utf8_trim(out->thought);
     out->stage = (int)b->meta.stage;
     out->params = b->meta.params;
     out->harmony = b->meta.harmony;
@@ -1765,10 +1785,12 @@ void sm_sleep(sm_brain *b, sm_result *out) {
 
     sm_buf_init(&dream, out->reply, sizeof(out->reply));
 
-    /* 1. Distil the strongest recurring causal rules into one invented symbol each. */
-    while (coined < 4) {
+    /* 1. Distil the strongest recurring causal rules into one invented symbol
+     * each. A fast-growing seed has a deep backlog of ripe rules, so a single
+     * consolidation pass can mint many symbols. */
+    while (coined < 24) {
         int bi = -1;
-        uint32_t bs = 1;
+        uint32_t bs = 0; /* strongest uncoined rule, even if seen only once */
         sm_rule *r;
         char gloss[SM_GLOSS_CAP];
         uint32_t members[2];
@@ -1794,55 +1816,47 @@ void sm_sleep(sm_brain *b, sm_result *out) {
         if (cid < 0) break;
         r->coined = 1;
         coined++;
-        if (coined == 1) {
-            sm_buf_printf(&dream, "%s ", b->lex[cid].glyph);
-            sm_buf_puts(&dream, gloss);
-            sm_buf_puts(&dream, ". ");
-        } else {
+        /* Show the first few in the dream; the rest are minted quietly. */
+        if (coined <= 5) {
             sm_buf_printf(&dream, "%s ", b->lex[cid].glyph);
             sm_buf_puts(&dream, gloss);
             sm_buf_puts(&dream, ". ");
         }
     }
 
-    /* 1b. If no rule was ripe, still coin one concept-tree symbol from the
-     * most-used concepts: one glyph standing in for a whole cluster. */
-    if (coined == 0) {
-        uint32_t best[3] = {0, 0, 0};
-        uint32_t bu[3] = {0, 0, 0};
-        uint32_t i2;
+    /* 1b. Composite concepts. When the rule backlog is exhausted the seed
+     * keeps inventing: it binds pairs of lived concepts into a single new
+     * symbol standing for the whole tree. The pair space grows with the
+     * vocabulary, so this never runs dry. */
+    while (coined < 24) {
+        uint32_t a = 0, c = 0;
+        int tries, cid;
         char gloss[SM_GLOSS_CAP];
-        for (i2 = 1; i2 < b->meta.lex_count; i2++) {
-            int slot;
-            if (!b->lex[i2].alive || b->lex[i2].coined) continue;
-            if (b->lex[i2].uses < 4 || strlen(b->lex[i2].gloss) < 4) continue;
-            if (sm_stopword(b->lex[i2].gloss)) continue;
-            for (slot = 0; slot < 3; slot++) {
-                if (b->lex[i2].uses > bu[slot]) {
-                    int m;
-                    for (m = 2; m > slot; m--) {
-                        bu[m] = bu[m - 1];
-                        best[m] = best[m - 1];
-                    }
-                    bu[slot] = b->lex[i2].uses;
-                    best[slot] = i2;
-                    break;
-                }
-            }
+        uint32_t members[2];
+        for (tries = 0; tries < 24; tries++) {
+            uint32_t span = b->meta.lex_count > 2 ? b->meta.lex_count - 1 : 1;
+            a = 1u + (uint32_t)(sm_rand01(&st) * (float)span);
+            c = 1u + (uint32_t)(sm_rand01(&st) * (float)span);
+            if (a == c || a >= b->meta.lex_count || c >= b->meta.lex_count) continue;
+            if (!b->lex[a].alive || !b->lex[c].alive) continue;
+            if (strlen(b->lex[a].gloss) < 3 || strlen(b->lex[c].gloss) < 3) continue;
+            if (sm_stopword(b->lex[a].gloss) || sm_stopword(b->lex[c].gloss)) continue;
+            break;
         }
-        if (best[0]) {
-            int cid;
-            gloss[0] = '\0';
-            for (i2 = 0; i2 < 3 && best[i2]; i2++)
-                snprintf(gloss + strlen(gloss), sizeof(gloss) - strlen(gloss), "%s%s",
-                         i2 ? "+" : "", b->lex[best[i2]].gloss);
-            cid = sm_lex_coin(b, gloss, best[0], best, best[1] ? (best[2] ? 3 : 2) : 1);
-            if (cid >= 0) {
-                coined++;
-                sm_buf_printf(&dream, "%s ", b->lex[cid].glyph);
-                sm_buf_puts(&dream, gloss);
-                sm_buf_puts(&dream, ". ");
-            }
+        if (tries >= 24 || a == c) break;
+        snprintf(gloss, sizeof(gloss), "%s\xc2\xb7%s", b->lex[a].gloss, b->lex[c].gloss);
+        sm_utf8_trim(gloss);
+        if (sm_lex_find(b, sm_hash64(gloss, strlen(gloss)) ^ 0xC0FFEE1234ull) >= 0)
+            continue; /* that binding already exists */
+        members[0] = a;
+        members[1] = c;
+        cid = sm_lex_coin(b, gloss, a, members, 2);
+        if (cid < 0) break;
+        coined++;
+        if (coined <= 5) {
+            sm_buf_printf(&dream, "%s ", b->lex[cid].glyph);
+            sm_buf_puts(&dream, gloss);
+            sm_buf_puts(&dream, ". ");
         }
     }
 
@@ -1910,7 +1924,9 @@ void sm_sleep(sm_brain *b, sm_result *out) {
         sm_buf_puts(&dream, "? ");
     }
 
+    sm_utf8_trim(out->reply);
     snprintf(b->meta.dream, sizeof(b->meta.dream), "%.240s", out->reply);
+    sm_utf8_trim(b->meta.dream);
     out->coined = coined;
     out->accepted = 1;
     out->stage = (int)b->meta.stage;

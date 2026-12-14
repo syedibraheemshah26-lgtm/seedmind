@@ -47,7 +47,16 @@ DEFAULT_XY = int(os.environ.get("SEEDMIND_XY_PARAMS", "1000000000000"))
 DEFAULT_Z = int(os.environ.get("SEEDMIND_Z_PARAMS", "1000000000000"))
 TEST_MODE = os.environ.get("SEEDMIND_TEST_MODE", "0") == "1"
 AUTO_GROW = os.environ.get("SEEDMIND_AUTOGROW", "1") == "1"
-BATCH = int(os.environ.get("SEEDMIND_BATCH", "6"))
+BATCH = int(os.environ.get("SEEDMIND_BATCH", "10"))
+# Growth pace: the developer loop wakes this often and feeds BATCH * pace
+# passages per wake. 1x is the default and the fast path.
+GROW_TICK_SECONDS = float(os.environ.get("SEEDMIND_TICK", "0.5"))
+DEFAULT_PACE = 1.0
+PACE_MIN, PACE_MAX = 0.25, 5.0
+# Seeds created before the arc was rescaled still carry these; migrate them.
+LEGACY_X, LEGACY_XY = 50_000_000, 500_000_000
+CHOICE_LOG_CAP = 500  # rolling UI log, not a learning limit
+CORE_TIMEOUT = float(os.environ.get("SEEDMIND_CORE_TIMEOUT", "30"))
 # Cortex disk budget: 10 GB by default, custom above that, bounded only by the
 # free space of the drive the user picks.
 DEFAULT_CORTEX_MAX = int(os.environ.get("SEEDMIND_CORTEX_MAX", "10000000000"))
@@ -145,6 +154,12 @@ class Core:
     def alive(self) -> bool:
         return self.proc.poll() is None
 
+    def _expire(self) -> None:
+        try:
+            self.proc.kill()
+        except Exception:
+            pass
+
     def call(self, **payload) -> dict:
         with self.lock:
             if not self.alive():
@@ -157,7 +172,15 @@ class Core:
             assert self.proc.stdin and self.proc.stdout
             self.proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
             self.proc.stdin.flush()
-            line = self.proc.stdout.readline()
+            # A wedged core must surface as an error, never as a frozen UI:
+            # readline() on a pipe has no timeout of its own.
+            watchdog = threading.Timer(CORE_TIMEOUT, self._expire)
+            watchdog.daemon = True
+            watchdog.start()
+            try:
+                line = self.proc.stdout.readline()
+            finally:
+                watchdog.cancel()
             if not line:
                 raise CoreError("core closed the pipe")
             out = json.loads(line)
@@ -183,6 +206,25 @@ class Core:
 
 
 # -------------------------------------------------------------------- seed
+def migrate_defaults(meta: dict) -> bool:
+    """Lift a seed still sitting on the old 50M / 500M arc to 50B / 1T.
+
+    Only the untouched legacy pair is moved: a threshold the user chose on
+    purpose is left exactly where they put it.
+    """
+    try:
+        x = int(meta.get("x_params") or 0)
+        xy = int(meta.get("xy_params") or 0)
+    except (TypeError, ValueError):
+        x = xy = 0
+    if (x, xy) == (LEGACY_X, LEGACY_XY):
+        meta["x_params"] = DEFAULT_X
+        meta["xy_params"] = DEFAULT_XY
+        meta["migrated_from"] = "50M/500M"
+        return True
+    return False
+
+
 class Seed:
     def __init__(self, sid: str, meta: dict) -> None:
         self.id = sid
@@ -194,6 +236,8 @@ class Seed:
         self.lock = threading.RLock()
         self._last_config = None
         self._last_sleep_emit = 0.0
+        self._last_invent = 0.0
+        self._last_lex_write = 0.0
         self._tick = 0
         self._stranger_announced = False
         self.organs = organs.Organs(self.dir)
@@ -201,6 +245,9 @@ class Seed:
         self.meta.setdefault("cortex_path", "")
         self.meta.setdefault("invention", True)
         self.meta.setdefault("inventions", [])
+        self.meta.setdefault("pace", DEFAULT_PACE)
+        self.meta.setdefault("feed_window", [])
+        migrate_defaults(self.meta)
         self.meta.setdefault(
             "sensors",
             {"mic_permission": sensors.PERM_AUTO, "cam_permission": sensors.PERM_AUTO,
@@ -279,6 +326,23 @@ class Seed:
             if self.core:
                 self.core.close()
                 self.core = None
+
+    def pace(self) -> float:
+        try:
+            value = float(self.meta.get("pace", DEFAULT_PACE))
+        except (TypeError, ValueError):
+            value = DEFAULT_PACE
+        return max(PACE_MIN, min(PACE_MAX, value))
+
+    def set_pace(self, value) -> float:
+        try:
+            pace = float(value)
+        except (TypeError, ValueError):
+            pace = DEFAULT_PACE
+        pace = max(PACE_MIN, min(PACE_MAX, pace))
+        self.meta["pace"] = round(pace, 2)
+        self.save()
+        return pace
 
     def _apply_config(self) -> None:
         assert self.core
@@ -777,7 +841,9 @@ class Seed:
             self._apply_config()
             r = self.core.call(cmd="sleep")  # type: ignore[union-attr]
             self.sync_from(r)
-            self.write_lexicon()
+            if now() - self._last_lex_write > 10:
+                self._last_lex_write = now()
+                self.write_lexicon()
             self.meta["last_thought"] = r.get("reply", "")
             if r.get("practice"):
                 pr = r["practice"]
@@ -798,9 +864,13 @@ class Seed:
                     "at": now(),
                 }
             self._absorb_shared_glyphs(r.get("coined_symbols", []))
-            inv = self._dream_invent()
-            if inv:
-                r["invention"] = inv
+            # Consolidation can run many times a minute; the expensive extras
+            # (invention files, lexicon rewrite) are paced, not the learning.
+            if now() - self._last_invent > 45:
+                self._last_invent = now()
+                inv = self._dream_invent()
+                if inv:
+                    r["invention"] = inv
             self.save()
             BUS.emit(self.id, "sleep", {"thought": r.get("reply", ""),
                                         "coined": r.get("coined_symbols", []),
@@ -836,7 +906,7 @@ class Seed:
     def write_lexicon(self) -> None:
         """Mirror the lexicon to a human-readable file next to the brain."""
         try:
-            lex = self.lexicon(limit=10_000)
+            lex = self.lexicon(limit=2000)  # human-readable mirror, not the source of truth
         except CoreError:
             return
         lines = ["# SeedMind Mentalese lexicon", "# id|glyph|gloss|coined|uses|depth|valence"]
@@ -850,14 +920,14 @@ class Seed:
     def log_choice(self, text: str, accepted: bool, source: str, reason: str = "") -> None:
         choice = {
             "t": now(),
-            "topic": " ".join(text.split())[:110],
+            "topic": " ".join(text.split())[:240],
             "accepted": bool(accepted),
             "source": source,
             "reason": reason[:160],
         }
         choices = self.meta.setdefault("choices", [])
         choices.append(choice)
-        del choices[:-200]
+        del choices[:-CHOICE_LOG_CAP]
         BUS.emit(self.id, "choice", choice)
 
     def _absorb_shared_glyphs(self, symbols: list) -> None:
@@ -989,36 +1059,40 @@ class Seed:
         return {"fed": fed, "blocked": blocked, "declined": declined}
 
     def feed_auto(self, count: int) -> dict:
-        """Feed from the blended curriculum: womb -> 80/20 -> pathway ramp."""
-        params = int(self.meta.get("params", 0))
-        x = int(self.meta["x_params"])
-        xy = int(self.meta["xy_params"])
-        plan = pathway.blend_plan(params, x, xy)
+        """Read whatever the seed is drawn to next.
+
+        The passage comes from its own live state - free energy, curiosity and
+        the glyphs it is holding in focus (pathway.choose). Nothing here steers
+        it toward a topic, and the 250-passage window guarantees it never
+        rereads the same experience back to back.
+        """
         fed = blocked = declined = 0
         with self.lock:
             self.start()
-            for _ in range(count):
-                cursor = int(self.meta.get("blend_cursor", 0))
-                self.meta["blend_cursor"] = cursor + 1
-                roll = (cursor % 1000) / 1000.0
-                acc = 0.0
-                source = plan[0]["source"]
-                complexity = plan[0]["complexity"]
-                for step in plan:
-                    acc += step["weight"]
-                    if roll <= acc:
-                        source = step["source"]
-                        complexity = step["complexity"]
-                        break
-                key = "cursor_" + source
-                idx = int(self.meta.get(key, 0))
-                self.meta[key] = idx + 1
-                doc = pathway.pick_doc(source, complexity, idx)
-                if not doc:
-                    continue
+            st = self.core.call(cmd="status")  # type: ignore[union-attr]
+            self.sync_from(st)
+            window = self.meta.setdefault("feed_window", [])
+            state = {
+                "params": int(self.meta.get("params", 0)),
+                "x_params": int(self.meta["x_params"]),
+                "xy_params": int(self.meta["xy_params"]),
+                "lex_count": int(self.meta.get("lex_count", 0)),
+                "curiosity": float(st.get("curiosity", 0.5)),
+                "free_energy": float(st.get("free_energy", 0.2)),
+                "focus": list(st.get("focus") or []),
+            }
+            for i in range(count):
+                # A fresh seed per passage: a fixed one would replay the same
+                # candidate sequence every call and defeat the dedup window.
+                doc = pathway.choose(state, window,
+                                     rng_seed=(int(self.meta.get("seed_value") or 0)
+                                               ^ (self._tick << 16) ^ (i << 8)
+                                               ^ int(now() * 1e6)))
+                pathway.remember(window, pathway.fingerprint(doc["text"]))
                 stage = int(self.meta.get("stage", 0))
                 scaf = self.refresh_scaffolding()
                 verdict = pathway.filter_doc(doc["text"], stage, scaf)
+                source = doc.get("source", "auto")
                 if verdict["verdict"] == "blocked":
                     blocked += 1
                     self.log_choice(doc["text"], False, source, verdict["hint"] or "blocked")
@@ -1026,6 +1100,12 @@ class Seed:
                 r = self.core.call(cmd="nurture", text=doc["text"])  # type: ignore[union-attr]
                 fed += 1
                 self.sync_from(r)
+                state.update(params=int(r.get("params", state["params"])),
+                             lex_count=int(r.get("lex_count", state["lex_count"])),
+                             curiosity=float(r.get("curiosity", state["curiosity"])),
+                             free_energy=float(r.get("free_energy", state["free_energy"])))
+                if i % 10 == 9:
+                    state["focus"] = list(self.core.call(cmd="status").get("focus") or [])
                 reason = verdict["hint"] or (
                     "own judgment" if stage >= 2 else ("scaffolded" if scaf > 0 else "")
                 )
@@ -1033,7 +1113,10 @@ class Seed:
                     declined += 1
                 self.log_choice(doc["text"], bool(r["accepted"]), source, reason)
             self.save()
-        return {"fed": fed, "blocked": blocked, "declined": declined, "plan": plan}
+        return {"fed": fed, "blocked": blocked, "declined": declined,
+                "level": pathway.curriculum_level(state["params"], state["x_params"],
+                                                  state["xy_params"], state["lex_count"]),
+                "source": doc.get("source", "auto") if fed else None}
 
     def create_body(self) -> dict:
         with self.lock:
@@ -1077,6 +1160,7 @@ class Seed:
     def auto_step(self) -> None:
         if not AUTO_GROW or self.meta.get("paused"):
             return
+        pace = self.pace()
         with self.lock:
             if not self.core or not self.core.alive():
                 return
@@ -1088,20 +1172,19 @@ class Seed:
             self._tick += 1
             if self._tick % 4 == 0:
                 self.sync_proprio()
-            if stage < 2:
-                self.feed_auto(BATCH)
-                # No microphone needed in early life: the seed babbles to itself
-                # and learns its own phonetics. Never runs while the user speaks.
-                if self._tick % 2 == 0 and not self.sensor_view()["mic_active"]:
-                    self.practice(10000)
-            elif self._tick % 4 == 0:
-                self.feed_auto(1)
-            if float(st.get("sleep_pressure", 0.0)) > 0.82 and now() - self._last_sleep_emit > 30:
+            docs = max(1, int(round(BATCH * pace)))
+            self.feed_auto(docs if stage < 2 else max(1, docs // 4))
+            # Phonetic self-practice rides along on every tick. It never blocks
+            # a feeding tick and never runs while the user is speaking.
+            if not self.sensor_view()["mic_active"]:
+                self.practice(int(12000 * pace))
+            gap = max(1.2, 3.0 / pace)
+            if float(st.get("sleep_pressure", 0.0)) > 0.55 and now() - self._last_sleep_emit > gap:
                 self._last_sleep_emit = now()
                 self.sleep()
             if self._tick % 3 == 0:
                 BUS.emit(self.id, "growth", self.snapshot(st))
-            if self._tick % 48 == 0:
+            if self._tick % 96 == 0:
                 self._dream_invent()
 
     def _cortex_view(self, st: dict) -> dict:
@@ -1191,7 +1274,12 @@ class Seed:
             },
             "organs": self.organ_view(),
             "z_params": int(self.meta.get("z_params", DEFAULT_Z)),
-            "blend": pathway.blend_plan(int(self.meta.get("params", 0)), x, xy),
+            "pace": self.pace(),
+            "curriculum_level": pathway.curriculum_level(
+                int(self.meta.get("params", 0)), x, xy, int(self.meta.get("lex_count", 0))),
+            "feed_window": len(self.meta.get("feed_window", [])),
+            "feed_window_unique": len(set(self.meta.get("feed_window", []))),
+            "dedup_window": pathway.DEDUP_WINDOW,
         }
 
 
@@ -1288,7 +1376,7 @@ MANAGER = Manager()
 # ------------------------------------------------------------ dev loop
 def developer_loop() -> None:
     while True:
-        time.sleep(2.5)
+        time.sleep(GROW_TICK_SECONDS)
         try:
             for seed in MANAGER.all():
                 try:
@@ -1414,6 +1502,9 @@ class Handler(BaseHTTPRequestHandler):
                     "id": seed.id, "name": seed.meta.get("name", "seed"),
                     "stage": stage, "stage_name": name, "stage_icon": icon,
                     "params": int(seed.meta.get("params", 0)),
+                    "x_params": int(seed.meta.get("x_params", DEFAULT_X)),
+                    "xy_params": int(seed.meta.get("xy_params", DEFAULT_XY)),
+                    "pace": seed.pace(),
                     "coined": int(seed.meta.get("coined", 0)),
                     "paused": bool(seed.meta.get("paused", False)),
                     "created": seed.meta.get("created", 0),
@@ -1480,7 +1571,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         m = re.fullmatch(
             r"/api/seeds/([0-9a-f]+)/"
-            r"(chat|sleep|config|nurture|body|rename|greet|pause|resume|cortexcap|advance|"
+            r"(chat|sleep|config|nurture|body|rename|greet|pause|resume|cortexcap|advance|pace|"
             r"bond|invention|invent|organs/forge|organs/run|organs/trust|"
             r"sensors|audio|vision|voice|practice|bond_voice|speech|speech_frame|speech_stop)",
             path,
@@ -1503,6 +1594,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         if action == "sleep":
             self._json(200, seed.sleep())
+            return
+        if action == "pace":
+            pace = seed.set_pace(body.get("pace", DEFAULT_PACE))
+            self._json(200, {"ok": True, "pace": pace, "docs_per_tick": max(
+                1, int(round(BATCH * pace)))})
             return
         if action == "greet":
             self._json(200, seed.greet())

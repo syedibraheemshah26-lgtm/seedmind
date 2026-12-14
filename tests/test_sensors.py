@@ -589,7 +589,12 @@ def main() -> int:
                 im = sum(v * math.sin(2 * math.pi * k * i / len(x)) for i, v in enumerate(x))
                 return math.hypot(re, im)
 
-            rel = 20 * math.log10(max(hm(fr["f2"]), 1) / max(hm(fr["f1"]), 1))
+            def band(hz, width=60.0):
+                # A formant is a band, not a single DFT bin: a 25 Hz bin can fall
+                # between two harmonics and read far below the resonance peak.
+                return max(hm(hz + d) for d in range(-60, 61, 15)) if width else hm(hz)
+
+            rel = 20 * math.log10(max(band(fr["f2"]), 1) / max(band(fr["f1"]), 1))
             check("the formant cascade keeps F2 audible", rel > -14,
                   f"F2 is {rel:.1f} dB from F1 at {fr['f2']:.0f} Hz")
 

@@ -20,19 +20,19 @@
 #define SM_VALUES 5
 enum { SM_VALUE_CURIOSITY = 0, SM_VALUE_HONESTY, SM_VALUE_EMPATHY, SM_VALUE_CREATIVITY,
        SM_VALUE_NONHARM };
-/* Capacities sized for the 10B -> 1T ontogenetic arc: compact hyperbolic
- * branches stand in for a trillion virtual weights, so the arena stays in the
- * tens of megabytes while the seed's vocabulary and rule set keep expanding. */
-#define SM_MAX_LEXICON 49152
+/* Capacities are hardware bounds, not learning limits: the arena must fit in
+ * RAM, so when a table fills the least-used entry is recycled rather than the
+ * seed being forbidden to learn (see sm_lex_recycle / sm_rule_evict). */
+#define SM_MAX_LEXICON 98304
 #define SM_MAX_NEURONS 8192
 #define SM_MAX_SYNAPSES 262144
 #define SM_MAX_EPISODES 16384
-#define SM_MAX_RULES 32768
-#define SM_MAX_PHRASES 32768
+#define SM_MAX_RULES 65536
+#define SM_MAX_PHRASES 65536
 #define SM_MAX_TRACE_IDS 64
 #define SM_GLYPH_CAP 24
 #define SM_GLOSS_CAP 96
-#define SM_REPLY_CAP 1400
+#define SM_REPLY_CAP 2400
 #define SM_HISTORY 8
 #define SM_ARENA_MAX (64u * 1024u * 1024u)
 
@@ -217,6 +217,8 @@ typedef struct {
     uint32_t last_ticks;
     uint32_t last_spikes;
     uint32_t amnesia_cycles;
+    uint32_t lex_recycled;
+    uint32_t rules_recycled;
     uint32_t cortex_awake;
     uint32_t flags;
     char dream[256];
@@ -439,6 +441,24 @@ static inline void sm_buf_putc(sm_buf *b, char c) {
         b->buf[b->len++] = c;
         b->buf[b->len] = '\0';
     }
+}
+
+/* Drop a trailing partial UTF-8 sequence. Buffers are byte-capped, so a long
+ * reply can end mid-character; the JSON bridge cannot carry that. */
+static inline void sm_utf8_trim(char *s) {
+    size_t n = strlen(s), i = n;
+    int back = 0, need;
+    unsigned char c;
+    while (i > 0 && back < 3 && ((unsigned char)s[i - 1] & 0xC0) == 0x80) {
+        i--;
+        back++;
+    }
+    if (i == 0) return;
+    c = (unsigned char)s[i - 1];
+    need = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3
+           : (c & 0xF8) == 0xF0 ? 4 : 0;
+    if (need == 0) s[i - 1] = '\0';
+    else if (back + 1 < need) s[i - 1] = '\0';
 }
 
 static inline void sm_buf_puts(sm_buf *b, const char *s) {

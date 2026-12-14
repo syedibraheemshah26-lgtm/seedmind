@@ -75,11 +75,11 @@
           </div>
 
           <div class="sliders">
-            <label>Womb exit X <output id="x-out">50M</output>
-              <input id="x-slider" type="range" min="0" max="1000" value="500">
+            <label>Womb exit X <output id="x-out">50B</output>
+              <input id="x-slider" type="range" min="0" max="1000" value="746">
             </label>
-            <label>Graduation XY <output id="xy-out">500M</output>
-              <input id="xy-slider" type="range" min="0" max="1000" value="800">
+            <label>Graduation XY <output id="xy-out">1T</output>
+              <input id="xy-slider" type="range" min="0" max="1000" value="952">
             </label>
           </div>
         </div>
@@ -185,6 +185,12 @@
             <div class="meter"><label>energy <b id="m-en">0.70</b></label><div class="bar"><i id="bar-en"></i></div></div>
             <div class="meter"><label>sleep pressure <b id="m-sp">0.00</b></label><div class="bar"><i id="bar-sp"></i></div></div>
             <div class="meter"><label>params <b id="m-params">1.0M</b></label><div class="bar"><i id="bar-params"></i></div></div>
+          </div>
+          <div class="pace-row">
+            <label>Growth pace <output id="pace-out">1x</output>
+              <input id="pace-slider" type="range" min="0" max="100" value="50">
+            </label>
+            <span class="muted small" id="pace-note">gentle &larr; 0.25x &middot; 1x fast &middot; 5x turbo &rarr;</span>
           </div>
           <div class="bond-row">
             <input id="callsign" placeholder="Your name / callsign" autocomplete="off" maxlength="40">
