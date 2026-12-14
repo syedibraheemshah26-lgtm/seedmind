@@ -8,9 +8,11 @@ not an error. Results are cached briefly because the UI polls them.
 from __future__ import annotations
 
 import glob
+import math
 import os
 import platform
 import shutil
+import struct
 import subprocess
 import time
 
@@ -26,6 +28,112 @@ PERMISSION_LABELS = {
 
 _CACHE: dict = {"at": 0.0, "data": None}
 CACHE_TTL = 10.0
+
+# ---------------------------------------------------------------- voiceprints
+# A timbre fingerprint is the same 16-band harmonic shape the C engine uses, so
+# the server can tell the companion from a visitor before any audio reaches it.
+BAND_COUNT = 16
+BAND_MIN_HZ = 70.0
+BAND_MAX_HZ = 6000.0
+BOND_MATCH = 0.88          # cosine similarity that counts as "the companion"
+SAME_SPEAKER = 0.92        # stability needed while enrolling
+VOICE_MIN_RMS = 0.010      # below this a frame is silence, not a voice
+_BAND_HZ = [
+    BAND_MIN_HZ * (BAND_MAX_HZ / BAND_MIN_HZ) ** (i / (BAND_COUNT - 1))
+    for i in range(BAND_COUNT)
+]
+
+
+def samples(pcm: bytes) -> list[int]:
+    """Little-endian int16 PCM as a list. Never raises on odd lengths."""
+    if not pcm:
+        return []
+    usable = len(pcm) - (len(pcm) % 2)
+    if usable <= 0:
+        return []
+    out = list(struct.unpack("<%dh" % (usable // 2), pcm[:usable]))
+    return out
+
+
+def energy(pcm: bytes) -> float:
+    """Root-mean-square of a PCM frame, normalised to 0..1."""
+    values = samples(pcm)
+    if not values:
+        return 0.0
+    total = 0.0
+    for v in values:
+        f = v / 32768.0
+        total += f * f
+    return math.sqrt(total / len(values))
+
+
+def voiceprint(pcm: bytes, rate: int = 16000) -> list[float] | None:
+    """16 log-spaced harmonic bands of the centre of a frame, normalised.
+
+    This is the personal timbre shape: formants and vocal tract, not words.
+    Returns None for silence or unusable input.
+    """
+    values = samples(pcm)
+    n = len(values)
+    if n < 512 or rate < 4000:
+        return None
+    win = 1024 if n >= 1024 else n
+    start = (n - win) // 2
+    mean = sum(values[start:start + win]) / win
+    window = [
+        (values[start + i] - mean) / 32768.0 * (0.5 - 0.5 * math.cos(2 * math.pi * i / (win - 1)))
+        for i in range(win)
+    ]
+    bands = []
+    for hz in _BAND_HZ:
+        coeff = 2.0 * math.cos(2.0 * math.pi * hz / rate)
+        s1 = s2 = 0.0
+        for x in window:
+            s0 = x + coeff * s1 - s2
+            s2 = s1
+            s1 = s0
+        power = s1 * s1 + s2 * s2 - coeff * s1 * s2
+        bands.append(math.sqrt(max(power, 0.0) / win))
+    total = sum(bands)
+    if total <= 1e-9:
+        return None
+    return [b / total for b in bands]
+
+
+def similarity(a, b) -> float:
+    """Cosine similarity of two fingerprints, 0..1 (0 when either is missing)."""
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b))
+    na = sum(x * x for x in a)
+    nb = sum(y * y for y in b)
+    if na <= 1e-12 or nb <= 1e-12:
+        return 0.0
+    return max(0.0, min(1.0, dot / math.sqrt(na * nb)))
+
+
+def mean_print(prints) -> list[float] | None:
+    """Average several fingerprints of the same speaker into one anchor."""
+    rows = [p for p in prints if p]
+    if not rows:
+        return None
+    count = len(rows[0])
+    avg = [sum(row[i] for row in rows) / len(rows) for i in range(count)]
+    total = sum(avg)
+    if total <= 1e-9:
+        return None
+    return [v / total for v in avg]
+
+
+def classify(frame, bond, threshold: float = BOND_MATCH) -> str:
+    """Who is speaking: the bonded companion, a visitor, or an unbound live mic.
+
+    "general" is reserved for training audio (self-practice, background) and is
+    never produced here.
+    """
+    if not bond:
+        return "mic"
+    return "bond" if similarity(frame, bond) >= threshold else "visitor"
 
 
 def _run(argv: list[str], timeout: float = 2.0) -> str:

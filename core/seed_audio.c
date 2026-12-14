@@ -176,6 +176,14 @@ static void coin_acoustic(sm_brain *b, const char *prosody) {
     }
 }
 
+static void band_normalise(float *band) {
+    float total = 0.0f;
+    int i;
+    for (i = 0; i < SM_AUDIO_BANDS; i++) total += band[i];
+    if (total < 1e-6f) total = 1e-6f;
+    for (i = 0; i < SM_AUDIO_BANDS; i++) band[i] /= total;
+}
+
 void sm_audio_set_voiceprint(sm_brain *b, uint64_t fp) {
     b->audio.voiceprint = fp;
 }
@@ -184,7 +192,51 @@ uint64_t sm_audio_timbre(const sm_brain *b) {
     return b->audio.timbre;
 }
 
+/* The personal voiceprint is installed from bond_state.json, so a restart or a
+ * second device never has to re-learn the companion's voice. */
+void sm_audio_bond_enroll(sm_brain *b, const float *band, int n, uint64_t print) {
+    sm_audio *a = &b->audio;
+    float total = 0.0f;
+    int i, k = n < SM_AUDIO_BANDS ? n : SM_AUDIO_BANDS;
+    if (!band || k <= 0) return;
+    for (i = 0; i < k; i++) {
+        a->bond_band[i] = band[i] > 0.0f ? band[i] : 0.0f;
+        total += a->bond_band[i];
+    }
+    if (total < 1e-6f) return;
+    for (i = 0; i < k; i++) a->bond_band[i] /= total;
+    a->bond_norm = 1.0f;
+    a->bond_print = print ? print : timbre_hash(a->bond_band);
+    a->bond_locked = 1;
+    a->bond_frames = 0;
+    a->bond_heard_frame = 0;
+    memcpy(a->profile, a->bond_band, sizeof(a->profile));
+    a->profile_norm = 1.0f;
+    a->learned = 1;
+    a->voiceprint = a->bond_print;
+}
+
+void sm_audio_bond_clear(sm_brain *b) {
+    sm_audio *a = &b->audio;
+    memset(a->bond_band, 0, sizeof(a->bond_band));
+    a->bond_norm = 0.0f;
+    a->bond_print = 0;
+    a->bond_locked = 0;
+    a->bond_frames = 0;
+    a->bond_heard_frame = 0;
+    memset(a->profile, 0, sizeof(a->profile));
+    a->profile_norm = 0.0f;
+    a->learned = 0;
+    a->voiceprint = 0;
+}
+
 void sm_audio_ingest(sm_brain *b, const int16_t *pcm, int n, int rate) {
+    sm_audio_ingest_src(b, pcm, n, rate, SM_SRC_MIC);
+}
+
+/* Frame analysis shared by every source. The source only decides which
+ * profile may learn from it and how much attention the frame earns. */
+void sm_audio_ingest_src(sm_brain *b, const int16_t *pcm, int n, int rate, int source) {
     sm_audio *a = &b->audio;
     float win[SM_ANALYZE_WIN];
     float pwin[SM_PITCH_WIN];
@@ -208,12 +260,15 @@ void sm_audio_ingest(sm_brain *b, const int16_t *pcm, int n, int rate) {
     if (a->energy_ema <= 0.0f) a->energy_ema = rms;
     a->voiced = (rms > 0.008f) ? 1 : 0;
     a->frames++;
+    a->source = (uint8_t)source;
 
     if (!a->voiced) {
         a->energy_ema = 0.85f * a->energy_ema + 0.15f * rms;
-        a->heard = 0;
-        a->bystander = 0;
-        a->speaker_changes = 0;
+        if (source != SM_SRC_GENERAL) {
+            a->heard = 0;
+            a->bystander = 0;
+            a->speaker_changes = 0;
+        }
         return;
     }
 
@@ -281,27 +336,103 @@ void sm_audio_ingest(sm_brain *b, const int16_t *pcm, int n, int rate) {
                      : a->fatigue * 0.9f;
 
     a->timbre = timbre_hash(a->band);
+
+    /* Training audio: synthetic self-practice and background speech. It grows
+     * the general speech model and is never allowed near the bond voiceprint. */
+    if (source == SM_SRC_GENERAL) {
+        a->general_frames++;
+        if (a->general_norm <= 0.0f) {
+            memcpy(a->general_band, a->band, sizeof(a->general_band));
+            a->general_norm = 1.0f;
+        } else {
+            for (i = 0; i < SM_AUDIO_BANDS; i++)
+                a->general_band[i] = 0.97f * a->general_band[i] + 0.03f * a->band[i];
+            band_normalise(a->general_band);
+        }
+        a->match = a->bond_norm > 0.0f ? cos_sim(a->band, a->bond_band, SM_AUDIO_BANDS) : 0.0f;
+        a->attention = 0.0f;
+        a->heard = 0;
+        a->bystander = 0;
+        return;
+    }
+
     if (a->last_timbre && cos_sim(a->band, a->last_band, SM_AUDIO_BANDS) < 0.80f)
         a->speaker_changes++; /* a different timbre took over the frame */
     memcpy(a->last_band, a->band, sizeof(a->band));
     a->last_timbre = a->timbre;
 
-    if (a->profile_norm <= 0.0f) {
-        /* First clear voice becomes the companion's timbre fingerprint. */
-        for (i = 0; i < SM_AUDIO_BANDS; i++) a->profile[i] = a->band[i];
+    if (source == SM_SRC_BOND) {
+        /* The companion. This is the only live source allowed to write the
+         * personal fingerprint, and only while it has not been anchored yet. */
+        a->bond_frames++;
+        if (a->bond_norm <= 0.0f) {
+            memcpy(a->bond_band, a->band, sizeof(a->bond_band));
+            a->bond_norm = 1.0f;
+            a->bond_print = a->timbre;
+            a->bond_locked = 1;
+            sim = 1.0f;
+        } else {
+            sim = cos_sim(a->band, a->bond_band, SM_AUDIO_BANDS);
+            if (sim > 0.90f) {
+                for (i = 0; i < SM_AUDIO_BANDS; i++)
+                    a->bond_band[i] = 0.985f * a->bond_band[i] + 0.015f * a->band[i];
+                band_normalise(a->bond_band);
+            }
+        }
+        memcpy(a->profile, a->bond_band, sizeof(a->profile));
         a->profile_norm = 1.0f;
         a->learned = 1;
-        a->match = 1.0f;
+        a->voiceprint = a->bond_print;
+        a->match = sim;
+        if (a->speaker_changes) a->speaker_changes--;
+        a->bystander = 0;
+        a->bond_heard_frame = a->frames;
+        a->attention = 0.72f + 0.28f * sim;
+        if (a->attention > 1.0f) a->attention = 1.0f;
+        a->heard = 1;
+        a->spikes++;
+        classify_prosody(a);
+        coin_acoustic(b, a->prosody);
+        b->meta.curiosity += 0.004f;
+        if (b->meta.curiosity > 1.0f) b->meta.curiosity = 1.0f;
+        sm_grow_params(b, 8192);
+        return;
+    }
+
+    if (source == SM_SRC_VISITOR) {
+        /* An unknown voice while a bond exists: noticed, never answered, and
+         * never allowed to reshape either profile. */
+        a->match = a->bond_norm > 0.0f
+                       ? cos_sim(a->band, a->bond_band, SM_AUDIO_BANDS)
+                       : (a->profile_norm > 0.0f
+                              ? cos_sim(a->band, a->profile, SM_AUDIO_BANDS)
+                              : 0.0f);
+        a->attention = 0.30f * a->match;
+        a->heard = 0;
+        a->bystander = (a->speaker_changes >= 2) ? 1 : 0;
+        return;
+    }
+
+    /* SM_SRC_MIC: a live voice before any personal print is anchored. The seed
+     * tracks it so it can follow a conversation, but nothing here is bond. */
+    if (a->bond_norm > 0.0f) {
+        sim = cos_sim(a->band, a->bond_band, SM_AUDIO_BANDS);
+    } else if (a->profile_norm <= 0.0f) {
+        memcpy(a->profile, a->band, sizeof(a->profile));
+        a->profile_norm = 1.0f;
+        a->learned = 1;
         a->voiceprint = a->timbre;
+        sim = 1.0f;
     } else {
         sim = cos_sim(a->band, a->profile, SM_AUDIO_BANDS);
-        a->match = sim;
         if (sim > 0.94f) {
             for (i = 0; i < SM_AUDIO_BANDS; i++)
                 a->profile[i] = 0.985f * a->profile[i] + 0.015f * a->band[i];
-            if (a->speaker_changes) a->speaker_changes--; /* the companion is back */
+            band_normalise(a->profile);
+            if (a->speaker_changes) a->speaker_changes--;
         }
     }
+    a->match = sim;
 
     continuity = a->match > 0.55f ? 1.0f : 0.0f;
     a->attention = 0.55f * a->match + 0.25f * call_tone + 0.20f * continuity;
@@ -316,6 +447,91 @@ void sm_audio_ingest(sm_brain *b, const int16_t *pcm, int n, int rate) {
         if (b->meta.curiosity > 1.0f) b->meta.curiosity = 1.0f;
         sm_grow_params(b, 8192);
     }
+}
+
+/* --------------------------------------------------- phonetic self-practice */
+static float resonator(float x, float *y1, float *y2, float hz, float bw, int rate);
+static void vowel_formants(uint64_t h, float *f1, float *f2, float *f3);
+
+static float practice_rand(uint64_t *r) {
+    *r = *r * 6364136223846793005ull + 1442695040888963407ull;
+    return (float)((*r >> 33) & 0xFFFFFFu) / 16777215.0f;
+}
+
+/* The womb is quiet, so the seed babbles to itself: it synthesises vowel
+ * formants with pitch contours, rhythm and stress, hears the result back as
+ * general speech, and converges its own voice toward what it produced. */
+int sm_audio_practice(sm_brain *b, int16_t *out, int max_samples, int *rate) {
+    static const float base_pitch[4] = {380.0f, 310.0f, 255.0f, 200.0f};
+    sm_audio *a = &b->audio;
+    int age = sm_speech_age(b);
+    int mood = (int)b->meta.mood_id;
+    uint64_t rng = b->meta.rng ^ ((uint64_t)(a->practice_cycles + 1) * 0x9E3779B97F4A7C15ull) ^
+                   (uint64_t)b->meta.ticks;
+    float f0 = base_pitch[age < 0 ? 0 : age > 3 ? 3 : age];
+    float a1 = 0.0f, a2 = 0.0f, b1 = 0.0f, b2 = 0.0f, c1 = 0.0f, c2 = 0.0f;
+    float phase = 0.0f, lo = 0.0f, hi = 0.0f;
+    int syl = 2 + (int)(practice_rand(&rng) * 3.0f);
+    int stressed = (int)(practice_rand(&rng) * (float)syl);
+    int rising = practice_rand(&rng) > 0.5f;
+    int o = 0, k;
+
+    if (rate) *rate = SM_VOICE_RATE;
+    if (mood == SM_MOOD_PLAYFUL) f0 *= 1.08f;
+    if (b->meta.energy < 0.35f) f0 *= 0.96f;
+
+    for (k = 0; k < syl && o < max_samples; k++) {
+        uint64_t h = rng ^ (uint64_t)((k + 1) * 0x85EBCA6Bu);
+        float f1, f2, f3, target, amp, dur, t;
+        int i, nsamp, gap;
+        vowel_formants(h, &f1, &f2, &f3);
+        dur = 0.11f + 0.06f * practice_rand(&rng);
+        target = f0 * (1.0f + (rising ? 0.06f * (float)k : -0.04f * (float)k));
+        if (k == stressed) target *= 1.10f;
+        amp = 0.22f * (k == stressed ? 1.35f : 1.0f) * (0.90f + 0.20f * practice_rand(&rng));
+        nsamp = (int)(dur * (float)SM_VOICE_RATE);
+        if (nsamp < 8) nsamp = 8;
+        for (i = 0; i < nsamp && o < max_samples; i++) {
+            float env, local, src, v;
+            t = (float)i / (float)nsamp;
+            env = t < 0.12f ? t / 0.12f : (t > 0.78f ? (1.0f - t) / 0.22f : 1.0f);
+            if (k == stressed) env *= 1.0f + 0.25f * sinf(3.14159265f * t);
+            local = target * (1.0f + (rising ? 0.10f : -0.05f) * t);
+            if (k == 0 && i == 0) {
+                lo = local;
+                hi = local;
+            }
+            if (local < lo) lo = local;
+            if (local > hi) hi = local;
+            phase += local / (float)SM_VOICE_RATE;
+            if (phase >= 1.0f) phase -= 1.0f;
+            src = 2.0f * phase - 1.0f;
+            v = resonator(src * 0.60f, &a1, &a2, f1, 80.0f, SM_VOICE_RATE);
+            v += resonator(src * 0.35f, &b1, &b2, f2, 110.0f, SM_VOICE_RATE) * 0.62f;
+            v += resonator(src * 0.18f, &c1, &c2, f3, 160.0f, SM_VOICE_RATE) * 0.22f;
+            v = v / (1.0f + fabsf(v));
+            out[o++] = (int16_t)(v * env * amp * 32767.0f);
+        }
+        gap = (k == syl - 1) ? (int)(0.10f * SM_VOICE_RATE)
+                             : (int)((0.02f + 0.03f * practice_rand(&rng)) * SM_VOICE_RATE);
+        for (i = 0; i < gap && o < max_samples; i++) out[o++] = 0;
+    }
+    if (o <= 0) return 0;
+
+    sm_audio_ingest_src(b, out, o, SM_VOICE_RATE, SM_SRC_GENERAL);
+    a->practice_cycles++;
+    a->practice_syllables += (uint32_t)syl;
+    if (a->pitch > 0.0f) a->self_pitch = a->self_pitch > 0.0f ? 0.80f * a->self_pitch + 0.20f * a->pitch
+                                                            : a->pitch;
+    {
+        float span = hi - lo;
+        if (span > 0.0f) a->self_span = a->self_span > 0.0f ? 0.80f * a->self_span + 0.20f * span : span;
+    }
+    a->self_warmth = a->self_warmth > 0.0f ? 0.85f * a->self_warmth + 0.15f * a->warmth : a->warmth;
+
+    /* A stable self-pattern becomes one Mentalese symbol, not a stream of them. */
+    if (a->practice_cycles % 3 == 0 && a->coins < 64) coin_acoustic(b, "self practice");
+    return o;
 }
 
 /* ------------------------------------------------------- voice synthesis */
@@ -362,6 +578,10 @@ int sm_audio_synthesize(sm_brain *b, const char *text, int16_t *out, int max_sam
     else if (mood == SM_MOOD_FRANK) f0 *= 0.94f;
     else if (mood == SM_MOOD_REFLECTIVE) f0 *= 0.97f;
     if (b->meta.energy < 0.35f) amp *= 0.8f;
+    /* The voice it hears in self-practice gently pulls its own register and
+     * warmth toward what it actually produced. */
+    if (b->audio.self_pitch > 1.0f) f0 = 0.70f * f0 + 0.30f * b->audio.self_pitch;
+    if (b->audio.self_warmth > 0.0f) warmth = 0.65f * warmth + 0.35f * b->audio.self_warmth;
 
     while (*p && o < max_samples) {
         char word[48];

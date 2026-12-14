@@ -35,7 +35,7 @@
 #define SM_ARENA_MAX (64u * 1024u * 1024u)
 
 #define SM_MAGIC 0x53454544u /* "SEED" */
-#define SM_VERSION 9u
+#define SM_VERSION 10u
 
 enum { SM_STAGE_WOMB = 0, SM_STAGE_PATHWAY = 1, SM_STAGE_GRADUATED = 2 };
 
@@ -272,6 +272,24 @@ typedef struct {
     uint64_t timbre;              /* quantised band signature */
     uint64_t last_timbre;
     uint64_t voiceprint;          /* stored companion fingerprint */
+    /* The personal bond voiceprint. Written only by a live mic session the
+     * server attributes to the companion, or by an explicit enrolment. */
+    float bond_band[SM_AUDIO_BANDS];
+    float bond_norm;
+    uint64_t bond_print;
+    uint32_t bond_frames;
+    uint32_t bond_heard_frame;
+    /* General speech patterns: synthetic self-practice and background
+     * training audio. Never allowed to touch bond_band. */
+    float general_band[SM_AUDIO_BANDS];
+    float general_norm;
+    uint32_t general_frames;
+    /* Autonomous phonetic self-practice and the voice it refines. */
+    uint32_t practice_cycles;
+    uint32_t practice_syllables;
+    float self_pitch;
+    float self_span;
+    float self_warmth;
     uint32_t frames;
     uint32_t onsets;
     uint32_t last_onset;
@@ -282,6 +300,8 @@ typedef struct {
     uint8_t bystander;            /* background conversation, stay silent */
     uint8_t learned;              /* timbre fingerprint locked on */
     uint8_t voiced;               /* speech present in the frame */
+    uint8_t bond_locked;          /* personal voiceprint is anchored */
+    uint8_t source;               /* last frame: SM_SRC_* */
     char glyph[SM_GLYPH_CAP];
     char prosody[48];
 } sm_audio;
@@ -435,8 +455,18 @@ const char *sm_speech_age_name(int age);
 /* ---- senses -------------------------------------------------------------- */
 int sm_b64_decode(const char *in, size_t n, unsigned char *out, size_t cap);
 int sm_b64_encode(const unsigned char *in, size_t n, char *out, size_t cap);
+/* Who produced a frame. Only BOND may write the personal voiceprint; GENERAL
+ * is training audio (self-practice, background) and never binds. */
+enum { SM_SRC_MIC = 0, SM_SRC_GENERAL = 1, SM_SRC_BOND = 2, SM_SRC_VISITOR = 3 };
+
 void sm_audio_ingest(sm_brain *b, const int16_t *pcm, int n, int rate);
+void sm_audio_ingest_src(sm_brain *b, const int16_t *pcm, int n, int rate, int source);
 void sm_audio_set_voiceprint(sm_brain *b, uint64_t fp);
+/* Install the personal voiceprint the server enrolled in bond_state.json. */
+void sm_audio_bond_enroll(sm_brain *b, const float *band, int n, uint64_t print);
+void sm_audio_bond_clear(sm_brain *b);
+/* Synthesise a phonetic utterance and hear it back as general speech. */
+int sm_audio_practice(sm_brain *b, int16_t *out, int max_samples, int *rate);
 uint64_t sm_audio_timbre(const sm_brain *b);
 int sm_audio_synthesize(sm_brain *b, const char *text, int16_t *out, int max_samples, int *rate);
 void sm_vision_ingest(sm_brain *b, float motion, float presence, float salience, float dx,

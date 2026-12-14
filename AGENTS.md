@@ -78,10 +78,31 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   `bystander` (never `heard`). Vision consumes frame deltas only: motion,
   presence, salience, dx/dy and one 48-bit face hash. Never send or store
   frames or audio.
-* `sm_hold_back()` = `proprio.discretion && vision.stranger`. It silences
+* `sm_hold_back()` = `proprio.discretion && vision.stranger`, unless the bond
+  voice was heard in the last 8 audio frames (`bond_heard_frame`). It silences
   greetings and voice (empty reply/PCM) in low profile. Turning low profile
   off clears the stranger in `sm_proprio_apply`; every other proprio push must
   preserve it, or the eyes forget what they just saw.
+* Audio sources are gated: `SM_SRC_BOND` is the only live source that may
+  write `audio.bond_band`, `SM_SRC_GENERAL` (self-practice, background) only
+  writes `audio.general_band`, `SM_SRC_VISITOR` writes neither and is never
+  "heard", and `SM_SRC_MIC` is the pre-enrolment live voice that learns the
+  temporary `profile`. The server classifies each frame with
+  `sensors.voiceprint()`/`classify()`; do not let a mic frame default to
+  `bond` or training audio will eventually become "you".
+* The personal anchor is `bond["voice"]["print"]` in `bond_state.json`, pushed
+  to the engine with `cmd=bond_voice` on start-up and on enrolment. It is
+  written only by **Bond My Voice** or by a named companion's always-on mic
+  agreeing on the same timbre three frames running. Practice and background
+  audio must leave it byte-identical (there is a test).
+* `sm_audio_practice()` synthesises formants, contour, stress and rhythm,
+  feeds the result back through `SM_SRC_GENERAL`, and updates `self_pitch` /
+  `self_span` / `self_warmth`, which bias `sm_audio_synthesize()`. It runs on
+  alternate growth ticks while the stage is below 2 and the mic is idle, and
+  once per womb sleep. It must never set `heard`, `attention` or the bond.
+* `json_get_str` stops copying at `cap - 8`, so short buffers silently
+  truncate values ("visitor" -> "visi"). Give command strings at least 32
+  bytes.
 * The IPC line buffer is 512 KB because a voice reply carries base64 PCM
   (~107 KB). Shrinking it truncates the line, drops the newline and hangs
   `Core.call` forever. Spoken text is capped at 40000 samples.

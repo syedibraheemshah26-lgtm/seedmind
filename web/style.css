@@ -468,3 +468,7 @@ iframe {
 .cam-preview { width: 100%; max-width: 160px; border-radius: 6px; border: 1px solid #1d2a31; image-rendering: pixelated; }
 .sense-foot { display: flex; gap: 8px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
 .sense-foot .chip.alert { background: #3a1d22; color: #ff9aa8; }
+
+/* personal voiceprint + autonomous self-practice readouts */
+#voiceprint-out, #practice-out { margin-top: 6px; line-height: 1.4; }
+#voiceprint-out.ok-text { color: var(--good); }

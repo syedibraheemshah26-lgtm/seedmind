@@ -199,6 +199,37 @@ in under 20 ms with a 2 s hard timeout, then caches the result. A device the
 browser is actively capturing counts as connected even when the OS probe finds
 nothing (containers, remote desktops).
 
+**Autonomous phonetic self-practice** — the womb does not need your
+microphone. Every other growth tick (and once at the end of each womb sleep) the
+seed synthesises its own babble: vowel formants, a pitch contour that rises or
+falls, a stressed syllable and a rhythm of gaps (`sm_audio_practice`). It then
+listens to that wave through the same decoder it uses for you and converges its
+own synthesiser toward the register it actually produced (`self_pitch`,
+`self_span`, `self_warmth`). That audio is classified **general speech
+patterns** and can never touch your voiceprint. `POST /api/seeds/<id>/practice`
+runs a cycle on demand; the dashboard shows the cycle count, syllable total and
+the seed's own register.
+
+**Your voice vs. everything else** — three fingerprints exist and only one is
+yours:
+
+| Fingerprint | Written by | Effect |
+|-------------|-----------|--------|
+| `bond_band` | a live mic frame the server attributes to you, or **Bond My Voice** | highest attention, deepens warmth, overrides discretion |
+| `general_band` | self-practice and background training audio | grows the acoustic decoder, never raises attention |
+| live `profile` | an unbound mic before any enrolment | lets the seed follow a conversation without claiming it is you |
+
+The anchor lives in `bond_state.json` (`bond["voice"]["print"]`, 16 normalised
+harmony bands) so it survives restarts and never has to be re-learned. It is
+written only when you press **Bond My Voice** (2.5 s recorded in the browser),
+or — if you have named yourself and set the microphone to *Always on* — when
+three consecutive mic frames agree on the same timbre. Everything else is
+`general` (training) or `visitor` (an unknown voice while a bond exists). A
+visitor is noticed but never answered and never moves the bond; a visitor's
+warmth gain is zero. Hearing *you* while a stranger is in frame is the
+discretion trigger: the seed may answer you even in low profile, and falls
+silent again once only visitors speak.
+
 **Social discretion** — `POST /api/seeds/<id>/discretion` `{mode: normal |
 low_profile | trust}`. In low profile, an unrecognised visitor in view makes
 the seed hold back: greetings, speech and voice all return `held` with empty
@@ -366,6 +397,8 @@ Three views, all fed by one SSE stream:
 | POST | `/api/seeds/<id>/vision` | `{motion, presence, salience, dx, dy, face}` frame deltas |
 | POST | `/api/seeds/<id>/voice` | `{text}` → 16 kHz formant `pcm` (empty when held back) |
 | POST | `/api/seeds/<id>/sensors` | `{mic_permission?, cam_permission?, mic_live?, cam_live?}` |
+| POST | `/api/seeds/<id>/practice` | `{samples?}` autonomous phonetic self-practice, no mic |
+| POST | `/api/seeds/<id>/bond_voice` | `{pcm, rate}` bond my voice; `{clear:1}` to forget it |
 | POST | `/api/seeds/<id>/discretion` | `{mode:"normal"\|"low_profile"\|"trust", reason?}` |
 | GET | `/api/sensors` | detected hardware, permissions, browser capabilities |
 | POST | `/api/seeds/<id>/advance` | `{params}` jump the arc (test mode only) |
@@ -453,4 +486,8 @@ devices → permission overrides and `409 muted` → candid self-knowledge about
 what it can hear and see → raw PCM heard as prosody and Mentalese → voiceprint
 match → bystanders never interrupted → frame-delta vision and face
 recognition → discretion holding greetings and voice back → long spoken
-replies that keep the engine responsive → the 120 MB ceiling.
+replies that keep the engine responsive → autonomous phonetic self-practice
+in a mic-less womb → **Bond My Voice** enrolment stored in `bond_state.json` →
+training audio leaving the bond print byte-identical → companion vs. visitor
+classification → the bond voice overriding discretion → automatic enrolment
+from a named companion's always-on mic → the 120 MB ceiling.

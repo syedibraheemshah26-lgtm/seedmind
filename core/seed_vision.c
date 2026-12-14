@@ -113,9 +113,12 @@ void sm_discretion_apply(sm_brain *b, int low_profile) {
     b->vision.hold = (b->proprio.discretion && b->vision.stranger) ? 1 : 0;
 }
 
-/* True when the seed must stay quiet: low profile with an unknown visitor,
- * or no working senses at all. */
+/* True when the seed must stay quiet: low profile with an unknown visitor.
+ * The companion's own voice is the exception — hearing the bonded voice means
+ * the seed is being addressed by the person it is allowed to answer. */
 int sm_hold_back(const sm_brain *b) {
-    if (b->proprio.discretion && b->vision.stranger) return 1;
+    const sm_audio *a = &b->audio;
+    int bond_recent = a->bond_heard_frame && (a->frames - a->bond_heard_frame) <= 8;
+    if (b->proprio.discretion && b->vision.stranger && !bond_recent) return 1;
     return 0;
 }

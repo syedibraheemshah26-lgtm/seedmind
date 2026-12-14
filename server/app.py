@@ -6,6 +6,7 @@ All brain work happens in bin/seedmind-core over a JSONL pipe.
 """
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
@@ -232,6 +233,7 @@ class Seed:
             "shared_glyphs": [],
             "projects": [],
             "discretion": {"mode": "normal", "reason": "", "since": 0},
+            "voice": {},
             "created": now(),
         }
         try:
@@ -268,6 +270,7 @@ class Seed:
             self._apply_config()
             self.sync_proprio()
             self.sync_bond()
+            self.sync_voice()
 
     def stop(self) -> None:
         with self.lock:
@@ -340,6 +343,16 @@ class Seed:
         except CoreError:
             return
 
+    def sync_voice(self) -> None:
+        """Re-install the enrolled voiceprint after a restart."""
+        anchor = (self.bond.get("voice") or {}).get("print")
+        if not anchor or not self.core or not self.core.alive():
+            return
+        try:
+            self.core.call(cmd="bond_voice", print=anchor)
+        except CoreError:
+            return
+
     def sync_bond(self, returning: bool = False) -> None:
         if not self.core or not self.core.alive():
             return
@@ -399,21 +412,159 @@ class Seed:
             self.sync_proprio()
             return self.discretion_view()
 
-    def hear(self, pcm_b64: str, rate: int = 16000) -> dict:
-        """Compile a PCM frame straight into Mentalese: no transcription."""
+    # -- the personal voiceprint -------------------------------------------
+    def voice_view(self) -> dict:
+        anchor = self.bond.get("voice") or {}
+        live = self.meta.get("voice") or {}
+        return {
+            "enrolled": bool(anchor.get("print")),
+            "at": anchor.get("at", 0),
+            "source": anchor.get("source", ""),
+            "role": live.get("role", "mic"),
+            "similarity": round(float(live.get("similarity", 0.0)), 3),
+            "bond_frames": int(live.get("bond_frames", 0)),
+            "general_frames": int(live.get("general_frames", 0)),
+            "practice_cycles": int(live.get("practice_cycles", 0)),
+            "practice_syllables": int(live.get("practice_syllables", 0)),
+            "last_heard": live.get("at", 0),
+        }
+
+    def enroll_voice(self, pcm_b64: str, rate: int = 16000, source: str = "enrolled") -> dict:
+        """Anchor the personal voiceprint from the user's own microphone."""
+        with self.lock:
+            try:
+                raw = base64.b64decode(pcm_b64 or "")
+            except Exception:
+                raise ValueError("invalid pcm")
+            if sensors.energy(raw) < sensors.VOICE_MIN_RMS:
+                raise ValueError("not enough voice in that sample")
+            print_ = sensors.voiceprint(raw, int(rate) or 16000)
+            if not print_:
+                raise ValueError("could not read a timbre from that sample")
+            self.bond["voice"] = {
+                "print": print_,
+                "at": now(),
+                "rate": int(rate) or 16000,
+                "source": source,
+            }
+            self.save_bond()
+            self.meta["voice_calib"] = []
+            self.start()
+            self.core.call(cmd="bond_voice", print=print_)  # type: ignore[union-attr]
+            self.meta["voice"] = {"role": "bond", "similarity": 1.0, "at": now()}
+            self.save()
+            BUS.emit(self.id, "bond_voice", self.voice_view())
+            return self.voice_view()
+
+    def clear_voice(self) -> dict:
+        with self.lock:
+            self.bond.pop("voice", None)
+            self.meta["voice_calib"] = []
+            self.save_bond()
+            self.start()
+            self.core.call(cmd="bond_voice", clear=1)  # type: ignore[union-attr]
+            self.save()
+            BUS.emit(self.id, "bond_voice", self.voice_view())
+            return self.voice_view()
+
+    def _maybe_enrol(self, frame) -> None:
+        """A named companion with an always-on mic enrols on a stable voice."""
+        if not frame or (self.bond.get("voice") or {}).get("print"):
+            return
+        if not str(self.bond.get("callsign") or "").strip():
+            return
+        if int(self.meta.get("sensors", {}).get("mic_permission", 0)) != sensors.PERM_ALWAYS:
+            return
+        calib = list(self.meta.get("voice_calib") or [])
+        if calib and sensors.similarity(calib[-1], frame) < sensors.SAME_SPEAKER:
+            calib = []
+        calib.append(frame)
+        self.meta["voice_calib"] = calib[-3:]
+        if len(calib) >= 3:
+            anchor = sensors.mean_print(calib)
+            if anchor:
+                self.bond["voice"] = {"print": anchor, "at": now(), "rate": 16000,
+                                      "source": "mic"}
+                self.save_bond()
+                self.meta["voice_calib"] = []
+                try:
+                    self.core.call(cmd="bond_voice", print=anchor)  # type: ignore[union-attr]
+                except CoreError:
+                    pass
+                BUS.emit(self.id, "bond_voice", self.voice_view())
+
+    def practice(self, samples: int = 12000) -> dict:
+        """Autonomous phonetic self-practice: no microphone involved."""
         with self.lock:
             self.start()
             self.sync_proprio()
-            r = self.core.call(cmd="audio", pcm=pcm_b64, rate=int(rate))  # type: ignore[union-attr]
+            r = self.core.call(cmd="practice", samples=int(samples))  # type: ignore[union-attr]
+            p = r.get("practice", {}) or {}
+            audio = r.get("audio", {}) or {}
+            live = self.meta.setdefault("voice", {})
+            live.update({
+                "general_frames": int(audio.get("general_frames", 0)),
+                "practice_cycles": int(audio.get("practice_cycles", 0)),
+                "practice_syllables": int(audio.get("practice_syllables", 0)),
+            })
+            self.meta["practice"] = {
+                "samples": int(p.get("samples", 0)),
+                "cycles": int(p.get("cycles", 0)),
+                "syllables": int(p.get("syllables", 0)),
+                "total_syllables": int(audio.get("practice_syllables", 0)),
+                "pitch": float(p.get("pitch", 0.0)),
+                "glyph": p.get("glyph", ""),
+                "general_frames": int(audio.get("general_frames", 0)),
+                "at": now(),
+            }
+            self.save()
+            BUS.emit(self.id, "practice", self.meta["practice"])
+            return {"ok": True, "practice": self.meta["practice"], "audio": audio}
+
+    def hear(self, pcm_b64: str, rate: int = 16000) -> dict:
+        """Compile a PCM frame straight into Mentalese: no transcription.
+
+        The server decides who is speaking before the frame reaches the engine:
+        the bonded companion, a visitor, or an unbound live voice. Training
+        audio ("general") never travels through this path.
+        """
+        with self.lock:
+            self.start()
+            self.sync_proprio()
+            try:
+                raw = base64.b64decode(pcm_b64 or "")
+            except Exception:
+                raw = b""
+            frame = sensors.voiceprint(raw, int(rate) or 16000)
+            if sensors.energy(raw) < sensors.VOICE_MIN_RMS:
+                frame = None
+            anchor = (self.bond.get("voice") or {}).get("print")
+            role = sensors.classify(frame, anchor) if frame else "mic"
+            sim = sensors.similarity(frame, anchor) if frame and anchor else 0.0
+            r = self.core.call(cmd="audio", pcm=pcm_b64, rate=int(rate), source=role)  # type: ignore[union-attr]
             audio = r.get("audio", {})
+            self.meta["voice"] = {
+                "role": role,
+                "similarity": round(sim, 3),
+                "bond_frames": int(audio.get("bond_frames", 0)),
+                "general_frames": int(audio.get("general_frames", 0)),
+                "practice_cycles": int(audio.get("practice_cycles", 0)),
+                "practice_syllables": int(audio.get("practice_syllables", 0)),
+                "at": now(),
+            }
             if audio.get("heard"):
                 self.meta["last_heard"] = {"prosody": audio.get("prosody", ""), "t": now()}
-                self.bond["warmth"] = min(1.0, float(self.bond.get("warmth", 0.35)) + 0.004)
-                self.save_bond()
-                self.save()
-                BUS.emit(self.id, "hearing", audio)
-            return {"ok": True, "audio": audio, "vision": r.get("vision", {}),
-                    "proprio": r.get("proprio", {})}
+                # Only the bonded voice deepens the bond.
+                if role == "bond":
+                    self.bond["warmth"] = min(1.0, float(self.bond.get("warmth", 0.35)) + 0.004)
+                    self.save_bond()
+                BUS.emit(self.id, "hearing", {**audio, "role": role, "similarity": round(sim, 3)})
+            if role == "mic" and frame:
+                self._maybe_enrol(frame)
+            self.save()
+            return {"ok": True, "audio": {**audio, "role": role,
+                                          "similarity": round(sim, 3)},
+                    "vision": r.get("vision", {}), "proprio": r.get("proprio", {})}
 
     def see(self, payload: dict) -> dict:
         with self.lock:
@@ -644,6 +795,24 @@ class Seed:
             self.sync_from(r)
             self.write_lexicon()
             self.meta["last_thought"] = r.get("reply", "")
+            if r.get("practice"):
+                pr = r["practice"]
+                audio = (r.get("senses") or {}).get("audio", {})
+                live = self.meta.setdefault("voice", {})
+                live.update({
+                    "general_frames": int(audio.get("general_frames", 0)),
+                    "practice_cycles": int(audio.get("practice_cycles", 0)),
+                    "practice_syllables": int(audio.get("practice_syllables", 0)),
+                })
+                self.meta["practice"] = {
+                    "cycles": int(audio.get("practice_cycles", 0)),
+                    "syllables": 0,
+                    "total_syllables": int(audio.get("practice_syllables", 0)),
+                    "pitch": float(audio.get("self_pitch", 0.0)),
+                    "glyph": audio.get("glyph", ""),
+                    "general_frames": int(audio.get("general_frames", 0)),
+                    "at": now(),
+                }
             self._absorb_shared_glyphs(r.get("coined_symbols", []))
             inv = self._dream_invent()
             if inv:
@@ -937,6 +1106,10 @@ class Seed:
                 self.sync_proprio()
             if stage < 2:
                 self.feed_auto(BATCH)
+                # No microphone needed in early life: the seed babbles to itself
+                # and learns its own phonetics. Never runs while the user speaks.
+                if self._tick % 2 == 0 and not self.sensor_view()["mic_active"]:
+                    self.practice(10000)
             elif self._tick % 4 == 0:
                 self.feed_auto(1)
             if float(st.get("sleep_pressure", 0.0)) > 0.82 and now() - self._last_sleep_emit > 30:
@@ -1018,6 +1191,8 @@ class Seed:
             "cortex_awake": bool(st.get("cortex_awake", 0)),
             "proprio": st.get("proprio", {}),
             "senses": st.get("senses", {}),
+            "voice": self.voice_view(),
+            "practice": self.meta.get("practice", {}),
             "sensors": self.sensor_view(),
             "discretion": self.discretion_view(),
             "bond": self.bond_view(),
@@ -1318,7 +1493,7 @@ class Handler(BaseHTTPRequestHandler):
             r"/api/seeds/([0-9a-f]+)/"
             r"(chat|sleep|config|nurture|body|rename|greet|pause|resume|cortexcap|advance|"
             r"bond|invention|invent|organs/forge|organs/run|organs/trust|"
-            r"sensors|audio|vision|voice|discretion)",
+            r"sensors|audio|vision|voice|discretion|practice|bond_voice)",
             path,
         )
         if not m:
@@ -1390,6 +1565,26 @@ class Handler(BaseHTTPRequestHandler):
             view = seed.set_sensors(body)
             BUS.emit(sid, "sensors", view)
             self._json(200, {"ok": True, "sensors": view})
+            return
+        if action == "practice":
+            samples = int(body.get("samples", 12000) or 12000)
+            self._json(200, seed.practice(max(2000, min(samples, 16000))))
+            return
+        if action == "bond_voice":
+            if body.get("clear"):
+                view = seed.clear_voice()
+                self._json(200, {"ok": True, "voice": view})
+                return
+            pcm = str(body.get("pcm", ""))
+            if not pcm:
+                self._json(400, {"error": "pcm required to bond a voice"})
+                return
+            try:
+                view = seed.enroll_voice(pcm, int(body.get("rate", 16000) or 16000))
+            except ValueError as exc:
+                self._json(400, {"ok": False, "error": str(exc)})
+                return
+            self._json(200, {"ok": True, "voice": view})
             return
         if action == "audio":
             pcm = str(body.get("pcm", ""))

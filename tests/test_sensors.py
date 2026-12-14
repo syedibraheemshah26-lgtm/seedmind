@@ -73,13 +73,14 @@ class Client:
 
 
 def tone(f0: float, dur: float = 0.32, amp: float = 0.32, rate: int = 16000,
-         harm: tuple = (1.0, 0.5, 0.3, 0.12)) -> dict:
+         harm: tuple = (1.0, 0.5, 0.3, 0.12), phase: float = 0.0) -> dict:
     """A synthetic voice: fundamental plus harmonics with an attack/decay."""
     n = int(rate * dur)
     samples = []
     for i in range(n):
         t = i / rate
-        v = sum(h * math.sin(2 * math.pi * f0 * (k + 1) * t) for k, h in enumerate(harm))
+        v = sum(h * math.sin(2 * math.pi * f0 * (k + 1) * t + phase)
+                for k, h in enumerate(harm))
         v /= sum(harm)
         env = min(1.0, i / (0.012 * rate), (n - i) / (0.02 * rate))
         samples.append(int(max(-1.0, min(1.0, v * amp * env)) * 32767))
@@ -297,7 +298,159 @@ def main() -> int:
         code, st = client.req("GET", f"/api/seeds/{sid}/state")
         check("core survives a long spoken reply", code == 200 and bool(st.get("id")))
 
-        print("\n\033[1m12. memory budget\033[0m")
+        print("\n\033[1m13. autonomous phonetic self-practice, no microphone\033[0m")
+        code, created2 = client.req("POST", "/api/seeds", {"name": "Quiet"})
+        sid2 = created2.get("id")
+        check("quiet seed created", code == 200 and bool(sid2))
+        client.req("POST", f"/api/seeds/{sid2}/sensors",
+                   {"mic_permission": 2, "cam_permission": 2})
+        code, st = client.req("GET", f"/api/seeds/{sid2}/state")
+        check("seed starts with no bond voice", st["voice"]["enrolled"] is False)
+        check("no microphone is needed", st["sensors"]["mic_active"] is False)
+
+        code, pr = client.req("POST", f"/api/seeds/{sid2}/practice", {"samples": 12000})
+        p = pr.get("practice", {})
+        check("practice runs without a mic", code == 200 and p.get("samples", 0) > 2000,
+              f"{p.get('samples')} samples")
+        check("practice utters 2-4 syllables", 2 <= int(p.get("syllables", 0)) <= 4,
+              str(p.get("syllables")))
+        check("practice refines the self voice", float(p.get("pitch", 0)) > 60.0,
+              f"{p.get('pitch')} Hz")
+        a = pr["audio"]
+        check("practice is general speech, not the bond", a["source"] == "general",
+              a["source"])
+        check("practice never marks the seed as addressed", a["heard"] == 0)
+        check("practice grows general speech frames", a["general_frames"] > 0,
+              str(a["general_frames"]))
+        check("practice writes no bond profile", sum(a["bond_profile"]) == 0.0)
+        check("practice leaves bond frames at zero", a["bond_frames"] == 0)
+        check("practice leaves the voiceprint unanchored", a["bond_locked"] == 0)
+
+        for _ in range(2):
+            client.req("POST", f"/api/seeds/{sid2}/practice", {"samples": 9000})
+        code, st = client.req("GET", f"/api/seeds/{sid2}/state")
+        a = st["senses"]["audio"]
+        check("practice cycles accumulate", a["practice_cycles"] >= 3,
+              str(a["practice_cycles"]))
+        check("self pitch stays in a human register", 60 < a["self_pitch"] < 600,
+              str(a["self_pitch"]))
+        check("self voice keeps a pitch span", a["self_span"] > 0.0, str(a["self_span"]))
+        check("lexicon can name a self pattern",
+              int(st["lex_count"]) > 0, str(st["lex_count"]))
+
+        code, sl = client.req("POST", f"/api/seeds/{sid2}/sleep", {})
+        check("womb sleep also practises", int(sl.get("practice", {}).get("samples", 0)) > 0,
+              str(sl.get("practice", {}).get("samples")))
+        check("sleep practice leaves the bond untouched",
+              sl["senses"]["audio"]["bond_locked"] == 0)
+        bond_file = RUNTIME / "seeds" / sid2 / "bond_state.json"
+        stored = json.loads(bond_file.read_text()) if bond_file.exists() else {}
+        check("bond_state.json has no voiceprint yet", not (stored.get("voice") or {}).get("print"))
+
+        print("\n\033[1m14. Bond My Voice enrolment\033[0m")
+        client.req("POST", f"/api/seeds/{sid2}/sensors",
+                   {"mic_permission": 1, "mic_live": True})
+        code, bv = client.req("POST", f"/api/seeds/{sid2}/bond_voice",
+                              {"pcm": tone(210)["pcm"], "rate": 16000})
+        check("bond my voice accepted", code == 200 and bv.get("ok"), str(code))
+        check("voice reported as enrolled", bv["voice"]["enrolled"] is True)
+        check("enrolment source recorded", bv["voice"]["source"] == "enrolled")
+        stored = json.loads(bond_file.read_text())
+        anchor_print = (stored.get("voice") or {}).get("print")
+        check("voiceprint lives in bond_state.json", bool(anchor_print) and len(anchor_print) == 16,
+              f"{len(anchor_print or [])} bands")
+        check("voiceprint is normalised", abs(sum(anchor_print or []) - 1.0) < 1e-6)
+
+        code, st = client.req("GET", f"/api/seeds/{sid2}/state")
+        a = st["senses"]["audio"]
+        check("engine anchors the bond print", a["bond_locked"] == 1)
+        check("engine stores a bond fingerprint", int(a["bond_print"]) != 0)
+        check("bond profile is a distribution", abs(sum(a["bond_profile"]) - 1.0) < 0.01)
+
+        print("\n\033[1m15. training audio never alters the bond voiceprint\033[0m")
+        bond_before = list(a["bond_profile"])
+        print_before = int(a["bond_print"])
+        bond_frames_before = int(a["bond_frames"])
+        general_before = int(a["general_frames"])
+        stored_before = list((json.loads(bond_file.read_text()).get("voice") or {}).get("print"))
+        for k in range(4):
+            code, pr = client.req("POST", f"/api/seeds/{sid2}/practice", {"samples": 10000})
+        code, st = client.req("GET", f"/api/seeds/{sid2}/state")
+        a = st["senses"]["audio"]
+        check("practice grew the general model", int(a["general_frames"]) > general_before,
+              f"{general_before} -> {a['general_frames']}")
+        check("practice left the bond profile byte-identical", a["bond_profile"] == bond_before)
+        check("practice left the bond fingerprint identical", int(a["bond_print"]) == print_before)
+        check("practice counted no bond frames", int(a["bond_frames"]) == bond_frames_before)
+        check("bond_state.json voiceprint unchanged",
+              (json.loads(bond_file.read_text()).get("voice") or {}).get("print") == stored_before)
+
+        print("\n\033[1m16. companion voice vs visitor vs general\033[0m")
+        code, r = client.req("POST", f"/api/seeds/{sid2}/audio", tone(210, phase=0.3))
+        check("companion voice recognised", r["audio"]["role"] == "bond",
+              f"role {r['audio']['role']} sim {r['audio'].get('similarity')}")
+        check("companion voice is heard", r["audio"]["heard"] == 1)
+        check("companion similarity is high", float(r["audio"]["similarity"]) > 0.9,
+              str(r["audio"]["similarity"]))
+        warmth_before = float(client.req("GET", f"/api/seeds/{sid2}/state")[1]["bond"]["warmth"])
+        code, r = client.req("POST", f"/api/seeds/{sid2}/audio", tone(760))
+        check("unfamiliar voice classified as visitor", r["audio"]["role"] == "visitor",
+              f"role {r['audio']['role']} sim {r['audio'].get('similarity')}")
+        check("visitor is not answered", r["audio"]["heard"] == 0)
+        check("visitor does not touch the bond", sum(r["audio"]["bond_profile"]) > 0
+              and r["audio"]["bond_profile"] == bond_before)
+        warmth_after = float(client.req("GET", f"/api/seeds/{sid2}/state")[1]["bond"]["warmth"])
+        check("visitor does not warm the bond", abs(warmth_after - warmth_before) < 1e-6,
+              f"{warmth_before} -> {warmth_after}")
+
+        print("\n\033[1m17. the bond voice is the discretion trigger\033[0m")
+        # The first steady face becomes the companion's; the second is a stranger.
+        client.req("POST", f"/api/seeds/{sid2}/sensors",
+                   {"cam_permission": 1, "cam_live": True})
+        for _ in range(3):
+            client.req("POST", f"/api/seeds/{sid2}/vision",
+                       {"motion": 0.2, "presence": 0.8, "salience": 0.4, "face": FRIEND_FACE})
+        client.req("POST", f"/api/seeds/{sid2}/discretion", {"mode": "low_profile"})
+        for _ in range(5):
+            client.req("POST", f"/api/seeds/{sid2}/vision",
+                       {"motion": 0.3, "presence": 0.9, "salience": 0.5, "face": OTHER_FACE})
+        code, st = client.req("GET", f"/api/seeds/{sid2}/state")
+        check("stranger is in view", bool(st["senses"]["vision"]["stranger"]))
+        # Let the "you just spoke" grace window expire.
+        for _ in range(9):
+            client.req("POST", f"/api/seeds/{sid2}/audio", tone(760, phase=0.7))
+        code, st = client.req("GET", f"/api/seeds/{sid2}/state")
+        check("bond grace window has expired", st["senses"]["audio"]["bond_recent"] == 0)
+        code, g = client.req("POST", f"/api/seeds/{sid2}/greet", {})
+        check("stranger keeps it quiet before you speak", g.get("held") is True)
+        client.req("POST", f"/api/seeds/{sid2}/audio", tone(210, phase=1.1))
+        code, g = client.req("POST", f"/api/seeds/{sid2}/greet", {})
+        check("your bonded voice lets it answer", not g.get("held") and bool(g.get("reply")),
+              (g.get("reply") or "")[:40])
+        for _ in range(9):
+            client.req("POST", f"/api/seeds/{sid2}/audio", tone(760, phase=0.7))
+        code, g = client.req("POST", f"/api/seeds/{sid2}/greet", {})
+        check("quiet returns once only visitors speak", g.get("held") is True)
+
+        print("\n\033[1m18. a named companion with an always-on mic is enrolled\033[0m")
+        code, created3 = client.req("POST", "/api/seeds", {"name": "Bonded"})
+        sid3 = created3.get("id")
+        client.req("POST", f"/api/seeds/{sid3}/bond", {"callsign": "Ibraheem"})
+        client.req("POST", f"/api/seeds/{sid3}/sensors",
+                   {"mic_permission": 1, "mic_live": True})
+        for k in range(3):
+            client.req("POST", f"/api/seeds/{sid3}/audio", tone(240, phase=0.2 * k))
+        code, st = client.req("GET", f"/api/seeds/{sid3}/state")
+        check("stable mic voice enrols automatically", st["voice"]["enrolled"] is True)
+        check("auto enrolment is marked as mic", st["voice"]["source"] == "mic",
+              st["voice"]["source"])
+        stored3 = json.loads((RUNTIME / "seeds" / sid3 / "bond_state.json").read_text())
+        check("auto voiceprint persisted", bool((stored3.get("voice") or {}).get("print")))
+        code, r = client.req("POST", f"/api/seeds/{sid3}/audio", tone(900))
+        check("another voice stays a visitor", r["audio"]["role"] == "visitor",
+              r["audio"]["role"])
+
+        print("\n\033[1m19. memory budget\033[0m")
         code, st = client.req("GET", f"/api/seeds/{sid}/state")
         rss_kb = int(st.get("rss_kb", 0) or 0)
         check("core stays under 120 MB", 0 < rss_kb < 120 * 1024, f"{rss_kb / 1024:.1f} MB")

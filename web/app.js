@@ -366,6 +366,26 @@
           : "Nothing heard yet.";
       }
     }
+    const vp = $("#voiceprint-out");
+    if (vp) {
+      const voice = s.voice || {};
+      if (voice.enrolled) {
+        const when = voice.at ? new Date(voice.at * 1000).toLocaleString() : "earlier";
+        vp.textContent = `Bond voice anchored ${when} (${voice.source || "enrolled"}) · last match ${Number(voice.similarity || 0).toFixed(2)} · ${voice.role === "bond" ? "you" : voice.role === "visitor" ? "someone else" : "no one yet"}`;
+        vp.classList.add("ok-text");
+      } else {
+        vp.textContent = "Your voice is not bonded yet — the seed treats the mic as general speech until you bond it.";
+        vp.classList.remove("ok-text");
+      }
+    }
+    const pr = $("#practice-out");
+    if (pr) {
+      const practice = s.practice || {};
+      const count = (v, word) => `${v || 0} ${word}${(v || 0) === 1 ? "" : "s"}`;
+      pr.textContent = practice.cycles
+        ? `Self-practice: ${count(practice.cycles, "cycle")} · ${count(practice.total_syllables, "syllable")} · ${count(audio.general_frames, "general frame")} · own register ${Number(practice.pitch || 0).toFixed(0)} Hz`
+        : "Self-practice: not started (it babbles to itself in the womb, no mic needed).";
+    }
     const visionOut = $("#vision-out");
     if (visionOut) {
       if (vision.frames) {
@@ -622,6 +642,57 @@
     } catch { /* keep the text reply even if voice fails */ }
   }
 
+  /* Record 2.5 s of the user's own voice and anchor it to the bond. */
+  async function bondVoice() {
+    if (!S.id) return;
+    const btn = $("#bond-voice-btn");
+    let stream = null;
+    try {
+      if (btn) { btn.disabled = true; btn.textContent = "Listening…"; }
+      stream = S.micStream || await navigator.mediaDevices.getUserMedia({ audio: true });
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      const ctx = new Ctx();
+      const rate = ctx.sampleRate;
+      if (ctx.state === "suspended") await ctx.resume();
+      const src = ctx.createMediaStreamSource(stream);
+      const node = ctx.createScriptProcessor(4096, 1, 1);
+      const mute = ctx.createGain();
+      mute.gain.value = 0;
+      const chunks = [];
+      node.onaudioprocess = (e) => chunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+      src.connect(node);
+      node.connect(mute);
+      mute.connect(ctx.destination);
+      await new Promise((resolve) => setTimeout(resolve, 2500));
+      node.onaudioprocess = null;
+      try { node.disconnect(); src.disconnect(); mute.disconnect(); } catch { /* already gone */ }
+      await ctx.close();
+      const total = chunks.reduce((n, c) => n + c.length, 0);
+      if (total < rate * 0.6) throw new Error("that was too short — speak for a moment");
+      const pcm = new Int16Array(total);
+      let o = 0;
+      for (const c of chunks) {
+        for (let i = 0; i < c.length; i++) {
+          const v = clamp(c[i], -1, 1);
+          pcm[o++] = v < 0 ? v * 0x8000 : v * 0x7fff;
+        }
+      }
+      const res = await post(`/api/seeds/${S.id}/bond_voice`, { pcm: b64FromInt16(pcm), rate });
+      if (res && res.ok) {
+        toast("Bonded. It knows your voice now — training audio can never overwrite it.");
+        await refreshState();
+      } else {
+        toast((res && res.error) || "Could not bond that voice.");
+      }
+    } catch (e) {
+      toast("Bond my voice: " + (e.message || e));
+    } finally {
+      if (stream && !S.micStream) stream.getTracks().forEach((t) => t.stop());
+      if (btn) { btn.disabled = false; btn.textContent = "Bond My Voice"; }
+      renderSenses();
+    }
+  }
+
   function initSenses() {
     const micSel = $("#mic-perm");
     if (micSel) micSel.onchange = () => setPermission("mic", micSel.value);
@@ -631,6 +702,8 @@
     if (micBtn) micBtn.onclick = () => (S.micStream ? stopMic() : startMic());
     const camBtn = $("#cam-btn");
     if (camBtn) camBtn.onclick = () => (S.camStream ? stopCam() : startCam());
+    const bondBtn = $("#bond-voice-btn");
+    if (bondBtn) bondBtn.onclick = () => bondVoice();
     const voiceBtn = $("#voice-btn");
     if (voiceBtn) {
       voiceBtn.onclick = async () => {

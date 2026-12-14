@@ -119,6 +119,25 @@ static int json_get_num(const char *line, const char *key, double *out) {
     return end != p;
 }
 
+/* Read a bounded numeric array such as "print":[0.1,0.2,...]. */
+static int json_get_floats(const char *line, const char *key, float *out, int max) {
+    const char *p = json_find(line, key);
+    int n = 0;
+    if (!p || *p != '[') return 0;
+    p++;
+    while (*p && *p != ']' && n < max) {
+        char *endp = NULL;
+        double v;
+        while (*p == ' ' || *p == ',' || *p == '\t') p++;
+        if (*p == ']' || !*p) break;
+        v = strtod(p, &endp);
+        if (endp == p) break;
+        out[n++] = (float)v;
+        p = endp;
+    }
+    return n;
+}
+
 static void json_escape(sm_buf *sb, const char *s) {
     sm_buf_putc(sb, '"');
     for (; *s; s++) {
@@ -289,10 +308,19 @@ static void cmd_sleep(sm_buf *sb, sm_brain *b) {
     sm_result r;
     uint32_t before = b->meta.lex_count;
     uint32_t i;
-    int first = 1;
+    int first = 1, practice = 0;
     sm_sleep(b, &r);
+    if (b->meta.stage < 2) {
+        /* Consolidation ends with a quiet babble: phonetic self-practice that
+         * needs no microphone and never touches the bond voiceprint. */
+        static int16_t pcm[12000];
+        int rate = 16000;
+        practice = sm_audio_practice(b, pcm, 12000, &rate);
+    }
     sm_buf_puts(sb, "{\"ok\":true,");
     put_result_fields(sb, &r);
+    sm_buf_printf(sb, ",\"practice\":{\"samples\":%d,\"cycles\":%u,\"general_frames\":%u}",
+                  practice, b->audio.practice_cycles, b->audio.general_frames);
     sm_buf_puts(sb, ",\"reply\":");
     json_escape(sb, r.reply);
     sm_buf_puts(sb, ",\"coined_symbols\":[");
@@ -459,6 +487,32 @@ static void cmd_config(sm_buf *sb, sm_brain *b, const char *line) {
 }
 
 /* --------------------------------------------------------------- senses */
+static const char *audio_source_name(const sm_audio *a) {
+    switch (a->source) {
+    case SM_SRC_GENERAL: return "general";
+    case SM_SRC_BOND: return "bond";
+    case SM_SRC_VISITOR: return "visitor";
+    default: return "mic";
+    }
+}
+
+static void put_bond_voice(sm_buf *sb, const sm_brain *b) {
+    const sm_audio *a = &b->audio;
+    int i;
+    sm_buf_printf(sb, "{\"locked\":%u,\"print\":%llu,\"frames\":%u,\"profile\":[",
+                  a->bond_locked, (unsigned long long)a->bond_print, a->bond_frames);
+    for (i = 0; i < SM_AUDIO_BANDS; i++) sm_buf_printf(sb, "%s%.5f", i ? "," : "", (double)a->bond_band[i]);
+    sm_buf_puts(sb, "]}");
+}
+
+static void put_general_profile(sm_buf *sb, const sm_brain *b) {
+    const sm_audio *a = &b->audio;
+    int i;
+    sm_buf_puts(sb, "[");
+    for (i = 0; i < SM_AUDIO_BANDS; i++) sm_buf_printf(sb, "%s%.5f", i ? "," : "", (double)a->general_band[i]);
+    sm_buf_puts(sb, "]");
+}
+
 static void put_senses(sm_buf *sb, const sm_brain *b) {
     const sm_audio *a = &b->audio;
     const sm_vision *v = &b->vision;
@@ -474,8 +528,22 @@ static void put_senses(sm_buf *sb, const sm_brain *b) {
     json_escape(sb, a->glyph);
     sm_buf_puts(sb, ",\"prosody\":");
     json_escape(sb, a->prosody);
-    sm_buf_printf(sb, ",\"voiceprint\":%llu,\"learned\":%u}",
-                  (unsigned long long)a->voiceprint, a->learned);
+    sm_buf_printf(sb, ",\"voiceprint\":%llu,\"learned\":%u,\"bond_locked\":%u,"
+                      "\"bond_print\":%llu,\"bond_frames\":%u,\"general_frames\":%u,"
+                      "\"practice_cycles\":%u,\"practice_syllables\":%u,"
+                      "\"self_pitch\":%.1f,\"self_span\":%.1f,\"self_warmth\":%.3f,"
+                      "\"bond_recent\":%u,\"source\":\"%s\",\"bond_profile\":[",
+                  (unsigned long long)a->voiceprint, a->learned, a->bond_locked,
+                  (unsigned long long)a->bond_print, a->bond_frames, a->general_frames,
+                  a->practice_cycles, a->practice_syllables, (double)a->self_pitch,
+                  (double)a->self_span, (double)a->self_warmth,
+                  (unsigned)(a->bond_heard_frame && a->frames - a->bond_heard_frame <= 8),
+                  audio_source_name(a));
+    for (int i = 0; i < SM_AUDIO_BANDS; i++)
+        sm_buf_printf(sb, "%s%.5f", i ? "," : "", (double)a->bond_band[i]);
+    sm_buf_puts(sb, "],\"general_profile\":");
+    put_general_profile(sb, b);
+    sm_buf_puts(sb, "}");
     sm_buf_printf(sb,
                   ",\"vision\":{\"motion\":%.3f,\"presence\":%.3f,\"salience\":%.3f,"
                   "\"match\":%.3f,\"recognized\":%u,\"stranger\":%u,\"hold\":%u,"
@@ -503,10 +571,61 @@ static void cmd_audio(sm_buf *sb, sm_brain *b, const char *line) {
         sm_buf_puts(sb, "{\"ok\":false,\"error\":\"empty pcm\"}");
         return;
     }
-    sm_audio_ingest(b, pcm, n / 2, rate);
+    {
+        char src[32] = "mic";
+        int source = SM_SRC_MIC;
+        if (json_get_str(line, "source", src, sizeof(src))) {
+            if (!strcmp(src, "general") || !strcmp(src, "training")) source = SM_SRC_GENERAL;
+            else if (!strcmp(src, "bond") || !strcmp(src, "companion")) source = SM_SRC_BOND;
+            else if (!strcmp(src, "visitor") || !strcmp(src, "stranger")) source = SM_SRC_VISITOR;
+        }
+        sm_audio_ingest_src(b, pcm, n / 2, rate, source);
+    }
     b->proprio.audio_spike = b->audio.heard;
     sm_buf_puts(sb, "{\"ok\":true,");
     put_senses(sb, b);
+    sm_buf_puts(sb, "}");
+}
+
+/* The womb is quiet: the seed babbles to itself and learns from it. */
+static void cmd_practice(sm_buf *sb, sm_brain *b, const char *line) {
+    static int16_t pcm[16000];
+    double v;
+    int max = 12000, rate = 16000, n;
+    uint32_t syl_before = b->audio.practice_syllables;
+    if (json_get_num(line, "samples", &v) && v >= 2000 && v <= 16000) max = (int)v;
+    n = sm_audio_practice(b, pcm, max, &rate);
+    sm_buf_puts(sb, "{\"ok\":true,\"practice\":{");
+    sm_buf_printf(sb, "\"samples\":%d,\"syllables\":%d,\"pitch\":%.1f,\"span\":%.1f,"
+                      "\"cycles\":%u,\"general_frames\":%u,\"glyph\":",
+                  n, (int)(b->audio.practice_syllables - syl_before), (double)b->audio.self_pitch,
+                  (double)b->audio.self_span, b->audio.practice_cycles, b->audio.general_frames);
+    json_escape(sb, b->audio.glyph);
+    sm_buf_puts(sb, ",\"bond\":");
+    put_bond_voice(sb, b);
+    sm_buf_puts(sb, "},");
+    put_senses(sb, b);
+    sm_buf_puts(sb, "}");
+}
+
+/* Install or clear the personal voiceprint enrolled in bond_state.json. */
+static void cmd_bond_voice(sm_buf *sb, sm_brain *b, const char *line) {
+    float band[SM_AUDIO_BANDS];
+    double v;
+    int n, clear = 0;
+    if (json_get_num(line, "clear", &v)) clear = v > 0;
+    if (clear) {
+        sm_audio_bond_clear(b);
+    } else {
+        n = json_get_floats(line, "print", band, SM_AUDIO_BANDS);
+        if (n < 4) {
+            sm_buf_puts(sb, "{\"ok\":false,\"error\":\"print array required\"}");
+            return;
+        }
+        sm_audio_bond_enroll(b, band, n, 0);
+    }
+    sm_buf_puts(sb, "{\"ok\":true,\"bond\":");
+    put_bond_voice(sb, b);
     sm_buf_puts(sb, "}");
 }
 
@@ -630,6 +749,10 @@ static int serve(sm_brain *b) {
             cmd_proprio(&sb, b, line);
         } else if (!strcmp(cmd, "audio")) {
             cmd_audio(&sb, b, line);
+        } else if (!strcmp(cmd, "practice")) {
+            cmd_practice(&sb, b, line);
+        } else if (!strcmp(cmd, "bond_voice")) {
+            cmd_bond_voice(&sb, b, line);
         } else if (!strcmp(cmd, "voice")) {
             cmd_voice(&sb, b, line);
         } else if (!strcmp(cmd, "vision")) {
