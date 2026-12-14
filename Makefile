@@ -7,7 +7,7 @@ OPENMP  ?= 0
 LDLIBS  := -lm
 PREFIX  ?= $(HOME)/.local
 
-SRC := core/seed_mentalese.c core/seed_brain.c core/seed_stream.c core/main.c
+SRC := core/seed_mentalese.c core/seed_brain.c core/seed_cortex.c core/seed_stream.c core/main.c
 OBJ := $(SRC:.c=.o)
 BIN := bin/seedmind-core
 
@@ -27,7 +27,7 @@ $(BIN): $(OBJ)
 	@mkdir -p bin
 	$(CC) $(CFLAGS) -o $@ $(OBJ) $(LDLIBS)
 
-core/%.o: core/%.c core/seed_core.h
+core/%.o: core/%.c core/seed_core.h core/seed_cortex.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 run: $(BIN)
@@ -35,6 +35,7 @@ run: $(BIN)
 
 test: $(BIN)
 	$(PYTHON) tests/smoke_test.py
+	$(PYTHON) tests/test_cortex.py
 
 selftest: $(BIN)
 	./$(BIN) --selftest

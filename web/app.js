@@ -190,7 +190,7 @@
     if (!s) return;
     $("#stage-icon").textContent = s.stage_icon;
     $("#seed-name").textContent = s.name;
-    $("#seed-sub").textContent = `${s.stage_name} · ${s.stage_blurb}`;
+    $("#seed-sub").textContent = `${s.stage_name} · ${s.age_name || "infant"} · ${s.stage_blurb}`;
     $("#mood-chip").textContent = s.mood;
     $("#stage-blurb").textContent = s.stage_blurb;
 
@@ -250,9 +250,103 @@
     $("#dream").textContent = s.dream || s.last_thought || "";
     $("#nurture-btn").textContent = s.stage === 0 ? "Feed womb batch" : "Feed pathway batch";
 
+    renderCortex();
+    renderOrgans();
     renderChoices();
     loadLexicon();
     drawRadar();
+  }
+
+  /* --------------------------------------------------------------- cortex */
+  function renderCortex() {
+    const s = S.snap;
+    const c = s?.cortex || {};
+    const awake = !!c.awake;
+    $("#cx-status").textContent = awake ? "awake" : "dormant";
+    $("#cx-status").classList.toggle("ok", awake);
+    $("#cx-note").textContent = awake
+      ? `Attached at womb exit. ${c.clusters || 0} clusters stream from cortex.mmap.`
+      : `Dormant until Womb Exit (${fmt(s?.x_params || 0)}). Only the Heart runs before that.`;
+    $("#cx-clusters").textContent = c.clusters || 0;
+    $("#cx-nodes").textContent = c.nodes || 0;
+    $("#cx-disk").textContent = fmtBytes(c.disk_bytes || 0);
+    $("#cx-learned").textContent = `${c.learned || 0} learned · ${c.pruned || 0} pruned · ${c.sleeps || 0} sleeps`;
+    const cap = $("#cx-cap");
+    if (cap && document.activeElement !== cap) cap.value = String(bytesToSlider(c.max_bytes || 512 * 1024 * 1024));
+    $("#cx-cap-out").textContent = fmtBytes(c.max_bytes || 512 * 1024 * 1024);
+    const btn = $("#cx-sleep");
+    if (btn) btn.disabled = !awake;
+  }
+
+  const CX_LO = 7;              // 10 MB
+  const CX_HI = Math.log10(4e9); // 4 GB
+  function bytesToSlider(b) {
+    b = Math.max(1e7, Number(b) || 1e7);
+    return clamp(Math.round(((Math.log10(b) - CX_LO) / (CX_HI - CX_LO)) * 1000), 0, 1000);
+  }
+  function sliderToBytes(v) {
+    return Math.round(Math.pow(10, CX_LO + (Number(v) / 1000) * (CX_HI - CX_LO)));
+  }
+  function fmtBytes(b) {
+    b = Number(b) || 0;
+    if (b >= 1e9) return (b / 1e9).toFixed(2).replace(/\.00$/, "") + " GB";
+    if (b >= 1e6) return (b / 1e6).toFixed(1).replace(/\.0$/, "") + " MB";
+    if (b >= 1e3) return (b / 1e3).toFixed(0) + " KB";
+    return b + " B";
+  }
+
+  /* --------------------------------------------------------------- organs */
+  function renderOrgans() {
+    const s = S.snap;
+    const o = s?.organs || {};
+    const tier = o.tier || "locked";
+    $("#org-tier").textContent = tier;
+    $("#org-tier").classList.toggle("ok", tier !== "locked");
+    $("#org-note").textContent =
+      tier === "locked"
+        ? "All external organs are locked during the Womb. Pure nurture."
+        : tier === "sandbox"
+        ? "Sandbox and read-only learning organs only. Forging is disabled until Z."
+        : "Matured: the seed may author, test and register its own organs.";
+    const ul = $("#org-list");
+    ul.innerHTML = "";
+    for (const org of o.organs || []) {
+      const li = document.createElement("li");
+      li.className = "org-row" + (org.enabled ? "" : " off");
+      li.innerHTML = `
+        <div>
+          <b>${esc(org.name)}</b>
+          <div class="why">${esc(org.scope)} · ${esc(org.kind)} · ${esc(org.tests || "")}</div>
+        </div>
+        <button class="btn ghost small" data-run="${esc(org.name)}" ${org.enabled ? "" : "disabled"}>Run</button>`;
+      ul.appendChild(li);
+    }
+    $$("#org-list button[data-run]").forEach((b) => {
+      b.onclick = () => runOrgan(b.dataset.run);
+    });
+    const trust = o.trust || {};
+    for (const k of ["sandbox", "workspace", "external"]) {
+      const el = $("#trust-" + k);
+      if (el && document.activeElement !== el) el.checked = !!trust[k];
+      if (el) el.disabled = tier === "locked";
+    }
+    $("#forge-btn").disabled = !o.forging;
+    $("#forge-purpose").disabled = !o.forging;
+    const z = $("#z-slider");
+    if (z && document.activeElement !== z) z.value = String(paramsToSlider(o.z_params || s?.xy_params || 1e12));
+    $("#z-out").textContent = fmt(o.z_params || s?.xy_params || 1e12);
+  }
+
+  async function runOrgan(name) {
+    if (!S.id) return;
+    const input = $("#org-input").value || "print('hello from the seed')";
+    try {
+      const r = await post(`/api/seeds/${S.id}/organs/run`, { name, input });
+      if (r.refused) toast(`Refused: ${r.reason}`);
+      else if (r.ok) toast(`Ran ${name}: ${String(r.output || "").trim().slice(0, 120)}`);
+      else toast(`Organ error: ${r.error || r.reason || "unknown"}`);
+      await refreshState();
+    } catch (e) { toast("organ run failed: " + e.message); }
   }
 
   function setBar(sel, v) {
@@ -580,6 +674,62 @@
     };
 
     $("#regen-btn").onclick = () => ensureBody(true);
+
+    const commitCortexCap = debounce(async () => {
+      if (!S.id) return;
+      try {
+        await post(`/api/seeds/${S.id}/cortexcap`, { max_bytes: sliderToBytes($("#cx-cap").value) });
+        toast("Cortex cap: " + fmtBytes(sliderToBytes($("#cx-cap").value)));
+        await refreshState();
+      } catch (e) { toast("cortex cap failed: " + e.message); }
+    }, 450);
+    $("#cx-cap").oninput = () => { $("#cx-cap-out").textContent = fmtBytes(sliderToBytes($("#cx-cap").value)); };
+    $("#cx-cap").onchange = commitCortexCap;
+
+    $("#cx-sleep").onclick = async () => {
+      if (!S.id) return;
+      try {
+        await post(`/api/seeds/${S.id}/sleep`);
+        toast("Cortex consolidated");
+        await refreshState();
+      } catch (e) { toast("cortex sleep failed: " + e.message); }
+    };
+
+    const commitZ = debounce(async () => {
+      if (!S.id) return;
+      try {
+        await post(`/api/seeds/${S.id}/config`, { z_params: sliderToParams($("#z-slider").value) });
+        await refreshState();
+        toast("Maturity lock Z: " + fmt(sliderToParams($("#z-slider").value)));
+      } catch (e) { toast("Z update failed: " + e.message); }
+    }, 450);
+    $("#z-slider").oninput = () => { $("#z-out").textContent = fmt(sliderToParams($("#z-slider").value)); };
+    $("#z-slider").onchange = commitZ;
+
+    ["sandbox", "workspace", "external"].forEach((scope) => {
+      $("#trust-" + scope).onchange = async (e) => {
+        if (!S.id) return;
+        try {
+          await post(`/api/seeds/${S.id}/organs/trust`, { [scope]: e.target.checked });
+          await refreshState();
+        } catch (err) { toast("trust update failed: " + err.message); }
+      };
+    });
+
+    $("#forge-btn").onclick = async () => {
+      if (!S.id) return;
+      const purpose = $("#forge-purpose").value.trim();
+      if (!purpose) { toast("Give the organ a purpose first"); return; }
+      $("#forge-btn").disabled = true;
+      try {
+        const r = await post(`/api/seeds/${S.id}/organs/forge`, { purpose });
+        if (r.ok) toast(`Forged ${r.organ.name} — tests ${r.tests}`);
+        else toast(r.reason || r.error || "forge refused");
+        $("#forge-purpose").value = "";
+        await refreshState();
+      } catch (e) { toast("forge failed: " + e.message); }
+      $("#forge-btn").disabled = false;
+    };
 
     const commitSliders = debounce(async () => {
       if (!S.id) return;

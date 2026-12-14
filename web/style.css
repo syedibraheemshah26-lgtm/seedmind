@@ -362,3 +362,24 @@ iframe {
   background: rgba(255, 200, 87, 0.08);
   border: 1px solid rgba(255, 200, 87, 0.35);
 }
+
+/* cortex + organ system */
+.chip.ok { color: var(--good); border-color: rgba(80, 220, 140, 0.45); }
+.cx-cap { display: grid; gap: 4px; font-size: 10px; color: var(--muted); margin-top: 12px; }
+.cx-cap output { color: var(--text); font-size: 12px; }
+.org-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; max-height: 190px; overflow-y: auto; }
+.org-row {
+  display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: center;
+  font-size: 11px; padding: 6px 8px; border-radius: 8px;
+  background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.06);
+}
+.org-row.off { opacity: 0.45; }
+.org-row .why { color: var(--muted); font-size: 10px; }
+.trust-row { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 10px; }
+.forge-row { display: flex; gap: 8px; margin-top: 8px; }
+.forge-row input {
+  flex: 1; min-width: 0; padding: 7px 9px; border-radius: 8px; font-size: 11px;
+  background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.1);
+  color: var(--text);
+}
+.forge-row input:disabled { opacity: 0.5; }

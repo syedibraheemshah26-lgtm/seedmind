@@ -25,6 +25,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import organs  # noqa: E402
 import pathway  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -34,9 +35,11 @@ SEEDS_DIR = RUNTIME / "seeds"
 CORE = ROOT / "bin" / "seedmind-core"
 HOST = os.environ.get("SEEDMIND_HOST", "127.0.0.1")
 PORT = int(os.environ.get("SEEDMIND_PORT", "8430"))
-# Developmental arc: 1M seed -> 10B womb exit -> 1T graduation.
-DEFAULT_X = int(os.environ.get("SEEDMIND_X_PARAMS", "10000000000"))
+# Developmental arc: 1M seed -> 50B womb exit -> 1T graduation.
+DEFAULT_X = int(os.environ.get("SEEDMIND_X_PARAMS", "50000000000"))
 DEFAULT_XY = int(os.environ.get("SEEDMIND_XY_PARAMS", "1000000000000"))
+DEFAULT_Z = int(os.environ.get("SEEDMIND_Z_PARAMS", "1000000000000"))
+TEST_MODE = os.environ.get("SEEDMIND_TEST_MODE", "0") == "1"
 AUTO_GROW = os.environ.get("SEEDMIND_AUTOGROW", "1") == "1"
 BATCH = int(os.environ.get("SEEDMIND_BATCH", "6"))
 
@@ -175,6 +178,7 @@ class Seed:
         self._last_config = None
         self._last_sleep_emit = 0.0
         self._tick = 0
+        self.organs = organs.Organs(self.dir)
 
     # -- persistence ------------------------------------------------------
     @property
@@ -239,6 +243,19 @@ class Seed:
                 {"stage": stage, "name": STAGE_META[stage][0], "params": self.meta["params"]},
             )
         self.save()
+
+    # -- organ gates ------------------------------------------------------
+    def judge(self, text: str) -> dict:
+        with self.lock:
+            self.start()
+            return self.core.call(cmd="judge", text=text[:4000])  # type: ignore[union-attr]
+
+    def organ_view(self) -> dict:
+        return self.organs.summary(
+            int(self.meta.get("params", 0)),
+            int(self.meta["x_params"]),
+            int(self.meta.get("z_params", DEFAULT_Z)),
+        )
 
     def refresh_scaffolding(self) -> float:
         level = pathway.scaffolding_level(
@@ -360,6 +377,53 @@ class Seed:
             self.save()
         return {"fed": fed, "blocked": blocked, "declined": declined}
 
+    def feed_auto(self, count: int) -> dict:
+        """Feed from the blended curriculum: womb -> 80/20 -> pathway ramp."""
+        params = int(self.meta.get("params", 0))
+        x = int(self.meta["x_params"])
+        xy = int(self.meta["xy_params"])
+        plan = pathway.blend_plan(params, x, xy)
+        fed = blocked = declined = 0
+        with self.lock:
+            self.start()
+            for _ in range(count):
+                cursor = int(self.meta.get("blend_cursor", 0))
+                self.meta["blend_cursor"] = cursor + 1
+                roll = (cursor % 1000) / 1000.0
+                acc = 0.0
+                source = plan[0]["source"]
+                complexity = plan[0]["complexity"]
+                for step in plan:
+                    acc += step["weight"]
+                    if roll <= acc:
+                        source = step["source"]
+                        complexity = step["complexity"]
+                        break
+                key = "cursor_" + source
+                idx = int(self.meta.get(key, 0))
+                self.meta[key] = idx + 1
+                doc = pathway.pick_doc(source, complexity, idx)
+                if not doc:
+                    continue
+                stage = int(self.meta.get("stage", 0))
+                scaf = self.refresh_scaffolding()
+                verdict = pathway.filter_doc(doc["text"], stage, scaf)
+                if verdict["verdict"] == "blocked":
+                    blocked += 1
+                    self.log_choice(doc["text"], False, source, verdict["hint"] or "blocked")
+                    continue
+                r = self.core.call(cmd="nurture", text=doc["text"])  # type: ignore[union-attr]
+                fed += 1
+                self.sync_from(r)
+                reason = verdict["hint"] or (
+                    "own judgment" if stage >= 2 else ("scaffolded" if scaf > 0 else "")
+                )
+                if not r["accepted"]:
+                    declined += 1
+                self.log_choice(doc["text"], bool(r["accepted"]), source, reason)
+            self.save()
+        return {"fed": fed, "blocked": blocked, "declined": declined, "plan": plan}
+
     def create_body(self) -> dict:
         with self.lock:
             self.start()
@@ -411,9 +475,9 @@ class Seed:
             stage = int(self.meta.get("stage", 0))
             self._tick += 1
             if stage < 2:
-                self.feed("womb" if stage == 0 else "pathway", BATCH)
+                self.feed_auto(BATCH)
             elif self._tick % 4 == 0:
-                self.feed("pathway", 1)
+                self.feed_auto(1)
             if float(st.get("sleep_pressure", 0.0)) > 0.82 and now() - self._last_sleep_emit > 30:
                 self._last_sleep_emit = now()
                 self.sleep()
@@ -472,6 +536,15 @@ class Seed:
             "paused": bool(self.meta.get("paused", False)),
             "running": bool(AUTO_GROW and not self.meta.get("paused", False)),
             "pathway": pathway.corpus_stats(),
+            "age": int(st.get("age", 0)),
+            "age_name": st.get("age_name", "infant"),
+            "phrase_count": int(st.get("phrase_count", 0)),
+            "amnesia_cycles": int(st.get("amnesia_cycles", 0)),
+            "cortex": st.get("cortex", {"awake": False}),
+            "cortex_awake": bool(st.get("cortex_awake", 0)),
+            "organs": self.organ_view(),
+            "z_params": int(self.meta.get("z_params", DEFAULT_Z)),
+            "blend": pathway.blend_plan(int(self.meta.get("params", 0)), x, xy),
         }
 
 
@@ -507,6 +580,7 @@ class Manager:
                 "seed_value": int.from_bytes(os.urandom(6), "big"),
                 "x_params": DEFAULT_X,
                 "xy_params": DEFAULT_XY,
+                "z_params": DEFAULT_Z,
                 "stage": 0,
                 "params": 1_000_000,
                 "scaffolding": 1.0,
@@ -664,6 +738,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/health":
             self._json(200, {"ok": True, "core": str(CORE), "core_built": CORE.is_file(),
                              "port": PORT, "auto_grow": AUTO_GROW,
+                             "test_mode": TEST_MODE,
                              "pathway": pathway.corpus_stats()})
             return
         if path == "/api/seeds":
@@ -726,7 +801,12 @@ class Handler(BaseHTTPRequestHandler):
             seed = MANAGER.create(str(body.get("name", "Seed")))
             self._json(200, {"ok": True, "id": seed.id, "name": seed.meta["name"]})
             return
-        m = re.fullmatch(r"/api/seeds/([0-9a-f]+)/(chat|sleep|config|nurture|body|rename|greet|pause|resume)", path)
+        m = re.fullmatch(
+            r"/api/seeds/([0-9a-f]+)/"
+            r"(chat|sleep|config|nurture|body|rename|greet|pause|resume|cortexcap|advance|"
+            r"organs/forge|organs/run|organs/trust)",
+            path,
+        )
         if not m:
             self._json(404, {"error": "not found"})
             return
@@ -756,6 +836,9 @@ class Handler(BaseHTTPRequestHandler):
                 seed.meta["x_params"] = max(1_000_000, min(int(x), 2 * 10**12))
             if xy is not None:
                 seed.meta["xy_params"] = max(2_000_000, min(int(xy), 4 * 10**12))
+            z = body.get("z_params")
+            if z is not None:
+                seed.meta["z_params"] = max(2_000_000, min(int(z), 4 * 10**12))
             if seed.meta["xy_params"] <= seed.meta["x_params"]:
                 seed.meta["xy_params"] = seed.meta["x_params"] + 1
             seed._last_config = None
@@ -764,12 +847,78 @@ class Handler(BaseHTTPRequestHandler):
             seed._apply_config()
             self._json(200, {"ok": True, "x_params": seed.meta["x_params"],
                              "xy_params": seed.meta["xy_params"],
+                             "z_params": seed.meta.get("z_params", DEFAULT_Z),
                              "scaffolding": seed.meta["scaffolding"]})
             return
         if action == "nurture":
             kind = str(body.get("source", "womb"))
             count = max(1, min(int(body.get("docs", 1)), 64))
-            self._json(200, seed.feed(kind, count))
+            if kind == "auto":
+                self._json(200, seed.feed_auto(count))
+            else:
+                self._json(200, seed.feed(kind, count))
+            return
+        if action == "cortexcap":
+            seed.start()
+            seed.core.call(cmd="cortexcap", bytes=int(body.get("max_bytes", 512 * 1024 * 1024)))  # type: ignore[union-attr]
+            seed.save()
+            self._json(200, {"ok": True, "cortex": seed.snapshot().get("cortex", {})})
+            return
+        if action == "advance":
+            if not TEST_MODE:
+                self._json(403, {"error": "advance is only available with SEEDMIND_TEST_MODE=1"})
+                return
+            target = max(1_000_000, int(body.get("params", seed.meta.get("params", 0))))
+            seed.start()
+            st = seed.core.call(cmd="setparams", params=target)  # type: ignore[union-attr]
+            seed.sync_from(st)
+            seed.meta["params"] = target
+            seed.refresh_scaffolding()
+            seed._apply_config()
+            seed.save()
+            BUS.emit(sid, "stage", {"stage": seed.meta.get("stage", 0),
+                                    "params": target})
+            self._json(200, seed.snapshot(st))
+            return
+        if action == "organs/forge":
+            purpose = str(body.get("purpose", "")).strip()
+            code = str(body.get("code", "") or "")
+            lex = seed.lexicon(limit=200).get("lexicon", [])
+            params = int(seed.meta.get("params", 0))
+            x = int(seed.meta["x_params"])
+            z = int(seed.meta.get("z_params", DEFAULT_Z))
+            result = seed.organs.forge(purpose, code, lex, params, x, z, seed.judge)
+            seed.log_choice(
+                purpose or "organ",
+                bool(result.get("ok")),
+                "organ-forge",
+                result.get("reason", "forged and tested"),
+            )
+            BUS.emit(sid, "organ", result)
+            self._json(200 if result.get("ok") else 409, result)
+            return
+        if action == "organs/run":
+            name = str(body.get("name", "")).strip()
+            text = str(body.get("input", ""))
+            params = int(seed.meta.get("params", 0))
+            x = int(seed.meta["x_params"])
+            z = int(seed.meta.get("z_params", DEFAULT_Z))
+            result = seed.organs.run(name, text, params, x, z, seed.judge, ROOT / "data")
+            seed.log_choice(
+                f"{name}: {text[:60]}",
+                bool(result.get("ok")),
+                "organ-run",
+                result.get("reason", "ok"),
+            )
+            BUS.emit(sid, "organ", result)
+            self._json(200, result)
+            return
+        if action == "organs/trust":
+            params = int(seed.meta.get("params", 0))
+            x = int(seed.meta["x_params"])
+            z = int(seed.meta.get("z_params", DEFAULT_Z))
+            view = seed.organs.set_trust(body, params, x, z)
+            self._json(200, {"ok": True, "organs": view})
             return
         if action == "body":
             self._json(200, seed.create_body())

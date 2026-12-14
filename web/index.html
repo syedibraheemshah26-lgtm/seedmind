@@ -120,6 +120,44 @@
           </div>
         </div>
 
+        <div class="panel" id="cortex-card">
+          <div class="panel-head"><h3>Cortex Brain</h3><span id="cx-status" class="chip">dormant</span></div>
+          <p class="muted small" id="cx-note">Dormant until Womb Exit (50B). Only the Heart runs before that.</p>
+          <div class="stat-row">
+            <div class="stat"><span id="cx-clusters">0</span><label>neuron clusters</label></div>
+            <div class="stat"><span id="cx-nodes">0</span><label>indexed nodes</label></div>
+            <div class="stat"><span id="cx-disk">0 MB</span><label>disk footprint</label></div>
+          </div>
+          <label class="cx-cap">Max disk cap <output id="cx-cap-out">512 MB</output>
+            <input id="cx-cap" type="range" min="0" max="1000" value="720">
+          </label>
+          <div class="actions">
+            <button id="cx-sleep" class="btn small">Consolidate cortex</button>
+            <span class="muted small" id="cx-learned">0 nodes learned</span>
+          </div>
+        </div>
+
+        <div class="panel" id="organs-card">
+          <div class="panel-head"><h3>Organ System</h3><span id="org-tier" class="chip">locked</span></div>
+          <p class="muted small" id="org-note">All external organs are locked during the Womb.</p>
+          <ul id="org-list" class="org-list"></ul>
+          <div class="trust-row">
+            <label class="toggle"><input type="checkbox" id="trust-sandbox"> sandbox</label>
+            <label class="toggle"><input type="checkbox" id="trust-workspace"> workspace</label>
+            <label class="toggle"><input type="checkbox" id="trust-external"> external</label>
+          </div>
+          <div class="forge-row">
+            <input id="forge-purpose" placeholder="purpose for a new organ…" autocomplete="off">
+            <button id="forge-btn" class="btn small">Forge organ</button>
+          </div>
+          <div class="forge-row">
+            <input id="org-input" placeholder="input for the selected organ…" autocomplete="off">
+          </div>
+          <label class="cx-cap">Maturity lock Z <output id="z-out">1T</output>
+            <input id="z-slider" type="range" min="0" max="1000" value="1000">
+          </label>
+        </div>
+
         <div class="panel">
           <div class="panel-head"><h3>Mentalese lexicon</h3><span class="muted">self-invented</span></div>
           <ul id="lexicon" class="lexicon"></ul>

@@ -26,6 +26,7 @@
 #define SM_MAX_SYNAPSES 262144
 #define SM_MAX_EPISODES 16384
 #define SM_MAX_RULES 32768
+#define SM_MAX_PHRASES 32768
 #define SM_MAX_TRACE_IDS 64
 #define SM_GLYPH_CAP 24
 #define SM_GLOSS_CAP 96
@@ -34,7 +35,7 @@
 #define SM_ARENA_MAX (64u * 1024u * 1024u)
 
 #define SM_MAGIC 0x53454544u /* "SEED" */
-#define SM_VERSION 6u
+#define SM_VERSION 7u
 
 enum { SM_STAGE_WOMB = 0, SM_STAGE_PATHWAY = 1, SM_STAGE_GRADUATED = 2 };
 
@@ -97,6 +98,13 @@ typedef struct {
     uint8_t used;
 } sm_branch;
 
+/* A learned word trigram: the seed's own phrase memory, the raw material it
+ * recombines when it speaks. Nothing here is a canned sentence. */
+typedef struct {
+    uint32_t w[3];
+    uint32_t count;
+} sm_phrase;
+
 typedef struct {
     uint32_t cause;
     uint32_t effect;
@@ -155,6 +163,8 @@ typedef struct {
     uint32_t n_active;
     uint32_t last_ticks;
     uint32_t last_spikes;
+    uint32_t amnesia_cycles;
+    uint32_t cortex_awake;
     uint32_t flags;
     char dream[256];
 } sm_meta;
@@ -181,6 +191,8 @@ typedef struct {
     char reply[SM_REPLY_CAP];
     char basin[24];
     char intent[16];
+    int age;
+    char age_name[16];
     char thought[256];
 } sm_result;
 
@@ -191,6 +203,7 @@ typedef struct {
     sm_synapse syn[SM_MAX_SYNAPSES];
     sm_branch branches[SM_BRANCHES];
     sm_rule rules[SM_MAX_RULES];
+    sm_phrase phrases[SM_MAX_PHRASES];
     sm_episode episodes[SM_MAX_EPISODES];
     sm_value values[SM_VALUES];
     uint32_t active[SM_MAX_NEURONS];
@@ -201,12 +214,16 @@ typedef struct {
     char history[SM_HISTORY][SM_REPLY_CAP];
     uint32_t history_count;
     uint32_t history_head;
+    uint32_t phrase_count;
     uint32_t last_opener;
     uint32_t last_closer;
     uint32_t last_variant[8];
     sm_cphase collapsed[SM_DIM];
     float pattern[SM_DIM];
     sm_point dissonance;
+    void *cortex; /* attached sm_cortex, set at runtime; never persisted */
+    char cortex_path[512];
+    uint64_t cortex_max;
     int mapped; /* 1 when the arena is an mmap region owned by this struct */
     void *map_base;
     size_t map_len;
@@ -290,11 +307,30 @@ void sm_update_stage(sm_brain *b);
 int sm_body_html(sm_brain *b, char *out, size_t cap);
 int sm_toy_html(sm_brain *b, char *out, size_t cap);
 void sm_refresh_mood(sm_brain *b);
+int sm_judge_text(sm_brain *b, const char *text, float *fe, float *harmony);
+int sm_speech_age(const sm_brain *b);
+const char *sm_speech_age_name(int age);
 
 /* ---- persistence -------------------------------------------------------- */
 int sm_brain_open(sm_brain **out, const char *path, uint64_t seed, int create);
 void sm_brain_sync(sm_brain *b);
 void sm_brain_close(sm_brain *b);
 size_t sm_brain_footprint(const sm_brain *b);
+
+/* ---- cortex: the expandable memory organ, dormant until womb exit --------- */
+typedef struct sm_cortex sm_cortex;
+
+sm_cortex *sm_cortex_open(const char *path, uint64_t seed, uint64_t max_bytes, int create);
+void sm_cortex_close(sm_cortex *cx);
+int sm_cortex_awake(const sm_cortex *cx);
+int sm_cortex_activate(sm_cortex *cx);
+int sm_cortex_learn(sm_cortex *cx, const char *text, const int *ids, int n);
+int sm_cortex_sleep(sm_cortex *cx);
+int sm_cortex_set_max(sm_cortex *cx, uint64_t max_bytes);
+int sm_cortex_save(sm_cortex *cx);
+void sm_cortex_stats(const sm_cortex *cx, char *out, size_t cap);
+int sm_cortex_cluster_count(const sm_cortex *cx);
+int sm_cortex_pick(const sm_cortex *cx, uint32_t salt, char *label, size_t cap, uint32_t *ids,
+                   int max_ids);
 
 #endif /* SEED_CORE_H */

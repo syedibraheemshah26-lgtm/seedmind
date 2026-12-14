@@ -7,6 +7,7 @@
 #define _DEFAULT_SOURCE
 #endif
 #include "seed_core.h"
+#include "seed_cortex.h"
 
 #include <errno.h>
 #include <math.h>
@@ -180,6 +181,19 @@ static void put_state_fields(sm_buf *sb, const sm_brain *b) {
                   b->meta.branch_count, (double)b->meta.value_stability,
                   (double)b->meta.sleep_pressure);
     json_escape(sb, b->meta.dream);
+    {
+        char cstats[512];
+        if (b->cortex) sm_cortex_stats((sm_cortex *)b->cortex, cstats, sizeof(cstats));
+        else
+            snprintf(cstats, sizeof(cstats),
+                     "{\"awake\":false,\"clusters\":0,\"nodes\":0,\"cap_bytes\":0,"
+                     "\"max_bytes\":0,\"disk_bytes\":0,\"learned\":0,\"pruned\":0,"
+                     "\"sleeps\":0,\"path\":\"\"}");
+        sm_buf_printf(sb, ",\"age\":%d,\"age_name\":\"%s\",\"phrase_count\":%u,"
+                          "\"amnesia_cycles\":%u,\"cortex_awake\":%u,\"cortex\":%s",
+                      sm_speech_age(b), sm_speech_age_name(sm_speech_age(b)), b->phrase_count,
+                      b->meta.amnesia_cycles, b->meta.cortex_awake, cstats);
+    }
     sm_buf_puts(sb, ",\"values\":[");
     for (int v = 0; v < SM_VALUES; v++) {
         sm_buf_printf(sb, "%s{\"name\":\"%s\",\"resonance\":%.3f,\"strength\":%.3f}",
@@ -205,7 +219,8 @@ static void put_result_fields(sm_buf *sb, const sm_result *r) {
     json_escape(sb, r->basin);
     sm_buf_puts(sb, ",\"intent\":");
     json_escape(sb, r->intent);
-    sm_buf_printf(sb, ",\"basin_resonance\":%.3f", (double)r->basin_resonance);
+    sm_buf_printf(sb, ",\"basin_resonance\":%.3f,\"age\":%d,\"age_name\":\"%s\"",
+                  (double)r->basin_resonance, r->age, r->age_name);
     sm_buf_puts(sb, ",\"thought\":");
     json_escape(sb, r->thought);
 }
@@ -306,6 +321,30 @@ static void cmd_lexicon(sm_buf *sb, sm_brain *b, int limit) {
                   b->meta.coined_count);
 }
 
+static void cmd_judge(sm_buf *sb, sm_brain *b, const char *text) {
+    float fe = 0.5f, harmony = 0.5f;
+    int ok = sm_judge_text(b, text, &fe, &harmony);
+    sm_buf_printf(sb, "{\"ok\":true,\"accepted\":%d,\"free_energy\":%.4f,\"harmony\":%.4f}",
+                  ok, (double)fe, (double)harmony);
+}
+
+static void cmd_setparams(sm_buf *sb, sm_brain *b, uint64_t params) {
+    b->meta.params = params;
+    sm_update_stage(b);
+    sm_buf_puts(sb, "{\"ok\":true,");
+    put_state_fields(sb, b);
+    sm_buf_puts(sb, "}");
+}
+
+static void cmd_cortexcap(sm_buf *sb, sm_brain *b, uint64_t bytes) {
+    if (!b->cortex && b->cortex_path[0])
+        b->cortex = sm_cortex_open(b->cortex_path, b->meta.seed, bytes, 1);
+    if (b->cortex) sm_cortex_set_max((sm_cortex *)b->cortex, bytes);
+    sm_buf_puts(sb, "{\"ok\":true,");
+    put_state_fields(sb, b);
+    sm_buf_puts(sb, "}");
+}
+
 static void cmd_config(sm_buf *sb, sm_brain *b, const char *line) {
     double v;
     if (json_get_num(line, "x_params", &v) && v > 0) b->meta.x_params = (uint64_t)v;
@@ -356,6 +395,17 @@ static int serve(sm_brain *b) {
             cmd_greet(&sb, b);
         } else if (!strcmp(cmd, "config")) {
             cmd_config(&sb, b, line);
+        } else if (!strcmp(cmd, "judge")) {
+            if (!json_get_str(line, "text", text, sizeof(text))) text[0] = '\0';
+            cmd_judge(&sb, b, text);
+        } else if (!strcmp(cmd, "setparams")) {
+            double v = 0;
+            json_get_num(line, "params", &v);
+            cmd_setparams(&sb, b, v > 0 ? (uint64_t)v : b->meta.params);
+        } else if (!strcmp(cmd, "cortexcap")) {
+            double v = 0;
+            json_get_num(line, "bytes", &v);
+            cmd_cortexcap(&sb, b, v > 0 ? (uint64_t)v : 0);
         } else if (!strcmp(cmd, "body")) {
             cmd_body(&sb, b);
         } else if (!strcmp(cmd, "toy")) {
@@ -489,7 +539,16 @@ static int bench(int n, uint64_t scale) {
 static void usage(void) {
     printf("seedmind-core — developmental seed brain\n"
            "usage: seedmind-core [--state PATH] [--seed N] [--serve]\n"
+           "                     [--cortex PATH] [--cortex-max BYTES]\n"
            "                     [--selftest] [--bench N [--scale PARAMS]] [--body]\n");
+}
+
+static void derive_cortex_path(const char *state, char *out, size_t cap) {
+    const char *slash = strrchr(state, '/');
+    if (slash && slash != state)
+        snprintf(out, cap, "%.*s/cortex.mmap", (int)(slash - state), state);
+    else
+        snprintf(out, cap, "cortex.mmap");
 }
 
 int main(int argc, char **argv) {
@@ -497,6 +556,9 @@ int main(int argc, char **argv) {
     uint64_t seed = 1;
     int do_serve = 0, do_self = 0, do_body = 0, do_bench = 0;
     uint64_t scale = 0;
+    const char *cortex_path = NULL;
+    uint64_t cortex_max = 512ull * 1024ull * 1024ull;
+    char cortex_buf[512];
     int i;
     sm_brain *b = NULL;
 
@@ -511,6 +573,10 @@ int main(int argc, char **argv) {
             do_bench = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--scale") && i + 1 < argc) {
             scale = strtoull(argv[++i], NULL, 10);
+        } else if (!strcmp(argv[i], "--cortex") && i + 1 < argc) {
+            cortex_path = argv[++i];
+        } else if (!strcmp(argv[i], "--cortex-max") && i + 1 < argc) {
+            cortex_max = strtoull(argv[++i], NULL, 10);
         } else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
             usage();
             return 0;
@@ -523,15 +589,32 @@ int main(int argc, char **argv) {
         fprintf(stderr, "seedmind-core: cannot open state '%s': %s\n", state, strerror(errno));
         return 1;
     }
+    if (!cortex_path) {
+        derive_cortex_path(state, cortex_buf, sizeof(cortex_buf));
+        cortex_path = cortex_buf;
+    }
+    snprintf(b->cortex_path, sizeof(b->cortex_path), "%s", cortex_path);
+    b->cortex_max = cortex_max;
+    if (b->meta.stage >= SM_STAGE_PATHWAY) {
+        b->cortex = sm_cortex_open(b->cortex_path, seed, cortex_max, 1);
+        if (b->cortex && !sm_cortex_awake((sm_cortex *)b->cortex)) {
+            if (sm_cortex_activate((sm_cortex *)b->cortex) == 0) b->meta.cortex_awake = 1;
+        }
+    } else {
+        /* Dormant in the womb: attach only if a cortex already exists. */
+        b->cortex = sm_cortex_open(b->cortex_path, seed, cortex_max, 0);
+    }
     if (do_body) {
         static char html[16384];
         sm_body_html(b, html, sizeof(html));
         fputs(html, stdout);
+        sm_cortex_close((sm_cortex *)b->cortex);
         sm_brain_close(b);
         return 0;
     }
     if (do_serve) {
         int rc = serve(b);
+        sm_cortex_close((sm_cortex *)b->cortex);
         sm_brain_close(b);
         return rc;
     }
@@ -540,10 +623,12 @@ int main(int argc, char **argv) {
         sm_result r;
         sm_perceive(b, argv[argc - 1], &r);
         printf("%s\n", r.reply);
+        sm_cortex_close((sm_cortex *)b->cortex);
         sm_brain_close(b);
         return 0;
     }
     usage();
+    sm_cortex_close((sm_cortex *)b->cortex);
     sm_brain_close(b);
     return 0;
 }

@@ -62,6 +62,59 @@ def scaffolding_level(params: int, x_params: int, xy_params: int) -> float:
     return 0.0
 
 
+def _complexity(doc: dict) -> float:
+    """Cheap readability proxy: longer words and sentences read as harder."""
+    words = doc["text"].split()
+    if not words:
+        return 0.0
+    avg = sum(len(w) for w in words) / len(words)
+    sentences = max(1, doc["text"].count(".") + doc["text"].count("?") + doc["text"].count("!"))
+    return 0.45 * min(1.0, avg / 9.0) + 0.35 * min(1.0, len(words) / 60.0) + 0.20 * min(
+        1.0, sentences / 6.0
+    )
+
+
+def _ranked(docs: list[dict]) -> list[dict]:
+    return sorted(docs, key=_complexity)
+
+
+WOMB_RANKED = _ranked(WOMB_DOCS)
+PATHWAY_RANKED = _ranked(PATHWAY_DOCS)
+
+
+def blend_plan(params: int, x_params: int, xy_params: int) -> list[dict]:
+    """Smooth curriculum: no abrupt jump when the seed leaves the womb.
+
+    Early womb: 100% warm foundation. Late womb (60% -> 100% of X): 80/20 blend
+    of womb and gentle curiosity. Guided pathway: one stream whose complexity
+    ramps from simple puzzles (0.2) to advanced material (1.0).
+    """
+    x = max(1, int(x_params))
+    xy = max(x + 1, int(xy_params))
+    p = max(0, int(params))
+    if p < int(0.6 * x):
+        return [{"source": "womb", "weight": 1.0, "complexity": 0.05}]
+    if p < x:
+        return [
+            {"source": "womb", "weight": 0.8, "complexity": 0.15},
+            {"source": "pathway", "weight": 0.2, "complexity": 0.25},
+        ]
+    t = max(0.0, min(1.0, (p - x) / float(xy - x)))
+    return [{"source": "pathway", "weight": 1.0, "complexity": 0.2 + 0.8 * t}]
+
+
+def pick_doc(source: str, complexity: float, cursor: int) -> dict | None:
+    """Pick a document near the requested complexity, rotating with cursor."""
+    ranked = WOMB_RANKED if source == "womb" else PATHWAY_RANKED
+    if not ranked:
+        return None
+    centre = int(round(max(0.0, min(1.0, complexity)) * (len(ranked) - 1)))
+    window = 2
+    lo = max(0, centre - window)
+    hi = min(len(ranked), centre + window + 1)
+    return ranked[lo + (cursor % max(1, hi - lo))]
+
+
 def risk_score(text: str) -> tuple[int, list[str]]:
     low = text.lower()
     score = 0

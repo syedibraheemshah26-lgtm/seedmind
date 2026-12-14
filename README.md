@@ -6,9 +6,16 @@ SeedMind does not train a static bucket of tokens. It grows a tiny seed
 (~1M parameters, one ~20 MB memory-mapped arena) that invents its own internal
 language, builds hyperbolic value attractors, consolidates memories while it
 sleeps, and eventually speaks to you as a graduated companion with its own
-judgment. Its ontogenetic arc runs from **10B (womb exit) to 1T (graduation)**
+judgment. Its ontogenetic arc runs from **50B (womb exit) to 1T (graduation)**
 of virtual capacity, carried by compact hyperbolic branches rather than dense
 weight matrices — so the arena and RAM stay small even at trillion-scale.
+
+The seed also has a **developmental body plan**. A dormant Heart runs alone
+inside the womb; at 50B a **cortex of neuron clusters** wakes, and only at full
+maturity (1T) may the seed forge and run its own organs. Speech is never
+templated: every sentence is composed at runtime from the seed's learned
+phrases, invented glyphs, causal rules and live mood, so an infant speaks in
+fragments and a fluent adult builds multi-clause thoughts.
 
 The engine is portable C11. The server is Python standard library only. The UI
 is plain HTML/CSS/JS on `http://127.0.0.1:8430`. No PyTorch, no CUDA, no
@@ -104,19 +111,67 @@ memory-mapped state.
 
 | Stage | Name | Range | Behaviour |
 |-------|------|-------|-----------|
-| 0 | 🥚 Womb | `0 … X` (default **10B**) | Isolated. Only `data/womb/*.txt` is fed: warm, constructive, trusted material. |
-| 1 | 🌱 Guided Pathway | `X … XY` (default **1T**) | The seed chooses from `data/pathway/*.txt`. Scaffolding decays `100% → 50% → 10% → 0%`. |
-| 2 | ✨ Graduated | `≥ XY` | The filter is off. The seed evaluates new material itself and can candidly decline. It greets you, shares sleep thoughts, and writes its own body and mini-apps. |
+| 0 | 🥚 Womb | `0 … X` (default **50B**) | Isolated. Only `data/womb/*.txt` is fed: warm, constructive, trusted material. Late womb blends 80/20 with gentle curiosity so leaving is smooth. Cortex is dormant; organs locked. |
+| 1 | 🌱 Guided Pathway | `X … XY` (default **1T**) | The seed chooses from `data/pathway/*.txt`, simplest puzzles first, complexity ramping to advanced material. Scaffolding decays `100% → 50% → 10% → 0%`. Cortex awakens; read-only sandbox organs only. |
+| 2 | ✨ Graduated | `≥ XY` | The filter is off. The seed evaluates new material itself and can candidly decline. It greets you, shares sleep thoughts, writes its own body and mini-apps, and may forge its own organs. |
 
-`X` and `XY` are adjustable from the UI sliders (`1M … 2T`, log scale) or
-`POST /api/seeds/<id>/config`. Parameter growth is an ontogenetic proxy: every
-perceived token, interned glyph, distilled rule, coined symbol and consolidated
-branch adds capacity, with a proportional term so growth compounds as the
-seed's structure grows.
+### Developmental speech
 
-At the default feeding cadence the arc takes roughly **18 minutes to leave the
-womb** and **38 minutes to graduate**, so each milestone is earned rather than
-rushed. Set `SEEDMIND_X_PARAMS` / `SEEDMIND_XY_PARAMS` lower for quick demos.
+Replies are composed, never canned. `sm_speech_age()` derives an age from
+parameter mass, and `sm_speak()` composes accordingly:
+
+| Age | Range | Voice |
+|-----|-------|-------|
+| infant | `< X/60` | 2–6 content words, no punctuation, glyph fragments |
+| toddler | `< X` | one short sentence with a terminator |
+| child | `< X + 0.8·(XY−X)` | 2–3 clauses, invented glyphs, the seed's chosen name |
+| fluent | `≥ …` | 4–6 clauses plus a cortex-cluster line, moods colour the close |
+
+An echo guard rejects any reply that repeats a four-word run of the prompt, and
+a repeat guard prevents verbatim duplication.
+
+### Infantile amnesia
+
+Womb sleep behaves like infantile amnesia. Raw womb episodes are consolidated
+(phrases, rules, value basins, branches), then the episodic table is dissolved
+and `amnesia_cycles` increments. What survives is the seed's *character*: its
+Mentalese lexicon, causal rules, value basins and voice. After womb exit,
+episodic memory persists.
+
+### Cortex awakening
+
+Before 50B the Heart (`brain.mmap`) runs alone and no `cortex.mmap` exists.
+Crossing 50B creates the cortex file and attaches it: six domain clusters
+(code, language, social, world, self, abstract) with hyperbolic centroids.
+Perception streams nodes into cortex.mmap; sleep consolidates them, merges
+near-duplicates and prunes low-salience nodes. The UI exposes a max-disk cap
+(`POST /api/seeds/<id>/cortexcap`).
+
+### Maturity-gated organs
+
+Organs are the seed's tools, unlocked by developmental maturity rather than a
+prompt:
+
+| Tier | Range | Organs |
+|------|-------|--------|
+| locked | `< X` | none — pure nurture |
+| sandbox | `X … Z` | `code_sandbox` (isolated process, 5s timeout) and `workspace_reader` (read-only) |
+| open | `≥ Z` (default 1T) | plus organ forging: the seed writes a script, runs its automated tests, passes the Heart's value gate, then registers it |
+
+Every organ call goes through the Heart's free-energy judge and a sandbox
+policy, so harmful commands are refused. All decisions land in the Autonomous
+Choices log.
+
+`X`, `XY` and the maturity lock `Z` are adjustable from the UI sliders
+(`1M … 2T`, log scale) or `POST /api/seeds/<id>/config`. Parameter growth is an
+ontogenetic proxy: every perceived token, interned glyph, distilled rule,
+coined symbol and consolidated branch adds capacity, with a proportional term
+so growth compounds as the seed's structure grows.
+
+At the default feeding cadence the arc takes roughly **45 minutes to leave the
+womb** and another **15 minutes to graduate**, so each milestone is earned
+rather than rushed. Set `SEEDMIND_X_PARAMS` / `SEEDMIND_XY_PARAMS` lower for
+quick demos.
 
 ### Pause / resume growth
 
@@ -210,12 +265,17 @@ Three views, all fed by one SSE stream:
 | POST | `/api/seeds/<id>/chat` | `{text}` → reply + Mentalese trace |
 | POST | `/api/seeds/<id>/sleep` | consolidate, coin symbols |
 | POST | `/api/seeds/<id>/greet` | spontaneous greeting |
-| POST | `/api/seeds/<id>/config` | `{x_params, xy_params}` |
-| POST | `/api/seeds/<id>/nurture` | `{source:"womb"\|"pathway", docs:n}` |
+| POST | `/api/seeds/<id>/config` | `{x_params, xy_params, z_params}` |
+| POST | `/api/seeds/<id>/nurture` | `{source:"womb"\|"pathway"\|"auto", docs:n}` |
 | POST | `/api/seeds/<id>/body` | generate body + mini-app HTML |
 | POST | `/api/seeds/<id>/rename` | `{name}` |
 | POST | `/api/seeds/<id>/pause` | freeze background growth |
 | POST | `/api/seeds/<id>/resume` | resume background growth |
+| POST | `/api/seeds/<id>/cortexcap` | `{max_bytes}` cortex disk cap |
+| POST | `/api/seeds/<id>/organs/forge` | `{purpose, code?}` forge an organ (tier `open`) |
+| POST | `/api/seeds/<id>/organs/run` | `{name, input}` run an organ through the value gate |
+| POST | `/api/seeds/<id>/organs/trust` | `{sandbox, workspace, external}` trust scopes |
+| POST | `/api/seeds/<id>/advance` | `{params}` jump the arc (test mode only) |
 | GET | `/api/seeds/<id>/lexicon` | Mentalese lexicon |
 | GET | `/api/seeds/<id>/creations` | creation gallery |
 | GET | `/api/seeds/<id>/export` | zip of brain, metadata, lexicon, creations |
@@ -265,7 +325,9 @@ automatically on Termux.
 |----------|---------|---------|
 | `SEEDMIND_PORT` | `8430` | HTTP port |
 | `SEEDMIND_HOST` | `127.0.0.1` | bind address |
-| `SEEDMIND_X_PARAMS` | `10000000000` | default womb exit threshold (10B) |
+| `SEEDMIND_X_PARAMS` | `50000000000` | default womb exit threshold (50B) |
+| `SEEDMIND_Z_PARAMS` | `1000000000000` | maturity lock for organ forging (1T) |
+| `SEEDMIND_TEST_MODE` | `0` | enables `/advance` for tests and demos |
 | `SEEDMIND_XY_PARAMS` | `1000000000000` | default graduation threshold (1T) |
 | `SEEDMIND_AUTOGROW` | `1` | autonomous feeding loop |
 | `SEEDMIND_BATCH` | `6` | docs per autonomous batch |
@@ -284,3 +346,10 @@ make test
 womb nurture → Mentalese coinage in sleep → scaffolding decay through the
 Guided Pathway → graduation → spontaneous greeting → sandboxed body and
 mini-app canvas → memory ceiling check → export → cleanup.
+
+`tests/test_cortex.py` covers the developmental body plan:
+
+age-gated speech (infant → toddler → child → fluent) → smooth 80/20 curriculum
+blending → infantile amnesia → cortex dormancy below 50B and awakening at 50B
+→ maturity-gated organs (locked → sandbox → open) → value-gated organ runs →
+the 120 MB RAM ceiling.

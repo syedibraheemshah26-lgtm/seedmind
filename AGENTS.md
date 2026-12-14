@@ -7,21 +7,21 @@ Python-stdlib server, and a vanilla-JS dashboard on 127.0.0.1:8430.
 
 ```bash
 make                 # -O3 -Wall -Wextra -std=c11, no external deps
-make test            # tests/smoke_test.py (real server + real engine, 76 checks)
+make test            # smoke_test.py + test_cortex.py (147 checks, real server + engine)
 make selftest        # C-level womb -> coinage -> graduation check
 make bench           # speed + peak RSS
 bash install.sh      # builds, installs the global `seedmind` launcher
 ```
 
 The build must stay **warning-free**. CI-like check: `make -B 2>&1 | grep warning`.
-Peak RSS must stay **under 100 MB** (currently ~5 MB).
+Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
 
 ## Architecture invariants
 
 * `core/seed_core.h` defines one `sm_brain` struct that is memory-mapped
   directly (`core/seed_stream.c`). It must stay under `SM_ARENA_MAX` (64 MB)
-  and currently weighs ~19.5 MB, inside the 15-80 MB budget that carries the
-  10B -> 1T virtual arc. There is a compile-time size assert; bump `SM_VERSION`
+  and currently weighs ~21 MB, inside the 15-80 MB budget that carries the
+  50B -> 1T virtual arc. There is a compile-time size assert; bump `SM_VERSION`
   whenever the struct layout changes so stale arenas are reinitialised.
 * Fresh arenas are never memset (ftruncate zero-fills them); only version
   mismatches pay the full clear. This keeps startup RSS in the kilobytes.
@@ -33,17 +33,35 @@ Peak RSS must stay **under 100 MB** (currently ~5 MB).
 * Values are hyperbolic attractor basins. Judgment is free energy, not prompt
   rules. Harmful input must produce low harmony / high free energy and be
   declined by the seed itself.
-* Speech is synthesised, never templated: `sm_detect_intent` reads the request
-  in glyph space, `sm_compose` builds from the user's glyphs, the firing rule,
-  the nearest basin, episodic memory and mood, and `sm_reply` re-rolls phrasing
-  against `history[]` / `last_variant[]` so no reply repeats. Keep those
-  invariants when touching the reply path.
+* Speech is synthesised, never templated. `sm_speech_age()` derives
+  infant/toddler/child/fluent from parameter mass; `sm_speak()` composes from
+  the learned phrase-trigram graph, Mentalese glyphs, causal rules, value
+  basins and mood; `sm_reply` re-rolls against `history[]` / `last_variant[]`
+  and `sm_echoes()` rejects any reply that repeats a four-word run of the
+  prompt. Adding a canned sentence back is a regression.
+* Infantile amnesia: in the womb `sm_sleep` consolidates, then zeroes the
+  episode table and bumps `amnesia_cycles`. Lexicon, rules, basins and branches
+  must survive. After womb exit episodes persist.
+* Curriculum blending is smooth, not a jump: `pathway.blend_plan()` returns
+  100% womb, then 80/20 womb+gentle-pathway late in the womb, then a single
+  pathway stream whose doc complexity ramps 0.2 -> 1.0. `feed_auto()` consumes
+  it; do not reintroduce a hard switch.
+* The cortex (`core/seed_cortex.c`, `cortex.mmap`) stays dormant below
+  `x_params`: the file is only created when the stage reaches PATHWAY. Six
+  domain clusters (code/language/social/world/self/abstract) learn nodes from
+  perception and consolidate/prune on sleep. Cap the file with
+  `sm_cortex_set_max`; never let it grow unbounded.
+* Organs (`server/organs.py`) are maturity-gated: locked below `X`, sandbox +
+  read-only workspace between `X` and `Z`, forging only at `Z`. Every run goes
+  through the Heart's `judge` command and a sandbox policy; forging writes a
+  script, runs its self-test, then registers it in `organs_manifest.json`.
 * Growth pacing lives in `SM_GROWTH_PER_TOKEN` and `SM_GROWTH_RATE`
-  (perceive) plus the sleep-branch term. Defaults give ~18 min to 10B and
-  ~38 min to 1T at 6 docs / 2.5 s; do not make it instant again.
-* Stage thresholds live in `seed_meta.json` (`x_params` = 10B, `xy_params` = 1T
-  by default) and are mirrored into the engine via the `config` command.
+  (perceive) plus the sleep-branch term. Defaults give ~45 min to 50B and
+  ~15 more to 1T at 6 docs / 2.5 s; do not make it instant again.
+* Stage thresholds live in `seed_meta.json` (`x_params` = 50B, `xy_params` = 1T,
+  `z_params` = 1T by default) and are mirrored into the engine via `config`.
   `server/pathway.py` owns scaffolding decay (1.0 -> 0.5 -> 0.1 -> 0.0).
+  `SEEDMIND_TEST_MODE=1` enables `/advance` so tests can jump the arc.
 * `meta["paused"]` stops `auto_step` only. Chat, sleep, nurture and inspection
   must keep working while paused; `/pause` and `/resume` toggle it and emit an
   SSE event.
@@ -59,8 +77,10 @@ Peak RSS must stay **under 100 MB** (currently ~5 MB).
 * `sm_tokenize` returns words positionally aligned with `sm_mentalese_encode`
   ids; negation handling in `sm_perceive` depends on that alignment.
 * RSS is read from `/proc/self/status`; on non-Linux it reports 0.
-* The smoke test uses `SEEDMIND_RUNTIME=runtime/test-smoke` and
-  `SEEDMIND_AUTOGROW=0` so it never touches real seeds.
+* Tests use `SEEDMIND_RUNTIME=runtime/test-*`, `SEEDMIND_AUTOGROW=0` and
+  `SEEDMIND_TEST_MODE=1` so they never touch real seeds or wait for growth.
+* Forged organs and the cortex are per-seed files (`organs/`, `cortex.mmap`);
+  they must be included in export and removed on delete.
 
 ## Style
 
