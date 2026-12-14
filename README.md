@@ -28,6 +28,13 @@ Manual run without installing:
 make && make run
 ```
 
+![Growth & Pathway](docs/growth.png)
+
+<p align="center">
+  <img src="docs/conversation.png" width="49%" alt="Living conversation with the Mentalese thought stream">
+  <img src="docs/body.png" width="49%" alt="The seed's own sandboxed body and mini-app">
+</p>
+
 ---
 
 ## The 10 fused pillars
@@ -139,6 +146,7 @@ seedmind/
 ├── data/
 │   ├── womb/               warm foundational corpora (stage 1)
 │   └── pathway/            balanced real-world topics and moral scenarios (stage 2)
+├── docs/                   dashboard screenshots
 └── tests/
     └── smoke_test.py       womb → coinage → sleep → pathway → graduation → body canvas
 ```
