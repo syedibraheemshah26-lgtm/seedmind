@@ -378,6 +378,21 @@ def main() -> int:
                 check("the seed cannot browse directly before graduation",
                       code == 200 and direct.get("refused") is True
                       and "supervised" in str(direct.get("reason", "")), str(direct)[:110])
+                # The same study has to happen on its own, from the seed's
+                # curiosity, without anyone pressing the button. The suite
+                # drives development by hand, so it turns the crank itself.
+                auto_start = int(logged.get("web", {}).get("count", 0))
+                auto_read = 0
+                for _ in range(60):
+                    client.req("POST", f"/api/seeds/{sid}/tick", {})
+                    time.sleep(0.05)
+                    _, auto_state = client.req("GET", f"/api/seeds/{sid}/state")
+                    now_count = int(auto_state.get("web", {}).get("count", 0))
+                    if now_count > auto_start:
+                        auto_read = now_count - auto_start
+                        break
+                check("the academy studies on its own curiosity", auto_read > 0,
+                      f"{auto_read} pages from {60} ticks")
 
         check("emerged from the womb into childhood", 1 in stages_seen, str(stages_seen))
         check("passed through the academy", 2 in stages_seen, str(stages_seen))

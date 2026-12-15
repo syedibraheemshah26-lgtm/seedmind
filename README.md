@@ -632,6 +632,8 @@ Three views, all fed by one SSE stream:
 | POST | `/api/seeds/<id>/bond_voice` | `{pcm, rate}` bond my voice; `{clear:1}` to forget it |
 | GET | `/api/sensors` | detected hardware, permissions, browser capabilities |
 | POST | `/api/seeds/<id>/advance` | `{params}` jump the arc (test mode only) |
+| POST | `/api/seeds/<id>/tick` | one developmental tick by hand (test mode only) |
+| POST | `/api/seeds/<id>/web` | `{query?}` one supervised web read |
 | GET | `/api/seeds/<id>/lexicon` | Mentalese lexicon |
 | GET | `/api/seeds/<id>/creations` | creation gallery |
 | GET | `/api/seeds/<id>/export` | zip of brain, metadata, lexicon, creations |
@@ -688,7 +690,7 @@ automatically on Termux.
 | `SEEDMIND_HOST` | `127.0.0.1` | bind address |
 | `SEEDMIND_X_PARAMS` | `50000000000` | default womb exit threshold (50B) |
 | `SEEDMIND_Z_PARAMS` | `15000000000000` | maturity lock for organ forging (15T) |
-| `SEEDMIND_TEST_MODE` | `0` | enables `/advance` for tests and demos |
+| `SEEDMIND_TEST_MODE` | `0` | enables `/advance` and `/tick` for tests and demos |
 | `SEEDMIND_Y_PARAMS` | `1000000000000` | default academy entry threshold (1T) |
 | `SEEDMIND_XY_PARAMS` | `15000000000000` | default graduation threshold (15T) |
 | `SEEDMIND_AUTOGROW` | `1` | autonomous feeding loop |

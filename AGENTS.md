@@ -90,7 +90,9 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   `migrate_defaults()` only lifts untouched defaults (the old 50M/500M pair and
   the old 1T and 5T graduations) so a user's chosen thresholds are never
   overwritten.
-  `SEEDMIND_TEST_MODE=1` enables `/advance` so tests can jump the arc.
+  `SEEDMIND_TEST_MODE=1` enables `/advance` (jump the arc) and `/tick` (one
+  `Seed.step()` by hand). `auto_step()` is only the flag check around `step()`,
+  so a test can drive a tick even with `SEEDMIND_AUTOGROW=0`.
 * `pathway.scaffolding_level(params, X, Y, XY)` decays continuously across
   child + academy (1.0 at X, 0.5 at Y, 0.0 at XY). Never reintroduce the old
   step ladder.

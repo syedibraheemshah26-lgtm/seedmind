@@ -1314,19 +1314,21 @@ class Seed:
                     "source": accepted_source, "url": accepted_url,
                     "web": self.web_view()}
 
-    def _web_step_async(self) -> None:
+    def _web_step_async(self, st: dict | None = None) -> None:
         """Study off the tick path: a slow fetch must never stall development."""
         if self._web_busy or self.web_mode() == "offline":
             return
-        if float(self.meta.get("curiosity", 0.0) or 0.0) < 0.45:
+        # Curiosity comes from the live core status, not from meta: the seed
+        # only opens a book when its own mind is leaning forward.
+        if float((st or {}).get("curiosity", 0.0) or 0.0) < 0.20:
             return
         self._web_busy = True
 
         def run() -> None:
             try:
                 self.web_study()
-            except Exception:
-                pass
+            except Exception as exc:  # a failed read is a quiet night, never a crash
+                self.meta["web_error"] = f"{type(exc).__name__}: {exc}"[:160]
             finally:
                 self._web_busy = False
 
@@ -1485,6 +1487,10 @@ class Seed:
     def auto_step(self) -> None:
         if not AUTO_GROW or self.meta.get("paused"):
             return
+        self.step()
+
+    def step(self) -> None:
+        """One developmental tick, whether or not the loop is running."""
         pace = self.pace()
         with self.lock:
             if not self.core or not self.core.alive():
@@ -1522,7 +1528,7 @@ class Seed:
             # The upper academy studies the open web on its own curiosity, one
             # filtered read at a time, never on the tick path.
             if self._tick % 40 == 20:
-                self._web_step_async()
+                self._web_step_async(st)
 
     def _cortex_view(self, st: dict) -> dict:
         view = dict(st.get("cortex", {"awake": False}) or {"awake": False})
@@ -1967,7 +1973,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         m = re.fullmatch(
             r"/api/seeds/([0-9a-f]+)/"
-            r"(chat|sleep|config|nurture|body|rename|greet|pause|resume|cortexcap|advance|pace|"
+            r"(chat|sleep|config|nurture|body|rename|greet|pause|resume|cortexcap|advance|tick|pace|"
             r"rambudget|upbringing|library|contemplate|web|"
             r"bond|invention|invent|organs/forge|organs/run|organs/trust|"
             r"sensors|audio|vision|voice|practice|bond_voice|speech|speech_frame|speech_stop)",
@@ -2174,6 +2180,13 @@ class Handler(BaseHTTPRequestHandler):
                                     "name": STAGE_META[stage_now][0],
                                     "params": target})
             self._json(200, seed.snapshot(st))
+            return
+        if action == "tick":
+            if not TEST_MODE:
+                self._json(403, {"error": "tick is only available with SEEDMIND_TEST_MODE=1"})
+                return
+            seed.step()
+            self._json(200, {"ok": True, "tick": seed._tick})
             return
         if action == "organs/forge":
             purpose = str(body.get("purpose", "")).strip()
