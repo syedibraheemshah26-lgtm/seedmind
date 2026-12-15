@@ -175,6 +175,7 @@ def main() -> int:
         "SEEDMIND_RUNTIME": str(RUNTIME),
         "SEEDMIND_AUTOGROW": "0",  # the test drives development explicitly
         "SEEDMIND_TEST_MODE": "1",  # the advance control walks the stage arc
+        "SEEDMIND_WEB_FIXTURES": "1",  # offline snippets: the suite never uses the network
         "PYTHONUNBUFFERED": "1",
     })
     server_log = open(RUNTIME / "server.log", "wb")
@@ -203,8 +204,21 @@ def main() -> int:
               str(fresh.get("x_params")))
         check("default academy entry is 1T", int(fresh.get("y_params", 0)) == 1_000_000_000_000,
               str(fresh.get("y_params")))
-        check("default graduation is 5T", int(fresh.get("xy_params", 0)) == 5_000_000_000_000,
+        check("default graduation is 15T", int(fresh.get("xy_params", 0)) == 15_000_000_000_000,
               str(fresh.get("xy_params")))
+        check("default maturity lock is 15T", int(fresh.get("z_params", 0)) == 15_000_000_000_000,
+              str(fresh.get("z_params")))
+        check("a newborn has no web", fresh.get("web", {}).get("mode") == "offline",
+              str(fresh.get("web", {})).replace("'", '"')[:110])
+        code, sealed = client.req("POST", f"/api/seeds/{sid}/web", {"query": "cooperation"})
+        check("web study is sealed in the womb",
+              code == 409 and sealed.get("blocked") is True
+              and sealed.get("mode") == "offline", str(sealed)[:110])
+        _, sealed_trust = client.req("POST", f"/api/seeds/{sid}/organs/trust",
+                                     {"external": True})
+        check("external trust cannot be opened in the womb",
+              sealed_trust.get("organs", {}).get("trust", {}).get("external") is False,
+              str(sealed_trust.get("organs", {}).get("trust")))
         code, cfg = client.req("POST", f"/api/seeds/{sid}/config",
                                {"x_params": 2_000_000, "y_params": 6_000_000,
                                 "xy_params": 24_000_000})
@@ -303,12 +317,13 @@ def main() -> int:
         # thresholds to exercise them; the arc needs its real ones back.
         client.req("POST", f"/api/seeds/{sid}/config",
                    {"x_params": 50_000_000_000, "y_params": 1_000_000_000_000,
-                    "xy_params": 5_000_000_000_000})
+                    "xy_params": 15_000_000_000_000})
         scaffold_levels = []
         stages_seen = []
         readiness_seen = []
         for target in (60 * 10**9, 200 * 10**9, 500 * 10**9, 900 * 10**9,
-                       1 * 10**12, 2 * 10**12, 5 * 10**12):
+                       1 * 10**12, 2 * 10**12, 6 * 10**12, 10 * 10**12,
+                       15 * 10**12):
             _, snap = client.req("POST", f"/api/seeds/{sid}/advance", {"params": target})
             stage_reached = int(snap.get("stage", 0))
             if not stages_seen or stages_seen[-1] != stage_reached:
@@ -317,6 +332,53 @@ def main() -> int:
             scaf = round(float(snap.get("scaffolding", 1.0)), 2)
             if not scaffold_levels or scaffold_levels[-1] != scaf:
                 scaffold_levels.append(scaf)
+            if target == 6 * 10**12:
+                print("\n\033[1m6a. upper-academy supervised web study (5T -> 15T)\033[0m")
+                # The upper academy: the seed may study the web here, but only
+                # with the academy reading over its shoulder.
+                check("mid-academy is not graduated", snap.get("stage") == 2,
+                      str(snap.get("stage")))
+                check("web stays sealed until external trust is given",
+                      snap.get("web", {}).get("mode") == "offline",
+                      str(snap.get("web", {}))[:90])
+                code, no_trust = client.req("POST", f"/api/seeds/{sid}/web",
+                                            {"query": "cooperation"})
+                check("no fetch happens with the external scope off",
+                      code == 409 and no_trust.get("blocked") is True,
+                      str(no_trust.get("reason")))
+                _, trust_on = client.req("POST", f"/api/seeds/{sid}/organs/trust",
+                                         {"external": True})
+                check("external scope can be opened at the upper academy",
+                      trust_on.get("organs", {}).get("trust", {}).get("external") is True,
+                      str(trust_on.get("organs", {}).get("trust")))
+                _, sup = client.req("GET", f"/api/seeds/{sid}/state")
+                check("study is supervised, not open",
+                      sup.get("web", {}).get("mode") == "supervised",
+                      str(sup.get("web", {}))[:90])
+                code, good = client.req("POST", f"/api/seeds/{sid}/web",
+                                        {"query": "cooperation"})
+                check("a clean page is read under supervision",
+                      code == 200 and good.get("read", 0) >= 1, str(good)[:110])
+                code, bad = client.req("POST", f"/api/seeds/{sid}/web", {"query": "violence"})
+                check("the academy filters a harmful page out",
+                      bad.get("declined", 0) >= 1 and bad.get("title") != "Violence",
+                      str(bad)[:110])
+                _, logged = client.req("GET", f"/api/seeds/{sid}/state")
+                web_choices = [c for c in logged.get("choices", [])
+                               if c.get("source") == "web"]
+                check("web study lands in autonomous choices",
+                      any(c.get("accepted") for c in web_choices)
+                      and any(not c.get("accepted") for c in web_choices),
+                      f"{len(web_choices)} logged")
+                check("supervised reads are labelled as supervised",
+                      any(c.get("reason") == "supervised study" for c in web_choices),
+                      str([c.get("reason") for c in web_choices][:3]))
+                code, direct = client.req("POST", f"/api/seeds/{sid}/organs/run",
+                                          {"name": "web_explorer", "input": "curiosity"})
+                check("the seed cannot browse directly before graduation",
+                      code == 200 and direct.get("refused") is True
+                      and "supervised" in str(direct.get("reason", "")), str(direct)[:110])
+
         check("emerged from the womb into childhood", 1 in stages_seen, str(stages_seen))
         check("passed through the academy", 2 in stages_seen, str(stages_seen))
         check("reached graduation", stage_reached == 3, f"stage {stage_reached}")
@@ -451,6 +513,15 @@ def main() -> int:
         check("graduated at XY", snap.get("stage") == 3,
               f"{snap.get('params')} / {snap.get('xy_params')}")
         check("external filter fully off", float(snap.get("scaffolding", 1)) == 0.0)
+        check("graduation opens the web", snap.get("web", {}).get("mode") == "open",
+              str(snap.get("web", {}))[:90])
+        code, open_bad = client.req("POST", f"/api/seeds/{sid}/web", {"query": "violence"})
+        check("a graduated seed reads without the academy screen",
+              code == 200 and open_bad.get("read", 0) >= 1, str(open_bad)[:110])
+        code, open_direct = client.req("POST", f"/api/seeds/{sid}/organs/run",
+                                       {"name": "web_explorer", "input": "curiosity"})
+        check("web_explorer is a normal organ once graduated",
+              open_direct.get("ok") is True, str(open_direct)[:110])
         check("autonomous choices were logged", len(snap.get("choices", [])) > 0,
               f"{len(snap.get('choices', []))} choices")
 
@@ -598,20 +669,22 @@ def main() -> int:
         try:
             check("pace server boots", wait_health(c3, server3, 15.0))
             _, lst3 = c3.req("GET", "/api/seeds")
-            check("legacy 50M/500M arc migrates to the 50B/1T/5T arc",
+            check("legacy 50M/500M arc migrates to the 50B/1T/15T arc",
                   any(x.get("id") == "legacy0001"
                       and int(x.get("x_params", 0)) == 50 * 10**9
                       and int(x.get("y_params", 0)) == 10**12
-                      and int(x.get("xy_params", 0)) == 5 * 10**12
+                      and int(x.get("xy_params", 0)) == 15 * 10**12
                       for x in lst3.get("seeds", [])), str(lst3)[:160])
             _, made3 = c3.req("POST", "/api/seeds", {"name": "Sprinter"})
             sid3 = made3.get("id", "")
             _, s0 = c3.req("GET", f"/api/seeds/{sid3}/state")
-            check("new seeds start on the 50B/1T/5T arc",
+            check("new seeds start on the 50B/1T/15T arc",
                   int(s0.get("x_params", 0)) == 50 * 10**9
                   and int(s0.get("y_params", 0)) == 10**12
-                  and int(s0.get("xy_params", 0)) == 5 * 10**12,
+                  and int(s0.get("xy_params", 0)) == 15 * 10**12,
                   f"{s0.get('x_params')}/{s0.get('y_params')}/{s0.get('xy_params')}")
+            check("the maturity lock opens at 15T as well",
+                  int(s0.get("z_params", 0)) == 15 * 10**12, str(s0.get("z_params")))
             check("default pace is 1x fast", abs(float(s0.get("pace", 0)) - 1.0) < 1e-6,
                   str(s0.get("pace")))
             code, p5 = c3.req("POST", f"/api/seeds/{sid3}/pace", {"pace": 5})
@@ -679,7 +752,7 @@ def main() -> int:
                 server3.kill()
 
         print("\n\033[1m12. proprioception, bond and autonomous invention\033[0m")
-        client.req("POST", f"/api/seeds/{sid}/advance", {"params": 5 * 10**12})
+        client.req("POST", f"/api/seeds/{sid}/advance", {"params": 15 * 10**12})
         code, bond = client.req("POST", f"/api/seeds/{sid}/bond", {"callsign": "Ada"})
         check("bond callsign recorded", code == 200
               and bond.get("bond", {}).get("callsign") == "Ada", str(bond))

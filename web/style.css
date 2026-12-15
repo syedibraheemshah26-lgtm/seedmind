@@ -560,3 +560,11 @@ body.seed-asleep #radar {
 .cycle-bar { height: 4px; }
 #bar-cycle { background: var(--accent, #8fd6ff); }
 #cycle-dream { margin-top: 8px; line-height: 1.5; }
+
+/* Web study: a supervised window, so the panel says which mode it is in. */
+#web-card .stat-row { margin: 10px 0 8px; }
+#web-last { line-height: 1.5; min-height: 2.6em; }
+.web-row { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
+#web-mode.offline { opacity: 0.6; }
+#web-mode.supervised { border-color: #b8862a; color: #e0b354; }
+#web-mode.open { border-color: #2f8f6b; color: #57d6a2; }

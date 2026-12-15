@@ -156,7 +156,7 @@
       toast("Sleep thought: " + (data.thought || "").slice(0, 140));
       refreshState();
     } else if (kind === "stage" && data) {
-      toast(`Stage change → ${data.name} at ${fmt(data.params)} params`);
+      toast(`Stage change → ${data.name || "stage " + data.stage} at ${fmt(data.params)} params`);
       refreshState();
     } else if (kind === "workspace" && data) {
       toast(`Workspace ${fmt(data.ram_mb)} MB · ${data.workspace?.super_k || 8} hypotheses/step`);
@@ -268,6 +268,7 @@
 
     renderUpbringing(s);
     renderRam(s);
+    renderWeb(s);
 
     $("#stat-lex").textContent = s.lex_count;
     $("#stat-coined").textContent = s.coined_count;
@@ -376,6 +377,54 @@
     $("#ram-k").textContent = String(w.super_k || 8);
     $("#ram-coins").textContent = String(w.sleep_coins || 24);
     $("#ram-pinned").textContent = fmt(Math.round((w.pinned_bytes || 0) / (1024 * 1024)));
+  }
+
+  function renderWeb(s) {
+    const w = s?.web || {};
+    const mode = w.mode || "offline";
+    const chip = $("#web-mode");
+    chip.textContent = mode;
+    chip.className = "chip " + mode;
+    $("#web-count").textContent = String(w.count || 0);
+    $("#web-declined").textContent = String(w.declined || 0);
+    const params = Number(s?.params || 0);
+    const upper = Number(w.upper_academy || 5e12);
+    let note;
+    if (mode === "offline") {
+      note = params < upper
+        ? `Sealed until the upper academy (${fmt(upper)}). The seed learns from its own pathway until then.`
+        : "External trust is off, so the seed stays sealed in. Turn on the External scope to let it study.";
+    } else if (mode === "supervised") {
+      note = "Supervised study: the Academy's readiness filter and the Heart's value gate read every page first.";
+    } else {
+      note = "Graduated: the seed reads the open web on its own judgment. Only the external trust scope can close it.";
+    }
+    $("#web-note").textContent = note;
+    $("#web-last").textContent = w.last
+      ? `Last read: ${w.last}${w.source ? " · " + w.source : ""}${w.read ? " · " + w.read + " page(s)" : ""}`
+      : "Nothing read yet.";
+    $("#web-query").textContent = w.query ? `curious about: ${w.query}` : "";
+    const btn = $("#web-btn");
+    btn.disabled = mode === "offline";
+    btn.textContent = mode === "offline" ? "Sealed" : "Study now";
+  }
+
+  async function studyNow() {
+    if (!S.id) return;
+    const btn = $("#web-btn");
+    btn.disabled = true;
+    btn.textContent = "Reading…";
+    try {
+      const r = await post(`/api/seeds/${S.id}/web`, {});
+      if (r.blocked) toast(`Sealed: ${r.reason}`);
+      else if (r.ok) toast(`Studied: ${r.title || r.query}`);
+      else toast(`Nothing read: ${r.reason || "no page found"}`);
+      await refreshState();
+    } catch (e) {
+      toast("study failed: " + e.message);
+    } finally {
+      renderWeb(S.snap);
+    }
   }
 
   async function loadHost() {
@@ -1124,7 +1173,7 @@
 
   /* Slider spans 1M .. 8T on a log scale. */
   const SLIDER_LO = 6;
-  const SLIDER_HI = Math.log10(8e12);
+  const SLIDER_HI = Math.log10(25e12);
   function paramsToSlider(p) {
     p = Math.max(1e6, Number(p) || 1e6);
     return clamp(Math.round(((Math.log10(p) - SLIDER_LO) / (SLIDER_HI - SLIDER_LO)) * 1000), 0, 1000);
@@ -1431,6 +1480,8 @@
       } catch (e) { toast("sleep failed: " + e.message); }
       btn.disabled = false;
     };
+
+    $("#web-btn").onclick = () => studyNow();
 
     $("#pause-btn").onclick = async () => {
       if (!S.id) return;

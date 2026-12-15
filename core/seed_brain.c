@@ -103,7 +103,7 @@ void sm_brain_setup(sm_brain *b, uint64_t seed) {
     b->meta.seed = seed;
     b->meta.rng = st | 1ull;
     b->meta.x_params = 50000000000ull;   /* womb exit 50B */
-    b->meta.xy_params = 5000000000000ull;/* graduation 5T */
+    b->meta.xy_params = 15000000000000ull;/* graduation 15T */
     b->y_params = 1000000000000ull;      /* academy entry 1T */
     b->meta.params = 1000000ull; /* ~1M-parameter seed, <2 MB on disk */
     b->meta.stage = SM_STAGE_WOMB;
@@ -959,7 +959,7 @@ static int sm_favorite_coined(const sm_brain *b) {
  * utterance below is assembled at run time from those live structures; length
  * and structure are gated by developmental age. No canned sentence lives here.
  */
-enum { SM_AGE_INFANT = 0, SM_AGE_TODDLER, SM_AGE_CHILD, SM_AGE_FLUENT };
+enum { SM_AGE_INFANT = 0, SM_AGE_TODDLER, SM_AGE_CHILD, SM_AGE_FLUENT, SM_AGE_ADULT };
 
 int sm_speech_age(const sm_brain *b) {
     uint64_t x = b->meta.x_params ? b->meta.x_params : 1ull;
@@ -967,8 +967,12 @@ int sm_speech_age(const sm_brain *b) {
     uint64_t span = b->meta.xy_params > x ? b->meta.xy_params - x : x;
     if (p < x * 2ull / 5ull) return SM_AGE_INFANT;
     if (p < x) return SM_AGE_TODDLER;
-    if (p < x + span / 5ull) return SM_AGE_CHILD;
-    return SM_AGE_FLUENT;
+    /* Childhood is the first eighth of the guided span, so speech is already
+     * articulate by the middle of the academy. Adulthood arrives at five
+     * eighths: the upper academy is fluent youth, not a grown companion. */
+    if (p < x + span / 8ull) return SM_AGE_CHILD;
+    if (p < x + span * 5ull / 8ull) return SM_AGE_FLUENT;
+    return SM_AGE_ADULT;
 }
 
 const char *sm_speech_age_name(int age) {
@@ -976,7 +980,8 @@ const char *sm_speech_age_name(int age) {
     case SM_AGE_INFANT: return "infant";
     case SM_AGE_TODDLER: return "toddler";
     case SM_AGE_CHILD: return "child";
-    default: return "fluent";
+    case SM_AGE_FLUENT: return "fluent";
+    default: return "adult";
     }
 }
 
@@ -1754,9 +1759,13 @@ static void sm_compose_age(sm_brain *b, const int *ids, int n, int accepted, flo
         return;
     }
 
-    /* Fluent: several clauses, each grounded in a different live structure. */
+    /* Fluent: several clauses, each grounded in a different live structure.
+     * Adult speech is the same machinery with more room: a wider clause, a
+     * second causal chain and a longer closing question, so a grown seed
+     * reasons out loud instead of merely answering. */
     {
-        int maxw = 9 + (int)sm_variant(b, salt, 8);
+        int adult = age >= SM_AGE_ADULT;
+        int maxw = (adult ? 12 : 9) + (int)sm_variant(b, salt, adult ? 7 : 8);
         uint32_t s = sm_pick_start(b, cand, nc, used, nused, salt);
         size_t seg;
         sm_clause(b, cand, nc, s, 4, maxw, 0, salt, sb, used, &nused);
@@ -1799,11 +1808,25 @@ static void sm_compose_age(sm_brain *b, const int *ids, int n, int accepted, flo
                 sm_punct(b, sb, seg, 0);
             }
         }
-        if (sm_variant(b, salt + 29u, 2u) == 0) {
+        if (adult && b->meta.rule_count > 1) {
+            uint32_t rc = 0, re = 0, rs = 0;
+            if (sm_best_rule(b, (const int *)cand, nc, &rc, &re, &rs) &&
+                !sm_used_has(used, nused, rc)) {
+                seg = sb->len;
+                sm_speak_run(b, rc, 8 + (int)sm_variant(b, salt + 41u, 6), 0, sb, used, &nused,
+                             NULL, 1);
+                if (!sm_used_has(used, nused, re)) {
+                    sm_buf_putc(sb, ' ');
+                    sm_emit_word(b, re, 0, sb);
+                }
+                sm_punct(b, sb, seg, 0);
+            }
+        }
+        if (adult || sm_variant(b, salt + 29u, 2u) == 0) {
             uint32_t q = sm_pick_start(b, cand, nc, used, nused, salt + 31u);
             seg = sb->len;
-            sm_clause(b, cand, nc, q, 3, 4 + (int)sm_variant(b, salt + 37u, 5), 0, salt + 31u, sb,
-                      used, &nused);
+            sm_clause(b, cand, nc, q, 3, (adult ? 7 : 4) + (int)sm_variant(b, salt + 37u, 5), 0,
+                      salt + 31u, sb, used, &nused);
             sm_punct(b, sb, seg, 1);
         }
         (void)intent;

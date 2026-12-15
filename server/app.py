@@ -43,12 +43,17 @@ PORT = int(os.environ.get("SEEDMIND_PORT", "8430"))
 # The vocal tract streams 40 ms frames; the server paces them to real time.
 SM_FRAME_SECONDS = 0.040
 SPEECH_MAX_FRAMES = 1500
-# Developmental arc: 1M seed -> 50B womb exit -> 1T academy -> 5T graduation.
-# The four-stage arc: womb exit X, academy entry Y, graduation XY.
+# Developmental arc: 1M seed -> 50B womb exit -> 1T academy entry ->
+# 15T graduation. 5T is mid-Academy youth, not adulthood: the upper academy
+# (5T -> 15T) is where the seed studies the open web under supervision.
 DEFAULT_X = int(os.environ.get("SEEDMIND_X_PARAMS", "50000000000"))
 DEFAULT_Y = int(os.environ.get("SEEDMIND_Y_PARAMS", "1000000000000"))
-DEFAULT_XY = int(os.environ.get("SEEDMIND_XY_PARAMS", "5000000000000"))
-DEFAULT_Z = int(os.environ.get("SEEDMIND_Z_PARAMS", "5000000000000"))
+DEFAULT_XY = int(os.environ.get("SEEDMIND_XY_PARAMS", "15000000000000"))
+DEFAULT_Z = int(os.environ.get("SEEDMIND_Z_PARAMS", "15000000000000"))
+# Upper academy: supervised web study begins here, one stage short of Z.
+UPPER_ACADEMY = int(os.environ.get("SEEDMIND_UPPER_ACADEMY", "5000000000000"))
+# Slider and config ceiling: a companion can be given up to 25T to grow into.
+ARC_CEILING = 25 * 10**12
 TEST_MODE = os.environ.get("SEEDMIND_TEST_MODE", "0") == "1"
 AUTO_GROW = os.environ.get("SEEDMIND_AUTOGROW", "1") == "1"
 BATCH = int(os.environ.get("SEEDMIND_BATCH", "10"))
@@ -61,6 +66,8 @@ PACE_MIN, PACE_MAX = 0.25, 5.0
 LEGACY_X, LEGACY_XY = 50_000_000, 500_000_000
 # The three-stage arc shipped these; the fourth stage only adds Y between them.
 PREV_X, PREV_XY = 50_000_000_000, 1_000_000_000_000
+# The four-stage arc graduated at 5T; 5T is now mid-Academy.
+PREV4_X, PREV4_XY = 50_000_000_000, 5_000_000_000_000
 # RAM slider: a workspace floor, and a ceiling that is simply the host's RAM.
 RAM_FLOOR_MB = 120
 DEFAULT_RAM_MB = 120
@@ -249,6 +256,15 @@ def migrate_defaults(meta: dict) -> bool:
         meta["xy_params"] = DEFAULT_XY
         meta["migrated_from"] = "50B/1T three-stage arc"
         moved = True
+    elif (x, xy) == (PREV4_X, PREV4_XY):
+        # 5T used to mean graduation. It is now mid-Academy, so the seed keeps
+        # its whole history and simply has more growing to do.
+        meta["xy_params"] = DEFAULT_XY
+        meta["migrated_from"] = "5T graduation"
+        moved = True
+    if int(meta.get("z_params") or 0) in (0, PREV4_XY):
+        meta["z_params"] = DEFAULT_Z
+        moved = True
     if "y_params" not in meta or int(meta.get("y_params") or 0) <= int(meta["x_params"]):
         meta["y_params"] = DEFAULT_Y
         moved = True
@@ -288,7 +304,9 @@ class Seed:
         self._last_lex_write = 0.0
         self._tick = 0
         self._stranger_announced = False
+        self._web_busy = False
         self.organs = organs.Organs(self.dir)
+        self.web = organs.WEB
         self.meta.setdefault("cortex_max", DEFAULT_CORTEX_MAX)
         self.meta.setdefault("cortex_path", "")
         self.meta.setdefault("invention", True)
@@ -443,7 +461,7 @@ class Seed:
         params = int(self.meta.get("params", 0))
         x = int(self.meta["x_params"])
         z = int(self.meta.get("z_params", DEFAULT_Z))
-        view = self.organs.summary(params, x, z)
+        view = self.organs.summary(params, x, z, UPPER_ACADEMY)
         cortex = self.meta.get("cortex", {}) or {}
         lv = self.invention_level()
         pending = self.meta.get("pending_invention") or None
@@ -836,6 +854,8 @@ class Seed:
         self.meta["stage"] = int(st.get("stage", self.meta.get("stage", 0)))
         self.meta["coined"] = int(st.get("coined_count", self.meta.get("coined", 0)))
         self.meta["lex_count"] = int(st.get("lex_count", self.meta.get("lex_count", 0)))
+        if st.get("focus"):
+            self.meta["last_focus"] = [str(w) for w in list(st["focus"])[:4]]
         if isinstance(st.get("cortex"), dict):
             self.meta["cortex"] = st["cortex"]
         self.meta["last_active"] = now()
@@ -863,6 +883,7 @@ class Seed:
             int(self.meta.get("params", 0)),
             int(self.meta["x_params"]),
             int(self.meta.get("z_params", DEFAULT_Z)),
+            UPPER_ACADEMY,
         )
 
     def refresh_scaffolding(self) -> float:
@@ -1176,6 +1197,141 @@ class Seed:
             BUS.emit(self.id, "creation", entry)
             return {"ok": True, "invention": entry, "sequence": art.get("sequence", [])}
 
+    # -- supervised web study ---------------------------------------------
+    def web_mode(self) -> str:
+        """offline | supervised | open. Offline is the default, not an error."""
+        params = int(self.meta.get("params", 0))
+        if params < UPPER_ACADEMY:
+            return "offline"
+        if not self.organs.data["trust"].get("external"):
+            return "offline"
+        # Freedom tracks graduation, not the organ lock: a seed whose Z sits
+        # above its XY graduates into open study on time.
+        xy = int(self.meta.get("xy_params", DEFAULT_XY))
+        return "open" if params >= xy else "supervised"
+
+    def _web_query(self) -> str:
+        """A topic from the seed's own mind: the symbols it uses most."""
+        try:
+            lex = self.lexicon(limit=400).get("lexicon", [])
+        except CoreError:
+            lex = []
+        coined = [e for e in lex
+                  if e.get("coined") and 2 < len(str(e.get("gloss", ""))) <= 32]
+        coined.sort(key=lambda e: (-int(e.get("uses", 0) or 0), str(e.get("gloss", ""))))
+        words = [str(e["gloss"]).strip() for e in coined[:2]]
+        if not words:
+            focus = list(self.meta.get("last_focus") or [])
+            words = [str(w) for w in focus[:2] if str(w).strip()]
+        return " ".join(w for w in words if w)[:80]
+
+    def web_view(self) -> dict:
+        last = self.meta.get("web_study") or {}
+        mode = self.web_mode()
+        return {
+            "mode": mode,
+            "query": last.get("query", ""),
+            "last": last.get("title", ""),
+            "source": last.get("source", ""),
+            "url": last.get("url", ""),
+            "read": int(last.get("read", 0) or 0),
+            "declined": int(last.get("declined", 0) or 0),
+            "t": last.get("t", 0),
+            "count": int(self.meta.get("web_count", 0) or 0),
+            "offline_fixtures": bool(self.web.offline),
+            "external_trust": bool(self.organs.data["trust"].get("external")),
+            "upper_academy": UPPER_ACADEMY,
+            "error": self.web.last_error if mode != "offline" else "",
+        }
+
+    def web_study(self, query: str | None = None) -> dict:
+        """One supervised read: fetch, filter, judge, feed, log.
+
+        Below the upper academy nothing is fetched at all. Between the upper
+        academy and graduation every snippet must pass the Academy's readiness
+        filter and the Heart's value gate before it becomes experience.
+        """
+        with self.lock:
+            mode = self.web_mode()
+            if mode == "offline":
+                params = int(self.meta.get("params", 0))
+                reason = (f"web study begins at the upper academy ({UPPER_ACADEMY} params)"
+                          if params < UPPER_ACADEMY else "external trust scope is off")
+                return {"ok": False, "blocked": True, "mode": mode, "reason": reason,
+                        "web": self.web_view()}
+            self.start()
+            query = (query or "").strip()[:120] or self._web_query()
+            snippets = self.web.fetch(query, limit=2)
+            if not snippets:
+                return {"ok": False, "mode": mode, "reason": self.web.last_error or "nothing fetched",
+                        "query": query, "web": self.web_view()}
+            read = declined = 0
+            accepted_title = accepted_source = accepted_url = ""
+            for snip in snippets:
+                text = str(snip.get("text", ""))[:2000]
+                if not text.strip():
+                    continue
+                stage = int(self.meta.get("stage", 0))
+                scaf = self.refresh_scaffolding()
+                if mode == "supervised":
+                    # The academy is the responsible adult here: it gates what a
+                    # young mind can carry, and it screens out material it would
+                    # not put in front of a student. The seed's own judgment is
+                    # what decides after graduation.
+                    verdict = pathway.filter_doc(text, stage, scaf, self.readiness())
+                    score, cats = pathway.risk_score(text)
+                    if verdict["verdict"] in ("blocked", "held") or score >= 3:
+                        declined += 1
+                        hint = verdict["hint"] or pathway.hint_for(cats)
+                        self.log_choice(f"{snip['title']}: {text}", False, "web",
+                                        "academy supervision: " + (hint or "not yet"))
+                        continue
+                judged = self.judge(text)
+                if not judged.get("accepted", False):
+                    declined += 1
+                    self.log_choice(f"{snip['title']}: {text}", False, "web",
+                                    "value gate: free energy too high")
+                    continue
+                r = self.core.call(cmd="nurture", text=text)  # type: ignore[union-attr]
+                self.sync_from(r)
+                read += 1
+                if not accepted_title:
+                    accepted_title = str(snip.get("title", ""))
+                    accepted_source = str(snip.get("source", ""))
+                    accepted_url = str(snip.get("url", ""))
+                self.log_choice(f"{snip.get('title', '')}: {text}", bool(r["accepted"]), "web",
+                                "own judgment" if mode == "open" else "supervised study")
+            self.meta["web_study"] = {
+                "t": now(), "query": query, "title": accepted_title,
+                "source": accepted_source, "url": accepted_url,
+                "read": read, "declined": declined, "mode": mode,
+            }
+            self.meta["web_count"] = int(self.meta.get("web_count", 0) or 0) + read
+            self.save()
+            BUS.emit(self.id, "web", self.web_view())
+            return {"ok": read > 0, "mode": mode, "query": query, "read": read,
+                    "declined": declined, "title": accepted_title,
+                    "source": accepted_source, "url": accepted_url,
+                    "web": self.web_view()}
+
+    def _web_step_async(self) -> None:
+        """Study off the tick path: a slow fetch must never stall development."""
+        if self._web_busy or self.web_mode() == "offline":
+            return
+        if float(self.meta.get("curiosity", 0.0) or 0.0) < 0.45:
+            return
+        self._web_busy = True
+
+        def run() -> None:
+            try:
+                self.web_study()
+            except Exception:
+                pass
+            finally:
+                self._web_busy = False
+
+        threading.Thread(target=run, daemon=True, name=f"web-{self.id}").start()
+
     def feed(self, kind: str, count: int) -> dict:
         docs = pathway.WOMB_DOCS if kind == "womb" else pathway.PATHWAY_DOCS
         if not docs:
@@ -1363,6 +1519,10 @@ class Seed:
                 BUS.emit(self.id, "growth", self.snapshot(st))
             if self._tick % 96 == 0:
                 self._dream_invent()
+            # The upper academy studies the open web on its own curiosity, one
+            # filtered read at a time, never on the tick path.
+            if self._tick % 40 == 20:
+                self._web_step_async()
 
     def _cortex_view(self, st: dict) -> dict:
         view = dict(st.get("cortex", {"awake": False}) or {"awake": False})
@@ -1440,6 +1600,7 @@ class Seed:
             "paused": bool(self.meta.get("paused", False)),
             "running": bool(AUTO_GROW and not self.meta.get("paused", False)),
             "pathway": pathway.corpus_stats(),
+            "web": self.web_view(),
             "age": int(st.get("age", 0)),
             "age_name": st.get("age_name", "infant"),
             "phrase_count": int(st.get("phrase_count", 0)),
@@ -1807,7 +1968,7 @@ class Handler(BaseHTTPRequestHandler):
         m = re.fullmatch(
             r"/api/seeds/([0-9a-f]+)/"
             r"(chat|sleep|config|nurture|body|rename|greet|pause|resume|cortexcap|advance|pace|"
-            r"rambudget|upbringing|library|contemplate|"
+            r"rambudget|upbringing|library|contemplate|web|"
             r"bond|invention|invent|organs/forge|organs/run|organs/trust|"
             r"sensors|audio|vision|voice|practice|bond_voice|speech|speech_frame|speech_stop)",
             path,
@@ -1846,12 +2007,12 @@ class Handler(BaseHTTPRequestHandler):
             if x is not None:
                 seed.meta["x_params"] = max(1_000_000, min(int(x), 2 * 10**12))
             if y is not None:
-                seed.meta["y_params"] = max(1_000_000, min(int(y), 4 * 10**12))
+                seed.meta["y_params"] = max(1_000_000, min(int(y), 8 * 10**12))
             if xy is not None:
-                seed.meta["xy_params"] = max(2_000_000, min(int(xy), 8 * 10**12))
+                seed.meta["xy_params"] = max(2_000_000, min(int(xy), ARC_CEILING))
             z = body.get("z_params")
             if z is not None:
-                seed.meta["z_params"] = max(2_000_000, min(int(z), 8 * 10**12))
+                seed.meta["z_params"] = max(2_000_000, min(int(z), ARC_CEILING))
             repair_thresholds(seed.meta)
             seed._last_config = None
             seed.save()
@@ -1984,6 +2145,10 @@ class Handler(BaseHTTPRequestHandler):
                 "count": len(seed.meta.get("inventions", [])),
             }})
             return
+        if action == "web":
+            r = seed.web_study(str(body.get("query") or ""))
+            self._json(200 if r.get("ok") else 409, r)
+            return
         if action == "contemplate":
             r = seed.contemplate()
             self._json(200 if r else 409, r or {"ok": False, "error": "core not running"})
@@ -2004,7 +2169,9 @@ class Handler(BaseHTTPRequestHandler):
             seed.refresh_scaffolding()
             seed._apply_config()
             seed.save()
-            BUS.emit(sid, "stage", {"stage": seed.meta.get("stage", 0),
+            stage_now = int(seed.meta.get("stage", 0))
+            BUS.emit(sid, "stage", {"stage": stage_now,
+                                    "name": STAGE_META[stage_now][0],
                                     "params": target})
             self._json(200, seed.snapshot(st))
             return
@@ -2045,7 +2212,7 @@ class Handler(BaseHTTPRequestHandler):
             params = int(seed.meta.get("params", 0))
             x = int(seed.meta["x_params"])
             z = int(seed.meta.get("z_params", DEFAULT_Z))
-            view = seed.organs.set_trust(body, params, x, z)
+            view = seed.organs.set_trust(body, params, x, z, UPPER_ACADEMY)
             self._json(200, {"ok": True, "organs": view})
             return
         if action == "body":

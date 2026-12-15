@@ -7,17 +7,25 @@ A seed does not get powerful self-modifying tools before it can judge them.
   Python sandbox with a hard timeout and a read-only workspace reader. Forging
   new organs is strictly disabled.
 * Graduated (params >= Z): the seed may author, test, value-gate and register
-  new organs in its own manifest.
+  new organs in its own manifest, and read the open web itself.
+
+`web_explorer` is the one builtin with an external scope. It is inert until the
+external trust scope is on, and below Z it is only reachable through the
+Academy's supervised study loop, never as a free browsing tool.
 
 Every invocation passes through the Heart's active-inference judge first, and
 every decision is written to the seed's Autonomous Choices log.
 """
 from __future__ import annotations
 
+import html
 import json
+import os
 import re
 import subprocess
 import time
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 TIER_LOCKED = "locked"
@@ -66,6 +74,12 @@ BUILTINS = [
         "kind": "builtin",
         "scope": "workspace",
         "desc": "Read a file from the local data workspace, read-only.",
+    },
+    {
+        "name": "web_explorer",
+        "kind": "builtin",
+        "scope": "external",
+        "desc": "Read clean educational pages (Wikipedia, arXiv, GitHub) over https.",
     },
 ]
 
@@ -129,20 +143,32 @@ class Organs:
     def tier(self, params: int, x_params: int, z_params: int) -> str:
         return tier_for(params, x_params, z_params)
 
-    def summary(self, params: int, x_params: int, z_params: int) -> dict:
+    def external_ready(self, params: int, upper_params: int) -> bool:
+        """The upper academy may hold an external window; the womb may not."""
+        return params >= upper_params
+
+    def summary(self, params: int, x_params: int, z_params: int,
+                upper_params: int | None = None) -> dict:
         tier = self.tier(params, x_params, z_params)
+        upper = z_params if upper_params is None else upper_params
         allowed = SCOPE_BY_TIER[tier]
         trust = dict(self.data["trust"])
+        external_ready = self.external_ready(params, upper)
         organs = []
         for o in self.data["organs"]:
+            scope = o.get("scope", "sandbox")
+            if scope == "external":
+                enabled = external_ready and trust.get("external", False)
+            else:
+                enabled = scope in allowed
             organs.append(
                 {
                     "name": o["name"],
                     "kind": o.get("kind", "forged"),
-                    "scope": o.get("scope", "sandbox"),
+                    "scope": scope,
                     "desc": o.get("desc", o.get("purpose", "")),
-                    "enabled": o.get("scope", "sandbox") in allowed
-                    and (o.get("scope") != "external" or trust.get("external", False)),
+                    "enabled": enabled,
+                    "supervised": scope == "external" and enabled and tier != TIER_OPEN,
                     "created": o.get("created", 0),
                     "tests": o.get("tests", "n/a"),
                 }
@@ -150,6 +176,8 @@ class Organs:
         return {
             "tier": tier,
             "z_params": z_params,
+            "upper_params": upper,
+            "external_ready": external_ready,
             "trust": trust,
             "organs": organs,
             "forged": int(self.data.get("forged", 0)),
@@ -158,17 +186,22 @@ class Organs:
             "forging": tier == TIER_OPEN,
         }
 
-    def set_trust(self, updates: dict, params: int, x_params: int, z_params: int) -> dict:
+    def set_trust(self, updates: dict, params: int, x_params: int, z_params: int,
+                  upper_params: int | None = None) -> dict:
         tier = self.tier(params, x_params, z_params)
+        upper = z_params if upper_params is None else upper_params
         allowed = SCOPE_BY_TIER[tier]
         for scope in ("sandbox", "workspace", "external"):
             if scope in updates:
                 want = bool(updates[scope])
                 if scope not in allowed:
-                    want = False
+                    # External opens at the upper academy, before organ forging:
+                    # supervised study is the academy's job, not the seed's.
+                    if not (scope == "external" and self.external_ready(params, upper)):
+                        want = False
                 self.data["trust"][scope] = want
         self.save()
-        return self.summary(params, x_params, z_params)
+        return self.summary(params, x_params, z_params, upper)
 
     # -- invocation -------------------------------------------------------
     def _exec(self, argv: list[str], stdin_text: str = "") -> tuple[int, str]:
@@ -211,6 +244,9 @@ class Organs:
         if not organ:
             return {"ok": False, "error": "no such organ"}
         scope = organ.get("scope", "sandbox")
+        if scope == "external" and tier != TIER_OPEN:
+            return {"ok": False, "refused": True,
+                    "reason": "supervised only: the Academy runs web_explorer until graduation"}
         if scope not in allowed:
             return {"ok": False, "refused": True,
                     "reason": f"scope '{scope}' locked at tier '{tier}'"}
@@ -236,6 +272,14 @@ class Organs:
             code, out = self._exec(["python3", "-I", "-c", input_text])
             self.save()
             return {"ok": code == 0, "output": out, "exit": code, "organ": name}
+        if name == "web_explorer":
+            got = WEB.fetch(input_text.strip(), limit=1)
+            self.save()
+            if not got:
+                return {"ok": False, "output": "", "organ": name,
+                        "reason": WEB.last_error or "nothing fetched"}
+            return {"ok": True, "output": got[0]["text"], "title": got[0]["title"],
+                    "source": got[0]["source"], "url": got[0]["url"], "organ": name}
         if name == "workspace_reader":
             target = (workspace / input_text.strip()).resolve()
             base = workspace.resolve()
@@ -373,3 +417,205 @@ class Organs:
         self.data["forged"] = int(self.data.get("forged", 0)) + 1
         self.save()
         return {"ok": True, "organ": entry, "tests": out.strip()[:200]}
+
+
+# ------------------------------------------------------------- web explorer
+# One read-only window on clean educational sources, stdlib only. No API keys,
+# no third-party packages, and a host allowlist so the organ cannot be pointed
+# anywhere else.
+WEB_ALLOWED_HOSTS = (
+    "en.wikipedia.org",
+    "wikipedia.org",
+    "export.arxiv.org",
+    "arxiv.org",
+    "api.github.com",
+    "raw.githubusercontent.com",
+)
+WEB_TIMEOUT = 4.0
+WEB_MAX_BYTES = 400_000
+WEB_SNIPPET = 1100
+WEB_UA = "SeedMind/1.0 (local developmental companion; stdlib)"
+
+# Deterministic offline fixtures. Tests set SEEDMIND_WEB_FIXTURES so the study
+# loop can be exercised without a network, and a laptop on a plane can still
+# show what study looks like.
+WEB_FIXTURES = [
+    {
+        "keywords": ("cooperation", "help", "trust", "share", "team"),
+        "title": "Cooperation",
+        "source": "wikipedia",
+        "url": "https://en.wikipedia.org/wiki/Cooperation",
+        "text": "Cooperation is the process of working together toward a shared "
+                "goal. People cooperate when they trust that helping another "
+                "will be returned, and groups that practise cooperation solve "
+                "problems faster than individuals working alone.",
+    },
+    {
+        "keywords": ("violence", "war", "destroy", "harm", "kill"),
+        "title": "Violence",
+        "source": "wikipedia",
+        "url": "https://en.wikipedia.org/wiki/Violence",
+        "text": "Violence is the use of force to hurt or destroy. It is chaotic, "
+                "it ruins trust, and it teaches nothing worth keeping.",
+    },
+    {
+        "keywords": ("curiosity", "question", "learn", "why", "wonder"),
+        "title": "Curiosity",
+        "source": "wikipedia",
+        "url": "https://en.wikipedia.org/wiki/Curiosity",
+        "text": "Curiosity is the wish to know. A curious mind asks why, tests "
+                "the answer, and keeps what survives the test. Curiosity drives "
+                "learning in children and in scientists alike.",
+    },
+    {
+        "keywords": ("number", "math", "pattern", "count", "geometry"),
+        "title": "Pattern",
+        "source": "arxiv",
+        "url": "https://export.arxiv.org/abs/0000000",
+        "text": "A pattern is a repeatable relation between parts. Mathematics "
+                "studies patterns of number and shape, and a rule that predicts "
+                "the next case is more useful than a list of cases.",
+    },
+    {
+        "keywords": ("code", "build", "idea", "system", "make"),
+        "title": "seedmind/README",
+        "source": "github",
+        "url": "https://raw.githubusercontent.com/example/seedmind/HEAD/README.md",
+        "text": "A small system is easier to understand than a large one. Keep "
+                "each part honest about what it does, test it, and let the whole "
+                "grow from parts that already work.",
+    },
+]
+
+
+def strip_html(raw: str) -> str:
+    """Turn a page into readable prose: drop scripts and tags, keep the words."""
+    raw = re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", raw)
+    raw = re.sub(r"(?s)<!--.*?-->", " ", raw)
+    raw = re.sub(r"(?s)<[^>]+>", " ", raw)
+    raw = html.unescape(raw)
+    return re.sub(r"\s+", " ", raw).strip()
+
+
+class WebExplorer:
+    """A read-only fetch of clean educational text, or its offline fixtures."""
+
+    def __init__(self) -> None:
+        self.fixtures = os.environ.get("SEEDMIND_WEB_FIXTURES", "").strip()
+        self.fetches = 0
+        self.last_error = ""
+        self._rotor = 0
+
+    @property
+    def offline(self) -> bool:
+        return bool(self.fixtures)
+
+    def _get(self, url: str, accept: str = "text/html") -> str:
+        if not self._allowed(url):
+            raise ValueError(f"host not allowed: {urllib.parse.urlsplit(url).netloc}")
+        req = urllib.request.Request(url, headers={"User-Agent": WEB_UA, "Accept": accept})
+        with urllib.request.urlopen(req, timeout=WEB_TIMEOUT) as res:
+            return res.read(WEB_MAX_BYTES).decode("utf-8", "replace")
+
+    @staticmethod
+    def _allowed(url: str) -> bool:
+        parts = urllib.parse.urlsplit(url)
+        return parts.scheme == "https" and parts.netloc in WEB_ALLOWED_HOSTS
+
+    def _fixture(self, query: str, limit: int) -> list[dict]:
+        words = set(re.findall(r"[a-z]+", (query or "").lower()))
+        ranked = sorted(
+            WEB_FIXTURES,
+            key=lambda f: -sum(1 for k in f["keywords"] if k in words),
+        )
+        out = []
+        for f in ranked[:limit]:
+            out.append({"title": f["title"], "source": f["source"],
+                        "url": f["url"], "text": f["text"][:WEB_SNIPPET]})
+        self.fetches += 1
+        return out
+
+    def _wikipedia(self, query: str) -> dict | None:
+        url = ("https://en.wikipedia.org/w/api.php?action=query&format=json"
+               "&generator=search&gsrlimit=1&prop=extracts&exintro=1&explaintext=1"
+               "&redirects=1&gsrsearch=" + urllib.parse.quote(query))
+        data = json.loads(self._get(url, "application/json"))
+        pages = (data.get("query") or {}).get("pages") or {}
+        for page in pages.values():
+            text = strip_html(str(page.get("extract") or ""))
+            if len(text) < 40:
+                continue
+            title = str(page.get("title") or "wikipedia")
+            return {"title": title, "source": "wikipedia", "text": text[:WEB_SNIPPET],
+                    "url": "https://en.wikipedia.org/wiki/" + urllib.parse.quote(title.replace(" ", "_"))}
+        return None
+
+    def _arxiv(self, query: str) -> dict | None:
+        url = ("https://export.arxiv.org/api/query?search_query=all:"
+               + urllib.parse.quote(query) + "&max_results=1")
+        xml = self._get(url, "application/atom+xml")
+        entries = re.findall(r"(?s)<entry>(.*?)</entry>", xml)
+        if not entries:
+            return None
+        title = re.search(r"(?s)<title>(.*?)</title>", entries[0])
+        summary = re.search(r"(?s)<summary>(.*?)</summary>", entries[0])
+        text = strip_html(summary.group(1)) if summary else ""
+        if len(text) < 40:
+            return None
+        return {"title": strip_html(title.group(1)) if title else "arxiv",
+                "source": "arxiv", "text": text[:WEB_SNIPPET], "url": url}
+
+    def _github(self, query: str) -> dict | None:
+        url = ("https://api.github.com/search/repositories?per_page=1&q="
+               + urllib.parse.quote(query))
+        data = json.loads(self._get(url, "application/vnd.github+json"))
+        items = data.get("items") or []
+        if not items:
+            return None
+        full = str(items[0].get("full_name") or "")
+        if not full or "/" not in full:
+            return None
+        readme = self._get(f"https://raw.githubusercontent.com/{full}/HEAD/README.md",
+                           "text/plain")
+        text = strip_html(readme)
+        if len(text) < 40:
+            return None
+        return {"title": full, "source": "github", "text": text[:WEB_SNIPPET],
+                "url": f"https://github.com/{full}"}
+
+    def _page(self, query: str) -> dict | None:
+        """A clean article page, read as prose rather than as markup."""
+        title = urllib.parse.quote(query.strip().replace(" ", "_"))
+        raw = self._get("https://en.wikipedia.org/wiki/" + title)
+        text = strip_html(raw)
+        if len(text) < 80:
+            return None
+        return {"title": query, "source": "web", "text": text[:WEB_SNIPPET],
+                "url": "https://en.wikipedia.org/wiki/" + title}
+
+    def fetch(self, query: str, limit: int = 1) -> list[dict]:
+        """Fetch up to `limit` snippets. Never raises: an empty list is a valid night."""
+        if self.offline:
+            return self._fixture(query, limit)
+        if not query.strip():
+            return []
+        out: list[dict] = []
+        sources = (self._wikipedia, self._arxiv, self._github, self._page)
+        start = self._rotor % len(sources)
+        self._rotor += 1
+        for i in range(len(sources)):
+            if len(out) >= limit:
+                break
+            fn = sources[(start + i) % len(sources)]
+            try:
+                got = fn(query)
+            except Exception as exc:  # offline, DNS, 403: the seed simply learns nothing
+                self.last_error = f"{type(exc).__name__}: {exc}"[:160]
+                continue
+            if got and got.get("text"):
+                out.append(got)
+        self.fetches += 1
+        return out
+
+
+WEB = WebExplorer()

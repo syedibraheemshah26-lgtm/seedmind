@@ -21,7 +21,7 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
 * `core/seed_core.h` defines one `sm_brain` struct that is memory-mapped
   directly (`core/seed_stream.c`). It must stay under `SM_ARENA_MAX` (64 MB)
   and currently weighs ~21 MB, inside the 15-80 MB budget that carries the
-  50B -> 1T -> 5T virtual arc. There is a compile-time size assert; bump `SM_VERSION`
+  50B -> 1T -> 15T virtual arc. There is a compile-time size assert; bump `SM_VERSION`
   whenever the struct layout changes so stale arenas are reinitialised.
 * Fresh arenas are never memset (ftruncate zero-fills them); only version
   mismatches pay the full clear. This keeps startup RSS in the kilobytes.
@@ -71,15 +71,25 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   read-only workspace between `X` and `Z`, forging only at `Z`. Every run goes
   through the Heart's `judge` command and a sandbox policy; forging writes a
   script, runs its self-test, then registers it in `organs_manifest.json`.
+* `web_explorer` is the only external-scope organ. Its trust scope opens at the
+  upper academy (`UPPER_ACADEMY = 5T`), *before* forging, because supervised
+  study is the Academy's job: between 5T and graduation the server runs it
+  (`Seed.web_study`) behind the readiness filter, a harm screen and the value
+  gate, and `organs.run()` refuses direct calls with "supervised only". At `Z`
+  it becomes a normal organ. Fetches are stdlib `urllib` against
+  `WEB_ALLOWED_HOSTS` only; `SEEDMIND_WEB_FIXTURES=1` swaps in offline snippets
+  so tests never touch a socket. Never call `web_study` on the tick path - use
+  `_web_step_async`, or a slow DNS lookup stalls development.
 * Growth pacing lives in `SM_GROWTH_PER_TOKEN` and `SM_GROWTH_RATE`
   (perceive) plus the sleep-branch term. The pace table in README.md is
   measured, not estimated; re-measure before changing either constant.
 * Stage thresholds live in `seed_meta.json` (`x_params` = 50B, `y_params` = 1T,
-  `xy_params` = 5T, `z_params` = 5T by default) and are mirrored into the engine
+  `xy_params` = 15T, `z_params` = 15T by default) and are mirrored into the engine
   via `config`. There are **four** stages - womb, child, academy, graduated -
   and they are read-outs of one continuous curve, never switches.
   `migrate_defaults()` only lifts untouched defaults (the old 50M/500M pair and
-  the old 1T graduation) so a user's chosen thresholds are never overwritten.
+  the old 1T and 5T graduations) so a user's chosen thresholds are never
+  overwritten.
   `SEEDMIND_TEST_MODE=1` enables `/advance` so tests can jump the arc.
 * `pathway.scaffolding_level(params, X, Y, XY)` decays continuously across
   child + academy (1.0 at X, 0.5 at Y, 0.0 at XY). Never reintroduce the old
@@ -211,7 +221,8 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   `n * SM_GROWTH_PER_TOKEN (12) + params * sm_growth_rate() + new_lexemes *
   (64 + params/200000)`. `sm_growth_rate()` is the only knob that sets the arc:
   womb `0.00050`, child `0.000068`, academy `0.000024`, graduated `0.0000050`
-  per passage. Measured at 1x: 50B in ~16 min, 1T in ~63 min, 5T in ~123 min.
+  per passage. Measured at 1x: 50B in ~16 min, 1T in ~63 min, 5T in ~123 min,
+  15T in ~200 min (the upper academy runs ~2.2B params/s).
   If a test needs a stage crossing, use `POST /api/seeds/<id>/advance`
   (test mode) - never raise the growth rate to make a test finish.
 * `SEEDMIND_PACE` scales passages per tick; `Seed.pace_gain()` compounds above

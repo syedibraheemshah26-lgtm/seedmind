@@ -3,11 +3,12 @@
 
 Drives the real server and the real C engine over HTTP. Covers:
 
-1. Zero-template speech that changes with age (infant -> toddler -> child -> fluent).
+1. Zero-template speech that changes with age (infant -> toddler -> child -> fluent -> adult).
 2. Smooth curriculum blending (100% womb -> 80/20 -> complexity ramp).
 3. Infantile amnesia: raw womb episodes dissolve on sleep, Mentalese survives.
 4. Cortex dormancy below womb exit and clean awakening at 50B under 120 MB RAM.
 5. Maturity-gated organs: forging blocked below Z, allowed at Z, value-gated runs.
+6. The web_explorer organ: sealed below the upper academy, supervised-only until Z.
 """
 from __future__ import annotations
 
@@ -116,6 +117,7 @@ def main() -> int:
         SEEDMIND_PORT=str(port),
         SEEDMIND_TEST_MODE="1",
         SEEDMIND_AUTOGROW="0",
+        SEEDMIND_WEB_FIXTURES="1",  # offline snippets: the suite never uses the network
     )
     server = subprocess.Popen(
         [PY, str(ROOT / "server" / "app.py")],
@@ -131,10 +133,12 @@ def main() -> int:
         sid = made.get("id", "")
         client.req("POST", f"/api/seeds/{sid}/nurture", {"source": "auto", "docs": 24})
         _, st = client.req("GET", f"/api/seeds/{sid}/state")
-        check("default arc is 50B -> 1T -> 5T", st["x_params"] == 50_000_000_000
+        check("default arc is 50B -> 1T -> 15T", st["x_params"] == 50_000_000_000
               and st["y_params"] == 1_000_000_000_000
-              and st["xy_params"] == 5_000_000_000_000,
+              and st["xy_params"] == 15_000_000_000_000,
               f"{st['x_params']} -> {st['y_params']} -> {st['xy_params']}")
+        check("organ maturity lock matches graduation",
+              int(st.get("z_params", 0)) == 15_000_000_000_000, str(st.get("z_params")))
 
         replies: dict[str, str] = {}
         for target, expect in [
@@ -142,10 +146,11 @@ def main() -> int:
             (30_000_000_000, "toddler"),
             (300_000_000_000, "child"),
             (2_000_000_000_000, "fluent"),
+            (15_000_000_000_000, "adult"),
         ]:
             _, adv = client.req("POST", f"/api/seeds/{sid}/advance", {"params": target})
             check(f"advanced to {expect}", adv.get("age_name") == expect, adv.get("age_name"))
-            if expect in ("child", "fluent"):
+            if expect in ("child", "fluent", "adult"):
                 client.req("POST", f"/api/seeds/{sid}/nurture", {"source": "auto", "docs": 8})
             _, chat = client.req(
                 "POST", f"/api/seeds/{sid}/chat",
@@ -172,7 +177,13 @@ def main() -> int:
               f"{sentences(replies['fluent'])} marks: {replies['fluent'][:70]}")
         check("fluent is longer than infant", words(replies["fluent"]) > words(replies["infant"]) * 2,
               f"{words(replies['fluent'])} vs {words(replies['infant'])}")
-        check("all four ages differ", len(set(replies.values())) == 4)
+        check("fluent is articulate by the upper academy",
+              5_000_000_000_000 >= 2_000_000_000_000 and sentences(replies["fluent"]) >= 3,
+              f"{sentences(replies['fluent'])} marks at 2T")
+        check("adult deepens past fluent",
+              words(replies["adult"]) >= words(replies["fluent"]),
+              f"{words(replies['adult'])} vs {words(replies['fluent'])} words")
+        check("all five ages differ", len(set(replies.values())) == 5)
 
         print("\n\033[1m2. continuous curriculum, infinite weaver, no repeats\033[0m")
         x, y, xy = 50_000_000_000, 1_000_000_000_000, 5_000_000_000_000
@@ -301,7 +312,26 @@ def main() -> int:
               sandbox_trust["organs"]["trust"]["external"] is False,
               str(sandbox_trust["organs"]["trust"]))
 
-        _, o1 = client.req("POST", f"/api/seeds/{sid3}/advance", {"params": 5_000_000_000_000})
+        _, upper = client.req("POST", f"/api/seeds/{sid3}/advance", {"params": 6_000_000_000_000})
+        check("upper academy is still sandbox tier", upper["organs"]["tier"] == "sandbox",
+              upper["organs"]["tier"])
+        _, upper_trust = client.req("POST", f"/api/seeds/{sid3}/organs/trust",
+                                    {"external": True})
+        check("external scope opens at the upper academy, before forging",
+              upper_trust["organs"]["trust"]["external"] is True,
+              str(upper_trust["organs"]["trust"]))
+        _, upper_web = client.req("POST", f"/api/seeds/{sid3}/web", {"query": "cooperation"})
+        check("upper academy studies under supervision",
+              upper_web.get("mode") == "supervised" and upper_web.get("read", 0) >= 1,
+              str(upper_web)[:110])
+        _, upper_direct = client.req("POST", f"/api/seeds/{sid3}/organs/run",
+                                     {"name": "web_explorer", "input": "curiosity"})
+        check("web_explorer cannot be run directly before graduation",
+              upper_direct.get("refused") is True
+              and "supervised" in str(upper_direct.get("reason", "")),
+              str(upper_direct)[:110])
+
+        _, o1 = client.req("POST", f"/api/seeds/{sid3}/advance", {"params": 15_000_000_000_000})
         check("organs unlock at Z", o1["organs"]["tier"] == "open", o1["organs"]["tier"])
         check("forging enabled at Z", o1["organs"]["forging"] is True)
         code, forged = client.req("POST", f"/api/seeds/{sid3}/organs/forge",
@@ -337,6 +367,14 @@ def main() -> int:
         check("trust scopes configurable once matured",
               trust["organs"]["trust"]["external"] is True,
               str(trust["organs"]["trust"]))
+        _, open_web = client.req("POST", f"/api/seeds/{sid3}/web", {"query": "violence"})
+        check("graduated seed reads without the academy screen",
+              open_web.get("mode") == "open" and open_web.get("read", 0) >= 1,
+              str(open_web)[:110])
+        _, open_direct = client.req("POST", f"/api/seeds/{sid3}/organs/run",
+                                    {"name": "web_explorer", "input": "curiosity"})
+        check("web_explorer runs directly once graduated",
+              open_direct.get("ok") is True, str(open_direct)[:110])
         _, final = client.req("GET", f"/api/seeds/{sid3}/state")
         check("organ decisions logged as autonomous choices",
               any(c.get("source", "").startswith("organ") for c in final.get("choices", [])),

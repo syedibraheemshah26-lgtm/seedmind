@@ -505,13 +505,13 @@ static float practice_rand(uint64_t *r) {
  * formants with pitch contours, rhythm and stress, hears the result back as
  * general speech, and converges its own voice toward what it produced. */
 int sm_audio_practice(sm_brain *b, int16_t *out, int max_samples, int *rate) {
-    static const float base_pitch[4] = {380.0f, 310.0f, 255.0f, 200.0f};
+    static const float base_pitch[5] = {380.0f, 310.0f, 255.0f, 200.0f, 188.0f};
     sm_audio *a = &b->audio;
     int age = sm_speech_age(b);
     int mood = (int)b->meta.mood_id;
     uint64_t rng = b->meta.rng ^ ((uint64_t)(a->practice_cycles + 1) * 0x9E3779B97F4A7C15ull) ^
                    (uint64_t)b->meta.ticks;
-    float f0 = base_pitch[age < 0 ? 0 : age > 3 ? 3 : age];
+    float f0 = base_pitch[age < 0 ? 0 : age > 4 ? 4 : age];
     float a1 = 0.0f, a2 = 0.0f, b1 = 0.0f, b2 = 0.0f, c1 = 0.0f, c2 = 0.0f;
     float phase = 0.0f, lo = 0.0f, hi = 0.0f;
     int syl = 2 + (int)(practice_rand(&rng) * 3.0f);
@@ -687,7 +687,7 @@ static char tract_lower(char c) { return (c >= 'A' && c <= 'Z') ? (char)(c - 'A'
 /* Motor maturity: coos in the womb, crisp consonants once grown and practised. */
 float sm_tract_articulation(const sm_brain *b) {
     int age = sm_speech_age(b);
-    float a = 0.16f + 0.24f * (float)(age < 0 ? 0 : age > 3 ? 3 : age);
+    float a = 0.16f + 0.20f * (float)(age < 0 ? 0 : age > 4 ? 4 : age);
     float p = (float)b->audio.practice_cycles / 40.0f;
     if (b->meta.params < 20000000000ull) a *= 0.42f; /* under 20B: still cooing */
     a += 0.30f * tract01(p);
@@ -695,10 +695,10 @@ float sm_tract_articulation(const sm_brain *b) {
 }
 
 static float tract_base_pitch(const sm_brain *b, float artic) {
-    static const float base[4] = {430.0f, 380.0f, 300.0f, 235.0f};
+    static const float base[5] = {430.0f, 380.0f, 300.0f, 235.0f, 222.0f};
     int age = sm_speech_age(b);
     int mood = (int)b->meta.mood_id;
-    float f0 = base[age < 0 ? 0 : age > 3 ? 3 : age];
+    float f0 = base[age < 0 ? 0 : age > 4 ? 4 : age];
     if (mood == SM_MOOD_PLAYFUL) f0 *= 1.08f;
     else if (mood == SM_MOOD_FRANK) f0 *= 0.95f;
     else if (mood == SM_MOOD_REFLECTIVE) f0 *= 0.97f;

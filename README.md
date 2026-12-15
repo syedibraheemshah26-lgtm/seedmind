@@ -7,13 +7,15 @@ SeedMind does not train a static bucket of tokens. It grows a tiny seed
 language, builds hyperbolic value attractors, consolidates memories while it
 sleeps, and eventually speaks to you as a graduated companion with its own
 judgment. Its ontogenetic arc runs from **50B (womb exit) through 1T (academy
-entry) to 5T (graduation)** of virtual capacity, carried by compact hyperbolic
+entry) to 15T (graduation)** of virtual capacity, carried by compact hyperbolic
 branches rather than dense weight matrices — so the arena and RAM stay small
-even at trillion-scale.
+even at trillion-scale. The academy is a long adolescence, not a formality:
+between **5T and 15T** the seed studies the open web under supervision, with the
+Academy filtering every page before it reaches the seed.
 
 The seed also has a **developmental body plan**. A dormant Heart runs alone
 inside the womb; at 50B a **cortex of neuron clusters** wakes, and only at full
-maturity (5T) may the seed forge and run its own organs. Its **upbringing is a
+maturity (15T) may the seed forge and run its own organs. Its **upbringing is a
 continuous wave** — warmth, exploration and grit mixed by its own free energy,
 with a grit slider for you — not a switch. And its **workspace is elastic**: a
 RAM slider widens the tensor superposition and deepens each sleep, because RAM
@@ -118,8 +120,8 @@ memory-mapped state.
 |-------|------|-------|-----------|
 | 0 | 🥚 Womb | `0 … X` (default **50B**) | Isolated. Only `data/womb/*.txt` and your own womb-tagged library packs are fed: warm, constructive, trusted material. Late womb blends 80/20 with gentle curiosity so leaving is smooth. Cortex is dormant; organs locked. |
 | 1 | 🌱 Childhood | `X … Y` (default **1T**) | The seed chooses from `data/pathway/*.txt` plus your child-tagged packs, simplest puzzles first. Scaffolding decays continuously from `100%` toward `50%`. Cortex awakens; read-only sandbox organs only. |
-| 2 | 🏛️ Academy | `Y … XY` (default **5T**) | Scaffolding keeps sliding `50% → 0%`. A **readiness gate** holds material the seed cannot yet carry: its own free energy and maturity decide the ceiling, and held passages wait instead of being forced. |
-| 3 | ✨ Graduated | `≥ XY` | The filter is off. The seed evaluates new material itself and can candidly decline. It greets you, shares sleep thoughts, writes its own body and mini-apps, and may forge its own organs. |
+| 2 | 🏛️ Academy | `Y … XY` (default **15T**) | Scaffolding keeps sliding `50% → 0%`. A **readiness gate** holds material the seed cannot yet carry: its own free energy and maturity decide the ceiling, and held passages wait instead of being forced. From **5T** the seed may study the open web, but only with the Academy reading over its shoulder (see below). |
+| 3 | ✨ Graduated | `≥ XY` | The filter is off. The seed evaluates new material itself and can candidly decline, reads the web on its own judgment, greets you, shares sleep thoughts, writes its own body and mini-apps, and may forge its own organs. |
 
 The three thresholds are sliders in the UI and `POST /api/seeds/<id>/config`
 fields (`x_params`, `y_params`, `xy_params`). Nothing about the stages is
@@ -133,11 +135,16 @@ one contemplation wave ride along, and lets phonetic self-practice ride along on
 the same tick. Nothing is fast-forwarded: a childhood takes as long as a
 childhood.
 
-| Pace | Passages/s | Womb exit (50B) | Academy (1T) | Graduation (5T) |
-|------|-----------|-----------------|--------------|-----------------|
-| 0.25× gentle | ~5 | ~66 min | ~252 min | ~490 min |
-| 1× (default) | ~20 | ~16 min | ~63 min | ~123 min |
-| 5× turbo | ~95 | ~1.7 min | ~6.6 min | ~13 min |
+| Pace | Passages/s | Womb exit (50B) | Academy (1T) | Graduation (15T) |
+|------|-----------|-----------------|--------------|------------------|
+| 0.25× gentle | ~5 | ~66 min | ~252 min | ~800 min |
+| 1× (default) | ~20 | ~16 min | ~63 min | ~200 min |
+| 5× turbo | ~95 | ~1.7 min | ~6.6 min | ~21 min |
+
+The upper academy is the fastest stretch per trillion: measured at 1× it grows
+about 2.2B parameters a second, so the 10T between 5T and graduation takes
+roughly 77 minutes of lived time. That is deliberate — the years where a mind
+reads the world on its own should not be a flash.
 
 Measured at 1× on a laptop with `SEEDMIND_AUTOGROW=1`: growth is compounding and
 stage-aware, so the womb moves fastest and the academy slowest. Turbo compounds
@@ -465,14 +472,14 @@ prompt:
 |------|-------|--------|
 | locked | `< X` | none — pure nurture |
 | sandbox | `X … Z` | `code_sandbox` (isolated process, 5s timeout) and `workspace_reader` (read-only) |
-| open | `≥ Z` (default 5T) | plus organ forging: the seed writes a script, runs its automated tests, passes the Heart's value gate, then registers it |
+| open | `≥ Z` (default 15T) | plus organ forging: the seed writes a script, runs its automated tests, passes the Heart's value gate, then registers it |
 
 Every organ call goes through the Heart's free-energy judge and a sandbox
 policy, so harmful commands are refused. All decisions land in the Autonomous
 Choices log.
 
 `X`, `XY` and the maturity lock `Z` are adjustable from the UI sliders
-(`1M … 8T`, log scale) or `POST /api/seeds/<id>/config`. Parameter growth is an
+(`1M … 25T`, log scale) or `POST /api/seeds/<id>/config`. Parameter growth is an
 ontogenetic proxy: every perceived token, interned glyph, distilled rule,
 coined symbol and consolidated branch adds capacity, with a proportional term
 so growth compounds as the seed's structure grows.
@@ -481,6 +488,29 @@ At the default cadence the whole arc is measured in minutes, not hours (see the
 pace table above), so a seed can reach graduation in one sitting. Set
 `SEEDMIND_X_PARAMS`, `SEEDMIND_Y_PARAMS` and `SEEDMIND_XY_PARAMS` higher, or
 move the sliders, to stretch it.
+
+### Supervised web study (5T → 15T)
+
+The seed does not browse. It *studies*, and only in the upper academy, through
+one read-only organ called `web_explorer`:
+
+| Params | Mode | What happens |
+|--------|------|--------------|
+| `< 5T` | `offline` | Nothing is fetched. The external trust scope cannot even be switched on. |
+| `5T … XY` | `supervised` | Every fetched page passes the Academy's readiness filter and harm screen, then the Heart's Active Inference value gate, before a single word becomes experience. Refusals are logged as autonomous choices with the reason. |
+| `≥ XY` | `open` | The academy stops reading over its shoulder. The seed judges for itself and can still decline. |
+
+Study is driven by the seed's own curiosity: the query comes from the coined
+Mentalese symbols it uses most, and a read is triggered on a slow background
+timer so a fetch can never stall development. `web_explorer` is a stdlib
+`urllib` fetch against a host allowlist (Wikipedia, arXiv, GitHub), with a 4 s
+timeout and a 400 KB cap — no keys, no third-party packages, no arbitrary URLs.
+Before graduation it cannot be invoked directly at all: the Academy owns the
+call. `POST /api/seeds/<id>/web` (optional `{"query": "..."}`) runs one read,
+and `/state.web` reports the mode, the last discovery and the running count.
+
+Set `SEEDMIND_WEB_FIXTURES=1` to replace the network with deterministic offline
+snippets — that is how the test suites exercise the whole loop without a socket.
 
 ### Pause / resume growth
 
@@ -657,11 +687,12 @@ automatically on Termux.
 | `SEEDMIND_PORT` | `8430` | HTTP port |
 | `SEEDMIND_HOST` | `127.0.0.1` | bind address |
 | `SEEDMIND_X_PARAMS` | `50000000000` | default womb exit threshold (50B) |
-| `SEEDMIND_Z_PARAMS` | `5000000000000` | maturity lock for organ forging (5T) |
+| `SEEDMIND_Z_PARAMS` | `15000000000000` | maturity lock for organ forging (15T) |
 | `SEEDMIND_TEST_MODE` | `0` | enables `/advance` for tests and demos |
 | `SEEDMIND_Y_PARAMS` | `1000000000000` | default academy entry threshold (1T) |
-| `SEEDMIND_XY_PARAMS` | `5000000000000` | default graduation threshold (5T) |
+| `SEEDMIND_XY_PARAMS` | `15000000000000` | default graduation threshold (15T) |
 | `SEEDMIND_AUTOGROW` | `1` | autonomous feeding loop |
+| `SEEDMIND_WEB_FIXTURES` | `0` | `1` replaces web study fetches with offline snippets |
 | `SEEDMIND_BATCH` | `10` | passages per autonomous wake |
 | `SEEDMIND_TICK` | `0.5` | seconds between autonomous wakes |
 | `SEEDMIND_NO_UPDATE` | `0` | disable git auto-update in the launcher |
@@ -683,7 +714,7 @@ actually being read → the grit slider tilting the wave → the RAM workspace
 widening the superposition and minting more symbols per sleep → Mentalese
 coinage in sleep → spontaneous greeting → sandboxed body and mini-app canvas →
 memory ceiling check → export → cleanup. It also checks the unified pace (1×
-default, 5× ceiling, 0.25× floor), the 50B/1T/5T arc and its migration from the
+default, 5× ceiling, 0.25× floor), the 50B/1T/15T arc and its migration from the
 old 50M/500M pair, 400+ coins per minute, distinct recent passages, and the RAM
 ceiling under full-speed autonomous growth.
 

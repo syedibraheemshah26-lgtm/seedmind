@@ -82,7 +82,7 @@
             <label>Academy entry Y <output id="y-out">1T</output>
               <input id="y-slider" type="range" min="0" max="1000" value="890">
             </label>
-            <label>Graduation XY <output id="xy-out">5T</output>
+            <label>Graduation XY <output id="xy-out">15T</output>
               <input id="xy-slider" type="range" min="0" max="1000" value="978">
             </label>
           </div>
@@ -137,6 +137,20 @@
             <div class="stat"><span id="ram-pinned">0</span><label>MB pinned hot</label></div>
           </div>
           <p class="muted small" id="ram-note">More RAM widens the superposition, deepens each sleep and keeps hot pages resident. It never caps what the seed can learn.</p>
+        </div>
+
+        <div class="panel" id="web-card">
+          <div class="panel-head"><h3>Web study</h3><span id="web-mode" class="chip">offline</span></div>
+          <p class="muted small" id="web-note">Sealed until the upper academy (5T). Between 5T and graduation the Academy filters every page before the seed reads it.</p>
+          <div class="stat-row">
+            <div class="stat"><span id="web-count">0</span><label>pages read</label></div>
+            <div class="stat"><span id="web-declined">0</span><label>declined last read</label></div>
+          </div>
+          <div id="web-last" class="muted small">Nothing read yet.</div>
+          <div class="web-row">
+            <button id="web-btn" class="btn small">Study now</button>
+            <span class="muted small" id="web-query"></span>
+          </div>
         </div>
 
         <div class="panel span2" id="library-card">
@@ -303,7 +317,7 @@
           <div class="forge-row">
             <input id="org-input" placeholder="input for the selected organ…" autocomplete="off">
           </div>
-          <label class="cx-cap">Maturity lock Z <output id="z-out">1T</output>
+          <label class="cx-cap">Maturity lock Z <output id="z-out">15T</output>
             <input id="z-slider" type="range" min="0" max="1000" value="1000">
           </label>
         </div>
