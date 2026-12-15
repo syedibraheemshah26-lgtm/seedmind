@@ -283,15 +283,29 @@
 
     // Sleep is a lived interval, not a statistic: show it while it lasts.
     const sleeping = !!s.sleeping;
-    const indicator = $("#cycle-indicator");
-    indicator.textContent = sleeping
+    const cycleText = sleeping
       ? `asleep · consolidating ${Number(s.sleep_left || 0).toFixed(1)}s · depth ${Number(s.sleep_depth || 0).toFixed(2)}`
       : s.sleep_pressure > 0.85
         ? "very sleepy — consolidation imminent"
         : s.sleep_pressure > 0.6
           ? "drowsy — consolidation near"
           : `awake · ${s.wake_cycles} wakes · ${s.sleep_cycles} sleeps`;
-    indicator.classList.toggle("asleep", sleeping);
+    for (const sel of ["#cycle-indicator", "#cycle-state"]) {
+      const el = $(sel);
+      if (!el) continue;
+      el.textContent = cycleText;
+      el.classList.toggle("asleep", sleeping);
+    }
+    const cycleBar = $("#bar-cycle");
+    if (cycleBar) cycleBar.style.width = (clamp(Number(s.sleep_pressure) || 0, 0, 1) * 100).toFixed(0) + "%";
+    const cycleNote = $("#cycle-note");
+    if (cycleNote) {
+      cycleNote.textContent = sleeping
+        ? `${Number(s.sleep_cycles) || 0} nights so far`
+        : `sleep pressure ${Number(s.sleep_pressure || 0).toFixed(2)} · ${Number(s.sleep_cycles) || 0} nights`;
+    }
+    const cycleDream = $("#cycle-dream");
+    if (cycleDream) cycleDream.textContent = s.dream ? `Last night: ${s.dream}` : "No night yet.";
     document.body.classList.toggle("seed-asleep", sleeping);
     const paused = !!s.paused;
     const pauseBtn = $("#pause-btn");

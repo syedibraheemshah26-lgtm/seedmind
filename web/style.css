@@ -551,3 +551,12 @@ body.seed-asleep #radar {
   filter: saturate(0.55) brightness(0.8);
   transition: filter 400ms ease;
 }
+
+/* Wake/sleep strip: the cycle is part of the growth story, not a footnote. */
+.cycle-strip { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line, #1e2733); }
+.cycle-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 6px; }
+.cycle-state { font-weight: 600; letter-spacing: 0.02em; }
+.cycle-state.asleep { color: var(--accent, #8fd6ff); }
+.cycle-bar { height: 4px; }
+#bar-cycle { background: var(--accent, #8fd6ff); }
+#cycle-dream { margin-top: 8px; line-height: 1.5; }
