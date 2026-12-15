@@ -202,6 +202,11 @@
     } else if (kind === "sleep" && data) {
       toast("Sleep thought: " + (data.thought || "").slice(0, 140));
       refreshState();
+    } else if (kind === "sleeping" && data) {
+      const p = Number(data.passes || 0);
+      const g = Number(data.gap_ms || 0);
+      toast(`Night ${data.blocks || 2} blocks · ${p} passes${g ? ` · ${g.toFixed(0)} ms reflection gap` : ""}`);
+      refreshState();
     } else if (kind === "stage" && data) {
       toast(`Stage change → ${data.name || "stage " + data.stage} at ${fmt(data.params)} params`);
       refreshState();
@@ -344,8 +349,11 @@
 
     // Sleep is a lived interval, not a statistic: show it while it lasts.
     const sleeping = !!s.sleeping;
+    const blocks = Number(s.sleep_blocks || 2);
+    const passes = Number(s.sleep_passes || 0);
+    const share = Math.round(Number(s.sleep_share || 0) * 100);
     const cycleText = sleeping
-      ? `asleep · consolidating ${Number(s.sleep_left || 0).toFixed(1)}s · depth ${Number(s.sleep_depth || 0).toFixed(2)}`
+      ? `asleep · ${blocks} blocks · ${passes} passes · ${Number(s.sleep_left || 0).toFixed(1)}s left`
       : s.sleep_pressure > 0.85
         ? "very sleepy — consolidation imminent"
         : s.sleep_pressure > 0.6
@@ -362,8 +370,8 @@
     const cycleNote = $("#cycle-note");
     if (cycleNote) {
       cycleNote.textContent = sleeping
-        ? `${Number(s.sleep_cycles) || 0} nights so far`
-        : `sleep pressure ${Number(s.sleep_pressure || 0).toFixed(2)} · ${Number(s.sleep_cycles) || 0} nights`;
+        ? `${blocks} blocks · ${Number(s.sleep_gap_ms || 0).toFixed(0)} ms reflection gap · ${share}% of life asleep`
+        : `sleep pressure ${Number(s.sleep_pressure || 0).toFixed(2)} · ${Number(s.sleep_cycles) || 0} nights · ${share}% of life asleep`;
     }
     const cycleDream = $("#cycle-dream");
     if (cycleDream) cycleDream.textContent = s.dream ? `Last night: ${s.dream}` : "No night yet.";
@@ -1463,6 +1471,8 @@
   function renderChoices() {
     const ul = $("#choices");
     const list = (S.snap?.choices || []).slice(-18).reverse();
+    /* Re-rendering an open list must not jump it back to the top. */
+    const keep = ul.scrollTop;
     ul.innerHTML = "";
     if (!list.length) {
       ul.innerHTML = `<li class="muted small">No autonomous decisions yet — the seed is still forming.</li>`;
@@ -1480,6 +1490,7 @@
         </span>`;
       ul.appendChild(li);
     }
+    ul.scrollTop = keep;
   }
 
   let lexTimer = null;
@@ -1490,6 +1501,7 @@
       try {
         const data = await api(`/api/seeds/${S.id}/lexicon?limit=24`);
         const ul = $("#lexicon");
+        const keep = ul.scrollTop;
         ul.innerHTML = "";
         const items = (data.lexicon || []).slice(0, 20);
         if (!items.length) {
@@ -1504,6 +1516,7 @@
             <span class="uses">${e.coined ? "invented" : e.uses + "×"}</span>`;
           ul.appendChild(li);
         }
+        ul.scrollTop = keep;
       } catch { /* ignore */ }
     }, 120);
   }
@@ -1591,34 +1604,60 @@
     renderChat();
   }
 
+  /* The log grows by appending, never by rebuilding: wiping innerHTML on every
+   * tick reset the scroll position and yanked the reader back to the bottom.
+   * Appending also keeps the DOM cheap on low-end devices. */
+  let chatKey = "";
+  let chatRendered = 0;
+  function chatStuck(log) {
+    return log.scrollHeight - log.scrollTop - log.clientHeight < 56;
+  }
+  function chatMessageNode(m) {
+    const div = document.createElement("div");
+    div.className = "msg " + m.role + (m.meta && m.meta.accepted === 0 ? " declined" : "");
+    const who = m.role === "seed" ? (S.snap ? S.snap.name : "seed") : "you";
+    div.innerHTML = `<div class="who">${esc(who)}</div><div class="text">${esc(m.text)}</div>`;
+    if (m.meta && m.meta.invention && m.meta.invention.file) {
+      const a = document.createElement("a");
+      a.className = "inv-link";
+      a.href = `/api/seeds/${S.id}/creations/${encodeURIComponent(m.meta.invention.file)}`;
+      a.target = "_blank";
+      a.rel = "noopener";
+      a.textContent = `Open invention → ${m.meta.invention.title || ""}`;
+      div.appendChild(a);
+    }
+    if (m.meta && S.showMentalese) div.appendChild(buildXray(m.meta));
+    return div;
+  }
   function renderChat() {
     const log = $("#chat-log");
-    log.innerHTML = "";
+    if (!log) return;
+    const stick = chatStuck(log);
+    const key = `${S.id}|${S.showMentalese ? 1 : 0}`;
+    const rebuild = key !== chatKey || chatRendered > S.chat.length;
+    if (rebuild) {
+      chatKey = key;
+      chatRendered = 0;
+      log.innerHTML = "";
+    }
     if (!S.chat.length) {
-      const hint = document.createElement("div");
-      hint.className = "muted small";
-      hint.style.padding = "10px 2px";
-      hint.textContent = "Your seed will speak first when it has something to say.";
-      log.appendChild(hint);
-    }
-    for (const m of S.chat) {
-      const div = document.createElement("div");
-      div.className = "msg " + m.role + (m.meta && m.meta.accepted === 0 ? " declined" : "");
-      const who = m.role === "seed" ? (S.snap ? S.snap.name : "seed") : "you";
-      div.innerHTML = `<div class="who">${esc(who)}</div><div class="text">${esc(m.text)}</div>`;
-      if (m.meta && m.meta.invention && m.meta.invention.file) {
-        const a = document.createElement("a");
-        a.className = "inv-link";
-        a.href = `/api/seeds/${S.id}/creations/${encodeURIComponent(m.meta.invention.file)}`;
-        a.target = "_blank";
-        a.rel = "noopener";
-        a.textContent = `Open invention → ${m.meta.invention.title || ""}`;
-        div.appendChild(a);
+      if (rebuild || !log.firstChild) {
+        const hint = document.createElement("div");
+        hint.className = "muted small";
+        hint.style.padding = "10px 2px";
+        hint.textContent = "Your seed will speak first when it has something to say.";
+        log.appendChild(hint);
       }
-      if (m.meta && S.showMentalese) div.appendChild(buildXray(m.meta));
-      log.appendChild(div);
+      return;
     }
-    log.scrollTop = log.scrollHeight;
+    if (rebuild) log.innerHTML = "";
+    const hint = log.firstChild;
+    if (hint && hint.classList && hint.classList.contains("muted")) hint.remove();
+    for (let i = chatRendered; i < S.chat.length; i++) log.appendChild(chatMessageNode(S.chat[i]));
+    chatRendered = S.chat.length;
+    /* Only follow the newest message when the reader is already at the bottom,
+     * so scrolling back through the conversation is never interrupted. */
+    if (stick) log.scrollTop = log.scrollHeight;
   }
 
   function buildXray(meta) {

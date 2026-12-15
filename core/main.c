@@ -231,7 +231,9 @@ static void put_state_fields(sm_buf *sb, const sm_brain *b) {
                   "\"general_pitch\":%.1f,\"general_span\":%.2f,\"general_cadence\":%.2f,"
                   "\"general_frames\":%u,"
                   "\"n_neurons\":%u,\"n_synapses\":%u,\"branches\":%u,"
-                  "\"value_stability\":%.3f,\"sleep_pressure\":%.3f,\"dream\":",
+                  "\"value_stability\":%.3f,\"sleep_pressure\":%.3f,"
+                  "\"sleep_share\":%.3f,\"sleep_passes\":%u,\"sleep_blocks\":%u,"
+                  "\"sleep_gap_waves\":%u,\"dream\":",
                   b->meta.stage, stage_name((int)b->meta.stage), (unsigned long long)b->meta.params,
                   (unsigned long long)b->meta.x_params, (unsigned long long)sm_y_params(b),
                   (unsigned long long)b->meta.xy_params, (double)b->meta.scaffolding, b->meta.lex_count, b->meta.coined_count,
@@ -245,7 +247,9 @@ static void put_state_fields(sm_buf *sb, const sm_brain *b) {
                   (double)b->audio.general_cadence, b->audio.general_frames,
                   b->meta.n_neurons, b->meta.n_synapses,
                   b->meta.branch_count, (double)b->meta.value_stability,
-                  (double)b->meta.sleep_pressure);
+                  (double)b->meta.sleep_pressure,
+                  (double)sm_sleep_share(b), (unsigned)sm_sleep_passes(b),
+                  (unsigned)b->meta.sleep_blocks, (unsigned)b->meta.sleep_gap_waves);
     json_escape(sb, b->meta.dream);
     {
         char cstats[512];
@@ -453,6 +457,9 @@ static void cmd_sleep(sm_buf *sb, sm_brain *b) {
     put_result_fields(sb, &r);
     sm_buf_printf(sb, ",\"practice\":{\"samples\":%d,\"cycles\":%u,\"general_frames\":%u}",
                   practice, b->audio.practice_cycles, b->audio.general_frames);
+    sm_buf_printf(sb, ",\"passes\":%d,\"blocks\":%d,\"gap_ms\":%.0f,\"sleep_share\":%.3f",
+                  r.sleep_passes, r.sleep_blocks, (double)r.sleep_gap_ms,
+                  (double)sm_sleep_share(b));
     sm_buf_puts(sb, ",\"reply\":");
     json_escape(sb, r.reply);
     sm_buf_puts(sb, ",\"coined_symbols\":[");
@@ -930,9 +937,20 @@ static void cmd_voice_begin(sm_buf *sb, sm_brain *b, const char *line) {
     }
     n = sm_voice_begin(b, text);
     sm_buf_printf(sb, "{\"ok\":true,\"held\":0,\"plan\":%d,\"artic\":%.3f,\"age\":%d,"
-                      "\"rate\":%d,\"frame_ms\":%d,\"glyphs\":%u,\"text\":",
+                      "\"rate\":%d,\"frame_ms\":%d,\"glyphs\":%u,",
                   n, (double)sm_tract_articulation(b), sm_speech_age(b),
                   SM_VOICE_RATE_HZ, SM_VOICE_FRAME_MS, b->tract.glyphs);
+    /* The body behind the voice: what a listener would hear as its size. */
+    sm_buf_printf(sb, "\"scale\":%.3f,\"f0_base\":%.1f,\"chest_hz\":%.0f,"
+                      "\"chest_gain\":%.2f,\"formants\":[%.0f,%.0f,%.0f,%.0f],"
+                      "\"word_gap_ms\":%.0f,\"clause_gap_ms\":%.0f,\"words\":%u,"
+                      "\"plan_ms\":%.0f,\"lex_words\":%d,\"glottal\":\"lf\",\"text\":",
+                  (double)b->tract.scale, (double)sm_tract_base_hz(b),
+                  (double)b->tract.chest_hz, (double)b->tract.chest_gain,
+                  (double)b->tract.t_f1, (double)b->tract.t_f2, (double)b->tract.t_f3,
+                  (double)b->tract.t_f4, (double)(b->tract.word_gap * 1000.0f),
+                  (double)(b->tract.clause_gap * 1000.0f), b->tract.words,
+                  (double)b->tract.plan_ms, sm_pron_lexicon_size());
     json_escape(sb, text);
     sm_buf_puts(sb, ",\"ipa\":");
     {
@@ -954,12 +972,35 @@ static void cmd_voice_frame(sm_buf *sb, sm_brain *b) {
                       "\"frame\":%u,\"glyphs\":%u,\"interjects\":%u,\"yields\":%u,"
                       "\"yield\":%.3f,\"artic\":%.3f,\"ph\":\"%s\",\"ph_i\":%u,"
                       "\"f0\":%.0f,\"f1\":%.0f,\"f2\":%.0f,\"voicing\":%.2f,"
-                      "\"noise\":%.2f,\"pcm\":",
+                      "\"noise\":%.2f,\"words\":%u,\"syllables\":%u,\"spoken_ms\":%.0f,"
+                      "\"word_gaps\":%u,\"clause_gaps\":%u,\"pcm\":",
                   n, rate, sm_voice_active(b), b->tract.frames, b->tract.glyphs,
                   b->tract.interjects, b->tract.yields, (double)b->tract.yield,
                   (double)b->tract.artic, sm_ph_name(b->tract.cur_ph), b->tract.ph_at,
                   (double)b->tract.f0, (double)b->tract.f1, (double)b->tract.f2,
-                  (double)b->tract.voicing, (double)b->tract.noise);
+                  (double)b->tract.voicing, (double)b->tract.noise, b->tract.words,
+                  b->tract.syllables, (double)(b->tract.spoken * 1000.0f),
+                  b->tract.word_gaps, b->tract.clause_gaps);
+    json_escape(sb, b64);
+    sm_buf_puts(sb, "}");
+}
+
+/* The bare glottal source, before any body colours it: the waveform a test
+ * reads to check the source is physiological and not an impulse train. */
+static void cmd_glottal(sm_buf *sb, const char *line) {
+    static int16_t pcm[SM_VOICE_FRAME_SAMPLES * 8];
+    static char b64[SM_VOICE_FRAME_SAMPLES * 8 * 3];
+    double hz = 220.0, ms = 200.0;
+    int rate = SM_VOICE_RATE_HZ, n;
+    json_get_num(line, "hz", &hz);
+    json_get_num(line, "ms", &ms);
+    n = (int)(ms * (double)rate / 1000.0);
+    if (n > (int)(sizeof(pcm) / sizeof(pcm[0]))) n = (int)(sizeof(pcm) / sizeof(pcm[0]));
+    if (n < 16) n = 16;
+    sm_glottal_render((float)hz, pcm, n, rate);
+    sm_b64_encode((const unsigned char *)pcm, (size_t)n * sizeof(int16_t), b64, sizeof(b64));
+    sm_buf_printf(sb, "{\"ok\":true,\"rate\":%d,\"samples\":%d,\"hz\":%.0f,"
+                      "\"model\":\"lf\",\"pcm\":", rate, n, hz);
     json_escape(sb, b64);
     sm_buf_puts(sb, "}");
 }
@@ -1100,6 +1141,8 @@ static int serve(sm_brain *b) {
         } else if (!strcmp(cmd, "voice_stop")) {
             sm_voice_stop(b);
             sm_buf_puts(&sb, "{\"ok\":true,\"active\":0}");
+        } else if (!strcmp(cmd, "glottal")) {
+            cmd_glottal(&sb, line);
         } else if (!strcmp(cmd, "voice")) {
             cmd_voice(&sb, b, line);
         } else if (!strcmp(cmd, "vision")) {

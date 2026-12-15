@@ -177,11 +177,46 @@ if you want a longer childhood or a deeper Academy.
 ### Sleep is a lived interval
 
 Sleep pressure rises with every passage and with every new symbol. At `1.0` the
-seed consolidates: it mints symbols, grows branches, and then **stays asleep**
-for `0.8 + 2.4 × depth` seconds, where depth is the mean surprise of the
-episodes it just consolidated. A day of hard problems earns a longer night. The
-dashboard dims and the cycle line counts the seconds down; nothing is read while
-the seed sleeps.
+seed consolidates, then **stays asleep** long enough for the dashboard to show
+it resting; nothing is read while it sleeps. Talking to it wakes it, because a
+companion answers.
+
+Nights are biphasic and age-scaled, the way a young brain's are:
+
+| Stage | Share of life asleep | Consolidation passes |
+|-------|----------------------|----------------------|
+| Womb | 50% | 16 |
+| Childhood | 50% → 27% | 16 → 8 |
+| Graduated | 27% | 8 |
+
+The share is computed from parameter mass in `sm_sleep_share()`, so the awake
+stretch lengthens on its own as the seed matures; the server sizes each night
+from the day that just ended (`asleep = awake · share / (1 − share)`, clamped to
+a visible 0.8–8 s). Within a night, the first block replays and prunes the day's
+episodes, a quiet gap of pure liquid reflection pulls the value basins back
+toward their identity, and the second block settles the synapses. Total nightly
+decay is invariant to the pass count, so a deeper night is not a harsher one.
+
+### A voice that grows with the body
+
+The tract is not a fixed synthesiser. `sm_tract_scale()` reads the seed's
+maturity and shortens or lengthens the tube, so every formant moves together:
+
+| Stage | Tract | F0 | Chest |
+|-------|-------|----|-------|
+| Infant | 1.35× | ~450 Hz | barely rings |
+| Child | 1.18× → 1.00× | ~340 → ~228 Hz | grows |
+| Adult | 1.00× | ~228 Hz | full |
+
+The source is an LF (Liljencrants-Fant) glottal flow derivative rather than an
+impulse train: a slow opening hump, a sharp but continuous closure, and a closed
+phase that radiates nothing. That is where a human spectral tilt comes from, and
+why the voice reads as breath and body instead of a buzzer. Pacing follows the
+same principle: stressed vowels run 110–150 ms, stops 45–75 ms, word pauses
+90–125 ms, clause rests 250–350 ms, which lands conversation at roughly 2.5–3.5
+syllables per second. `plan_ms` estimates the whole utterance with the same
+arithmetic the sample loop uses, and a 327-word pronunciation lexicon keeps
+ordinary sentences spoken rather than spelled.
 
 ### Contemplation between passages
 

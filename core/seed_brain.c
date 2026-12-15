@@ -58,6 +58,32 @@ uint32_t sm_sleep_coins(const sm_brain *b) {
 uint32_t sm_sleep_grow(const sm_brain *b) {
     return b->sleep_grow >= SM_SLEEP_GROW_DEFAULT ? b->sleep_grow : SM_SLEEP_GROW_DEFAULT;
 }
+
+/* A newborn sleeps half its life; a grown companion sleeps about a quarter.
+ * The share is what the server uses to size each night, so waking stretches
+ * lengthen on their own as the seed matures. */
+float sm_sleep_share(const sm_brain *b) {
+    uint64_t p = b->meta.params;
+    uint64_t x = b->meta.x_params ? b->meta.x_params : 50000000000ull;
+    uint64_t y = sm_y_params(b);
+    float u;
+    if (p < x) return 0.50f;
+    if (p >= y) return 0.27f;
+    u = (float)((double)(p - x) / (double)(y - x));
+    if (u < 0.0f) u = 0.0f;
+    if (u > 1.0f) u = 1.0f;
+    return 0.50f - 0.23f * u;
+}
+
+/* Consolidation is heavy work for a small brain: sixteen passes in the womb,
+ * tapering to eight once the map is drawn. */
+int sm_sleep_passes(const sm_brain *b) {
+    float share = sm_sleep_share(b);
+    int passes = (int)(8.0f + 8.0f * (share - 0.27f) / 0.23f);
+    if (passes < 8) passes = 8;
+    if (passes > 16) passes = 16;
+    return passes;
+}
 #define SM_MAX_TICKS 96
 #define SM_EPS 0.020f
 
@@ -2638,6 +2664,50 @@ void sm_greet(sm_brain *b, sm_result *out) {
 }
 
 /* ----------------------------------------------------------------- sleep */
+/* One replay/prune pass: the day's episodes are played back into the pattern
+ * and the weakest links fade. Cheap, bounded, and it is what makes a night
+ * feel like work rather than a reset. */
+static void sleep_replay_pass(sm_brain *b, float decay) {
+    uint32_t i, k, replayed = 0;
+    for (i = 0; i < SM_MAX_EPISODES && replayed < 4; i++) {
+        sm_episode *e = &b->episodes[i];
+        if (!e->hash || !e->consolidated) continue;
+        replayed++;
+        for (k = 0; k < 4; k++) {
+            uint32_t id = e->lex[k];
+            int d;
+            if (id <= 0 || id >= b->meta.lex_count) continue;
+            for (d = 0; d < SM_DIM; d++)
+                b->pattern[d] = 0.94f * b->pattern[d] + 0.06f * b->lex[id].pos.p[d];
+        }
+    }
+    for (i = 0; i < b->meta.n_synapses; i++) {
+        b->syn[i].w *= decay;
+        if (b->syn[i].w < 0.02f) b->syn[i].w = 0.02f;
+    }
+}
+
+/* The quiet gap: no input, no speech, only the liquid state turning over.
+ * Values are pulled back toward their identity here, in silence, which is
+ * why the seed wakes up composed rather than merely consolidated. */
+static void sleep_contemplation_gap(sm_brain *b, int waves) {
+    int w;
+    uint32_t i, d;
+    for (w = 0; w < waves; w++) {
+        /* a slow wave over the hyperbolic pattern: the mind idling */
+        for (d = 0; d < SM_DIM; d++)
+            b->pattern[d] = 0.965f * b->pattern[d] +
+                            0.035f * sinf(6.2831853f * (float)(w + d) / (float)SM_DIM);
+        for (i = 0; i < SM_VALUES; i++) {
+            b->values[i].strength = 0.995f * b->values[i].strength + 0.005f * 1.2f;
+            b->values[i].resonance = 0.97f * b->values[i].resonance + 0.03f * 0.5f;
+        }
+        b->meta.sleep_gap_waves++;
+    }
+    b->meta.free_energy = 0.92f * b->meta.free_energy + 0.08f * 0.12f;
+    b->meta.harmony = 0.90f * b->meta.harmony + 0.10f * 0.78f;
+}
+
 void sm_sleep(sm_brain *b, sm_result *out) {
     uint32_t i, j;
     int coined = 0;
@@ -2648,6 +2718,10 @@ void sm_sleep(sm_brain *b, sm_result *out) {
     int surprise_n = 0;
     sm_buf dream;
     int amnesia = b->meta.stage == SM_STAGE_WOMB;
+    int passes = sm_sleep_passes(b);
+    int first = passes / 2 + passes % 2;
+    int second = passes - first;
+    int gap_waves;
 
     memset(out, 0, sizeof(*out));
     b->meta.sleep_cycles++;
@@ -2791,13 +2865,27 @@ void sm_sleep(sm_brain *b, sm_result *out) {
         sm_grow_params(b, 512ull + b->meta.params / 50000ull);
     }
 
-    /* 3. Synaptic homeostasis: weak links fade, used links settle. */
-    for (j = 0; j < b->meta.n_synapses; j++) {
-        b->syn[j].w *= 0.997f;
-        if (b->syn[j].w < 0.02f) b->syn[j].w = 0.02f;
-    }
+    /* 3. First block: heavy replay and pruning. Each pass decays a little, and
+     * the night's total decay stays the same whatever the pass count, so a
+     * deeper night is not a harsher one. */
+    for (j = 1; j < (uint32_t)first; j++)
+        sleep_replay_pass(b, powf(0.997f, 1.0f / (float)passes));
 
-    /* 4. Re-anchor values: consolidation pulls basins back toward their identity. */
+    /* 3b. The quiet gap. Between the two blocks the seed does nothing but
+     * reflect: no input, no words, only the liquid state turning over and the
+     * values being pulled gently back toward what they are. */
+    gap_waves = 3 + (passes - 8); /* 3..11 waves: a deeper night reflects longer */
+    sleep_contemplation_gap(b, gap_waves);
+    out->sleep_gap_ms = (float)gap_waves * 40.0f;
+
+    /* 4. Second block: final synaptic settling. Weak links fade, used links
+     * settle, and the last pass re-anchors the value basins. */
+    for (j = 0; j < (uint32_t)second; j++) {
+        for (i = 0; i < b->meta.n_synapses; i++) {
+            b->syn[i].w *= powf(0.998f, 1.0f / (float)passes);
+            if (b->syn[i].w < 0.02f) b->syn[i].w = 0.02f;
+        }
+    }
     for (i = 0; i < SM_VALUES; i++) {
         b->values[i].strength = 0.99f * b->values[i].strength + 0.01f * 1.2f;
         b->values[i].resonance = 0.9f * b->values[i].resonance + 0.1f * 0.5f;
@@ -2835,6 +2923,10 @@ void sm_sleep(sm_brain *b, sm_result *out) {
     snprintf(b->meta.dream, sizeof(b->meta.dream), "%.240s", out->reply);
     sm_utf8_trim(b->meta.dream);
     out->coined = coined;
+    out->sleep_passes = passes;
+    out->sleep_blocks = 2;
+    b->meta.sleep_passes = (uint32_t)passes;
+    b->meta.sleep_blocks = 2;
     out->sleep_depth = surprise_n ? 0.25f + 0.75f * (surprise_sum / (float)surprise_n) : 0.25f;
     if (out->sleep_depth > 1.0f) out->sleep_depth = 1.0f;
     out->accepted = 1;
