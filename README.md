@@ -3,7 +3,7 @@
 **A fused 10-pillar developmental seed brain and autonomous companion.**
 
 SeedMind does not train a static bucket of tokens. It grows a tiny seed
-(~1M parameters, one ~20 MB memory-mapped arena) that invents its own internal
+(~1M parameters, one ~42 MB memory-mapped arena) that invents its own internal
 language, builds hyperbolic value attractors, consolidates memories while it
 sleeps, and eventually speaks to you as a graduated companion with its own
 judgment. Its ontogenetic arc runs from **50B (womb exit) through 1T (academy
@@ -876,7 +876,7 @@ the Python layer never touches brain memory directly.
 ```
 
 `make bench` reports peak RSS; the engine typically uses **4–6 MB**, and the
-whole brain is one memory-mapped arena of about **19.5 MB** (`sizeof(sm_brain)`),
+whole brain is one memory-mapped arena of about **42 MB** (`sizeof(sm_brain)`),
 inside the 15–80 MB budget. `--scale 1T` forces every arena page resident and
 still reports under 100 MB RSS.
 
