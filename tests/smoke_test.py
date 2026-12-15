@@ -167,6 +167,23 @@ def main() -> int:
     check("the wave always sums to one",
           abs(calm["warmth"] + calm["explore"] + calm["grit"] - 1.0) < 0.01)
 
+    frames = [f for lvl in (0.1, 0.3, 0.5, 0.7, 0.8, 0.95)
+              for f in pathway._band_frames(lvl)]
+    check("the Weaver carries 25+ distinct prose shapes", len(set(frames)) >= 25,
+          f"{len(set(frames))} shapes")
+    weaver = pathway.Weaver(11)
+    passages = [weaver.passage((i % 97) / 97.0)["text"] for i in range(600)]
+    check("the Weaver rarely repeats a sentence",
+          len(set(passages)) > len(passages) * 0.85,
+          f"{len(set(passages))}/{len(passages)} unique")
+    tech = ("function", "test", "loop", "memory", "pointer", "thread", "lock",
+            "struct", "hash table", "algorithm", "API", "cache", "heap", "allocation")
+    early = [p for p in passages if any(w in p for w in tech)]
+    check("engineering shows up in childhood prose", len(early) >= 60,
+          f"{len(early)} of {len(passages)} passages")
+    check("no Weaver passage trips the harm screen",
+          all(pathway.risk_score(p)[0] == 0 for p in passages))
+
     port = free_port()
     base = f"http://127.0.0.1:{port}"
     env = dict(os.environ)
@@ -406,6 +423,57 @@ def main() -> int:
         check("readiness opened as the seed matured",
               max(readiness_seen) > min(readiness_seen) and max(readiness_seen) > 0.9,
               f"{min(readiness_seen)} -> {max(readiness_seen)}")
+
+        print("\n\033[1m6a2. horizons up to 1Q, milestones pinned to real maturity\033[0m")
+        for label, horizon in (("100T", 100 * 10**12), ("1Q", 10**15)):
+            code, cfg = client.req("POST", f"/api/seeds/{sid}/config",
+                                   {"xy_params": label, "z_params": 15 * 10**12})
+            check(f"graduation accepts a typed {label} horizon",
+                  code == 200 and int(cfg.get("xy_params", 0)) == horizon, str(cfg)[:90])
+            check(f"forging stays locked until the {label} graduation",
+                  int(cfg.get("z_params", 0)) >= horizon, str(cfg.get("z_params")))
+            _, early = client.req("POST", f"/api/seeds/{sid}/advance",
+                                  {"params": 300 * 10**9})
+            check(f"speech is fluent at 250B+ under a {label} graduation",
+                  early.get("age_name") == "fluent", str(early.get("age_name")))
+            _, mid = client.req("POST", f"/api/seeds/{sid}/advance",
+                                {"params": 6 * 10**12})
+            check(f"6T is the academy, not graduation, under {label}",
+                  mid.get("stage") == 2, str(mid.get("stage")))
+            check(f"speech is adult at 5T+ under {label}",
+                  mid.get("age_name") == "adult", str(mid.get("age_name")))
+            check(f"supervised web study is open at 6T under {label}",
+                  mid.get("web", {}).get("mode") == "supervised",
+                  str(mid.get("web", {}))[:80])
+            _, late = client.req("POST", f"/api/seeds/{sid}/advance",
+                                 {"params": horizon - 1})
+            check(f"the academy still holds the seed just below {label}",
+                  late.get("stage") == 2 and float(late.get("scaffolding", 0)) > 0,
+                  f"stage {late.get('stage')} scaf {late.get('scaffolding')}")
+            check(f"forging is still locked just below {label}",
+                  not late.get("organs", {}).get("forging"),
+                  str(late.get("organs", {}).get("forging")))
+            _, done = client.req("POST", f"/api/seeds/{sid}/advance", {"params": horizon})
+            check(f"graduation happens exactly at the typed {label}",
+                  done.get("stage") == 3 and float(done.get("scaffolding", 1)) == 0.0,
+                  f"stage {done.get('stage')}")
+        client.req("POST", f"/api/seeds/{sid}/config",
+                   {"xy_params": 15 * 10**12, "z_params": 15 * 10**12})
+        client.req("POST", f"/api/seeds/{sid}/advance", {"params": 15 * 10**12})
+
+        print("\n\033[1m6a3. a long womb does not delay the cortex\033[0m")
+        code, slow = client.req("POST", "/api/seeds", {"name": "SlowBloom"})
+        sid2 = slow.get("id")
+        check("second seed created for the stretched womb", code == 200 and bool(sid2))
+        client.req("POST", f"/api/seeds/{sid2}/config",
+                   {"x_params": 10**12, "y_params": 2 * 10**12, "xy_params": 10**15})
+        _, wob = client.req("POST", f"/api/seeds/{sid2}/advance", {"params": 60 * 10**9})
+        check("a seed in a 1T womb still has its cortex at 50B",
+              wob.get("stage") == 0 and bool(wob.get("cortex_awake")),
+              f"stage {wob.get('stage')} cortex {wob.get('cortex_awake')}")
+        check("a seed in a 1T womb is still pre-verbal at 60B",
+              wob.get("age_name") in ("infant", "toddler"), str(wob.get("age_name")))
+        client.req("DELETE", f"/api/seeds/{sid2}")
 
         print("\n\033[1m6b. custom nurture library\033[0m")
         pack_text = ("A lighthouse keeper trims the wick each evening so ships can find the "

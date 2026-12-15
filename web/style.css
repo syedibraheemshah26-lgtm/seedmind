@@ -188,7 +188,25 @@ main { display: flex; flex-direction: column; min-width: 0; overflow: hidden; }
 .sliders { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
 .sliders label { display: grid; gap: 4px; font-size: 10px; color: var(--muted); }
 .sliders output { color: var(--text); font-size: 12px; }
+.sliders .num, .cx-cap .num {
+  width: 100%; font: inherit; font-size: 12px; color: var(--text);
+  background: #0a1119; border: 1px solid var(--line); border-radius: 6px;
+  padding: 4px 7px; font-variant-numeric: tabular-nums;
+}
+.sliders .num:focus, .cx-cap .num:focus { outline: 1px solid var(--accent); border-color: var(--accent); }
 input[type="range"] { width: 100%; accent-color: var(--accent); }
+
+.milestones-row {
+  display: flex; flex-wrap: wrap; gap: 6px 16px; margin-top: 12px;
+  font-size: 10px; color: var(--muted);
+}
+.milestones-row b { color: var(--accent); font-weight: 500; font-size: 11px; margin-right: 3px; }
+.milestones-row span.reached b { color: var(--good); }
+#ms-note { margin: 6px 0 0; }
+
+.head-actions { display: flex; align-items: center; gap: 10px; }
+.pause-top { padding: 5px 12px; font-size: 11px; border-color: var(--warm); color: var(--warm); }
+.pause-top.paused { background: var(--warm); color: #0a1119; }
 
 /* ---------------------------------------------------------------- radar */
 #radar { width: 100%; height: auto; display: block; }

@@ -50,6 +50,10 @@ enum {
     SM_STAGE_GRADUATED = 3
 };
 
+/* Cognitive milestones are absolute parameter counts, so stretching the
+ * user's thresholds never delays the cortex or fluent speech. */
+#define SM_CORTEX_AWAKE_PARAMS (50ull * 1000000000ull)
+
 /* Elastic workspace. The floor keeps the engine usable on a weak laptop; the
  * ceiling is whatever RAM the host has, so extra memory buys speed and depth
  * rather than being boxed in by a constant. */

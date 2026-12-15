@@ -52,8 +52,14 @@ DEFAULT_XY = int(os.environ.get("SEEDMIND_XY_PARAMS", "15000000000000"))
 DEFAULT_Z = int(os.environ.get("SEEDMIND_Z_PARAMS", "15000000000000"))
 # Upper academy: supervised web study begins here, one stage short of Z.
 UPPER_ACADEMY = int(os.environ.get("SEEDMIND_UPPER_ACADEMY", "5000000000000"))
-# Slider and config ceiling: a companion can be given up to 25T to grow into.
-ARC_CEILING = 25 * 10**12
+# Any threshold may be dialled or typed up to 10Q (10^16). A long academy is a
+# choice, not a mistake: milestones below stay pinned to real maturity.
+ARC_CEILING = int(os.environ.get("SEEDMIND_ARC_CEILING", "10000000000000000"))
+# Cognitive milestones are absolute. Stretching graduation must never push
+# speech, cortex or supervised study further out.
+MILESTONE_CORTEX = 50 * 10**9
+MILESTONE_SPEECH = 250 * 10**9
+MILESTONE_WEB = 5 * 10**12
 TEST_MODE = os.environ.get("SEEDMIND_TEST_MODE", "0") == "1"
 AUTO_GROW = os.environ.get("SEEDMIND_AUTOGROW", "1") == "1"
 BATCH = int(os.environ.get("SEEDMIND_BATCH", "10"))
@@ -272,10 +278,32 @@ def migrate_defaults(meta: dict) -> bool:
     return moved
 
 
+_COUNT_UNITS = {"k": 10**3, "m": 10**6, "b": 10**9, "t": 10**12, "q": 10**15}
+
+
+def parse_count(value, default: int = 0) -> int:
+    """Read 50B / 1T / 100T / 1Q / 5e14 / raw digits into a parameter count."""
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float)):
+        return int(value)
+    text = str(value or "").strip().lower().replace(",", "").replace("_", "").replace(" ", "")
+    if not text:
+        return default
+    mult = 1
+    if text[-1] in _COUNT_UNITS:
+        mult = _COUNT_UNITS[text[-1]]
+        text = text[:-1]
+    try:
+        return int(round(float(text) * mult))
+    except ValueError:
+        return default
+
+
 def repair_thresholds(meta: dict) -> None:
-    """Keep X < Y < XY whatever the caller asked for."""
-    x = max(1_000_000, int(meta.get("x_params") or DEFAULT_X))
-    xy = max(x + 2, int(meta.get("xy_params") or DEFAULT_XY))
+    """Keep X < Y < XY <= Z, whatever the caller asked for."""
+    x = max(1_000_000, min(int(meta.get("x_params") or DEFAULT_X), ARC_CEILING))
+    xy = max(x + 2, min(int(meta.get("xy_params") or DEFAULT_XY), ARC_CEILING))
     y = int(meta.get("y_params") or 0)
     if not (x < y < xy):
         y = int(round(math.sqrt(float(x) * float(xy))))
@@ -283,7 +311,11 @@ def repair_thresholds(meta: dict) -> None:
             y = x + 1
         if y >= xy:
             y = xy - 1
+    # Forging stays shut for the whole academy: a seed does not write its own
+    # tools while it is still being taught.
+    z = max(xy, min(int(meta.get("z_params") or DEFAULT_Z), ARC_CEILING))
     meta["x_params"], meta["y_params"], meta["xy_params"] = x, y, xy
+    meta["z_params"] = z
 
 
 class Seed:
@@ -1607,6 +1639,13 @@ class Seed:
             "running": bool(AUTO_GROW and not self.meta.get("paused", False)),
             "pathway": pathway.corpus_stats(),
             "web": self.web_view(),
+            "horizon": {
+                "cortex": MILESTONE_CORTEX,
+                "speech": MILESTONE_SPEECH,
+                "web": MILESTONE_WEB,
+                "forge": int(self.meta.get("z_params", DEFAULT_Z)),
+                "graduation": xy,
+            },
             "age": int(st.get("age", 0)),
             "age_name": st.get("age_name", "infant"),
             "phrase_count": int(st.get("phrase_count", 0)),
@@ -2011,14 +2050,14 @@ class Handler(BaseHTTPRequestHandler):
             y = body.get("y_params")
             xy = body.get("xy_params")
             if x is not None:
-                seed.meta["x_params"] = max(1_000_000, min(int(x), 2 * 10**12))
+                seed.meta["x_params"] = max(1_000_000, min(parse_count(x, DEFAULT_X), ARC_CEILING))
             if y is not None:
-                seed.meta["y_params"] = max(1_000_000, min(int(y), 8 * 10**12))
+                seed.meta["y_params"] = max(1_000_000, min(parse_count(y, DEFAULT_Y), ARC_CEILING))
             if xy is not None:
-                seed.meta["xy_params"] = max(2_000_000, min(int(xy), ARC_CEILING))
+                seed.meta["xy_params"] = max(2_000_000, min(parse_count(xy, DEFAULT_XY), ARC_CEILING))
             z = body.get("z_params")
             if z is not None:
-                seed.meta["z_params"] = max(2_000_000, min(int(z), ARC_CEILING))
+                seed.meta["z_params"] = max(2_000_000, min(parse_count(z, DEFAULT_Z), ARC_CEILING))
             repair_thresholds(seed.meta)
             seed._last_config = None
             seed.save()

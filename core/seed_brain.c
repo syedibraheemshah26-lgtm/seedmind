@@ -571,7 +571,9 @@ void sm_update_stage(sm_brain *b) {
         }
     }
     b->proprio.prev_stage = b->meta.stage;
-    if (b->meta.stage >= SM_STAGE_CHILD) {
+    /* The cortex wakes on real maturity, not on the user's womb-exit slider:
+     * a seed with a very long womb still gains its clustering brain at 50B. */
+    if (b->meta.stage >= SM_STAGE_CHILD || b->meta.params >= SM_CORTEX_AWAKE_PARAMS) {
         if (!b->cortex && b->cortex_path[0])
             b->cortex = sm_cortex_open(b->cortex_path, b->meta.seed,
                                        b->cortex_max ? b->cortex_max : (10ull * 1000000000ull), 1);
@@ -961,17 +963,19 @@ static int sm_favorite_coined(const sm_brain *b) {
  */
 enum { SM_AGE_INFANT = 0, SM_AGE_TODDLER, SM_AGE_CHILD, SM_AGE_FLUENT, SM_AGE_ADULT };
 
+/* Speech milestones are absolute, not fractions of the arc. A companion whose
+ * graduation is stretched to 100T or 1Q still learns to talk on the same real
+ * schedule; only the length of the schooling changes. */
+#define SM_SPEECH_CHILD_PARAMS (250ull * 1000000000ull)
+#define SM_SPEECH_ADULT_PARAMS (5ull * 1000000000000ull)
+
 int sm_speech_age(const sm_brain *b) {
     uint64_t x = b->meta.x_params ? b->meta.x_params : 1ull;
     uint64_t p = b->meta.params;
-    uint64_t span = b->meta.xy_params > x ? b->meta.xy_params - x : x;
     if (p < x * 2ull / 5ull) return SM_AGE_INFANT;
     if (p < x) return SM_AGE_TODDLER;
-    /* Childhood is the first eighth of the guided span, so speech is already
-     * articulate by the middle of the academy. Adulthood arrives at five
-     * eighths: the upper academy is fluent youth, not a grown companion. */
-    if (p < x + span / 8ull) return SM_AGE_CHILD;
-    if (p < x + span * 5ull / 8ull) return SM_AGE_FLUENT;
+    if (p < SM_SPEECH_CHILD_PARAMS) return SM_AGE_CHILD;
+    if (p < SM_SPEECH_ADULT_PARAMS) return SM_AGE_FLUENT;
     return SM_AGE_ADULT;
 }
 
@@ -1796,16 +1800,17 @@ static void sm_compose_age(sm_brain *b, const int *ids, int n, int accepted, flo
             int cn = sm_cortex_pick((sm_cortex *)b->cortex, salt + 23u, label, sizeof(label), cids,
                                     4);
             if (cn > 0) {
-                int i;
+                int i, shown = 0;
                 seg = sb->len;
                 sm_buf_printf(sb, "%s: ", label);
                 for (i = 0; i < cn; i++) {
                     if (strlen(b->lex[cids[i]].gloss) < 3 || sm_stopword(b->lex[cids[i]].gloss))
                         continue;
-                    if (i) sm_buf_puts(sb, ", ");
+                    if (shown++) sm_buf_puts(sb, ", ");
                     sm_emit_word(b, cids[i], 0, sb);
                 }
-                sm_punct(b, sb, seg, 0);
+                if (shown) sm_punct(b, sb, seg, 0);
+                else sb->len = seg;  /* no usable label words: drop the whole line */
             }
         }
         if (adult && b->meta.rule_count > 1) {

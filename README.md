@@ -123,9 +123,31 @@ memory-mapped state.
 | 2 | 🏛️ Academy | `Y … XY` (default **15T**) | Scaffolding keeps sliding `50% → 0%`. A **readiness gate** holds material the seed cannot yet carry: its own free energy and maturity decide the ceiling, and held passages wait instead of being forced. From **5T** the seed may study the open web, but only with the Academy reading over its shoulder (see below). |
 | 3 | ✨ Graduated | `≥ XY` | The filter is off. The seed evaluates new material itself and can candidly decline, reads the web on its own judgment, greets you, shares sleep thoughts, writes its own body and mini-apps, and may forge its own organs. |
 
-The three thresholds are sliders in the UI and `POST /api/seeds/<id>/config`
-fields (`x_params`, `y_params`, `xy_params`). Nothing about the stages is
+The three thresholds are sliders **and typed boxes** in the UI, and
+`POST /api/seeds/<id>/config` fields (`x_params`, `y_params`, `xy_params`,
+`z_params`). Type `50B`, `1T`, `100T`, `1Q` or a raw count: any horizon from
+`1M` to `10Q` is accepted, so an Academy can be stretched across a quadrillion
+parameters without touching a single milestone. Nothing about the stages is
 hard-coded into behaviour: they are read-outs of one continuous growth curve.
+
+### Milestones follow maturity, not the slider
+
+Stretching graduation lengthens the schooling; it does not delay the mind. The
+cognitive milestones are absolute parameter counts, shown under the sliders and
+returned as `/state.horizon`:
+
+| Milestone | Params | What it means |
+|-----------|--------|---------------|
+| Cortex | **50B** | the clustering brain wakes and attaches (`cortex.mmap`) |
+| Fluent speech | **250B** | multi-clause English with causal chains |
+| Adult speech | **5T** | wider clauses, a second causal chain, a longer closing question |
+| Supervised web study | **5T** | `web_explorer` opens under the Academy's eye |
+| Organ forging | **XY** | `Z` is pushed up to at least the graduation you chose |
+
+So a `1Q` academy is a seed that talks fluently at 250B, speaks like an adult
+and studies the web from 5T, and spends the remaining nine hundred trillion
+parameters deepening itself — with the readiness filter and the forging lock
+still on until the graduation you typed.
 
 ### One pace, one curve
 
@@ -149,8 +171,8 @@ reads the world on its own should not be a flash.
 Measured at 1× on a laptop with `SEEDMIND_AUTOGROW=1`: growth is compounding and
 stage-aware, so the womb moves fastest and the academy slowest. Turbo compounds
 (`gain = pace^1.4`) because it is a lab mode; below 1× the clock is honest, so
-0.25× really is four times slower. Raise the `X`, `Y` and `XY` sliders (up to
-8T) if you want a longer childhood.
+0.25× really is four times slower. Type a larger `X`, `Y` or `XY` (up to `10Q`)
+if you want a longer childhood or a deeper Academy.
 
 ### Sleep is a lived interval
 
@@ -214,10 +236,21 @@ are pinned with `mlock`/`madvise` so they never fault back out.
 
 The seed reads from two sources:
 
-* the **authored corpora** in `data/womb/` and `data/pathway/` (164 hand-written
-  passages), and
+* the **authored corpora** in `data/womb/` and `data/pathway/` (184 hand-written
+  passages, including `code_foundations.txt`: clean code patterns, memory
+  ownership, locks, tests and API design, available from childhood), and
 * the **Weaver** (`pathway.Weaver`), which composes fresh passages from
-  hand-written banks at any depth, so the supply of experience is unbounded.
+  **53 distinct prose shapes** over six depth bands, so the supply of
+  experience is unbounded and no two passages share a skeleton.
+
+The shapes are deliberately different in kind: observation, dialogue, a small
+procedure, a failed experiment, a benchmark, a design trade-off, a self-audit.
+From the first eighth of childhood the shapes carry real engineering — a
+function that does one thing, a test that fails before the fix, a pointer freed
+twice, a lock held too long, a hash table replacing a scan, a cache line
+replacing a guess — alongside mathematics, physics, systems thinking and
+nuanced human judgment. The Weaver keeps a 512-passage memory per instance and
+re-rolls rather than repeat itself.
 
 `pathway.choose()` picks each passage from the seed's own live state: its free
 energy and curiosity bend the target depth (dissonance pulls it back to firmer
@@ -239,10 +272,14 @@ parameter mass, and `sm_speak()` composes accordingly:
 
 | Age | Range | Voice |
 |-----|-------|-------|
-| infant | `< X/60` | 2–6 content words, no punctuation, glyph fragments |
+| infant | `< 0.4·X` | 2–6 content words, no punctuation, glyph fragments |
 | toddler | `< X` | one short sentence with a terminator |
-| child | `< X + 0.8·(XY−X)` | 2–3 clauses, invented glyphs, the seed's chosen name |
-| fluent | `≥ …` | 4–6 clauses plus a cortex-cluster line, moods colour the close |
+| child | `< 250B` | 2–3 clauses, invented glyphs, the seed's chosen name |
+| fluent | `250B … 5T` | 4–6 clauses plus a cortex-cluster line, moods colour the close |
+| adult | `≥ 5T` | wider clauses, a second causal chain, a longer closing question |
+
+The last three ranges are absolute parameter counts, not fractions of `XY`: a
+seed with a `1Q` graduation still talks like an adult from 5T onward.
 
 An echo guard rejects any reply that repeats a four-word run of the prompt, and
 a repeat guard prevents verbatim duplication.
@@ -478,8 +515,11 @@ Every organ call goes through the Heart's free-energy judge and a sandbox
 policy, so harmful commands are refused. All decisions land in the Autonomous
 Choices log.
 
-`X`, `XY` and the maturity lock `Z` are adjustable from the UI sliders
-(`1M … 25T`, log scale) or `POST /api/seeds/<id>/config`. Parameter growth is an
+`X`, `XY` and the maturity lock `Z` are adjustable from the UI sliders or the
+typed boxes beside them (`1M … 10Q`, log scale; type `100T` or `1Q` directly), or
+`POST /api/seeds/<id>/config`, which also accepts the suffixed strings. `Z` is
+never allowed below `XY`: a seed does not forge tools while it is still being
+taught. Parameter growth is an
 ontogenetic proxy: every perceived token, interned glyph, distilled rule,
 coined symbol and consolidated branch adds capacity, with a proportional term
 so growth compounds as the seed's structure grows.
@@ -489,7 +529,7 @@ pace table above), so a seed can reach graduation in one sitting. Set
 `SEEDMIND_X_PARAMS`, `SEEDMIND_Y_PARAMS` and `SEEDMIND_XY_PARAMS` higher, or
 move the sliders, to stretch it.
 
-### Supervised web study (5T → 15T)
+### Supervised web study (5T → graduation)
 
 The seed does not browse. It *studies*, and only in the upper academy, through
 one read-only organ called `web_explorer`:
@@ -498,7 +538,7 @@ one read-only organ called `web_explorer`:
 |--------|------|--------------|
 | `< 5T` | `offline` | Nothing is fetched. The external trust scope cannot even be switched on. |
 | `5T … XY` | `supervised` | Every fetched page passes the Academy's readiness filter and harm screen, then the Heart's Active Inference value gate, before a single word becomes experience. Refusals are logged as autonomous choices with the reason. |
-| `≥ XY` | `open` | The academy stops reading over its shoulder. The seed judges for itself and can still decline. |
+| `≥ XY` | `open` | The academy stops reading over its shoulders. The seed judges for itself and can still decline. With a stretched `XY` (100T, 1Q) supervised study simply lasts longer — the 5T gate never moves. |
 
 Study is driven by the seed's own curiosity: the query comes from the coined
 Mentalese symbols it uses most, and a read is triggered on a slow background
@@ -606,7 +646,7 @@ Three views, all fed by one SSE stream:
 | POST | `/api/seeds/<id>/sleep` | consolidate, coin symbols, report `sleep_depth` |
 | POST | `/api/seeds/<id>/contemplate` | one quiet thought wave with no input |
 | POST | `/api/seeds/<id>/greet` | spontaneous greeting |
-| POST | `/api/seeds/<id>/config` | `{x_params, xy_params, z_params}` |
+| POST | `/api/seeds/<id>/config` | `{x_params, y_params, xy_params, z_params}`; each accepts `50000000000`, `"50B"`, `"100T"` or `"1Q"` (1M … 10Q) |
 | POST | `/api/seeds/<id>/nurture` | `{source:"womb"\|"pathway"\|"auto", docs:n}` |
 | POST | `/api/seeds/<id>/body` | generate body + mini-app HTML |
 | POST | `/api/seeds/<id>/rename` | `{name}` |
@@ -690,6 +730,7 @@ automatically on Termux.
 | `SEEDMIND_HOST` | `127.0.0.1` | bind address |
 | `SEEDMIND_X_PARAMS` | `50000000000` | default womb exit threshold (50B) |
 | `SEEDMIND_Z_PARAMS` | `15000000000000` | maturity lock for organ forging (15T) |
+| `SEEDMIND_ARC_CEILING` | `10000000000000000` | highest threshold the API accepts (10Q) |
 | `SEEDMIND_TEST_MODE` | `0` | enables `/advance` and `/tick` for tests and demos |
 | `SEEDMIND_Y_PARAMS` | `1000000000000` | default academy entry threshold (1T) |
 | `SEEDMIND_XY_PARAMS` | `15000000000000` | default graduation threshold (15T) |

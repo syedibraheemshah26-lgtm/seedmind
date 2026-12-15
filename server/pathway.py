@@ -382,6 +382,24 @@ _BANKS = {
         "a hospital rota", "a bus route", "a farm irrigation line", "a library catalogue",
         "a radio network", "a harbour crane", "a school timetable", "a market supply chain",
     ],
+    "datum": [
+        "a list of readings", "an array of samples", "a table of names and scores",
+        "a struct of three fields", "a queue of pending jobs", "a map from words to counts",
+        "a ring buffer of frames", "a sorted array of timestamps", "a linked list of orders",
+        "a set of live sessions", "a tree of nested comments", "a stack of undo records",
+    ],
+    "metric": [
+        "latency", "the error rate", "the memory high-water mark", "throughput",
+        "tail latency", "the number of retries", "the time spent in the copy",
+        "the rate of cache misses", "the cost per request", "the size of the queue",
+    ],
+    "bug": [
+        "an off-by-one in the loop bound", "a null dereference", "a refcount that never drops",
+        "an integer overflow in the length field", "a stale cache entry",
+        "a race on the shutdown flag", "a buffer written past its end",
+        "a float compared with ==", "a lock taken in the wrong order",
+        "a file handle left open", "a retry that duplicates the write",
+    ],
 }
 
 
@@ -390,45 +408,71 @@ def _pick(rng: random.Random, key: str) -> str:
 
 
 def _band_frames(level: float) -> tuple[str, ...]:
+    """Distinct prose shapes per depth band. No shape repeats across bands.
+
+    Each band mixes observation, dialogue, a small procedure and a piece of
+    reasoning, so a passage never reads like a fill-in-the-blank. From early
+    childhood the shapes carry real engineering: functions that do one thing,
+    failing tests, memory that is freed twice, locks that are held too long.
+    """
     if level < 0.18:
         return (
             "{agent} {act} {thing} in {place}. It is {quality}, and {agent2} {act2}.",
             "{agent} finds {thing} in {place}. {thing2} feels {quality} in the hand.",
-            "{agent} sits in {place} with {thing}. Nothing is urgent, so {agent2} {act2}.",
-            "{agent} {act} {thing2} until it is {quality}. Then {agent} rests.",
             "In {place}, {agent} shares {thing} with {agent2}. Both feel {feeling}.",
+            "{agent} sorts {thing} into two piles: one for {place}, one to keep. Sorting by hand is slow, and {agent} likes it that way.",
+            "{agent} watches {agent2} {inf} {thing} once, then tries alone. The first try is {quality}; the second is better.",
+            "Rain on {place} makes {thing} {quality}. {agent} waits under cover with {agent2} until it passes.",
+            "{agent} counts {thing} by pointing at each one. The count comes out the same every time, which is the first small proof.",
+            "{agent} asks why {thing} is {quality}. Nobody knows, so they look together and find one clue.",
         )
     if level < 0.36:
         return (
             "{agent} wants to {inf} {thing}, but {agent2} needs it first. They agree on an order and both feel {feeling}.",
-            "{agent} {act} {thing} in {place} and asks {agent2} to check the work. The check finds one loose part, so they fix it together.",
-            "{agent} notices that {thing2} is {quality}. Instead of guessing, {agent} {act} it slowly and writes down what changed.",
-            "{agent} and {agent2} disagree about how to {inf} {thing}. They take turns explaining, and the disagreement shrinks to one small question.",
             "When {thing} breaks in {place}, {agent} does not hide it. {agent} says what happened, and {agent2} helps repair it.",
+            "{agent} gives each of {thing2} a name. Naming them makes the next question easier: which one is {quality}?",
+            "{agent} writes three steps on a slate: pick up {thing}, {inf} it, put it back. {agent2} follows the steps and the work goes faster.",
+            "{agent} repeats the same small task until it is {quality}. Repetition, {agent} decides, is how hands learn what words cannot teach.",
+            "{agent} puts {thing2} in a row by size, smallest first. The row is a rule, and anyone can check it.",
+            "Two of {thing2} look alike. {agent} finds one difference, marks it, and the mistake disappears.",
+            "{agent} asks {agent2} to check the work. The check finds one loose part, so they fix it together.",
         )
     if level < 0.55:
         return (
             "{agent} asks: if {thing} is {quality}, what must also be true? {agent2} answers that {thing2} would have to hold, and they test the claim in {place}.",
             "{agent} {act} {thing} and gets an odd result. Rather than assume an error, {agent} changes one variable at a time until the cause is clear.",
-            "{agent2} claims {concept} explains the failure. {agent} asks for a case where it would not, and the two of them find a boundary.",
+            "{agent} writes a short function that does one thing: it takes {datum} and returns the largest value. The name says exactly that, so {agent2} can use it without asking.",
+            "{agent} copies the same three lines into four places. {agent2} asks what happens when the rule changes, and {agent} replaces the copies with one function.",
+            "{agent} steps through {code} line by line. The printout shows the loop running one time too many, so {agent} fixes the bound and checks the smallest case again.",
+            "{agent} walks {datum} one item at a time and stops at the first match. Later {agent} wonders whether stopping early is fair to the rest of the list.",
             "In {place}, {agent} must choose between speed and care. {agent} names the cost of each, then picks the one that can be undone.",
-            "{agent} teaches {agent2} to {inf} {thing} by doing it once slowly, then watching. Mistakes are treated as information, not shame.",
+            "{agent} measures {thing2} twice and gets two answers. Instead of keeping the friendlier one, {agent} writes down both and looks for what changed.",
+            "{agent} renames {thing} so the name says what it is. Nothing else changes, and {agent2} stops asking what it means.",
+            "{agent} teaches {agent2} to {inf} {thing} by doing it once slowly, then watching. Mistakes are treated as information, not as failure.",
         )
     if level < 0.72:
         return (
             "{system} fails whenever demand spikes. {agent} traces the path from intake to output, finds {concept}, and adds {concept2} where the queue grows.",
             "{agent} inherits {code}. The symptom is intermittent, so {agent} writes a test that fails every time before touching the code.",
-            "{agent} must {inf} {thing} while {system} keeps running. {agent} stages the change, measures {concept}, and rolls back the moment the signal worsens.",
             "{agent2} proposes a shortcut through {concept}. {agent} asks what breaks if two requests arrive at once, and the shortcut is rewritten as a queue.",
-            "In {place}, {agent} documents why {thing2} is {quality}, so the next person does not have to rediscover the reason from a failing build.",
+            "{agent} keeps {datum} in a hash table keyed by name. Lookup drops from a scan to a single step, and {agent} writes down why the keys must stay immutable.",
+            "{agent} frees {thing} twice in {code}. The second free corrupts the heap, so {agent} sets the pointer to null after the first and adds a check.",
+            "Two threads touch {datum} at once. {agent} adds a lock, measures {metric}, finds the lock held too long, and narrows it to the one field that needs it.",
+            "{agent} compares two algorithms on the same {datum}: one sorts by repeated scans, the other splits and merges. The second wins as the input grows, and {agent} checks where the curves cross.",
+            "{agent} designs a small API: one call to open, one to read, one to close. Every error has a name, so {agent2} can use it without reading the body.",
+            "{agent} models {system} as energy moving between stores. Adding heat raises {metric}, the losses show up as {concept}, and the bookkeeping closes.",
         )
     if level < 0.88:
         return (
             "{agent} debugs {code}. The fix looks obvious, but {agent} first reproduces the bug, writes the smallest failing case, then proves the fix removes it without changing behaviour elsewhere.",
             "{system} has two goals that pull apart: throughput and safety. {agent} models the trade-off as {concept}, measures both sides, and states plainly which one the design favours.",
-            "{agent} finds that {concept} was assumed everywhere but never written down. {agent} makes the assumption explicit in one place and lets the tests hold it.",
-            "{agent2} argues that {concept2} will make the system faster. {agent} builds the smallest benchmark, and the numbers show a gain that vanishes under real load.",
+            "{agent} finds {concept} was assumed everywhere but never written down. {agent} makes the assumption explicit in one place and lets the tests hold it.",
+            "{agent2} argues that {concept2} will make {system} faster. {agent} builds the smallest benchmark, and the numbers show a gain that vanishes under real load.",
             "{agent} rewrites {code} into smaller pieces, keeps the public behaviour identical, and deletes more lines than were added.",
+            "{agent} profiles {system} and finds {metric} spent in a copy nobody needed. Removing the copy changes nothing visible and everything measurable.",
+            "{agent} lays out {datum} so each record fits one cache line. The loop gets faster without changing a single instruction, and {agent} explains why to {agent2}.",
+            "{agent} writes {bug} down as a failing test before fixing it. The test stays in the suite as a guard, and {agent} notes what the guard cannot catch.",
+            "{agent} checks a claim from {place} against three sources that disagree. {agent} reports the disagreement rather than the average, because the gap is the finding.",
         )
     return (
         "{agent} faces a decision in {place} with no clean answer. Helping {agent2} now costs {thing}, and refusing protects the work but leaves {agent2} alone. {agent} names both costs aloud before choosing, and accepts that the choice can be revisited.",
@@ -437,6 +481,9 @@ def _band_frames(level: float) -> tuple[str, ...]:
         "{agent} must {inf} {thing} under uncertainty. Instead of pretending to be sure, {agent} states the confidence, the cost of being wrong, and the cheapest experiment that would settle it.",
         "{agent2} asks {agent} to hide a mistake. {agent} refuses gently, explains what the mistake cost, and offers to fix it in the open so the trust survives.",
         "{agent} builds a small tool that anyone can inspect. It is slower than the clever version, but {agent} chooses clarity because others will maintain it long after the cleverness fades.",
+        "{agent} reviews ten calls it made last month. Two were wrong, and both were wrong in the same direction, so {agent} writes the pattern down and slows the next call.",
+        "{agent} could ship {system} now or wait for one more test. {agent} ships, watches {metric} for a week, and keeps the rollback one command away.",
+        "{agent} disagrees with {agent2} about {concept}. They write both predictions down before checking, and whoever is wrong updates the shared notes.",
     )
 
 
@@ -456,23 +503,28 @@ def _sentence_case(text: str) -> str:
 class Weaver:
     """Composes never-repeating passages at a requested depth."""
 
+    RECENT = 512
+
     def __init__(self, seed: int) -> None:
         self.rng = random.Random(seed)
+        self._recent: list[str] = []
+        self._seen: set[str] = set()
 
     def passage(self, level: float, theme: str | None = None) -> dict:
         level = max(0.0, min(1.0, float(level)))
-        frame = self.rng.choice(_band_frames(level))
         rng = self.rng
-        text = frame.format(
-            agent=_pick(rng, "agent"), agent2=_pick(rng, "agent2"),
-            place=_pick(rng, "place"), thing=_pick(rng, "thing"),
-            thing2=_pick(rng, "thing"), quality=_pick(rng, "quality"),
-            act=_pick(rng, "act"), act2=_pick(rng, "act2"),
-            feeling=_pick(rng, "feeling"), concept=_pick(rng, "concept"),
-            concept2=_pick(rng, "concept"), code=_pick(rng, "code"),
-            system=_pick(rng, "system"), inf=_pick(rng, "inf"),
-        )
-        text = _sentence_case(text)
+        text = ""
+        for _ in range(8):
+            values = {key: _pick(rng, key) for key in _BANKS}
+            values["thing2"] = _pick(rng, "thing")
+            values["concept2"] = _pick(rng, "concept")
+            text = _sentence_case(rng.choice(_band_frames(level)).format(**values))
+            if text not in self._seen:
+                break
+        self._recent.append(text)
+        self._seen.add(text)
+        if len(self._recent) > self.RECENT:
+            self._seen.discard(self._recent.pop(0))
         return {"text": text, "complexity": level, "theme": theme or "open",
                 "source": "weaver", "generated": True}
 

@@ -76,16 +76,27 @@
           </div>
 
           <div class="sliders">
-            <label>Womb exit X <output id="x-out">50B</output>
+            <label>Womb exit X
+              <input id="x-num" class="num" inputmode="decimal" autocomplete="off" spellcheck="false" value="50B">
               <input id="x-slider" type="range" min="0" max="1000" value="746">
             </label>
-            <label>Academy entry Y <output id="y-out">1T</output>
+            <label>Academy entry Y
+              <input id="y-num" class="num" inputmode="decimal" autocomplete="off" spellcheck="false" value="1T">
               <input id="y-slider" type="range" min="0" max="1000" value="890">
             </label>
-            <label>Graduation XY <output id="xy-out">15T</output>
+            <label>Graduation XY
+              <input id="xy-num" class="num" inputmode="decimal" autocomplete="off" spellcheck="false" value="15T">
               <input id="xy-slider" type="range" min="0" max="1000" value="978">
             </label>
           </div>
+          <div class="milestones-row" id="milestones">
+            <span><b id="ms-cortex">50B</b> cortex</span>
+            <span><b id="ms-speech">250B</b> fluent speech</span>
+            <span><b id="ms-web">5T</b> supervised web</span>
+            <span><b id="ms-forge">15T</b> forging</span>
+            <span><b id="ms-grad">15T</b> graduation</span>
+          </div>
+          <p class="muted small" id="ms-note">Milestones follow real maturity. Stretching graduation lengthens the Academy; it never delays speech, the cortex or supervised study.</p>
 
           <div class="cycle-strip">
             <div class="cycle-head">
@@ -245,7 +256,10 @@
 
         <div class="panel span2">
           <div class="panel-head"><h3>Living state</h3>
-            <span class="muted" id="cycle-indicator">awake</span></div>
+            <div class="head-actions">
+              <button id="pause-btn" class="btn pause-top">Pause growth</button>
+              <span class="muted" id="cycle-indicator">awake</span>
+            </div></div>
           <div id="growth-badge" class="growth-badge hidden">⏸ Growth paused — chat still works</div>
           <div class="meters">
             <div class="meter"><label>free energy <b id="m-fe">0.50</b></label><div class="bar"><i id="bar-fe"></i></div></div>
@@ -272,7 +286,6 @@
           </div>
           <div class="actions">
             <button id="sleep-btn" class="btn">Sleep &amp; consolidate</button>
-            <button id="pause-btn" class="btn">Pause growth</button>
             <button id="nurture-btn" class="btn">Feed one batch</button>
             <span id="dream" class="dream"></span>
           </div>
@@ -317,7 +330,8 @@
           <div class="forge-row">
             <input id="org-input" placeholder="input for the selected organ…" autocomplete="off">
           </div>
-          <label class="cx-cap">Maturity lock Z <output id="z-out">15T</output>
+          <label class="cx-cap">Maturity lock Z
+            <input id="z-num" class="num" inputmode="decimal" autocomplete="off" spellcheck="false" value="15T">
             <input id="z-slider" type="range" min="0" max="1000" value="1000">
           </label>
         </div>

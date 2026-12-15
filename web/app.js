@@ -32,12 +32,59 @@
   /* ---------------------------------------------------------------- utils */
   const fmt = (n) => {
     n = Number(n) || 0;
+    if (n >= 1e15) return (n / 1e15).toFixed(2).replace(/\.00$/, "") + "Q";
     if (n >= 1e12) return (n / 1e12).toFixed(2).replace(/\.00$/, "") + "T";
     if (n >= 1e9) return (n / 1e9).toFixed(2).replace(/\.00$/, "") + "B";
     if (n >= 1e6) return (n / 1e6).toFixed(2).replace(/\.00$/, "") + "M";
     if (n >= 1e3) return (n / 1e3).toFixed(1).replace(/\.0$/, "") + "k";
     return String(n);
   };
+
+  /* Thresholds are typed as well as dragged: 50B, 1T, 100T, 1Q or raw digits. */
+  const COUNT_UNITS = { k: 1e3, m: 1e6, b: 1e9, t: 1e12, q: 1e15 };
+  const ARC_MIN = 1e6;
+  const ARC_MAX = 1e16;
+  function parseCount(v) {
+    if (typeof v === "number") return v;
+    const text = String(v || "").trim().toLowerCase().replace(/[,_ ]/g, "");
+    const m = text.match(/^([0-9]*\.?[0-9]+)([kmbtq]?)$/);
+    if (!m) return NaN;
+    return Math.round(parseFloat(m[1]) * (COUNT_UNITS[m[2]] || 1));
+  }
+  function fmtHorizon(p) {
+    p = Math.max(0, Number(p) || 0);
+    for (const [v, u] of [[1e15, "Q"], [1e12, "T"], [1e9, "B"], [1e6, "M"]]) {
+      if (p >= v) {
+        const n = p / v;
+        return (n >= 100 ? n.toFixed(0) : n >= 10 ? n.toFixed(1) : n.toFixed(2))
+          .replace(/\.0+$/, "") + u;
+      }
+    }
+    return String(Math.round(p));
+  }
+  function setNum(sel, p) {
+    const el = $(sel);
+    if (el && document.activeElement !== el) el.value = fmtHorizon(p);
+  }
+
+  /* The milestones are absolute; the arc is whatever the user chose. */
+  function renderMilestones(s) {
+    const h = s?.horizon || {};
+    const p = Number(s?.params) || 0;
+    const rows = [
+      ["#ms-cortex", h.cortex, "cortex"],
+      ["#ms-speech", h.speech, "fluent speech"],
+      ["#ms-web", h.web, "supervised web"],
+      ["#ms-forge", h.forge, "forging"],
+      ["#ms-grad", h.graduation, "graduation"],
+    ];
+    for (const [sel, value] of rows) {
+      const el = $(sel);
+      if (!el || !value) continue;
+      el.textContent = fmtHorizon(value);
+      el.parentElement?.classList.toggle("reached", p >= Number(value));
+    }
+  }
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -245,9 +292,10 @@
       $("#y-slider").value = String(paramsToSlider(s.y_params || s.x_params));
       $("#xy-slider").value = String(paramsToSlider(s.xy_params));
     }
-    $("#x-out").textContent = fmt(s.x_params);
-    $("#y-out").textContent = fmt(s.y_params || s.x_params);
-    $("#xy-out").textContent = fmt(s.xy_params);
+    setNum("#x-num", s.x_params);
+    setNum("#y-num", s.y_params || s.x_params);
+    setNum("#xy-num", s.xy_params);
+    renderMilestones(s);
 
     if (s.pace != null && document.activeElement !== $("#pace-slider")) {
       $("#pace-slider").value = String(paceToSlider(s.pace));
@@ -312,7 +360,7 @@
     const pauseBtn = $("#pause-btn");
     if (pauseBtn) {
       pauseBtn.textContent = paused ? "Resume growth" : "Pause growth";
-      pauseBtn.classList.toggle("primary", paused);
+      pauseBtn.classList.toggle("paused", paused);
     }
     const badge = $("#growth-badge");
     if (badge) badge.classList.toggle("hidden", !paused);
@@ -1151,7 +1199,7 @@
     $("#forge-purpose").disabled = !o.forging;
     const z = $("#z-slider");
     if (z && document.activeElement !== z) z.value = String(paramsToSlider(o.z_params || s?.xy_params || 1e12));
-    $("#z-out").textContent = fmt(o.z_params || s?.xy_params || 1e12);
+    setNum("#z-num", o.z_params || s?.xy_params || 1e12);
   }
 
   async function runOrgan(name) {
@@ -1171,9 +1219,9 @@
     if (el) el.style.width = clamp(Number(v) || 0, 0, 1) * 100 + "%";
   }
 
-  /* Slider spans 1M .. 8T on a log scale. */
+  /* Slider spans 1M .. 10Q on a log scale; the typed box accepts any value. */
   const SLIDER_LO = 6;
-  const SLIDER_HI = Math.log10(25e12);
+  const SLIDER_HI = Math.log10(1e16);
   function paramsToSlider(p) {
     p = Math.max(1e6, Number(p) || 1e6);
     return clamp(Math.round(((Math.log10(p) - SLIDER_LO) / (SLIDER_HI - SLIDER_LO)) * 1000), 0, 1000);
@@ -1566,8 +1614,18 @@
         toast("Maturity lock Z: " + fmt(sliderToParams($("#z-slider").value)));
       } catch (e) { toast("Z update failed: " + e.message); }
     }, 450);
-    $("#z-slider").oninput = () => { $("#z-out").textContent = fmt(sliderToParams($("#z-slider").value)); };
+    $("#z-slider").oninput = () => { setNum("#z-num", sliderToParams($("#z-slider").value)); };
     $("#z-slider").onchange = commitZ;
+    $("#z-num").onchange = () => {
+      const p = parseCount($("#z-num").value);
+      if (!isFinite(p) || p < ARC_MIN || p > ARC_MAX) {
+        toast("Type 1M … 10Q, e.g. 50T or 1Q");
+        refreshState();
+        return;
+      }
+      $("#z-slider").value = String(paramsToSlider(p));
+      commitZ();
+    };
 
     ["sandbox", "workspace", "external"].forEach((scope) => {
       $("#trust-" + scope).onchange = async (e) => {
@@ -1622,15 +1680,41 @@
       } catch (e) { toast("pace failed: " + e.message); }
     }, 300);
 
-    [["#x-slider", "#x-out"], ["#y-slider", "#y-out"], ["#xy-slider", "#xy-out"]]
-      .forEach(([sel, out]) => {
+    [["#x-slider", "#x-num", "x_params"], ["#y-slider", "#y-num", "y_params"],
+     ["#xy-slider", "#xy-num", "xy_params"]]
+      .forEach(([sel, numSel, field]) => {
         const el = $(sel);
         if (!el) return;
         el.oninput = () => {
           S.slidersTouched = true;
-          $(out).textContent = fmt(sliderToParams(el.value));
+          setNum(numSel, sliderToParams(el.value));
         };
         el.onchange = commitSliders;
+        const num = $(numSel);
+        if (!num) return;
+        // A typed horizon is exact: send only that field, so the other two
+        // keep the precision the user chose instead of the slider's rounding.
+        num.onchange = async () => {
+          const p = parseCount(num.value);
+          if (!isFinite(p) || p < ARC_MIN || p > ARC_MAX) {
+            toast("Type 1M … 10Q, e.g. 250B, 100T or 1Q");
+            refreshState();
+            return;
+          }
+          el.value = String(paramsToSlider(p));
+          S.slidersTouched = false;
+          const body = { [field]: p };
+          // A lock that was sitting exactly on graduation is tracking it, so
+          // it follows: shortening the academy also brings forging back in.
+          if (field === "xy_params" && S.snap?.z_params === S.snap?.xy_params) {
+            body.z_params = p;
+          }
+          try {
+            await post(`/api/seeds/${S.id}/config`, body);
+            await refreshState();
+            toast(`${field.replace("_params", "").toUpperCase()} = ${fmtHorizon(p)}`);
+          } catch (e) { toast("config failed: " + e.message); }
+        };
       });
 
     const grit = $("#grit-slider");

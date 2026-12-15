@@ -45,12 +45,20 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   already in the ring. Pass a *varying* `rng_seed` per call - a fixed seed
   replays the same candidate sequence and defeats the ring.
 * `data/*.txt` are authored corpora; `pathway.Weaver` composes the unbounded
-  remainder. Both are fed through the same value filter.
+  remainder. Both are fed through the same value filter. The Weaver has 53
+  distinct shapes over six bands; keep every new frame structurally different
+  and keep engineering (functions, tests, memory ownership, locks, API design)
+  in the childhood bands, not only the academy ones. Avoid `RISK_MARKERS`
+  words in frames (a `shame` in a template silently blocks it in the womb).
 * Values are hyperbolic attractor basins. Judgment is free energy, not prompt
   rules. Harmful input must produce low harmony / high free energy and be
   declined by the seed itself.
 * Speech is synthesised, never templated. `sm_speech_age()` derives
-  infant/toddler/child/fluent from parameter mass; `sm_speak()` composes from
+  infant/toddler/child/fluent/adult from absolute parameter counts
+  (`SM_SPEECH_CHILD_PARAMS` 250B, `SM_SPEECH_ADULT_PARAMS` 5T). Never scale
+  these by `xy_params`: stretching graduation must not delay speech. The
+  cortex gate is likewise `SM_CORTEX_AWAKE_PARAMS` (50B) or womb exit,
+  whichever comes first; `sm_speak()` composes from
   the learned phrase-trigram graph, Mentalese glyphs, causal rules, value
   basins and mood; `sm_reply` re-rolls against `history[]` / `last_variant[]`
   and `sm_echoes()` rejects any reply that repeats a four-word run of the
@@ -85,7 +93,9 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   measured, not estimated; re-measure before changing either constant.
 * Stage thresholds live in `seed_meta.json` (`x_params` = 50B, `y_params` = 1T,
   `xy_params` = 15T, `z_params` = 15T by default) and are mirrored into the engine
-  via `config`. There are **four** stages - womb, child, academy, graduated -
+  via `config`. Any of them may be set up to `ARC_CEILING` (10Q); `/config`
+  accepts `"1Q"`/`"100T"` strings via `parse_count()`, and `repair_thresholds()`
+  forces `z_params >= xy_params` so forging stays locked for the whole academy. There are **four** stages - womb, child, academy, graduated -
   and they are read-outs of one continuous curve, never switches.
   `migrate_defaults()` only lifts untouched defaults (the old 50M/500M pair and
   the old 1T and 5T graduations) so a user's chosen thresholds are never
