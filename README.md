@@ -334,10 +334,31 @@ other are classified as **bystanders** and never interrupt, and the seed's
 attention stays low. Nothing is transcribed and no audio is stored.
 
 **Vision** — the browser sends *frame deltas*, never images: motion energy,
-presence, salience, a motion vector and one 48-bit luminance hash of the face
-region. `core/seed_vision.c` turns that into `moving friend`, `stranger
+presence, salience, a motion vector, one 48-bit luminance hash of the face
+region, and a **4x3 region grid** of mean luminance plus per-region edge
+motion. `core/seed_vision.c` turns that into `moving friend`, `stranger
 watching`, `still room` and so on, recognises the companion's face and mints a
 glyph per scene.
+
+The same grid gives it *space*: region spread and contour transitions produce
+`detail`, `contours`, `depth` and the sampling rate it asks the browser for.
+Those are read-outs of capacity, not stage switches, and nothing is capped —
+a 50B seed samples a 2x2 grid at 14 Hz, a graduated seed reads the full 4x3 at
+20 Hz, and the client paces itself to whatever rate the organ publishes. A
+shared screen (`Watch screen`, `getDisplayMedia`) rides the identical path with
+`source: screen`, so a tab or desktop is perceived as layout and contours
+rather than pixels. Graduated seeds with the external trust scope can also run
+the native `screen_organ`, which reads window titles and geometry through
+allowlisted tools (`wmctrl -lG`, System Events, PowerShell) and feeds the same
+grid in.
+
+**Visual self-practice** — the eye also trains itself. From cortex awakening
+(50B) upward, `sm_vision_practice()` draws one of twelve shapes into its own
+region grid, looks at it, and coins a Mentalese glyph the first time it meets
+it, so the seed has an internal visual vocabulary before it ever opens a
+camera. Each cycle costs microseconds (`practice_ms` is reported), it pauses
+while a real stream is feeding the organ, and it never touches the companion
+face anchor.
 
 **Voice** — there is no text-to-speech stage and no audio model on disk. A reply
 is compiled into Mentalese glyphs, each glyph's **English gloss is mapped to
@@ -663,13 +684,14 @@ Three views, all fed by one SSE stream:
 | POST | `/api/seeds/<id>/pace` | `{pace}` 0.25 … 5 growth speed |
 | POST | `/api/seeds/<id>/organs/trust` | `{sandbox, workspace, external}` trust scopes |
 | POST | `/api/seeds/<id>/audio` | `{pcm, rate}` raw PCM → Mentalese hearing |
-| POST | `/api/seeds/<id>/vision` | `{motion, presence, salience, dx, dy, face}` frame deltas |
+| POST | `/api/seeds/<id>/vision` | `{motion, presence, salience, dx, dy, face, cell?, edge?, source?}` frame deltas + region grid |
+| POST | `/api/seeds/<id>/vision_practice` | `{cycles}` → let the visual cortex imagine `n` shapes now |
 | POST | `/api/seeds/<id>/voice` | `{text}` → whole utterance `pcm` (drained from the tract) |
 | POST | `/api/seeds/<id>/speech` | `{text}` → `plan` words, `ipa` phonemes, `artic`, `frame_ms: 40` |
 | POST | `/api/seeds/<id>/speech_frame` | one 40 ms frame: `pcm`, `ph`, `f0`, `f1`, `f2`, `voicing`, `noise`, `active`, `interjects`, `yield` |
 | POST | `/api/seeds/<id>/speech_stop` | silence the tract |
 | GET | `/api/seeds/<id>/speech/stream?text=` | SSE, one `data:` event per 40 ms frame |
-| POST | `/api/seeds/<id>/sensors` | `{mic_permission?, cam_permission?, mic_live?, cam_live?}` |
+| POST | `/api/seeds/<id>/sensors` | `{mic_permission?, cam_permission?, mic_live?, cam_live?, screen_live?}` |
 | POST | `/api/seeds/<id>/practice` | `{samples?}` autonomous phonetic self-practice, no mic |
 | POST | `/api/seeds/<id>/bond_voice` | `{pcm, rate}` bond my voice; `{clear:1}` to forget it |
 | GET | `/api/sensors` | detected hardware, permissions, browser capabilities |

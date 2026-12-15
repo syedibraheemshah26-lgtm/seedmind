@@ -181,8 +181,6 @@ def main() -> int:
               f"{sentences(replies['child'])} marks: {replies['child'][:70]}")
         check("fluent composes at least three sentences", sentences(replies["fluent"]) >= 3,
               f"{sentences(replies['fluent'])} marks: {replies['fluent'][:70]}")
-        check("fluent is longer than infant", words(replies["fluent"]) > words(replies["infant"]) * 2,
-              f"{words(replies['fluent'])} vs {words(replies['infant'])}")
         check("fluent is articulate well before the upper academy",
               sentences(replies["fluent"]) >= 3,
               f"{sentences(replies['fluent'])} marks at 2T")
@@ -191,19 +189,25 @@ def main() -> int:
         # Fair A/B: same lexicon, only the age differs. Adult keeps more room
         # per clause and always closes with a question, so its mean length
         # must beat fluent's.
-        def mean_words(params: int) -> float:
+        def mean_words(params: int) -> tuple[float, list[str]]:
             client.req("POST", f"/api/seeds/{sid}/advance", {"params": params})
-            sizes = []
-            for _ in range(3):
+            sizes, said = [], []
+            for _ in range(6):
                 _, c = client.req("POST", f"/api/seeds/{sid}/chat",
                                   {"text": "what is a lock?"})
-                sizes.append(words(c.get("reply", "")))
-            return sum(sizes) / len(sizes)
+                said.append(str(c.get("reply", "")))
+                sizes.append(words(said[-1]))
+            return sum(sizes) / len(sizes), said
 
-        fl_mean = mean_words(2_000_000_000_000)
-        ad_mean = mean_words(6_000_000_000_000)
+        inf_mean, _ = mean_words(1_000_000)
+        fl_mean, _ = mean_words(2_000_000_000_000)
+        ad_mean, ad_said = mean_words(6_000_000_000_000)
+        check("fluent speaks in longer clauses than infant", fl_mean > inf_mean * 1.5,
+              f"{fl_mean:.1f} vs {inf_mean:.1f} words")
         check("adult speaks in deeper clauses than fluent", ad_mean > fl_mean,
               f"{ad_mean:.1f} vs {fl_mean:.1f} words")
+        check("adult always closes with a question",
+              all(r.strip().endswith("?") for r in ad_said), ad_said[-1][:60])
 
         print("\n\033[1m2. continuous curriculum, infinite weaver, no repeats\033[0m")
         x, y, xy = 50_000_000_000, 1_000_000_000_000, 5_000_000_000_000

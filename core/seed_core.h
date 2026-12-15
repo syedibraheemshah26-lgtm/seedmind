@@ -370,6 +370,56 @@ typedef struct {
     char scene[32];
 } sm_vision;
 
+/* ---- one frame, many regions -------------------------------------------
+ * A frame is a handful of measurements plus a coarse luminance/edge grid.
+ * Nothing here is a picture: the client reduces what it sees before anything
+ * leaves the browser, and the engine never stores an image. */
+#define SM_SEEN_MAX 16
+#define SM_SEEN_CAMERA 0u
+#define SM_SEEN_SCREEN 1u
+#define SM_SEEN_PRACTICE 2u
+
+typedef struct {
+    float motion;
+    float presence;
+    float salience;
+    float dx;
+    float dy;
+    uint64_t face;                /* 48-bit face-region hash, 0 when absent */
+    int cells;                    /* region cells supplied, 0..SM_SEEN_MAX */
+    float cell[SM_SEEN_MAX];      /* per-region luminance 0..1 */
+    float edge[SM_SEEN_MAX];      /* per-region contour energy 0..1 */
+    int form;                     /* imagined shape id, -1 for a real frame */
+    uint8_t source;               /* SM_SEEN_* */
+} sm_frame;
+
+/* The visual organ's own continuous state. Detail, grid and sampling rate are
+ * read-outs of capacity and of what the frame carries, never stage switches,
+ * and there is no ceiling: a grown seed simply sees finer. */
+typedef struct {
+    uint32_t frames;              /* frames seen through sm_see() */
+    uint32_t screen_frames;       /* frames that came from a desktop or window */
+    uint32_t practice_cycles;     /* imagination cycles run */
+    uint32_t contours;            /* contour transitions detected */
+    uint32_t glyphs;              /* visual symbols invented from practice */
+    uint32_t cells;               /* live region cells in the adapted grid */
+    uint32_t grid_w;
+    uint32_t grid_h;
+    uint32_t world_nodes;         /* nodes pushed into the world cluster */
+    uint32_t form_mask;           /* which imagined forms have a name yet */
+    float detail;                 /* 0..1 adapted spatial detail */
+    float depth;                  /* 0..1 inferred depth spread */
+    float novelty;                /* 0..1 surprise of the last frame */
+    float rate;                   /* adapted sampling rate, Hz */
+    float practice_ms;            /* measured cost of the last practice cycle */
+    float cell[SM_SEEN_MAX];
+    float edge[SM_SEEN_MAX];
+    uint64_t pattern;             /* quantised layout hash of the last frame */
+    uint8_t source;               /* last frame's origin */
+    char glyph[SM_GLYPH_CAP];     /* last visual glyph */
+    char scene[32];
+} sm_seen;
+
 /* A continuous articulatory vocal tract. Each Mentalese glyph maps straight
  * onto muscle targets: glottal F0, formant trajectories F1-F4, breathiness,
  * nasal coupling and micro-prosody. Nothing here knows about text; the tract
@@ -452,6 +502,7 @@ typedef struct {
     uint32_t sleep_grow;      /* new branches a single consolidation may grow */
     uint32_t hot_pins;
     uint32_t stage_epoch;     /* increments on every stage crossing */
+    sm_seen seen;             /* adaptive visual organ (appended, zero = fresh) */
 } sm_brain;
 
 /* ---- tiny bounded string builder ---------------------------------------- */
@@ -596,6 +647,12 @@ uint64_t sm_audio_timbre(const sm_brain *b);
 int sm_audio_synthesize(sm_brain *b, const char *text, int16_t *out, int max_samples, int *rate);
 void sm_vision_ingest(sm_brain *b, float motion, float presence, float salience, float dx,
                       float dy, uint64_t face);
+/* The single perceptual entry point: camera, screen or imagination all arrive
+ * as one sm_frame. Practice frames never touch the companion's face anchor. */
+void sm_see(sm_brain *b, const sm_frame *f);
+/* One internal imagination cycle: synthesise a shape, see it, name it if it is
+ * new. Runs beside the growth ticks and costs microseconds. */
+void sm_vision_practice(sm_brain *b);
 /* Recompute the continuous social gradient from the senses, the bond and the
  * seed's own values. Called after every perception; never a mode switch. */
 void sm_social_update(sm_brain *b);

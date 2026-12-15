@@ -323,11 +323,15 @@ def status(meta: dict) -> dict:
     cam_perm = int(settings.get("cam_permission", PERM_AUTO))
     mic_live = bool(settings.get("mic_live"))
     cam_live = bool(settings.get("cam_live"))
+    screen_live = bool(settings.get("screen_live"))
     hardware = probe()
     # A live browser capture is itself a working sensor, even when the OS probe
     # cannot see the device (containers, remote sessions, Termux).
     mic_connected = bool(hardware.get("mic_connected")) or mic_live
     cam_connected = bool(hardware.get("cam_connected")) or cam_live
+    # A shared screen is the same visual sense, so it answers to the same
+    # camera permission: auto and always allow it, revoked closes both.
+    screen_active = resolve(cam_perm, screen_live)
     return {
         "hardware": hardware,
         "mic_connected": mic_connected,
@@ -338,8 +342,10 @@ def status(meta: dict) -> dict:
         "cam_permission_label": PERMISSION_LABELS.get(cam_perm, "auto"),
         "mic_live": mic_live,
         "cam_live": cam_live,
+        "screen_live": screen_live,
+        "screen_active": screen_active,
         "mic_active": resolve(mic_perm, mic_connected),
-        "cam_active": resolve(cam_perm, cam_connected),
+        "cam_active": resolve(cam_perm, cam_connected) or screen_active,
     }
 
 

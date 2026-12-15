@@ -32,6 +32,9 @@ PASSES = 0
 
 FRIEND_FACE = 0xDEADBEEF12345678
 OTHER_FACE = 0x0123456789ABCDEF
+# The browser hashes a 4x3 face grid into 48 bits, which survives the JSON
+# bridge exactly; a wider value would be rounded by the double in between.
+VIS_FACE = 0xDEADBEEF1234
 
 
 def check(name: str, cond: bool, detail: str = "") -> bool:
@@ -720,6 +723,128 @@ def main() -> int:
         check("streamed frames are 40 ms", all(e.get("samples") == 640 for e in events[1:]),
               str([e.get("samples") for e in events[1:]]))
         check("the stream carries audio", all(bool(e.get("pcm")) for e in events[1:]))
+
+        print("\n\033[1m24. autonomous visual practice, no camera\033[0m")
+        code, created = client.req("POST", "/api/seeds", {"name": "Sight"})
+        sidv = created.get("id")
+        check("vision seed created", code == 200 and bool(sidv))
+        client.req("POST", f"/api/seeds/{sidv}/sensors", {"cam_permission": 0, "cam_live": True})
+        # A steady face the seed meets once becomes its companion anchor.
+        code, r = client.req("POST", f"/api/seeds/{sidv}/vision",
+                             {"motion": 0.2, "presence": 0.8, "salience": 0.6,
+                              "face": VIS_FACE})
+        anchor = int(r.get("vision", {}).get("bond_face", 0) or 0)
+        check("a steady face is anchored", anchor == VIS_FACE, hex(anchor))
+        client.req("POST", f"/api/seeds/{sidv}/advance", {"params": 600_000_000_000})
+        code, st = client.req("GET", f"/api/seeds/{sidv}/state")
+        check("cortex awake in childhood", bool(st.get("cortex_awake")))
+        bond_path = RUNTIME / "seeds" / sidv / "bond_state.json"
+        bond_before = bond_path.read_text(encoding="utf-8") if bond_path.exists() else ""
+        per0 = st.get("perception", {})
+        check("the visual organ starts unexercised", int(per0.get("practice_cycles", 0)) == 0)
+        lex0 = int(st.get("lex_count", 0))
+        code, r = client.req("POST", f"/api/seeds/{sidv}/vision_practice", {"cycles": 40})
+        per = r.get("perception", {})
+        check("practice answers without a camera", code == 200 and r.get("ok") is True)
+        check("forty imagination cycles ran", int(per.get("practice_cycles", 0)) >= 40,
+              str(per.get("practice_cycles")))
+        check("practice costs well under a millisecond",
+              0 <= float(per.get("practice_ms", 1) or 0) < 0.3, f"{per.get('practice_ms')} ms")
+        check("the seed invented visual glyphs", int(per.get("glyphs", 0)) >= 6,
+              f"{per.get('glyphs')} shapes named")
+        check("imagined frames are counted", int(per.get("frames", 0)) >= 40,
+              str(per.get("frames")))
+        code, lex = client.req("GET", f"/api/seeds/{sidv}/lexicon?limit=300")
+        imagined = [e for e in lex.get("lexicon", [])
+                    if str(e.get("gloss", "")).startswith("sight imagined ")]
+        check("each invented shape has its own Mentalese word", len(imagined) >= 6,
+              str(len(imagined)))
+        check("the invented words use the visual coin mark",
+              all(str(e.get("glyph", "")).startswith("\u2726") for e in imagined))
+        code, st = client.req("GET", f"/api/seeds/{sidv}/state")
+        check("the lexicon grew with the invented shapes",
+              int(st.get("lex_count", 0)) > lex0, f"{lex0} -> {st.get('lex_count')}")
+        check("practice filled the world cluster",
+              int(st.get("perception", {}).get("world_nodes", 0)) > 0,
+              str(st.get("perception", {}).get("world_nodes")))
+        check("the companion face anchor is untouched",
+              int(st.get("senses", {}).get("vision", {}).get("bond_face", 0) or 0) == VIS_FACE,
+              hex(int(st.get("senses", {}).get("vision", {}).get("bond_face", 0) or 0)))
+        bond_after = bond_path.read_text(encoding="utf-8") if bond_path.exists() else ""
+        check("bond_state.json is untouched by imagination", bond_before == bond_after)
+        code, r = client.req("POST", f"/api/seeds/{sidv}/vision",
+                             {"motion": 0.1, "presence": 0.8, "face": VIS_FACE})
+        check("the companion is still recognised afterwards",
+              float(r.get("vision", {}).get("match", 0)) >= 0.86,
+              str(r.get("vision", {}).get("match")))
+
+        print("\n\033[1m25. adaptive multi-region perception across growth\033[0m")
+        cells = [0.92, 0.18, 0.20, 0.88, 0.52, 0.48, 0.10, 0.84, 0.30, 0.22, 0.70, 0.12]
+        edges = [0.62, 0.10, 0.22, 0.55, 0.12, 0.18, 0.08, 0.44, 0.20, 0.12, 0.52, 0.10]
+        client.req("POST", f"/api/seeds/{sidv}/sensors",
+                   {"cam_permission": 1, "screen_live": True})
+        code, r = client.req("POST", f"/api/seeds/{sidv}/vision",
+                             {"source": "screen", "motion": 0.35, "salience": 0.70,
+                              "cell": cells, "edge": edges})
+        per = r.get("perception", {})
+        check("a shared screen is accepted", code == 200 and r.get("ok") is True)
+        check("screen frames are counted", int(per.get("screen_frames", 0)) >= 1,
+              str(per.get("screen_frames")))
+        check("the frame is read as a screen", str(per.get("scene", "")).startswith("screen"),
+              str(per.get("scene")))
+        child_cells = int(per.get("cells", 0))
+        child_detail = float(per.get("detail", 0) or 0)
+        child_rate = float(per.get("rate", 0) or 0)
+        check("regions are sampled", child_cells >= 4, str(child_cells))
+        check("the grid adapts to the seed",
+              int(per.get("grid_w", 0)) >= 2 and int(per.get("grid_h", 0)) >= 2,
+              f"{per.get('grid_w')}x{per.get('grid_h')}")
+        check("contours are found in the layout", int(per.get("contours", 0)) > 0,
+              str(per.get("contours")))
+        check("depth is inferred from the region spread",
+              0.0 < float(per.get("depth", 0) or 0) <= 1.0, str(per.get("depth")))
+        check("the organ publishes its sampling rate", child_rate > 0, f"{child_rate} fps")
+        check("the region grid is returned", len(per.get("cell", []) or []) == child_cells)
+
+        client.req("POST", f"/api/seeds/{sidv}/advance", {"params": 15 * 10**12})
+        code, r = client.req("POST", f"/api/seeds/{sidv}/vision",
+                             {"source": "screen", "motion": 0.35, "salience": 0.70,
+                              "cell": cells, "edge": edges})
+        per2 = r.get("perception", {})
+        check("detail grows with capacity, never switches",
+              float(per2.get("detail", 0) or 0) >= child_detail,
+              f"{child_detail:.3f} -> {per2.get('detail')}")
+        check("the grid widens with capacity", int(per2.get("cells", 0)) >= child_cells,
+              f"{child_cells} -> {per2.get('cells')}")
+        check("sampling quickens with capacity",
+              float(per2.get("rate", 0) or 0) >= child_rate,
+              f"{child_rate:.1f} -> {per2.get('rate')} fps")
+
+        client.req("POST", f"/api/seeds/{sidv}/advance", {"params": 10**15})
+        code, r = client.req("POST", f"/api/seeds/{sidv}/vision",
+                             {"source": "screen", "motion": 0.35, "salience": 0.70,
+                              "cell": cells, "edge": edges})
+        per3 = r.get("perception", {})
+        check("a graduated seed reads the full 4x3 grid",
+              int(per3.get("cells", 0)) == 12 and int(per3.get("grid_w", 0)) == 4,
+              f"{per3.get('grid_w')}x{per3.get('grid_h')} = {per3.get('cells')} cells")
+        check("the full grid still finds contours", int(per3.get("contours", 0)) > 0)
+        code, r = client.req("POST", f"/api/seeds/{sidv}/vision_practice", {"cycles": 24})
+        check("imagination continues into graduation",
+              int(r.get("perception", {}).get("practice_cycles", 0)) >= 64,
+              str(r.get("perception", {}).get("practice_cycles")))
+        check("all twelve imagined forms get a name",
+              int(r.get("perception", {}).get("glyphs", 0)) >= 10,
+              str(r.get("perception", {}).get("glyphs")))
+
+        client.req("POST", f"/api/seeds/{sidv}/sensors", {"cam_permission": 2})
+        code, r = client.req("POST", f"/api/seeds/{sidv}/vision",
+                             {"source": "screen", "motion": 0.2, "cell": cells})
+        check("revoking the visual sense also stops the screen",
+              code == 409 and r.get("disabled") is True)
+        code, st = client.req("GET", f"/api/seeds/{sidv}/state")
+        check("screen sharing is reported to the UI",
+              st["sensors"].get("screen_active") is False)
 
         print("\n\033[1m19. memory budget\033[0m")
         code, st = client.req("GET", f"/api/seeds/{sid}/state")

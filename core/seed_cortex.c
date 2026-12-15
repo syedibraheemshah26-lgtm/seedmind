@@ -84,6 +84,13 @@ static const char *const CX_FACT_WORDS[] = {"measured", "evidence", "fact", "obs
                                             "experiment", "result", "data", "study", "record"};
 static const char *const CX_SYSTEM_WORDS[] = {"system", "network", "process", "memory", "thread",
                                               "server", "kernel", "cache", "storage", "stream"};
+/* The world cluster is where seeing lands: scenes, shapes, contours, the
+ * layout of a desktop. Without these words every frame would fall through to
+ * the language cluster and the world organ would never fill. */
+static const char *const CX_WORLD_WORDS[] = {"sight",  "scene",  "shape",   "shapes", "contour",
+                                             "depth",  "region", "regions", "layout", "grid",
+                                             "visual", "frame",  "frames",  "motion", "edge",
+                                             "light",  "surface", "horizon"};
 
 static int cx_word_in(const char *w, const char *const *set, size_t n) {
     size_t i;
@@ -95,7 +102,7 @@ static int cx_word_in(const char *w, const char *const *set, size_t n) {
 static const char *cx_classify(const char *text) {
     char w[64];
     size_t k = 0;
-    int code = 0, logic = 0, fact = 0, system = 0, values = 0;
+    int code = 0, logic = 0, fact = 0, system = 0, values = 0, world = 0;
     const char *p = text;
     for (;;) {
         unsigned char c = (unsigned char)*p;
@@ -114,6 +121,9 @@ static const char *cx_classify(const char *text) {
                 if (cx_word_in(w, CX_SYSTEM_WORDS,
                                sizeof(CX_SYSTEM_WORDS) / sizeof(CX_SYSTEM_WORDS[0])))
                     system++;
+                if (cx_word_in(w, CX_WORLD_WORDS,
+                               sizeof(CX_WORLD_WORDS) / sizeof(CX_WORLD_WORDS[0])))
+                    world++;
                 if (!strcmp(w, "care") || !strcmp(w, "kind") || !strcmp(w, "honest") ||
                     !strcmp(w, "harm") || !strcmp(w, "empathy") || !strcmp(w, "curiosity") ||
                     !strcmp(w, "trust") || !strcmp(w, "gentle"))
@@ -124,6 +134,9 @@ static const char *cx_classify(const char *text) {
         }
         p++;
     }
+    if (world >= code && world >= logic && world >= fact && world >= system &&
+        world >= values && world > 0)
+        return "world";
     if (code >= logic && code >= fact && code >= system && code >= values && code > 0) return "code";
     if (logic >= fact && logic >= system && logic >= values && logic > 0) return "logic";
     if (fact >= system && fact >= values && fact > 0) return "facts";

@@ -569,7 +569,13 @@
     }
     const camChip = $("#cam-status");
     if (camChip) {
-      camChip.textContent = sen.cam_permission === 2 ? "revoked" : sen.cam_active ? (S.camStream ? "live" : "ready") : "idle";
+      camChip.textContent = sen.cam_permission === 2
+        ? "revoked"
+        : S.screenStream
+          ? "watching screen"
+          : sen.cam_active
+            ? (S.camStream ? "live" : "ready")
+            : "idle";
       camChip.classList.toggle("ok", !!sen.cam_active);
       camChip.classList.toggle("alert", sen.cam_permission === 2);
     }
@@ -577,6 +583,9 @@
     if (micBtn) micBtn.textContent = S.micStream ? "Stop listening" : "Listen";
     const camBtn = $("#cam-btn");
     if (camBtn) camBtn.textContent = S.camStream ? "Close eyes" : "Open eyes";
+    const screenBtn = $("#screen-btn");
+    if (screenBtn && !screenBtn.hidden)
+      screenBtn.textContent = S.screenStream ? "Stop watching" : "Watch screen";
     const voiceBtn = $("#voice-btn");
     if (voiceBtn) voiceBtn.textContent = "Voice: " + (S.voiceOn ? "on" : "off");
 
@@ -601,6 +610,20 @@
         visionOut.textContent = `motion ${num(vision.motion, 2)} · bond match ${num(vision.match, 2)} · pressure ${num(vision.pressure, 2)}`;
       } else {
         visionOut.textContent = sen.cam_permission === 2 ? "Camera disabled — no signal." : "No frame yet.";
+      }
+    }
+    /* What the visual organ itself reports: adapted detail, contours, depth
+     * and the sampling rate it asked the browser for. */
+    const per = (S.snap && S.snap.perception) || {};
+    const perOut = $("#perception-out");
+    if (perOut) {
+      if (per.frames) {
+        const src = ["camera", "screen", "imagination"][Number(per.source) || 0] || "camera";
+        perOut.textContent =
+          `${src} ${per.grid_w}×${per.grid_h} · detail ${num(per.detail, 2)} · contours ${per.contours || 0}` +
+          ` · depth ${num(per.depth, 2)} · ${num(per.rate, 1)} fps · imagined ${per.practice_cycles || 0}`;
+      } else {
+        perOut.textContent = "Visual cortex idle.";
       }
     }
 
@@ -765,17 +788,46 @@
         n++;
       }
     }
+    /* The multi-region grid the engine reads contours and depth from: 4x3
+     * cells of mean luminance plus how much each cell moved since last frame. */
+    const GW = 4, GH = 3;
+    const cell = [], edge = [];
+    for (let gy = 0; gy < GH; gy++) {
+      for (let gx = 0; gx < GW; gx++) {
+        let sum = 0, dsum = 0, n = 0;
+        for (let y = gy * 16; y < (gy + 1) * 16; y++) {
+          for (let x = gx * 16; x < (gx + 1) * 16; x++) {
+            const i = y * 64 + x;
+            sum += lum[i];
+            if (S.prevLum) dsum += Math.abs(lum[i] - S.prevLum[i]);
+            n++;
+          }
+        }
+        cell.push(sum / n);
+        edge.push(S.prevLum ? Math.min(1, (dsum / n) * 4) : 0);
+      }
+    }
+
     S.prevLum = lum;
     S.prevMean = mean;
-    return { motion, presence: clamp((mean - 0.05) * 1.4, 0, 1), salience, dx, dy, face };
+    return { motion, presence: clamp((mean - 0.05) * 1.4, 0, 1), salience, dx, dy, face,
+             cell, edge };
   }
 
-  async function camTick() {
-    if (!S.id || !S.camStream) return;
+  /* The engine publishes the sampling rate it wants, so the organ sharpens by
+   * asking for frames more often as the seed grows. Never a stage switch. */
+  function visionDelay() {
+    const rate = Number((S.snap?.perception || {}).rate || 4) || 4;
+    return Math.max(60, Math.min(500, Math.round(1000 / rate)));
+  }
+
+  async function visionTick() {
+    const source = S.screenStream ? "screen" : "camera";
+    if (!S.id || (!S.camStream && !S.screenStream)) return;
     const stats = frameStats();
     if (!stats) return;
     try {
-      const r = await post(`/api/seeds/${S.id}/vision`, stats);
+      const r = await post(`/api/seeds/${S.id}/vision`, { ...stats, source });
       if (r.vision) {
         const v = r.vision;
         const out = $("#vision-out");
@@ -784,13 +836,25 @@
         }
         if (S.snap) {
           S.snap.senses = { ...(S.snap.senses || {}), vision: v };
+          if (r.perception) S.snap.perception = r.perception;
           if (r.social) S.snap.social = r.social;
         }
         renderSenses();
       }
     } catch (e) {
-      if (String(e.message).includes("camera")) { stopCam(); toast("Camera is disabled."); }
+      if (String(e.message).includes("disabled")) { stopVision(); toast("Camera and screen are disabled."); }
     }
+  }
+
+  function visionLoop() {
+    if (S.visionTimer) { clearTimeout(S.visionTimer); S.visionTimer = null; }
+    const step = async () => {
+      if (!S.camStream && !S.screenStream) return;
+      await visionTick().catch(() => {});
+      if (!S.camStream && !S.screenStream) return;
+      S.visionTimer = setTimeout(step, visionDelay());
+    };
+    S.visionTimer = setTimeout(step, 0);
   }
 
   async function startCam() {
@@ -799,33 +863,77 @@
       toast("This browser has no camera capture (MediaDevices missing).");
       return;
     }
+    if (Number((S.snap?.sensors || {}).cam_permission) === 2) {
+      toast("Camera and screen are revoked — allow them in Sensory Organs first.");
+      return;
+    }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 320, height: 240 } });
+      stopVision(true);
       S.camStream = stream;
       const video = $("#cam-video");
       video.srcObject = stream;
       await video.play();
       S.prevLum = null;
       await post(`/api/seeds/${S.id}/sensors`, { cam_live: true });
-      S.camTimer = setInterval(() => { camTick().catch(() => {}); }, 280);
+      visionLoop();
       toast("Eyes open. It sees motion, presence and faces — never stored images.");
       renderSenses();
       await refreshState();
     } catch (err) {
       toast("Camera unavailable: " + (err.message || err));
-      stopCam();
+      stopVision();
     }
   }
 
-  function stopCam() {
+  /* Watch Screen: the user shares a desktop window or tab. Same frame deltas,
+   * same region grid, no screenshots kept anywhere. */
+  async function startScreen() {
+    if (!S.id) return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+      toast("This browser cannot share a screen (getDisplayMedia missing).");
+      return;
+    }
+    if (Number((S.snap?.sensors || {}).cam_permission) === 2) {
+      toast("Camera and screen are revoked — allow them in Sensory Organs first.");
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({ video: true });
+      stopVision(true);
+      S.screenStream = stream;
+      const track = stream.getVideoTracks()[0];
+      if (track) track.addEventListener("ended", () => stopVision());
+      const video = $("#cam-video");
+      video.srcObject = stream;
+      await video.play();
+      S.prevLum = null;
+      await post(`/api/seeds/${S.id}/sensors`, { screen_live: true, cam_live: true });
+      visionLoop();
+      toast("Watching the screen. It reads layout, contours and motion — never pixels.");
+      renderSenses();
+      await refreshState();
+    } catch (err) {
+      toast("Screen share cancelled: " + (err.message || err));
+      stopVision();
+    }
+  }
+
+  function stopVision(keepStream) {
+    if (S.visionTimer) { clearTimeout(S.visionTimer); S.visionTimer = null; }
     if (S.camTimer) { clearInterval(S.camTimer); S.camTimer = null; }
-    if (S.camStream) { S.camStream.getTracks().forEach((t) => t.stop()); S.camStream = null; }
+    if (!keepStream) {
+      if (S.camStream) { S.camStream.getTracks().forEach((t) => t.stop()); S.camStream = null; }
+      if (S.screenStream) { S.screenStream.getTracks().forEach((t) => t.stop()); S.screenStream = null; }
+      const video = $("#cam-video");
+      if (video) video.srcObject = null;
+    }
     S.prevLum = null;
-    const video = $("#cam-video");
-    if (video) video.srcObject = null;
-    if (S.id) post(`/api/seeds/${S.id}/sensors`, { cam_live: false }).catch(() => {});
+    if (S.id) post(`/api/seeds/${S.id}/sensors`, { cam_live: false, screen_live: false }).catch(() => {});
     renderSenses();
   }
+
+  const stopCam = () => stopVision();
 
   function playPcm(b64, rate) {
     try {
@@ -999,6 +1107,12 @@
     if (micBtn) micBtn.onclick = () => (S.micStream ? stopMic() : startMic());
     const camBtn = $("#cam-btn");
     if (camBtn) camBtn.onclick = () => (S.camStream ? stopCam() : startCam());
+    const screenBtn = $("#screen-btn");
+    if (screenBtn) {
+      const canShare = !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia);
+      screenBtn.hidden = !canShare;
+      screenBtn.onclick = () => (S.screenStream ? stopVision() : startScreen());
+    }
     const bondBtn = $("#bond-voice-btn");
     if (bondBtn) bondBtn.onclick = () => bondVoice();
     const voiceBtn = $("#voice-btn");

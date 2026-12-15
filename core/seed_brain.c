@@ -1813,10 +1813,9 @@ static void sm_compose_age(sm_brain *b, const int *ids, int n, int accepted, flo
                 else sb->len = seg;  /* no usable label words: drop the whole line */
             }
         }
-        if (adult && b->meta.rule_count > 1) {
+        if (adult && b->meta.rule_count > 0) {
             uint32_t rc = 0, re = 0, rs = 0;
-            if (sm_best_rule(b, (const int *)cand, nc, &rc, &re, &rs) &&
-                !sm_used_has(used, nused, rc)) {
+            if (sm_best_rule(b, (const int *)cand, nc, &rc, &re, &rs)) {
                 seg = sb->len;
                 sm_speak_run(b, rc, 8 + (int)sm_variant(b, salt + 41u, 6), 0, sb, used, &nused,
                              NULL, 1);
@@ -1824,7 +1823,8 @@ static void sm_compose_age(sm_brain *b, const int *ids, int n, int accepted, flo
                     sm_buf_putc(sb, ' ');
                     sm_emit_word(b, re, 0, sb);
                 }
-                sm_punct(b, sb, seg, 0);
+                if (sb->len > seg) sm_punct(b, sb, seg, 0);
+                else sb->len = seg;
             }
         }
         if (adult || sm_variant(b, salt + 29u, 2u) == 0) {

@@ -586,3 +586,5 @@ body.seed-asleep #radar {
 #web-mode.offline { opacity: 0.6; }
 #web-mode.supervised { border-color: #b8862a; color: #e0b354; }
 #web-mode.open { border-color: #2f8f6b; color: #57d6a2; }
+
+[hidden] { display: none !important; }

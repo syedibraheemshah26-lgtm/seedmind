@@ -575,7 +575,7 @@ class Seed:
                         st[key] = max(0, min(2, int(payload[key])))
                     except (TypeError, ValueError):
                         pass
-            for key in ("mic_live", "cam_live"):
+            for key in ("mic_live", "cam_live", "screen_live"):
                 if key in payload:
                     st[key] = bool(payload[key])
             self.save()
@@ -739,6 +739,15 @@ class Seed:
                                                 r.get("vision", {}))}
 
     def see(self, payload: dict) -> dict:
+        """One frame. The client reduces what it sees; nothing image-like lands."""
+        cells = payload.get("cell") or []
+        edges = payload.get("edge") or []
+        try:
+            cells = [max(0.0, min(1.0, float(v))) for v in list(cells)[:16]]
+            edges = [max(0.0, min(1.0, float(v))) for v in list(edges)[:16]]
+        except (TypeError, ValueError):
+            cells, edges = [], []
+        source = "screen" if str(payload.get("source", "")) == "screen" else "camera"
         with self.lock:
             self.start()
             self.sync_proprio()
@@ -751,6 +760,9 @@ class Seed:
                 dy=float(payload.get("dy", 0) or 0),
                 face=int(payload.get("face", 0) or 0),
                 trust=1 if payload.get("trust") else 0,
+                source=source,
+                cell=cells,
+                edge=edges,
             )  # type: ignore[union-attr]
             vision = r.get("vision", {})
             if vision.get("stranger") and not self._stranger_announced:
@@ -759,8 +771,16 @@ class Seed:
             elif not vision.get("stranger"):
                 self._stranger_announced = False
             return {"ok": True, "vision": vision, "audio": r.get("audio", {}),
+                    "perception": r.get("perception", {}),
                     "social": sensors.telemetry(r.get("social", {}), r.get("audio", {}),
                                                 vision)}
+
+    def vision_practice(self, cycles: int = 4) -> dict:
+        """Let the visual cortex imagine on demand (the growth tick does it too)."""
+        with self.lock:
+            self.start()
+            r = self.core.call(cmd="vision_practice", cycles=max(1, min(64, int(cycles))))  # type: ignore[union-attr]
+            return {"ok": bool(r.get("ok")), "perception": r.get("perception", {})}
 
     def speech_begin(self, text: str) -> dict:
         """Compile a reply into a plan of Mentalese glyphs for the vocal tract."""
@@ -1549,6 +1569,12 @@ class Seed:
             # a feeding tick and never runs while the user is speaking.
             if not self.sensor_view()["mic_active"]:
                 self.practice(int(12000 * pace))
+            # The visual cortex also practises on its own: one or two imagined
+            # shapes per few ticks, at a measured cost well under a millisecond.
+            # Like the voice, it only practises while nothing is feeding it.
+            if (self._tick % 5 == 0 and (self.meta.get("cortex") or {}).get("awake")
+                    and not self.sensor_view()["cam_active"]):
+                self.core.call(cmd="vision_practice", cycles=2)  # type: ignore[union-attr]
             st = self.core.call(cmd="status")
             self.sync_from(st)
             if float(st.get("sleep_pressure", 0.0)) >= 0.995:
@@ -1654,6 +1680,7 @@ class Seed:
             "cortex_awake": bool(st.get("cortex_awake", 0)),
             "proprio": st.get("proprio", {}),
             "senses": st.get("senses", {}),
+            "perception": st.get("perception", {}),
             "voice": self.voice_view(),
             "practice": self.meta.get("practice", {}),
             "sensors": self.sensor_view(),
@@ -2015,7 +2042,8 @@ class Handler(BaseHTTPRequestHandler):
             r"(chat|sleep|config|nurture|body|rename|greet|pause|resume|cortexcap|advance|tick|pace|"
             r"rambudget|upbringing|library|contemplate|web|"
             r"bond|invention|invent|organs/forge|organs/run|organs/trust|"
-            r"sensors|audio|vision|voice|practice|bond_voice|speech|speech_frame|speech_stop)",
+            r"sensors|audio|vision|vision_practice|voice|practice|bond_voice|speech|"
+            r"speech_frame|speech_stop)",
             path,
         )
         if not m:
@@ -2156,12 +2184,16 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, result)
             return
         if action == "vision":
-            if not seed.sensor_view()["cam_active"]:
+            senses = seed.sensor_view()
+            if not (senses["cam_active"] or senses.get("screen_active")):
                 self._json(409, {"ok": False, "disabled": True,
-                                 "error": "the camera is disabled or not connected"})
+                                 "error": "the camera and screen are disabled or not connected"})
                 return
             result = seed.see(body)
             self._json(200, result)
+            return
+        if action == "vision_practice":
+            self._json(200, seed.vision_practice(int(body.get("cycles", 4) or 4)))
             return
         if action == "voice":
             result = seed.speak_aloud(str(body.get("text", "")))
@@ -2251,6 +2283,21 @@ class Handler(BaseHTTPRequestHandler):
             x = int(seed.meta["x_params"])
             z = int(seed.meta.get("z_params", DEFAULT_Z))
             result = seed.organs.run(name, text, params, x, z, seed.judge, ROOT / "data")
+            # A native screen organ that saw a layout feeds the same visual
+            # path a shared browser tab would, so the seed actually perceives it.
+            layout = result.get("layout") or {}
+            if result.get("ok") and name == "screen_organ" and layout.get("cells"):
+                try:
+                    seen = seed.see({
+                        "source": "screen",
+                        "motion": 0.10 if layout.get("geometry") else 0.0,
+                        "salience": min(1.0, 0.25 + 0.15 * float(layout.get("windows", 0))),
+                        "cell": layout.get("cells", []),
+                        "edge": layout.get("edges", []),
+                    })
+                    result["perception"] = seen.get("perception", {})
+                except Exception:
+                    pass
             seed.log_choice(
                 f"{name}: {text[:60]}",
                 bool(result.get("ok")),

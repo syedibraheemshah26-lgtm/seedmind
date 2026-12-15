@@ -261,6 +261,36 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   the first symbol is coined, and features (eyes at 6 words, mouth at the first
   rule) appear only as the experience behind them exists.
 
+## The visual organ
+
+* `core/seed_vision.c` holds two layers: `sm_vision_ingest()` (one frame of
+  motion/presence/salience/face, the original scene naming) and `sm_see()`
+  (the adaptive organ: region grid → `detail`, `contours`, `depth`, `rate`,
+  Mentalese glyph). `sm_vision` is the old scene state; `sm_seen` (`b->seen`)
+  is the new organ. Practice state lives in `b->seen`, not `b->vision`.
+* The browser sends a 4x3 grid of mean luminance plus per-region edge motion.
+  Never send pixels; the server clamps and truncates `cell`/`edge` to 16 values
+  each before they reach the core.
+* Capacity scaling is continuous and uncapped: `detail` blends in the
+  parameter count (`log2` of params vs the 50B cortex awakening), and the grid
+  is `2 + 2*detail` by `2 + 1*detail` cells, so `grid_w/grid_h/cells` are
+  read-outs, never stage flags. Do not add a stage gate or a ceiling to
+  `detail`, `depth`, `contours` or `rate`.
+* `depth` is `sqrt(var) * 1.9 + 0.28 * edge_mean`, deliberately not clipped
+  for ordinary layouts; a 2.6 scale saturated every busy frame at 1.0.
+* `sm_vision_practice()` needs `params >= SM_CORTEX_AWAKE_PARAMS` and an awake
+  cortex. It imagines 4x3 grids, coins one glyph per new form (12 forms), and
+  must never call `sm_vision_ingest()` with a face: the companion anchor
+  (`b->vision.known`) is not its business. The server tick practises every 5th
+  tick only while `cam_active` is false, mirroring the mic gate.
+* Screen sharing is the same sense: `source: "screen"` sets `SM_SEEN_SCREEN`,
+  counts `screen_frames`, and answers to the camera permission
+  (`screen_live`/`screen_active` in `server/sensors.py`). `screen_organ` is a
+  builtin with `scope: external`, so it only runs for graduated seeds with the
+  external trust scope on, and its layout is fed back through `seed.see()`.
+* Face hashes cross the JSON bridge as doubles: keep them to 48 bits (the
+  browser's `frameStats` does) or the low bits are rounded away.
+
 ## Gotchas
 
 * `_DEFAULT_SOURCE` is required for `ftruncate`/`mmap` under `-std=c11`.

@@ -21,7 +21,9 @@ from __future__ import annotations
 import html
 import json
 import os
+import platform
 import re
+import shutil
 import subprocess
 import time
 import urllib.parse
@@ -81,7 +83,112 @@ BUILTINS = [
         "scope": "external",
         "desc": "Read clean educational pages (Wikipedia, arXiv, GitHub) over https.",
     },
+    {
+        "name": "screen_organ",
+        "kind": "builtin",
+        "scope": "external",
+        "desc": "Read the desktop's window layout as a coarse region grid "
+                "(titles and geometry only, never pixels or screenshots).",
+    },
 ]
+
+# Screen geometry is read with tools the user already trusts. Each entry is an
+# argv list, never a shell string, and nothing is written to disk.
+SCREEN_GRID_W = 4
+SCREEN_GRID_H = 3
+
+
+def _screen_windows() -> list[tuple[str, float, float, float, float]]:
+    """Visible windows as (title, x, y, w, h). Empty when no tool can see them."""
+    system = platform.system().lower()
+    rows: list[tuple[str, float, float, float, float]] = []
+    try:
+        if system == "linux":
+            wmctrl = shutil.which("wmctrl")
+            if not wmctrl:
+                return []
+            out = subprocess.run([wmctrl, "-lG"], capture_output=True, text=True,
+                                 timeout=2.0, check=False).stdout
+            for line in out.splitlines():
+                parts = line.split(None, 7)
+                if len(parts) < 8:
+                    continue
+                try:
+                    x, y, w, h = (float(parts[2]), float(parts[3]),
+                                  float(parts[4]), float(parts[5]))
+                except ValueError:
+                    continue
+                rows.append((parts[7].strip()[:60], x, y, w, h))
+        elif system == "darwin":
+            script = (
+                'tell application "System Events" to get {name, position, size} of every '
+                'window of every process whose visible is true'
+            )
+            out = subprocess.run(["osascript", "-e", script], capture_output=True, text=True,
+                                 timeout=3.0, check=False).stdout
+            chunks = [c.strip() for c in out.replace("\n", ",").split(",") if c.strip()]
+            i = 0
+            while i + 4 < len(chunks):
+                title = chunks[i]
+                try:
+                    x, y = float(chunks[i + 1]), float(chunks[i + 2])
+                    w, h = float(chunks[i + 3]), float(chunks[i + 4])
+                except ValueError:
+                    i += 1
+                    continue
+                rows.append((title[:60], x, y, w, h))
+                i += 5
+        elif system == "windows":
+            ps = shutil.which("powershell") or shutil.which("pwsh")
+            if not ps:
+                return []
+            out = subprocess.run(
+                [ps, "-NoProfile", "-Command",
+                 "Get-Process | Where-Object {$_.MainWindowTitle} | "
+                 "ForEach-Object { $_.MainWindowTitle }"],
+                capture_output=True, text=True, timeout=3.0, check=False).stdout
+            # Titles only: Windows offers no stdlib geometry read here.
+            for line in out.splitlines():
+                if line.strip():
+                    rows.append((line.strip()[:60], -1.0, -1.0, -1.0, -1.0))
+    except Exception:
+        return []
+    return rows
+
+
+def screen_grid() -> dict:
+    """Bucket visible windows into a coarse region grid the seed can see."""
+    windows = _screen_windows()
+    cells = [0.0] * (SCREEN_GRID_W * SCREEN_GRID_H)
+    edges = [0.0] * (SCREEN_GRID_W * SCREEN_GRID_H)
+    titles = [w[0] for w in windows][:12]
+    geometry = [w for w in windows if w[3] > 0 and w[4] > 0]
+    if geometry:
+        max_x = max(w[1] + w[3] for w in geometry) or 1.0
+        max_y = max(w[2] + w[4] for w in geometry) or 1.0
+        for _, x, y, w, h in geometry:
+            cx = min(SCREEN_GRID_W - 1, max(0, int((x + w / 2) / max_x * SCREEN_GRID_W)))
+            cy = min(SCREEN_GRID_H - 1, max(0, int((y + h / 2) / max_y * SCREEN_GRID_H)))
+            idx = cy * SCREEN_GRID_W + cx
+            cells[idx] = min(1.0, cells[idx] + (w * h) / (max_x * max_y))
+        for i in range(len(cells)):
+            gx, gy = i % SCREEN_GRID_W, i // SCREEN_GRID_W
+            e = 0.0
+            if gx + 1 < SCREEN_GRID_W:
+                e = max(e, abs(cells[i] - cells[i + 1]))
+            if gy + 1 < SCREEN_GRID_H and i + SCREEN_GRID_W < len(cells):
+                e = max(e, abs(cells[i] - cells[i + SCREEN_GRID_W]))
+            edges[i] = min(1.0, e * 2.0)
+    return {
+        "windows": len(windows),
+        "titles": titles,
+        "geometry": bool(geometry),
+        "grid_w": SCREEN_GRID_W,
+        "grid_h": SCREEN_GRID_H,
+        "cells": [round(c, 3) for c in cells],
+        "edges": [round(e, 3) for e in edges],
+    }
+
 
 
 def tier_for(params: int, x_params: int, z_params: int) -> str:
@@ -280,6 +387,10 @@ class Organs:
                         "reason": WEB.last_error or "nothing fetched"}
             return {"ok": True, "output": got[0]["text"], "title": got[0]["title"],
                     "source": got[0]["source"], "url": got[0]["url"], "organ": name}
+        if name == "screen_organ":
+            layout = screen_grid()
+            self.save()
+            return {"ok": True, "organ": name, "output": layout, "layout": layout}
         if name == "workspace_reader":
             target = (workspace / input_text.strip()).resolve()
             base = workspace.resolve()

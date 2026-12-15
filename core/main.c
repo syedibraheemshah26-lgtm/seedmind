@@ -318,6 +318,31 @@ static void put_result_fields(sm_buf *sb, const sm_result *r) {
     json_escape(sb, r->thought);
 }
 
+static void put_perception(sm_buf *sb, const sm_brain *b) {
+    const sm_seen *s = &b->seen;
+    int i;
+    sm_buf_printf(sb,
+                  "\"perception\":{\"detail\":%.3f,\"depth\":%.3f,\"novelty\":%.3f,"
+                  "\"rate\":%.2f,\"grid_w\":%u,\"grid_h\":%u,\"cells\":%u,"
+                  "\"contours\":%u,\"frames\":%u,\"screen_frames\":%u,"
+                  "\"practice_cycles\":%u,\"practice_ms\":%.4f,\"glyphs\":%u,"
+                  "\"world_nodes\":%u,\"forms\":%u,\"source\":%u,\"scene\":",
+                  (double)s->detail, (double)s->depth, (double)s->novelty, (double)s->rate,
+                  s->grid_w, s->grid_h, s->cells, s->contours, s->frames, s->screen_frames,
+                  s->practice_cycles, (double)s->practice_ms, s->glyphs, s->world_nodes,
+                  s->form_mask, (unsigned)s->source);
+    json_escape(sb, s->scene);
+    sm_buf_puts(sb, ",\"glyph\":");
+    json_escape(sb, s->glyph);
+    sm_buf_puts(sb, ",\"cell\":[");
+    for (i = 0; i < (int)s->cells && i < SM_SEEN_MAX; i++)
+        sm_buf_printf(sb, "%s%.3f", i ? "," : "", (double)s->cell[i]);
+    sm_buf_puts(sb, "],\"edge\":[");
+    for (i = 0; i < (int)s->cells && i < SM_SEEN_MAX; i++)
+        sm_buf_printf(sb, "%s%.3f", i ? "," : "", (double)s->edge[i]);
+    sm_buf_puts(sb, "]}");
+}
+
 static void cmd_status(sm_buf *sb, sm_brain *b) {
     int i;
     sm_buf_puts(sb, "{\"ok\":true,");
@@ -328,6 +353,8 @@ static void cmd_status(sm_buf *sb, sm_brain *b) {
     sm_buf_printf(sb, "],\"lex_capacity\":%u,\"lex_recycled\":%u,"
                       "\"rules_recycled\":%u,\"rule_capacity\":%u",
                   SM_MAX_LEXICON, b->meta.lex_recycled, b->meta.rules_recycled, SM_MAX_RULES);
+    sm_buf_puts(sb, ",");
+    put_perception(sb, b);
     sm_buf_printf(sb, ",\"rss_kb\":%ld,\"footprint\":%zu}", rss_kb("VmRSS:"),
                   sm_brain_footprint(b));
 }
@@ -633,16 +660,19 @@ static void put_senses(sm_buf *sb, const sm_brain *b) {
     sm_buf_printf(sb,
                   ",\"vision\":{\"motion\":%.3f,\"presence\":%.3f,\"salience\":%.3f,"
                   "\"match\":%.3f,\"pressure\":%.3f,\"recognized\":%u,\"stranger\":%u,"
-                  "\"hold\":%u,"
+                  "\"hold\":%u,\"bond_face\":%llu,"
                   "\"frames\":%u,\"spikes\":%u,\"glyph\":",
                   (double)v->motion, (double)v->presence, (double)v->salience, (double)v->match,
-                  (double)v->pressure, v->recognized, v->stranger, v->hold, v->frames, v->spikes);
+                  (double)v->pressure, v->recognized, v->stranger, v->hold,
+                  (unsigned long long)v->known, v->frames, v->spikes);
     json_escape(sb, v->glyph);
     sm_buf_puts(sb, ",\"scene\":");
     json_escape(sb, v->scene);
+    sm_buf_puts(sb, "},");
+    put_perception(sb, b);
     /* The seed's own continuous social judgement and the perception line it
      * composed for itself. No mode flag: restraint is a number. */
-    sm_buf_printf(sb, "},\"social\":{\"restraint\":%.3f,\"openness\":%.3f,"
+    sm_buf_printf(sb, ",\"social\":{\"restraint\":%.3f,\"openness\":%.3f,"
                       "\"free_energy\":%.3f,\"bond_resonance\":%.3f,"
                       "\"prosody_tension\":%.3f,\"stance\":%u,"
                       "\"voice_gain\":%.3f,\"wait_quiet\":%u,\"hold\":%u,\"reflection\":",
@@ -807,14 +837,28 @@ static void cmd_voice_frame(sm_buf *sb, sm_brain *b) {
 
 static void cmd_vision(sm_buf *sb, sm_brain *b, const char *line) {
     double motion = 0, presence = 0, salience = 0, dx = 0, dy = 0, face = 0;
+    sm_frame f;
+    char src[16];
+    memset(&f, 0, sizeof(f));
     json_get_num(line, "motion", &motion);
     json_get_num(line, "presence", &presence);
     json_get_num(line, "salience", &salience);
     json_get_num(line, "dx", &dx);
     json_get_num(line, "dy", &dy);
     json_get_num(line, "face", &face);
-    sm_vision_ingest(b, (float)motion, (float)presence, (float)salience, (float)dx, (float)dy,
-                     (uint64_t)face);
+    f.motion = (float)motion;
+    f.presence = (float)presence;
+    f.salience = (float)salience;
+    f.dx = (float)dx;
+    f.dy = (float)dy;
+    f.face = (uint64_t)face;
+    f.form = -1;
+    f.source = SM_SEEN_CAMERA;
+    if (json_get_str(line, "source", src, sizeof(src)) && !strcmp(src, "screen"))
+        f.source = SM_SEEN_SCREEN;
+    f.cells = json_get_floats(line, "cell", f.cell, SM_SEEN_MAX);
+    json_get_floats(line, "edge", f.edge, SM_SEEN_MAX);
+    sm_see(b, &f);
     {
         double trust = 0;
         if (json_get_num(line, "trust", &trust) && trust > 0 && b->vision.face) {
@@ -829,6 +873,17 @@ static void cmd_vision(sm_buf *sb, sm_brain *b, const char *line) {
     }
     b->proprio.vision_spike = (b->vision.salience > 0.35f) ? 1u : 0u;
     sm_buf_puts(sb, "{\"ok\":true,");
+    put_senses(sb, b);
+    sm_buf_puts(sb, "}");
+}
+
+/* One imagination cycle, on demand. The growth tick runs the same call. */
+static void cmd_vision_practice(sm_buf *sb, sm_brain *b, int cycles) {
+    int i;
+    if (cycles < 1) cycles = 1;
+    if (cycles > 64) cycles = 64;
+    for (i = 0; i < cycles; i++) sm_vision_practice(b);
+    sm_buf_printf(sb, "{\"ok\":true,\"cycles\":%d,", cycles);
     put_senses(sb, b);
     sm_buf_puts(sb, "}");
 }
@@ -916,6 +971,10 @@ static int serve(sm_brain *b) {
             cmd_voice(&sb, b, line);
         } else if (!strcmp(cmd, "vision")) {
             cmd_vision(&sb, b, line);
+        } else if (!strcmp(cmd, "vision_practice")) {
+            double n = 1;
+            json_get_num(line, "cycles", &n);
+            cmd_vision_practice(&sb, b, (int)n);
         } else if (!strcmp(cmd, "sensors")) {
             cmd_sensors(&sb, b, line);
         } else if (!strcmp(cmd, "bond")) {
@@ -1013,16 +1072,36 @@ static int selftest(void) {
                 (unsigned long long)b->meta.params);
         ok = 0;
     }
+    /* Visual self-practice: the eye must be able to imagine before it opens. */
+    {
+        uint64_t anchor = b->vision.known;
+        uint64_t grown = b->meta.params;
+        b->meta.params = SM_CORTEX_AWAKE_PARAMS;   /* practice begins at cortex awakening */
+        for (i = 0; i < 12; i++) sm_vision_practice(b);
+        b->meta.params = grown;
+        if (b->seen.practice_cycles < 12) {
+            fprintf(stderr, "selftest: visual practice did not run\n");
+            ok = 0;
+        }
+        if (b->seen.glyphs < 2) {
+            fprintf(stderr, "selftest: visual practice named only %u shapes\n", b->seen.glyphs);
+            ok = 0;
+        }
+        if (b->vision.known != anchor) {
+            fprintf(stderr, "selftest: practice disturbed the companion anchor\n");
+            ok = 0;
+        }
+    }
     sm_body_html(b, html, sizeof(html));
     if (!strstr(html, "<svg")) {
         fprintf(stderr, "selftest: body html missing svg\n");
         ok = 0;
     }
     printf("{\"ok\":%s,\"stage\":\"%s\",\"params\":%llu,\"coined\":%u,\"lex_count\":%u,"
-           "\"footprint\":%zu}\n",
+           "\"vision_cycles\":%u,\"vision_glyphs\":%u,\"footprint\":%zu}\n",
            ok ? "true" : "false", stage_name((int)b->meta.stage),
            (unsigned long long)b->meta.params, b->meta.coined_count, b->meta.lex_count,
-           sm_brain_footprint(b));
+           b->seen.practice_cycles, b->seen.glyphs, sm_brain_footprint(b));
     sm_brain_close(b);
     unlink(path);
     return ok ? 0 : 1;
