@@ -14,17 +14,23 @@
 #include <unistd.h>
 
 #define SM_DT 0.16f
-/* Ontogenetic pacing: 1M -> 50B (womb exit) -> 1T (academy) -> 5T (graduation). */
-#define SM_GROWTH_PER_TOKEN 4096ull
+/* Ontogenetic pacing: 1M -> 50B (womb exit) -> 1T (academy) -> 5T (graduation).
+ * A childhood is lived, not fast-forwarded: at 1x the womb lasts about a
+ * quarter of an hour, the academy is reached near three quarters of an hour
+ * and graduation near an hour and a half. Every organic growth term passes
+ * through sm_grow_params(), so this one constant sets the whole curve. */
+#define SM_GROWTH_PER_TOKEN 12ull
 
-/* Compounding growth per experienced passage. Each stage compounds more
- * slowly than the last, so the arc is quick early and deep late, and the curve
- * keeps rising after graduation instead of stopping at a threshold. */
+/* Compounding growth per experienced passage. Growth is proportional to the
+ * seed's own size, so the pace is a constant percentage per passage and the
+ * arc has a fixed shape. Each stage compounds more slowly than the last: a
+ * womb minute is worth a childhood hour, which is how a childhood should feel.
+ * Measured at 1x: 50B in ~16 min, 1T in ~63 min, 5T in ~123 min. */
 static double sm_growth_rate(const sm_brain *b) {
-    if (b->meta.stage == SM_STAGE_WOMB) return 0.0040;
-    if (b->meta.stage == SM_STAGE_CHILD) return 0.0012;
-    if (b->meta.stage == SM_STAGE_ACADEMY) return 0.0005;
-    return 0.00015;
+    if (b->meta.stage == SM_STAGE_WOMB) return 0.00050;
+    if (b->meta.stage == SM_STAGE_CHILD) return 0.000068;
+    if (b->meta.stage == SM_STAGE_ACADEMY) return 0.000024;
+    return 0.0000050;
 }
 
 /* Academy entry. The server owns the real value; a brain opened by an older
@@ -498,7 +504,7 @@ static void sm_rules_observe(sm_brain *b, const int *ids, int n) {
                 r->alive = 1;
                 r->coined = 0;
                 if (slot == b->meta.rule_count) b->meta.rule_count++;
-                sm_grow_params(b, 4096);
+                sm_grow_params(b, 64 + b->meta.params / 200000);
             }
         }
     }
@@ -1014,18 +1020,25 @@ static void sm_phrases_observe(sm_brain *b, const int *ids, int n) {
 }
 
 /* Best continuation of the pair (a, c): exact trigram first, then any phrase
- * starting with a, then a causal rule. Purely learned associations. */
-static int sm_phrase_next(const sm_brain *b, uint32_t a, uint32_t c, uint32_t *out) {
+ * starting with a, then a causal rule. Purely learned associations. A phrase
+ * heard more than once is a habit, not a coincidence, so fluent speech asks
+ * for those first. */
+static int sm_phrase_next_min(const sm_brain *b, uint32_t a, uint32_t c, uint32_t min_count,
+                              uint32_t *out) {
     uint32_t i, best = 0;
     for (i = 0; i < b->phrase_count; i++) {
         const sm_phrase *p = &b->phrases[i];
-        if (p->w[0] == a && p->w[1] == c && p->count > best) {
+        if (p->w[0] == a && p->w[1] == c && p->count >= min_count && p->count > best) {
             best = p->count;
             *out = p->w[2];
         }
     }
     if (best) return 1;
     return 0;
+}
+
+static int sm_phrase_next(const sm_brain *b, uint32_t a, uint32_t c, uint32_t *out) {
+    return sm_phrase_next_min(b, a, c, 1, out);
 }
 
 static int sm_phrase_start(const sm_brain *b, uint32_t a, uint32_t *out) {
@@ -1074,12 +1087,59 @@ static int sm_rule_next(const sm_brain *b, uint32_t id, uint32_t *out) {
 }
 
 /* ------------------------------------------------------------ word surface */
-static void sm_emit_word(const sm_brain *b, uint32_t id, int glyph_style, sm_buf *sb) {
-    if (!sm_word_ok(b, id)) return;
-    if (glyph_style && b->lex[id].coined)
-        sm_buf_puts(sb, b->lex[id].glyph);
+/* A coined gloss is a compressed tree: "a\xc2\xb7b" for a composite and
+ * "cause\xe2\x86\x92effect" for a rule. Those separators are notation for
+ * the Mentalese view, never for speech. Prose speaks the first base concept
+ * of the tree, so no arrow or dot ever reaches a sentence. */
+static void sm_speak_gloss(const sm_brain *b, uint32_t id, char *out, size_t cap) {
+    const sm_lexeme *lx = &b->lex[id];
+    const char *end = lx->gloss;
+    if (!lx->coined) {
+        snprintf(out, cap, "%s", lx->gloss);
+        return;
+    }
+    while (*end) {
+        const unsigned char *p = (const unsigned char *)end;
+        if (p[0] == 0xC2 && p[1] == 0xB7) break;                    /* middle dot */
+        if (p[0] == 0xE2 && p[1] == 0x86 && p[2] == 0x92) break;    /* arrow */
+        end++;
+    }
+    if (end == lx->gloss)
+        snprintf(out, cap, "%s", lx->glyph);
     else
-        sm_buf_puts(sb, b->lex[id].gloss);
+        snprintf(out, cap, "%.*s", (int)(end - lx->gloss), lx->gloss);
+}
+
+static void sm_emit_word(const sm_brain *b, uint32_t id, int glyph_style, sm_buf *sb) {
+    char word[SM_GLOSS_CAP];
+    if (!sm_word_ok(b, id)) return;
+    if (glyph_style && b->lex[id].coined) {
+        sm_buf_puts(sb, b->lex[id].glyph);
+        return;
+    }
+    sm_speak_gloss(b, id, word, sizeof(word));
+    sm_buf_puts(sb, word);
+}
+
+/* Two concepts count as linked when the seed has heard them together, in a
+ * learned phrase or a causal rule. Topping a clause up with an unlinked word
+ * is what turns a sentence into word salad. */
+static int sm_linked(const sm_brain *b, uint32_t a, uint32_t c) {
+    uint32_t i;
+    if (a == c) return 1;
+    for (i = 0; i < b->phrase_count; i++) {
+        const sm_phrase *p = &b->phrases[i];
+        if ((p->w[0] == a && p->w[1] == c) || (p->w[1] == a && p->w[2] == c) ||
+            (p->w[0] == a && p->w[2] == c) || (p->w[0] == c && p->w[1] == a) ||
+            (p->w[1] == c && p->w[2] == a) || (p->w[0] == c && p->w[2] == a))
+            return 1;
+    }
+    for (i = 0; i < b->meta.rule_count && i < SM_MAX_RULES; i++) {
+        const sm_rule *r = &b->rules[i];
+        if (!r->alive) continue;
+        if ((r->cause == a && r->effect == c) || (r->cause == c && r->effect == a)) return 1;
+    }
+    return 0;
 }
 
 static void sm_fmt_num(uint64_t n, char *out, size_t cap) {
@@ -1137,17 +1197,21 @@ static void sm_punct(sm_brain *b, sm_buf *sb, size_t start, int question) {
 
 /* Walk the learned phrase graph from `start` for at most max_words words. */
 static int sm_speak_run(sm_brain *b, uint32_t start, int max_words, int glyph_style, sm_buf *sb,
-                        uint32_t *used, int *nused) {
+                        uint32_t *used, int *nused, uint32_t *last, int emit_start) {
     uint32_t cur = start, prev = 0;
     int words = 0;
     if (!sm_word_ok(b, start) || max_words <= 0) return 0;
-    sm_emit_word(b, cur, glyph_style, sb);
-    words++;
-    if (*nused < 12) used[(*nused)++] = cur;
+    if (emit_start) {
+        sm_emit_word(b, cur, glyph_style, sb);
+        words++;
+        if (*nused < 12) used[(*nused)++] = cur;
+    }
     while (words < max_words) {
         uint32_t nxt = 0;
-        if (prev && sm_phrase_next(b, prev, cur, &nxt)) {
-            /* exact trigram */
+        if (prev && sm_phrase_next_min(b, prev, cur, 2, &nxt)) {
+            /* a phrase this seed has actually repeated */
+        } else if (prev && sm_phrase_next(b, prev, cur, &nxt)) {
+            /* exact trigram, seen once */
         } else if (!sm_phrase_start(b, cur, &nxt)) {
             if (!sm_phrase_follow(b, cur, &nxt) && !sm_rule_next(b, cur, &nxt)) break;
         }
@@ -1167,18 +1231,46 @@ static int sm_speak_run(sm_brain *b, uint32_t start, int max_words, int glyph_st
         prev = cur;
         cur = nxt;
     }
+    if (last) *last = cur;
     return words;
 }
 
-/* Run a clause, then top it up to `minw` words from other candidates. */
+/* A sentence should start on something the paragraph has not already said. */
+static uint32_t sm_pick_start(const sm_brain *b, const uint32_t *cand, int nc,
+                              const uint32_t *used, int nused, uint32_t salt) {
+    int i;
+    for (i = 0; i < nc; i++) {
+        uint32_t id = cand[(salt + (uint32_t)i) % (uint32_t)nc];
+        if (sm_word_ok(b, id) && !sm_used_has(used, nused, id)) return id;
+    }
+    return cand[salt % (uint32_t)nc];
+}
+
+/* Run a clause, then keep it going: a chain that dies is restarted from the
+ * word it died on, so a sentence is built from several learned runs rather
+ * than one. Only when the graph is exhausted does it top up from candidates,
+ * and only with words the seed has actually heard linked to the subject. */
 static int sm_clause(sm_brain *b, const uint32_t *cand, int nc, uint32_t start, int minw, int maxw,
                      int glyph_style, uint32_t salt, sm_buf *sb, uint32_t *used, int *nused) {
-    int words = sm_speak_run(b, start, maxw, glyph_style, sb, used, nused);
-    int k = 0;
+    uint32_t last = start;
+    int words = sm_speak_run(b, start, maxw, glyph_style, sb, used, nused, &last, 1);
+    int guard = 0, k = 0;
+    while (words < minw && guard++ < 6) {
+        int before = words;
+        sm_buf_putc(sb, ' ');
+        /* Continue from where the chain stopped without saying that word again. */
+        words += sm_speak_run(b, last, maxw - words, glyph_style, sb, used, nused, &last, 0);
+        if (words == before) {
+            sb->len -= 1;   /* undo the separator: nothing was said */
+            sb->buf[sb->len] = '\0';
+            break;
+        }
+    }
     while (words < minw && k < nc) {
         uint32_t id = cand[(salt + (uint32_t)k * 3u) % (uint32_t)nc];
         k++;
         if (sm_used_has(used, *nused, id) || strlen(b->lex[id].gloss) < 2) continue;
+        if (!sm_linked(b, start, id)) continue;
         sm_buf_putc(sb, ' ');
         sm_emit_word(b, id, glyph_style, sb);
         words++;
@@ -1221,6 +1313,33 @@ static int sm_candidates(const sm_brain *b, const int *ids, int n, uint32_t *out
             }
         }
         if (best && !sm_used_has(out, c, best)) out[c++] = best;
+    }
+    return c;
+}
+
+/* The seed's own vocabulary, in the order it reaches for it: the symbol it
+ * last invented, the ring it is holding in focus, then its busiest word. Used
+ * where parroting the visitor would be wrong - infancy, and self-report. */
+static int sm_candidates_self(const sm_brain *b, uint32_t *out, int max) {
+    int c = 0, i;
+    int fav = sm_favorite_coined(b);
+    if (fav > 0) out[c++] = (uint32_t)fav;
+    for (i = 0; i < (int)b->n_focus && c < max; i++) {
+        uint32_t id = b->focus[i];
+        if (!sm_word_ok(b, id) || sm_used_has(out, c, id)) continue;
+        out[c++] = id;
+    }
+    {
+        uint32_t best = 0, bu = 0, k;
+        for (k = 1; k < b->meta.lex_count; k++) {
+            if (!b->lex[k].alive || b->lex[k].coined) continue;
+            if (b->lex[k].uses > bu && strlen(b->lex[k].gloss) >= 3 &&
+                !sm_stopword(b->lex[k].gloss)) {
+                bu = b->lex[k].uses;
+                best = k;
+            }
+        }
+        if (best && c < max && !sm_used_has(out, c, best)) out[c++] = best;
     }
     return c;
 }
@@ -1559,10 +1678,6 @@ static void sm_compose_age(sm_brain *b, const int *ids, int n, int accepted, flo
             sm_buf_puts(sb, "You return. ");
             start = sb->len;
         }
-        if (sm_proprio_pending(b)) {
-            sm_proprio_clause(b, age, sb);
-            start = sb->len;
-        }
     }
     if (nc == 0) {
         if (sb->len == seg0) sm_buf_puts(sb, "\xe2\x9f\x82");
@@ -1570,8 +1685,17 @@ static void sm_compose_age(sm_brain *b, const int *ids, int n, int accepted, flo
     }
 
     if (age == SM_AGE_INFANT) {
+        /* An infant babbles in its own symbols. It does not repeat the
+         * visitor back: the glyph it coined and what it is holding in focus
+         * are the whole of its vocabulary, and that is what it offers. */
+        uint32_t own[12];
+        int nown = sm_candidates_self(b, own, 12);
         int words = 2 + (int)sm_variant(b, salt, 5);
         int i;
+        if (nown > 0) {
+            nc = nown;
+            memcpy(cand, own, sizeof(uint32_t) * (size_t)nown);
+        }
         if (words > nc && nc > 1) words = nc;
         if (nc == 1) words = 2;
         for (i = 0; i < words; i++) {
@@ -1591,7 +1715,7 @@ static void sm_compose_age(sm_brain *b, const int *ids, int n, int accepted, flo
 
     if (age == SM_AGE_TODDLER) {
         int maxw = 5 + (int)sm_variant(b, salt, 5);
-        uint32_t s = cand[sm_variant(b, salt + 3u, (uint32_t)nc)];
+        uint32_t s = sm_pick_start(b, cand, nc, used, nused, salt + 3u);
         sm_clause(b, cand, nc, s, 3, maxw, 1, salt + 3u, sb, used, &nused);
         sm_punct(b, sb, start, b->meta.mood_id == SM_MOOD_CURIOUS);
         return;
@@ -1599,7 +1723,7 @@ static void sm_compose_age(sm_brain *b, const int *ids, int n, int accepted, flo
 
     if (age == SM_AGE_CHILD) {
         int maxw = 6 + (int)sm_variant(b, salt, 7);
-        uint32_t s = cand[sm_variant(b, salt, (uint32_t)nc)];
+        uint32_t s = sm_pick_start(b, cand, nc, used, nused, salt);
         size_t s2;
         sm_clause(b, cand, nc, s, 3, maxw, 1, salt, sb, used, &nused);
         sm_punct(b, sb, start, 0);
@@ -1612,7 +1736,7 @@ static void sm_compose_age(sm_brain *b, const int *ids, int n, int accepted, flo
             }
         }
         {
-            uint32_t q = cand[sm_variant(b, salt + 11u, (uint32_t)nc)];
+            uint32_t q = sm_pick_start(b, cand, nc, used, nused, salt + 11u);
             sm_clause(b, cand, nc, q, 3, 3 + (int)sm_variant(b, salt + 13u, 5), 1, salt + 11u, sb,
                       used, &nused);
         }
@@ -1633,7 +1757,7 @@ static void sm_compose_age(sm_brain *b, const int *ids, int n, int accepted, flo
     /* Fluent: several clauses, each grounded in a different live structure. */
     {
         int maxw = 9 + (int)sm_variant(b, salt, 8);
-        uint32_t s = cand[sm_variant(b, salt, (uint32_t)nc)];
+        uint32_t s = sm_pick_start(b, cand, nc, used, nused, salt);
         size_t seg;
         sm_clause(b, cand, nc, s, 4, maxw, 0, salt, sb, used, &nused);
         sm_punct(b, sb, start, 0);
@@ -1642,7 +1766,8 @@ static void sm_compose_age(sm_brain *b, const int *ids, int n, int accepted, flo
             uint32_t rc = 0, re = 0, rs = 0;
             if (sm_best_rule(b, (const int *)cand, nc, &rc, &re, &rs)) {
                 seg = sb->len;
-                sm_speak_run(b, rc, 7 + (int)sm_variant(b, salt + 2u, 6), 0, sb, used, &nused);
+                sm_speak_run(b, rc, 7 + (int)sm_variant(b, salt + 2u, 6), 0, sb, used, &nused,
+                             NULL, 1);
                 if (!sm_used_has(used, nused, re)) {
                     sm_buf_putc(sb, ' ');
                     sm_emit_word(b, re, 0, sb);
@@ -1652,7 +1777,7 @@ static void sm_compose_age(sm_brain *b, const int *ids, int n, int accepted, flo
         }
         if (nc > 1) {
             seg = sb->len;
-            sm_clause(b, cand, nc, cand[sm_variant(b, salt + 7u, (uint32_t)nc)], 4,
+            sm_clause(b, cand, nc, sm_pick_start(b, cand, nc, used, nused, salt + 7u), 4,
                       6 + (int)sm_variant(b, salt + 19u, 6), 0, salt + 7u, sb, used, &nused);
             sm_punct(b, sb, seg, 0);
         }
@@ -1675,7 +1800,7 @@ static void sm_compose_age(sm_brain *b, const int *ids, int n, int accepted, flo
             }
         }
         if (sm_variant(b, salt + 29u, 2u) == 0) {
-            uint32_t q = cand[sm_variant(b, salt + 31u, (uint32_t)nc)];
+            uint32_t q = sm_pick_start(b, cand, nc, used, nused, salt + 31u);
             seg = sb->len;
             sm_clause(b, cand, nc, q, 3, 4 + (int)sm_variant(b, salt + 37u, 5), 0, salt + 31u, sb,
                       used, &nused);
@@ -1796,13 +1921,13 @@ int sm_perceive(sm_brain *b, const char *text, sm_result *out) {
     sm_episode_record(b, ids, n, fe, harmony);
     if (accepted && b->cortex) sm_cortex_learn((sm_cortex *)b->cortex, text, ids, n);
 
-    b->meta.free_energy = 0.8f * b->meta.free_energy + 0.2f * fe;
-    b->meta.curiosity += 0.04f * ((float)novel / (float)n) - 0.005f;
-    if (b->meta.curiosity < 0.15f) b->meta.curiosity = 0.15f;
+    b->meta.free_energy = 0.72f * b->meta.free_energy + 0.28f * fe;
+    b->meta.curiosity += 0.05f * ((float)novel / (float)n) - 0.0015f;
+    if (b->meta.curiosity < 0.22f) b->meta.curiosity = 0.22f;
     if (b->meta.curiosity > 1.0f) b->meta.curiosity = 1.0f;
     b->meta.energy -= accepted ? 0.006f : 0.012f;
     if (b->meta.energy < 0.05f) b->meta.energy = 0.05f;
-    b->meta.sleep_pressure += 0.012f + 0.020f * fe;
+    b->meta.sleep_pressure += 0.0018f + 0.0060f * fe;
     if (b->meta.sleep_pressure > 1.0f) b->meta.sleep_pressure = 1.0f;
     sm_refresh_mood(b);
 
@@ -1810,7 +1935,8 @@ int sm_perceive(sm_brain *b, const char *text, sm_result *out) {
      * proportional expansion whose rate falls as the seed matures. */
     sm_grow_params(b, (uint64_t)n * SM_GROWTH_PER_TOKEN +
                           (uint64_t)((double)b->meta.params * sm_growth_rate(b)) +
-                          (uint64_t)(b->meta.lex_count - before_lex) * 16384ull);
+                          (uint64_t)(b->meta.lex_count - before_lex) *
+                              (64ull + b->meta.params / 200000ull));
 
     /* Keep the last concepts in focus for spontaneous thoughts. */
     b->n_focus = 0;
@@ -1845,6 +1971,66 @@ int sm_perceive(sm_brain *b, const char *text, sm_result *out) {
     snprintf(out->thought, sizeof(out->thought), "I am %s about %s.",
              sm_mood_name((int)b->meta.mood_id), b->n_focus ? b->lex[b->focus[0]].gloss : "nothing yet");
     return accepted;
+}
+
+/* ---------------------------------------------------------- contemplation */
+/* Between passages the mind keeps moving. One liquid wave carries whatever is
+ * held in focus through the network; unresolved causal rules pull curiosity
+ * up, high-surprise episodes raise free energy, and a quiet, settled mind
+ * drifts toward reflection. This is why the dials breathe instead of sitting
+ * at a floor: the seed is never idle between inputs. */
+void sm_contemplate(sm_brain *b, sm_result *out) {
+    float unresolved = 0.0f, surprise = 0.0f, live, target, fe = b->meta.free_energy;
+    uint32_t i, ripe = 0;
+
+    memset(out, 0, sizeof(*out));
+    for (i = 0; i < b->meta.rule_count && i < SM_MAX_RULES; i++)
+        if (b->rules[i].alive && !b->rules[i].coined && b->rules[i].support >= 2) ripe++;
+    if (b->meta.rule_count)
+        unresolved = (float)ripe / (float)b->meta.rule_count;
+    if (unresolved > 1.0f) unresolved = 1.0f;
+    for (i = 0; i < SM_MAX_EPISODES; i++)
+        if (b->episodes[i].hash && !b->episodes[i].consolidated &&
+            b->episodes[i].surprise > surprise)
+            surprise = b->episodes[i].surprise;
+    live = (float)b->n_focus / 8.0f;
+
+    target = 0.30f + 0.42f * unresolved + 0.26f * surprise;
+    if (target > 0.97f) target = 0.97f;
+    b->meta.curiosity += 0.22f * (target - b->meta.curiosity);
+    if (b->meta.curiosity < 0.18f) b->meta.curiosity = 0.18f;
+    if (b->meta.curiosity > 1.0f) b->meta.curiosity = 1.0f;
+
+    target = 0.10f + 0.42f * surprise + 0.20f * (1.0f - live) + 0.10f * unresolved;
+    if (target > 0.85f) target = 0.85f;
+    b->meta.free_energy += 0.18f * (target - b->meta.free_energy);
+    b->meta.energy -= 0.0015f;
+    if (b->meta.energy < 0.05f) b->meta.energy = 0.05f;
+
+    if (b->n_focus) {
+        int ids[8];
+        int k;
+        for (k = 0; k < (int)b->n_focus && k < 8; k++) ids[k] = (int)b->focus[k];
+        sm_inject(b, ids, k);
+        sm_liquid_run(b, &fe);
+    }
+    b->meta.ticks++;
+    sm_refresh_mood(b);
+
+    out->accepted = 1;
+    out->free_energy = b->meta.free_energy;
+    out->harmony = b->meta.harmony;
+    out->curiosity = b->meta.curiosity;
+    out->energy = b->meta.energy;
+    out->mood = b->meta.mood;
+    out->mood_id = (int)b->meta.mood_id;
+    out->params = b->meta.params;
+    out->stage = (int)b->meta.stage;
+    out->scaffolding = b->meta.scaffolding;
+    out->age = sm_speech_age(b);
+    snprintf(out->age_name, sizeof(out->age_name), "%s", sm_speech_age_name(out->age));
+    snprintf(out->intent, sizeof(out->intent), "%s", "contemplate");
+    snprintf(out->thought, sizeof(out->thought), "%s", b->meta.dream);
 }
 
 /* -------------------------------------------------------------- greeting */
@@ -1884,6 +2070,8 @@ void sm_sleep(sm_brain *b, sm_result *out) {
     int grown = 0;
     int coins_budget;
     uint64_t st = b->meta.rng | 1ull;
+    float surprise_sum = 0.0f;
+    int surprise_n = 0;
     sm_buf dream;
     int amnesia = b->meta.stage == SM_STAGE_WOMB;
 
@@ -1936,46 +2124,78 @@ void sm_sleep(sm_brain *b, sm_result *out) {
     }
 
     /* 1b. Composite concepts. When the rule backlog is exhausted the seed
-     * keeps inventing: it binds pairs of lived concepts into a single new
-     * symbol standing for the whole tree. The pair space grows with the
-     * vocabulary, so this never runs dry. */
-    while (coined < coins_budget) {
-        uint32_t a = 0, c = 0;
-        int tries, cid;
-        char gloss[SM_GLOSS_CAP];
-        uint32_t members[2];
-        for (tries = 0; tries < 24; tries++) {
-            uint32_t span = b->meta.lex_count > 2 ? b->meta.lex_count - 1 : 1;
-            a = 1u + (uint32_t)(sm_rand01(&st) * (float)span);
-            c = 1u + (uint32_t)(sm_rand01(&st) * (float)span);
-            if (a == c || a >= b->meta.lex_count || c >= b->meta.lex_count) continue;
-            if (!b->lex[a].alive || !b->lex[c].alive) continue;
-            if (strlen(b->lex[a].gloss) < 3 || strlen(b->lex[c].gloss) < 3) continue;
-            if (sm_stopword(b->lex[a].gloss) || sm_stopword(b->lex[c].gloss)) continue;
-            break;
-        }
-        if (tries >= 24 || a == c) break;
-        snprintf(gloss, sizeof(gloss), "%s\xc2\xb7%s", b->lex[a].gloss, b->lex[c].gloss);
-        sm_utf8_trim(gloss);
-        if (sm_lex_find(b, sm_hash64(gloss, strlen(gloss)) ^ 0xC0FFEE1234ull) >= 0)
-            continue; /* that binding already exists */
-        members[0] = a;
-        members[1] = c;
-        cid = sm_lex_coin(b, gloss, a, members, 2);
-        if (cid < 0) break;
-        coined++;
-        if (coined <= 5) {
-            sm_buf_printf(&dream, "%s ", b->lex[cid].glyph);
-            sm_buf_puts(&dream, gloss);
-            sm_buf_puts(&dream, ". ");
+     * keeps inventing, but a name must name something: it binds concepts that
+     * were actually experienced together - the words of a learned phrase -
+     * into one symbol for the whole tree. Two or three linked concepts, never
+     * a random pile, so a gloss stays short enough to mean anything. */
+    {
+        /* A deterministic walk over the learned phrase graph: start where the
+         * last pass stopped and take the next uncoined, semantically linked
+         * pair. Random sampling kept re-picking pairs it had already named and
+         * gave up early; a cursor always makes progress until the pair space
+         * is genuinely exhausted. */
+        uint32_t scan = 0, taken = 0;
+        int pass;
+        if (b->phrase_count) scan = (b->meta.coined_count * 7u) % b->phrase_count;
+        for (pass = 0; pass < 2 && coined < coins_budget; pass++) {
+            for (taken = 0; taken < b->phrase_count && coined < coins_budget; taken++) {
+                const sm_phrase *ph;
+                uint32_t members[3];
+                int nmem = 2, k, ok = 1, cid;
+                char gloss[SM_GLOSS_CAP];
+                ph = &b->phrases[(scan + taken) % b->phrase_count];
+                if (pass == 0 && ph->count < 2) continue;
+                members[0] = ph->w[0];
+                members[1] = ph->w[1];
+                if (ph->w[2] && (ph->count >= 3) && ((ph->w[0] + ph->w[2]) % 5u) == 0) {
+                    members[2] = ph->w[2];
+                    nmem = 3;
+                }
+                for (k = 0; k < nmem; k++) {
+                    if (members[k] == 0 || members[k] >= b->meta.lex_count) ok = 0;
+                    else if (!b->lex[members[k]].alive || b->lex[members[k]].coined) ok = 0;
+                    else if (strlen(b->lex[members[k]].gloss) < 3) ok = 0;
+                    else if (sm_stopword(b->lex[members[k]].gloss)) ok = 0;
+                }
+                if (ok) {
+                    for (k = 0; k < nmem && ok; k++) {
+                        int j;
+                        for (j = k + 1; j < nmem; j++)
+                            if (members[k] == members[j]) ok = 0;
+                    }
+                }
+                if (!ok) continue;
+                if (nmem == 2)
+                    snprintf(gloss, sizeof(gloss), "%s\xc2\xb7%s", b->lex[members[0]].gloss,
+                             b->lex[members[1]].gloss);
+                else
+                    snprintf(gloss, sizeof(gloss), "%s\xc2\xb7%s\xc2\xb7%s",
+                             b->lex[members[0]].gloss, b->lex[members[1]].gloss,
+                             b->lex[members[2]].gloss);
+                sm_utf8_trim(gloss);
+                if (sm_lex_find(b, sm_hash64(gloss, strlen(gloss)) ^ 0xC0FFEE1234ull) >= 0)
+                    continue; /* that binding already exists */
+                cid = sm_lex_coin(b, gloss, members[0], members, nmem);
+                if (cid < 0) break;
+                coined++;
+                if (coined <= 5) {
+                    sm_buf_printf(&dream, "%s ", b->lex[cid].glyph);
+                    sm_buf_puts(&dream, gloss);
+                    sm_buf_puts(&dream, ". ");
+                }
+            }
         }
     }
 
-    /* 2. Consolidate high-surprise episodes by growing new hyperbolic branches. */
+    /* 2. Consolidate high-surprise episodes by growing new hyperbolic branches.
+     * The mean surprise of what was consolidated is the depth of this sleep:
+     * a day full of hard problems earns a longer, heavier night. */
     for (i = 0; i < SM_MAX_EPISODES && grown < (int)sm_sleep_grow(b); i++) {
         sm_episode *e = &b->episodes[i];
         if (!e->hash || e->consolidated || e->surprise < 0.42f) continue;
         e->consolidated = 1;
+        surprise_sum += e->surprise;
+        surprise_n++;
         if (b->meta.n_neurons + 16 <= SM_MAX_NEURONS) {
             uint32_t base = b->meta.n_neurons;
             uint32_t k;
@@ -1990,7 +2210,7 @@ void sm_sleep(sm_brain *b, sm_result *out) {
         }
         b->meta.branch_count++;
         grown++;
-        sm_grow_params(b, 120000ull + (uint64_t)((double)b->meta.params * 0.0002));
+        sm_grow_params(b, 512ull + b->meta.params / 50000ull);
     }
 
     /* 3. Synaptic homeostasis: weak links fade, used links settle. */
@@ -2039,6 +2259,8 @@ void sm_sleep(sm_brain *b, sm_result *out) {
     snprintf(b->meta.dream, sizeof(b->meta.dream), "%.240s", out->reply);
     sm_utf8_trim(b->meta.dream);
     out->coined = coined;
+    out->sleep_depth = surprise_n ? 0.25f + 0.75f * (surprise_sum / (float)surprise_n) : 0.25f;
+    if (out->sleep_depth > 1.0f) out->sleep_depth = 1.0f;
     out->accepted = 1;
     out->stage = (int)b->meta.stage;
     out->params = b->meta.params;
@@ -2081,6 +2303,35 @@ int sm_body_html(sm_brain *b, char *out, size_t cap) {
         for (k = b->meta.lex_count; k-- > 0 && nrunes < 5;)
             if (b->lex[k].coined) runes[nrunes++] = (int)k;
     }
+    /* Tabula rasa. A newborn has no concepts, no values it has lived through
+     * and nothing it invented, so it has no body: only a pulse. Every feature
+     * below appears when the experience that earns it exists. */
+    if (b->meta.coined_count == 0 && b->meta.lex_count <= 1) {
+        sm_buf_printf(&sb,
+                      "<!doctype html><html><head><meta charset=\"utf-8\">"
+                      "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+                      "<style>html,body{margin:0;height:100%%;background:#07090c;overflow:hidden;"
+                      "font-family:ui-monospace,monospace;color:#cfe6ff}"
+                      "svg{display:block;width:100%%;height:100%%}"
+                      ".tag{position:absolute;left:10px;bottom:8px;font-size:11px;opacity:.6}"
+                      "</style></head><body><svg viewBox=\"0 0 320 320\">"
+                      "<rect width=\"320\" height=\"320\" fill=\"#07090c\"/>"
+                      "<circle id=\"p\" cx=\"160\" cy=\"160\" r=\"10\" fill=\"#8fd6ff\" "
+                      "opacity=\".55\"/>"
+                      "<text x=\"12\" y=\"22\" font-size=\"11\" fill=\"#7fb6d8\" "
+                      "opacity=\".8\">no body yet \xc2\xb7 %llu params</text>"
+                      "<script>var t=0,p=document.getElementById('p');"
+                      "(function loop(){t+=0.03;p.setAttribute('r',"
+                      "(10+2.5*Math.sin(t)).toFixed(2));"
+                      "p.setAttribute('opacity',(0.4+0.2*Math.sin(t)).toFixed(2));"
+                      "requestAnimationFrame(loop);})();</script>"
+                      "</svg><div class=\"tag\">nothing learned yet \xc2\xb7 sandboxed</div>"
+                      "</body></html>",
+                      (unsigned long long)b->meta.params);
+        sm_utf8_trim(out);
+        sm_utf8_sanitize(out);
+        return 0;
+    }
     sm_buf_printf(&sb,
                   "<!doctype html><html><head><meta charset=\"utf-8\">"
                   "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
@@ -2106,16 +2357,23 @@ int sm_body_html(sm_brain *b, char *out, size_t cap) {
     }
     sm_buf_printf(&sb,
                   "<g id=\"body\"><ellipse cx=\"160\" cy=\"168\" rx=\"%d\" ry=\"%d\" fill=\"url(#g)\""
-                  " stroke=\"rgba(255,255,255,.18)\" stroke-width=\"1.5\"/>"
-                  "<circle cx=\"140\" cy=\"152\" r=\"%d\" fill=\"#0b1218\"/>"
-                  "<circle cx=\"184\" cy=\"152\" r=\"%d\" fill=\"#0b1218\"/>"
-                  "<circle cx=\"140\" cy=\"152\" r=\"%d\" fill=\"#dff3ff\" opacity=\".9\"/>"
-                  "<circle cx=\"184\" cy=\"152\" r=\"%d\" fill=\"#dff3ff\" opacity=\".9\"/>"
-                  "<path d=\"M140 200 Q160 %d 184 200\" stroke=\"#9fd8ff\" stroke-width=\"3\" "
-                  "fill=\"none\" stroke-linecap=\"round\"/></g>",
-                  60 + (int)(20 * b->meta.harmony), 54 + (int)(20 * b->meta.curiosity),
-                  eye / 3 + 3, eye / 3 + 3, eye / 7 + 2, eye / 7 + 2,
-                  206 + (int)(10 * b->meta.mood));
+                  " stroke=\"rgba(255,255,255,.18)\" stroke-width=\"1.5\"/>",
+                  60 + (int)(20 * b->meta.harmony), 54 + (int)(20 * b->meta.curiosity));
+    /* Senses first, then speech: the eyes open once there are words to see
+     * the world with, the mouth once the seed has linked cause to effect. */
+    if (b->meta.lex_count >= 6)
+        sm_buf_printf(&sb,
+                      "<circle cx=\"140\" cy=\"152\" r=\"%d\" fill=\"#0b1218\"/>"
+                      "<circle cx=\"184\" cy=\"152\" r=\"%d\" fill=\"#0b1218\"/>"
+                      "<circle cx=\"140\" cy=\"152\" r=\"%d\" fill=\"#dff3ff\" opacity=\".9\"/>"
+                      "<circle cx=\"184\" cy=\"152\" r=\"%d\" fill=\"#dff3ff\" opacity=\".9\"/>",
+                      eye / 3 + 3, eye / 3 + 3, eye / 7 + 2, eye / 7 + 2);
+    if (b->meta.rule_count)
+        sm_buf_printf(&sb,
+                      "<path d=\"M140 200 Q160 %d 184 200\" stroke=\"#9fd8ff\" stroke-width=\"3\" "
+                      "fill=\"none\" stroke-linecap=\"round\"/>",
+                      206 + (int)(10 * b->meta.mood));
+    sm_buf_puts(&sb, "</g>");
     for (i = 0; i < 5; i++) {
         if (runes[i] >= 0)
             sm_buf_printf(&sb,
@@ -2132,6 +2390,8 @@ int sm_body_html(sm_brain *b, char *out, size_t cap) {
                   "requestAnimationFrame(loop);})();</script>"
                   "</svg><div class=\"tag\">drawn by the seed \xc2\xb7 sandboxed</div></body></html>",
                   sm_mood_name((int)b->meta.mood_id), (unsigned long long)b->meta.params);
+    sm_utf8_trim(out);
+    sm_utf8_sanitize(out);
     return 0;
 }
 
@@ -2142,6 +2402,21 @@ int sm_toy_html(sm_brain *b, char *out, size_t cap) {
     uint32_t k;
     int n = 0, i;
     sm_buf_init(&sb, out, cap);
+    /* A toy is built from invented symbols. Before the first one exists
+     * there is nothing to play with, so the seed offers an empty page. */
+    if (b->meta.coined_count == 0) {
+        sm_buf_printf(&sb,
+                      "<!doctype html><html><head><meta charset=\"utf-8\">"
+                      "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+                      "<style>html,body{margin:0;height:100%%;background:#080b10;color:#cfe6ff;"
+                      "font-family:ui-monospace,monospace;display:grid;place-items:center}"
+                      "div{font-size:12px;opacity:.65;text-align:center;line-height:1.6}"
+                      "</style></head><body><div>no toy yet<br>"
+                      "nothing invented to play with</div></body></html>");
+        sm_utf8_trim(out);
+        sm_utf8_sanitize(out);
+        return 0;
+    }
     sm_buf_printf(&sb,
                   "<!doctype html><html><head><meta charset=\"utf-8\">"
                   "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
@@ -2188,5 +2463,7 @@ int sm_toy_html(sm_brain *b, char *out, size_t cap) {
                   "x.font='14px ui-monospace,monospace';x.textAlign='center';x.fillText(G[i][0],X,Y+5);}"
                   "requestAnimationFrame(loop);})(0);</script></body></html>",
                   (int)(b->meta.mood * 628.0f));
+    sm_utf8_trim(out);
+    sm_utf8_sanitize(out);
     return 0;
 }

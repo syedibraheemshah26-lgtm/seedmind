@@ -128,21 +128,38 @@ hard-coded into behaviour: they are read-outs of one continuous growth curve.
 ### One pace, one curve
 
 The whole arc runs on a single clock. The developer loop wakes every
-`SEEDMIND_TICK` seconds (0.5 s), feeds `SEEDMIND_BATCH × pace` passages and lets
-phonetic self-practice ride along on the same tick. Nothing sleeps between
-phases, nothing is throttled per stage, and no stage waits for a manual step.
+`SEEDMIND_TICK` seconds (0.5 s), feeds `SEEDMIND_BATCH × pace` passages, lets
+one contemplation wave ride along, and lets phonetic self-practice ride along on
+the same tick. Nothing is fast-forwarded: a childhood takes as long as a
+childhood.
 
-| Pace | Docs/s | Womb exit (50B) | Academy (1T) | Graduation (5T) |
-|------|--------|-----------------|---------------|-----------------|
-| 0.25× gentle | ~5 | ~6 min | ~15 min | ~27 min |
-| 1× fast (default) | ~20 | ~1.6 min | ~4 min | ~7 min |
-| 5× turbo | ~100 | ~20 s | ~45 s | ~80 s |
+| Pace | Passages/s | Womb exit (50B) | Academy (1T) | Graduation (5T) |
+|------|-----------|-----------------|--------------|-----------------|
+| 0.25× gentle | ~5 | ~66 min | ~252 min | ~490 min |
+| 1× (default) | ~20 | ~16 min | ~63 min | ~123 min |
+| 5× turbo | ~95 | ~1.7 min | ~6.6 min | ~13 min |
 
-Measured end to end on a laptop with `SEEDMIND_AUTOGROW=1`. Raise the `X`, `Y`
-and `XY` sliders (up to 8T) if you want a longer childhood.
+Measured at 1× on a laptop with `SEEDMIND_AUTOGROW=1`: growth is compounding and
+stage-aware, so the womb moves fastest and the academy slowest. Turbo compounds
+(`gain = pace^1.4`) because it is a lab mode; below 1× the clock is honest, so
+0.25× really is four times slower. Raise the `X`, `Y` and `XY` sliders (up to
+8T) if you want a longer childhood.
 
-Growth is compounding and stage-aware: fast while the seed is small, slower as
-it matures, never zero. Past graduation it keeps climbing.
+### Sleep is a lived interval
+
+Sleep pressure rises with every passage and with every new symbol. At `1.0` the
+seed consolidates: it mints symbols, grows branches, and then **stays asleep**
+for `0.8 + 2.4 × depth` seconds, where depth is the mean surprise of the
+episodes it just consolidated. A day of hard problems earns a longer night. The
+dashboard dims and the cycle line counts the seconds down; nothing is read while
+the seed sleeps.
+
+### Contemplation between passages
+
+Every wake tick ends with one `contemplate` call: a single quiet pass of the
+liquid state with no new input. It is why curiosity and free energy move on
+their own instead of sitting at a constant while the loop reads, and why the
+mood drifts between curious, reflective and playful between passages.
 
 ### Continuous curriculum
 
@@ -554,9 +571,10 @@ Three views, all fed by one SSE stream:
 | GET | `/api/health` | server + core status |
 | GET | `/api/seeds` | list seeds |
 | POST | `/api/seeds` | create `{name}` |
-| GET | `/api/seeds/<id>/state` | full snapshot (`?greet=1` for a spontaneous greeting) |
+| GET | `/api/seeds/<id>/state` | full snapshot, including `sleep_pressure`, `sleeping`, `sleep_left`, `sleep_depth` (`?greet=1` for a spontaneous greeting) |
 | POST | `/api/seeds/<id>/chat` | `{text}` → reply + Mentalese trace |
-| POST | `/api/seeds/<id>/sleep` | consolidate, coin symbols |
+| POST | `/api/seeds/<id>/sleep` | consolidate, coin symbols, report `sleep_depth` |
+| POST | `/api/seeds/<id>/contemplate` | one quiet thought wave with no input |
 | POST | `/api/seeds/<id>/greet` | spontaneous greeting |
 | POST | `/api/seeds/<id>/config` | `{x_params, xy_params, z_params}` |
 | POST | `/api/seeds/<id>/nurture` | `{source:"womb"\|"pathway"\|"auto", docs:n}` |

@@ -149,8 +149,30 @@ static void json_escape(sm_buf *sb, const char *s) {
         case '\r': sm_buf_puts(sb, "\\r"); break;
         case '\t': sm_buf_puts(sb, "\\t"); break;
         default:
-            if (c < 0x20) sm_buf_printf(sb, "\\u%04x", c);
-            else sm_buf_putc(sb, (char)c);
+            if (c < 0x20) {
+                sm_buf_printf(sb, "\\u%04x", c);
+            } else if (c < 0x80) {
+                sm_buf_putc(sb, (char)c);
+            } else {
+                /* Pass through only a well-formed sequence: a byte-capped
+                 * buffer may have ended mid-glyph. */
+                unsigned int need = (c & 0xE0) == 0xC0 ? 1
+                                    : (c & 0xF0) == 0xE0 ? 2
+                                    : (c & 0xF8) == 0xF0 ? 3 : 0;
+                unsigned int k;
+                int ok = need > 0;
+                for (k = 1; ok && k <= need; k++)
+                    if (((unsigned char)s[k] & 0xC0) != 0x80) ok = 0;
+                if (!ok) {
+                    sm_buf_putc(sb, '?');
+                    break;
+                }
+                sm_buf_putc(sb, (char)c);
+                for (k = 1; k <= need; k++) {
+                    s++;
+                    sm_buf_putc(sb, *s);
+                }
+            }
         }
     }
     sm_buf_putc(sb, '"');
@@ -289,8 +311,9 @@ static void put_result_fields(sm_buf *sb, const sm_result *r) {
     json_escape(sb, r->basin);
     sm_buf_puts(sb, ",\"intent\":");
     json_escape(sb, r->intent);
-    sm_buf_printf(sb, ",\"basin_resonance\":%.3f,\"age\":%d,\"age_name\":\"%s\"",
-                  (double)r->basin_resonance, r->age, r->age_name);
+    sm_buf_printf(sb, ",\"basin_resonance\":%.3f,\"age\":%d,\"age_name\":\"%s\","
+                      "\"sleep_depth\":%.3f",
+                  (double)r->basin_resonance, r->age, r->age_name, (double)r->sleep_depth);
     sm_buf_puts(sb, ",\"thought\":");
     json_escape(sb, r->thought);
 }
@@ -322,6 +345,18 @@ static void cmd_perceive(sm_buf *sb, sm_brain *b, const char *text, int with_rep
     sm_buf_printf(sb, "%u,\"coined_count\":%u,\"rule_count\":%u,\"stage_name\":\"%s\"}",
                   b->meta.lex_count, b->meta.coined_count, b->meta.rule_count,
                   stage_name((int)b->meta.stage));
+}
+
+/* One quiet tick between passages: the mind keeps moving on its own. */
+static void cmd_contemplate(sm_buf *sb, sm_brain *b) {
+    sm_result r;
+    sm_contemplate(b, &r);
+    sm_buf_puts(sb, "{\"ok\":true,");
+    put_result_fields(sb, &r);
+    sm_buf_printf(sb, ",\"sleep_pressure\":%.4f,\"lex_count\":%u,\"coined_count\":%u,"
+                      "\"rule_count\":%u,\"mood_name\":\"%s\"}",
+                  (double)b->meta.sleep_pressure, b->meta.lex_count, b->meta.coined_count,
+                  b->meta.rule_count, sm_mood_name((int)b->meta.mood_id));
 }
 
 static void cmd_sleep(sm_buf *sb, sm_brain *b) {
@@ -847,6 +882,8 @@ static int serve(sm_brain *b) {
         } else if (!strcmp(cmd, "nurture")) {
             if (!json_get_str(line, "text", text, sizeof(text))) text[0] = '\0';
             cmd_perceive(&sb, b, text, 0);
+        } else if (!strcmp(cmd, "contemplate")) {
+            cmd_contemplate(&sb, b);
         } else if (!strcmp(cmd, "sleep")) {
             cmd_sleep(&sb, b);
         } else if (!strcmp(cmd, "greet")) {

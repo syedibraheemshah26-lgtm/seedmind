@@ -7,7 +7,7 @@ Python-stdlib server, and a vanilla-JS dashboard on 127.0.0.1:8430.
 
 ```bash
 make                 # -O3 -Wall -Wextra -std=c11, no external deps
-make test            # smoke + cortex (211 checks); sensors adds 169 more
+make test            # smoke (142) + cortex (75) + sensors (169) checks
 make selftest        # C-level womb -> coinage -> graduation check
 make bench           # speed + peak RSS
 bash install.sh      # builds, installs the global `seedmind` launcher
@@ -204,6 +204,39 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
 * The IPC line buffer is 512 KB because a voice reply carries base64 PCM
   (~107 KB). Shrinking it truncates the line, drops the newline and hangs
   `Core.call` forever. Spoken text is capped at 40000 samples.
+
+## Ontogeny: pacing, sleep and speech
+
+* Growth is compounding and proportional: `sm_grow_params()` receives
+  `n * SM_GROWTH_PER_TOKEN (12) + params * sm_growth_rate() + new_lexemes *
+  (64 + params/200000)`. `sm_growth_rate()` is the only knob that sets the arc:
+  womb `0.00050`, child `0.000068`, academy `0.000024`, graduated `0.0000050`
+  per passage. Measured at 1x: 50B in ~16 min, 1T in ~63 min, 5T in ~123 min.
+  If a test needs a stage crossing, use `POST /api/seeds/<id>/advance`
+  (test mode) - never raise the growth rate to make a test finish.
+* `SEEDMIND_PACE` scales passages per tick; `Seed.pace_gain()` compounds above
+  1x (`pace ** 1.4`) so turbo stays a lab mode, and is honest below 1x.
+* Sleep pressure rises `0.0018 + 0.0060 * free_energy` per passage; at `1.0`
+  the server consolidates and then holds the seed asleep for
+  `0.8 + 2.4 * sleep_depth` seconds. `sleep_depth` is the mean surprise of the
+  consolidated episodes (returned by `sm_sleep`, surfaced in state as
+  `sleeping`, `sleep_left`, `sleep_depth`).
+* `sm_contemplate()` runs one liquid wave between passages so curiosity and
+  free energy breathe on their own. It is wired to `POST .../contemplate` and
+  called from every `auto_step`.
+* Composite coinage walks the learned phrase graph from a cursor derived from
+  `coined_count`; it only names pairs the seed has actually heard together
+  (`sm_linked`). Do not go back to random pair sampling: it re-picks named
+  pairs and gives up early, and unlinked pairs produce meaningless glosses.
+* Speech never prints Mentalese notation: `sm_speak_gloss()` cuts a coined
+  gloss at the first `·` or `→`. Clause chains are restarted from the word
+  they died on, and top-up words must be linked to the clause subject.
+* `sm_utf8_sanitize()` plus the validating escape in `core/main.c` keep a
+  byte-capped buffer from ever emitting a broken sequence; the server also
+  opens the core pipe with `errors="replace"`.
+* A newborn has no body and no toy: `sm_body_html()` emits a bare pulse until
+  the first symbol is coined, and features (eyes at 6 words, mouth at the first
+  rule) appear only as the experience behind them exists.
 
 ## Gotchas
 

@@ -115,7 +115,7 @@ void sm_vision_ingest(sm_brain *b, float motion, float presence, float salience,
         coin_visual(b, v->scene);
         b->meta.curiosity += 0.003f;
         if (b->meta.curiosity > 1.0f) b->meta.curiosity = 1.0f;
-        sm_grow_params(b, 4096);
+        sm_grow_params(b, 128 + b->meta.params / 500000);
     }
     sm_social_update(b);
 }

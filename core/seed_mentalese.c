@@ -301,7 +301,7 @@ int sm_lex_intern(sm_brain *b, const char *word) {
         sm_point_from_hash(h, &lx->pos);
         lx->valence = 0.0f;
     }
-    sm_grow_params(b, 2048);
+    sm_grow_params(b, 64 + b->meta.params / 200000);
     return id;
 }
 
@@ -349,8 +349,39 @@ int sm_lex_coin(sm_brain *b, const char *gloss, uint32_t parent, const uint32_t 
         sm_point_from_hash(h, &lx->pos);
     }
     b->meta.coined_count++;
-    sm_grow_params(b, 32768);
+    sm_grow_params(b, 256 + b->meta.params / 50000);
     return id;
+}
+
+/* Replace any byte that is not part of a well-formed UTF-8 sequence with '?'.
+ * Byte-capped buffers can end mid-character; the JSON bridge must never carry
+ * a broken sequence, so the boundary validates rather than trusts. */
+void sm_utf8_sanitize(char *s) {
+    unsigned char *p = (unsigned char *)s;
+    unsigned char *o = p;
+    while (*p) {
+        unsigned int need, i;
+        unsigned char c = *p;
+        if (c < 0x80) {
+            *o++ = *p++;
+            continue;
+        }
+        need = (c & 0xE0) == 0xC0 ? 1 : (c & 0xF0) == 0xE0 ? 2 : (c & 0xF8) == 0xF0 ? 3 : 0;
+        if (need == 0) {
+            *o++ = '?';
+            p++;
+            continue;
+        }
+        for (i = 1; i <= need; i++)
+            if ((p[i] & 0xC0) != 0x80) break;
+        if (i <= need) {
+            *o++ = '?';
+            p++;
+            continue;
+        }
+        for (i = 0; i <= need; i++) *o++ = *p++;
+    }
+    *o = '\0';
 }
 
 /* ------------------------------------------------------------- tokenizer */

@@ -160,6 +160,7 @@ class Core:
             stderr=self._err,
             text=True,
             encoding="utf-8",
+            errors="replace",   # a byte-capped buffer must never kill the pipe
             bufsize=1,
         )
         self.lock = threading.RLock()
@@ -280,6 +281,9 @@ class Seed:
         self.lock = threading.RLock()
         self._last_config = None
         self._last_sleep_emit = 0.0
+        self._sleep_until = 0.0
+        self._sleep_started = 0.0
+        self._sleep_depth = 0.0
         self._last_invent = 0.0
         self._last_lex_write = 0.0
         self._tick = 0
@@ -373,6 +377,16 @@ class Seed:
             if self.core:
                 self.core.close()
                 self.core = None
+
+    def pace_gain(self, pace: float) -> float:
+        """How much faster than 1x the seed lives.
+
+        Below and at 1x the clock is honest: half pace means half the passages.
+        Turbo is a lab mode, so it compounds - 5x runs about nine times the
+        passages per second, which is what makes a full arc testable in
+        minutes without changing the curve itself."""
+        pace = max(0.0, float(pace))
+        return pace if pace <= 1.0 else pace ** 1.4
 
     def pace(self) -> float:
         try:
@@ -946,6 +960,32 @@ class Seed:
                                              "reason": "declined in conversation"})
             return r
 
+    def contemplate(self) -> dict:
+        """One quiet tick of thought between passages."""
+        with self.lock:
+            if not self.core or not self.core.alive():
+                return {}
+            r = self.core.call(cmd="contemplate")  # type: ignore[union-attr]
+            self.sync_from(r)
+            return r
+
+    def _begin_sleep(self, st: dict) -> None:
+        """Consolidate, then hold the seed asleep for a visible interval.
+
+        Depth comes from the mean surprise of the episodes consolidated, so a
+        day of hard problems earns a longer night. Reading resumes only when
+        the interval ends."""
+        r = self.sleep()
+        depth = max(0.0, min(1.0, float(r.get("sleep_depth", 0.25) or 0.25)))
+        seconds = 0.8 + 2.4 * depth
+        self._sleep_started = now()
+        self._sleep_until = self._sleep_started + seconds
+        self._sleep_depth = depth
+        self._last_sleep_emit = self._sleep_started
+        BUS.emit(self.id, "sleeping", {"seconds": round(seconds, 2),
+                                       "depth": round(depth, 3),
+                                       "coined": r.get("coined_symbols", [])})
+
     def sleep(self) -> dict:
         with self.lock:
             self.start()
@@ -1293,6 +1333,11 @@ class Seed:
         with self.lock:
             if not self.core or not self.core.alive():
                 return
+            # Sleep is a real interval, not an instant: while it lasts the seed
+            # reads nothing and the dashboard shows it resting.
+            if self._sleep_until > now():
+                return
+            self._sleep_until = 0.0
             st = self.core.call(cmd="status")
             self.sync_from(st)
             self.refresh_scaffolding()
@@ -1301,16 +1346,19 @@ class Seed:
             self._tick += 1
             if self._tick % 4 == 0:
                 self.sync_proprio()
-            docs = max(1, int(round(BATCH * pace)))
+            docs = max(1, int(round(BATCH * self.pace_gain(pace))))
             self.feed_auto(docs if stage < 3 else max(1, docs // 4))
+            # Between passages the mind keeps moving on its own: one
+            # contemplation wave per tick keeps curiosity and free energy live.
+            self.contemplate()
             # Phonetic self-practice rides along on every tick. It never blocks
             # a feeding tick and never runs while the user is speaking.
             if not self.sensor_view()["mic_active"]:
                 self.practice(int(12000 * pace))
-            gap = max(1.2, 3.0 / pace)
-            if float(st.get("sleep_pressure", 0.0)) > 0.55 and now() - self._last_sleep_emit > gap:
-                self._last_sleep_emit = now()
-                self.sleep()
+            st = self.core.call(cmd="status")
+            self.sync_from(st)
+            if float(st.get("sleep_pressure", 0.0)) >= 0.995:
+                self._begin_sleep(st)
             if self._tick % 3 == 0:
                 BUS.emit(self.id, "growth", self.snapshot(st))
             if self._tick % 96 == 0:
@@ -1369,6 +1417,10 @@ class Seed:
             "curiosity": float(st.get("curiosity", 0.7)),
             "energy": float(st.get("energy", 0.7)),
             "sleep_pressure": float(st.get("sleep_pressure", 0.0)),
+            "sleeping": bool(self._sleep_until > now()),
+            "sleep_left": round(max(0.0, self._sleep_until - now()), 2),
+            "sleep_total": round(max(0.0, self._sleep_until - self._sleep_started), 2),
+            "sleep_depth": round(self._sleep_depth, 3),
             "sleep_cycles": int(st.get("sleep_cycles", 0)),
             "wake_cycles": int(st.get("wake_cycles", 0)),
             "ticks": int(st.get("ticks", 0)),
@@ -1755,7 +1807,7 @@ class Handler(BaseHTTPRequestHandler):
         m = re.fullmatch(
             r"/api/seeds/([0-9a-f]+)/"
             r"(chat|sleep|config|nurture|body|rename|greet|pause|resume|cortexcap|advance|pace|"
-            r"rambudget|upbringing|library|"
+            r"rambudget|upbringing|library|contemplate|"
             r"bond|invention|invent|organs/forge|organs/run|organs/trust|"
             r"sensors|audio|vision|voice|practice|bond_voice|speech|speech_frame|speech_stop)",
             path,
@@ -1931,6 +1983,10 @@ class Handler(BaseHTTPRequestHandler):
                 "active": lv > 0 and bool(seed.meta["invention"]),
                 "count": len(seed.meta.get("inventions", [])),
             }})
+            return
+        if action == "contemplate":
+            r = seed.contemplate()
+            self._json(200 if r else 409, r or {"ok": False, "error": "core not running"})
             return
         if action == "invent":
             result = seed.invent()

@@ -281,10 +281,18 @@
     setBar("#bar-params", s.params / Math.max(1, s.xy_params));
     $("#m-params").textContent = fmt(s.params);
 
-    $("#cycle-indicator").textContent =
-      s.sleep_pressure > 0.7
-        ? "sleepy — consolidation near"
-        : `awake · ${s.wake_cycles} wakes · ${s.sleep_cycles} sleeps`;
+    // Sleep is a lived interval, not a statistic: show it while it lasts.
+    const sleeping = !!s.sleeping;
+    const indicator = $("#cycle-indicator");
+    indicator.textContent = sleeping
+      ? `asleep · consolidating ${Number(s.sleep_left || 0).toFixed(1)}s · depth ${Number(s.sleep_depth || 0).toFixed(2)}`
+      : s.sleep_pressure > 0.85
+        ? "very sleepy — consolidation imminent"
+        : s.sleep_pressure > 0.6
+          ? "drowsy — consolidation near"
+          : `awake · ${s.wake_cycles} wakes · ${s.sleep_cycles} sleeps`;
+    indicator.classList.toggle("asleep", sleeping);
+    document.body.classList.toggle("seed-asleep", sleeping);
     const paused = !!s.paused;
     const pauseBtn = $("#pause-btn");
     if (pauseBtn) {

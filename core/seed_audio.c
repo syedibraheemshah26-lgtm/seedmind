@@ -436,7 +436,7 @@ static void audio_analyse(sm_brain *b, const int16_t *pcm, int n, int rate, int 
         }
         b->meta.curiosity += 0.004f;
         if (b->meta.curiosity > 1.0f) b->meta.curiosity = 1.0f;
-        sm_grow_params(b, 8192);
+        sm_grow_params(b, 128 + b->meta.params / 500000);
         return;
     }
 
@@ -487,7 +487,7 @@ static void audio_analyse(sm_brain *b, const int16_t *pcm, int n, int rate, int 
         id = coin_acoustic(b, a->prosody);
         b->meta.curiosity += 0.004f;
         if (b->meta.curiosity > 1.0f) b->meta.curiosity = 1.0f;
-        sm_grow_params(b, 8192);
+        sm_grow_params(b, 128 + b->meta.params / 500000);
         maybe_interject(b, a, id);
     }
 }

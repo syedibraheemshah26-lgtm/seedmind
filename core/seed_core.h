@@ -263,6 +263,7 @@ typedef struct {
     char basin[24];
     char intent[16];
     int age;
+    float sleep_depth;   /* 0..1: how deep this consolidation was */
     char age_name[16];
     char thought[256];
 } sm_result;
@@ -524,6 +525,7 @@ int sm_anchor_value(const char *word);
 void sm_values_setup(sm_brain *b);
 int sm_lex_intern(sm_brain *b, const char *word);
 int sm_lex_coin(sm_brain *b, const char *gloss, uint32_t parent, const uint32_t *members, int nmem);
+void sm_utf8_sanitize(char *s);
 int sm_mentalese_encode(sm_brain *b, const char *text, int *ids, int max_ids);
 void sm_mentalese_decode(const sm_brain *b, const int *ids, int n, char *out, size_t cap);
 void sm_mentalese_trace(const sm_brain *b, const int *ids, int n, char *out, size_t cap);
@@ -538,6 +540,7 @@ int sm_liquid_run(sm_brain *b, float *free_energy_out);
 int sm_judge(sm_brain *b, float fe, float harmony);
 int sm_perceive(sm_brain *b, const char *text, sm_result *out);
 void sm_greet(sm_brain *b, sm_result *out);
+void sm_contemplate(sm_brain *b, sm_result *out);
 void sm_sleep(sm_brain *b, sm_result *out);
 void sm_grow_params(sm_brain *b, uint64_t delta);
 void sm_update_stage(sm_brain *b);
