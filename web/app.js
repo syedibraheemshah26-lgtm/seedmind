@@ -130,7 +130,7 @@
         <span class="icon">${s.stage_icon}</span>
         <div>
           <div class="name">${esc(s.name)}</div>
-          <div class="meta">${s.paused ? "paused · " : ""}${s.stage_name} · ${fmt(s.params)} params</div>
+          <div class="meta">${s.paused ? "paused · " : ""}${s.stage_name} · ${fmtHorizon(s.params)} params</div>
         </div>
         <span class="meta">${s.paused ? "⏸" : (s.coined || 0) + "✶"}</span>`;
       li.onclick = () => selectSeed(s.id, true);

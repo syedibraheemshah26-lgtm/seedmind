@@ -519,7 +519,9 @@ Choices log.
 typed boxes beside them (`1M … 10Q`, log scale; type `100T` or `1Q` directly), or
 `POST /api/seeds/<id>/config`, which also accepts the suffixed strings. `Z` is
 never allowed below `XY`: a seed does not forge tools while it is still being
-taught. Parameter growth is an
+taught. In the UI a lock that was sitting exactly on graduation follows it, so
+shortening the Academy also brings forging back in; type into the `Z` box to
+pin it somewhere else. Parameter growth is an
 ontogenetic proxy: every perceived token, interned glyph, distilled rule,
 coined symbol and consolidated branch adds capacity, with a proportional term
 so growth compounds as the seed's structure grows.
