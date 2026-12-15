@@ -183,7 +183,9 @@ main { display: flex; flex-direction: column; min-width: 0; overflow: hidden; }
 .stop.done b { color: var(--good); }
 .stop.active b { color: var(--warm); }
 
-.sliders { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.stops.four .stop { flex: 1; }
+.stops.four .stop span { font-size: 9px; }
+.sliders { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
 .sliders label { display: grid; gap: 4px; font-size: 10px; color: var(--muted); }
 .sliders output { color: var(--text); font-size: 12px; }
 input[type="range"] { width: 100%; accent-color: var(--accent); }
@@ -510,3 +512,31 @@ iframe {
   font-size: 13px; line-height: 1.5; color: var(--accent-2);
   word-break: break-word;
 }
+
+/* ------------------------------------------------------------ upbringing */
+.wave-bars { display: grid; gap: 8px; margin-top: 4px; }
+.wave { display: grid; grid-template-columns: 54px 1fr; align-items: center; gap: 8px; }
+.wave label { font-size: 10px; color: var(--muted); }
+.wave .bar { height: 8px; background: #0a1119; border: 1px solid var(--line); border-radius: 99px; overflow: hidden; }
+.wave .bar i { display: block; height: 100%; width: 0; transition: width .4s; }
+#bar-warmth { background: linear-gradient(90deg, #ffb86b, var(--warm)); }
+#bar-explore { background: linear-gradient(90deg, #6bc4ff, var(--accent)); }
+#bar-grit { background: linear-gradient(90deg, #b98cff, #ff6b8b); }
+.ram-field { display: grid; gap: 4px; font-size: 10px; color: var(--muted); margin-top: 12px; }
+.ram-field output { color: var(--text); font-size: 12px; }
+
+/* --------------------------------------------------------- nurture library */
+.lib-form { display: grid; gap: 8px; margin: 10px 0 4px; }
+.lib-form input, .lib-form select, .lib-form textarea {
+  width: 100%; background: #0a1119; color: var(--text); border: 1px solid var(--line);
+  border-radius: 8px; padding: 8px 10px; font: inherit; font-size: 12px;
+}
+.lib-form textarea { resize: vertical; min-height: 64px; }
+.lib-form button { justify-self: start; }
+.lib-list { max-height: 220px; overflow: auto; }
+#lib-list li { display: flex; grid-template-columns: none; font-size: 12px; }
+.lib-item { display: flex; align-items: center; gap: 10px; justify-content: space-between; }
+.lib-item .lib-meta { display: grid; gap: 2px; min-width: 0; }
+.lib-item .lib-title { font-size: 12px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lib-item .lib-tag { font-size: 10px; color: var(--muted); }
+.lib-item button { font-size: 10px; padding: 4px 8px; }

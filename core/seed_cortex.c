@@ -411,6 +411,27 @@ int sm_cortex_learn(sm_cortex *cx, const char *text, const int *ids, int n) {
     return (int)learned;
 }
 
+/* Hot pinning: with a larger RAM budget the cortex's live clusters are pulled
+ * into resident memory up front, so cluster growth and lookup run at memory
+ * speed instead of stalling on page faults. Returns the bytes advised. */
+uint64_t sm_cortex_pin(sm_cortex *cx, uint64_t bytes) {
+    uint64_t live, want;
+    long page;
+    if (!cx || !cx->base) return 0;
+    page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) page = 4096;
+    /* The node table is written front to back, so the live part is the header,
+     * the clusters and the nodes up to next_node. Pinning past that would pull
+     * empty pages into RAM for nothing. */
+    live = (uint64_t)CX_NODE_OFF + ((uint64_t)cx->h->next_node + 1) * sizeof(sm_cx_node);
+    if (live > cx->map_len) live = cx->map_len;
+    want = bytes && bytes < live ? bytes : live;
+    want = (want + (uint64_t)page - 1) & ~((uint64_t)page - 1);
+    if (want > cx->map_len) want = cx->map_len;
+    if (madvise(cx->base, (size_t)want, MADV_WILLNEED) != 0) return 0;
+    return want;
+}
+
 int sm_cortex_sleep(sm_cortex *cx) {
     uint64_t i;
     uint32_t counts[SM_CX_CLUSTERS];

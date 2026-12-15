@@ -174,7 +174,8 @@ static long rss_kb(const char *field) {
 static const char *stage_name(int stage) {
     switch (stage) {
     case SM_STAGE_WOMB: return "womb";
-    case SM_STAGE_PATHWAY: return "pathway";
+    case SM_STAGE_CHILD: return "child";
+    case SM_STAGE_ACADEMY: return "academy";
     default: return "graduated";
     }
 }
@@ -185,15 +186,16 @@ static void put_senses(sm_buf *sb, const sm_brain *b);
 static void put_state_fields(sm_buf *sb, const sm_brain *b) {
     sm_buf_printf(sb,
                   "\"stage\":%u,\"stage_name\":\"%s\",\"params\":%llu,\"x_params\":%llu,"
-                  "\"xy_params\":%llu,\"scaffolding\":%.3f,\"lex_count\":%u,\"coined_count\":%u,"
+                  "\"y_params\":%llu,\"xy_params\":%llu,\"scaffolding\":%.3f,"
+                  "\"lex_count\":%u,\"coined_count\":%u,"
                   "\"rule_count\":%u,\"episode_count\":%u,\"sleep_cycles\":%llu,"
                   "\"wake_cycles\":%llu,\"free_energy\":%.4f,\"harmony\":%.4f,"
                   "\"curiosity\":%.3f,\"energy\":%.3f,\"mood\":\"%s\",\"mood_id\":%u,"
                   "\"ticks\":%llu,\"n_neurons\":%u,\"n_synapses\":%u,\"branches\":%u,"
                   "\"value_stability\":%.3f,\"sleep_pressure\":%.3f,\"dream\":",
                   b->meta.stage, stage_name((int)b->meta.stage), (unsigned long long)b->meta.params,
-                  (unsigned long long)b->meta.x_params, (unsigned long long)b->meta.xy_params,
-                  (double)b->meta.scaffolding, b->meta.lex_count, b->meta.coined_count,
+                  (unsigned long long)b->meta.x_params, (unsigned long long)sm_y_params(b),
+                  (unsigned long long)b->meta.xy_params, (double)b->meta.scaffolding, b->meta.lex_count, b->meta.coined_count,
                   b->meta.rule_count, b->meta.episode_count,
                   (unsigned long long)b->meta.sleep_cycles, (unsigned long long)b->meta.wake_cycles,
                   (double)b->meta.free_energy, (double)b->meta.harmony, (double)b->meta.curiosity,
@@ -215,6 +217,13 @@ static void put_state_fields(sm_buf *sb, const sm_brain *b) {
                       sm_speech_age(b), sm_speech_age_name(sm_speech_age(b)), b->phrase_count,
                       b->meta.amnesia_cycles, b->meta.cortex_awake, cstats);
     }
+    sm_buf_printf(sb,
+                  ",\"workspace\":{\"ram_budget_mb\":%llu,\"super_k\":%u,\"sleep_coins\":%u,"
+                  "\"sleep_grow\":%u,\"pinned_bytes\":%llu,\"hot_pins\":%u,"
+                  "\"stage_epoch\":%u}",
+                  (unsigned long long)b->ram_budget_mb, sm_super_k(b), sm_sleep_coins(b),
+                  sm_sleep_grow(b), (unsigned long long)b->ram_pinned_bytes, b->hot_pins,
+                  b->stage_epoch);
     {
         const sm_proprio *p = &b->proprio;
         sm_buf_printf(sb,
@@ -425,6 +434,27 @@ static void cmd_setparams(sm_buf *sb, sm_brain *b, uint64_t params) {
     sm_buf_puts(sb, "}");
 }
 
+/* The RAM slider: a speed and depth control, never a ceiling on the mind. */
+static void cmd_rambudget(sm_buf *sb, sm_brain *b, uint64_t mb) {
+    uint64_t pinned = 0;
+    if (mb) {
+        sm_set_ram_budget(b, mb);
+        if (b->cortex) {
+            sm_cortex_set_max((sm_cortex *)b->cortex, mb * 1024ull * 1024ull);
+            pinned = sm_cortex_pin((sm_cortex *)b->cortex, 0);
+        }
+        sm_brain_pin_hot(b);
+    }
+    sm_buf_printf(sb, "{\"ok\":true,\"ram_budget_mb\":%llu,\"super_k\":%u,"
+                      "\"sleep_coins\":%u,\"sleep_grow\":%u,\"cortex_pinned_bytes\":%llu,"
+                      "\"brain_pinned_bytes\":%llu,",
+                  (unsigned long long)b->ram_budget_mb, sm_super_k(b), sm_sleep_coins(b),
+                  sm_sleep_grow(b), (unsigned long long)pinned,
+                  (unsigned long long)b->ram_pinned_bytes);
+    put_state_fields(sb, b);
+    sm_buf_puts(sb, "}");
+}
+
 static void cmd_cortexcap(sm_buf *sb, sm_brain *b, uint64_t bytes) {
     if (!b->cortex && b->cortex_path[0])
         b->cortex = sm_cortex_open(b->cortex_path, b->meta.seed, bytes, 1);
@@ -489,6 +519,7 @@ static void cmd_config(sm_buf *sb, sm_brain *b, const char *line) {
     double v;
     if (json_get_num(line, "cortex_max", &v) && v > 0) b->cortex_max = (uint64_t)v;
     if (json_get_num(line, "x_params", &v) && v > 0) b->meta.x_params = (uint64_t)v;
+    if (json_get_num(line, "y_params", &v) && v > 0) b->y_params = (uint64_t)v;
     if (json_get_num(line, "xy_params", &v) && v > 0) b->meta.xy_params = (uint64_t)v;
     if (b->proprio.prev_x_params &&
         (b->proprio.prev_x_params != b->meta.x_params ||
@@ -498,6 +529,7 @@ static void cmd_config(sm_buf *sb, sm_brain *b, const char *line) {
     b->proprio.prev_xy_params = b->meta.xy_params;
     sm_update_stage(b);
     if (json_get_num(line, "scaffolding", &v)) b->meta.scaffolding = (float)v;
+    if (json_get_num(line, "ram_mb", &v) && v > 0) sm_set_ram_budget(b, (uint64_t)v);
     if (json_get_num(line, "stage", &v)) b->meta.stage = (uint32_t)v;
     sm_buf_puts(sb, "{\"ok\":true,");
     put_state_fields(sb, b);
@@ -851,6 +883,10 @@ static int serve(sm_brain *b) {
             cmd_sensors(&sb, b, line);
         } else if (!strcmp(cmd, "bond")) {
             cmd_bond(&sb, b, line);
+        } else if (!strcmp(cmd, "rambudget")) {
+            double v = 0;
+            json_get_num(line, "mb", &v);
+            cmd_rambudget(&sb, b, v > 0 ? (uint64_t)v : 0);
         } else if (!strcmp(cmd, "cortexcap")) {
             double v = 0;
             json_get_num(line, "bytes", &v);
@@ -1052,7 +1088,7 @@ int main(int argc, char **argv) {
     }
     snprintf(b->cortex_path, sizeof(b->cortex_path), "%s", cortex_path);
     b->cortex_max = cortex_max;
-    if (b->meta.stage >= SM_STAGE_PATHWAY) {
+    if (b->meta.stage >= SM_STAGE_CHILD) {
         b->cortex = sm_cortex_open(b->cortex_path, seed, cortex_max, 1);
         if (b->cortex && !sm_cortex_awake((sm_cortex *)b->cortex)) {
             if (sm_cortex_activate((sm_cortex *)b->cortex) == 0) b->meta.cortex_awake = 1;

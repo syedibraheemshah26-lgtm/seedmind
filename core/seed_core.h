@@ -16,7 +16,8 @@
 #include <string.h>
 
 #define SM_DIM 32
-#define SM_BRANCHES 8
+#define SM_BRANCHES 8      /* default superposition width */
+#define SM_MAX_BRANCHES 32 /* widest the RAM budget may open it */
 #define SM_VALUES 5
 enum { SM_VALUE_CURIOSITY = 0, SM_VALUE_HONESTY, SM_VALUE_EMPATHY, SM_VALUE_CREATIVITY,
        SM_VALUE_NONHARM };
@@ -39,7 +40,22 @@ enum { SM_VALUE_CURIOSITY = 0, SM_VALUE_HONESTY, SM_VALUE_EMPATHY, SM_VALUE_CREA
 #define SM_MAGIC 0x53454544u /* "SEED" */
 #define SM_VERSION 13u
 
-enum { SM_STAGE_WOMB = 0, SM_STAGE_PATHWAY = 1, SM_STAGE_GRADUATED = 2 };
+/* Four stages: protected womb, early childhood, the self-directed academy,
+ * and graduation. Thresholds are x (womb exit), y (academy entry) and xy
+ * (graduation); each is owned by the server and pushed in `config`. */
+enum {
+    SM_STAGE_WOMB = 0,
+    SM_STAGE_CHILD = 1,
+    SM_STAGE_ACADEMY = 2,
+    SM_STAGE_GRADUATED = 3
+};
+
+/* Elastic workspace. The floor keeps the engine usable on a weak laptop; the
+ * ceiling is whatever RAM the host has, so extra memory buys speed and depth
+ * rather than being boxed in by a constant. */
+#define SM_RAM_FLOOR_MB 120u
+#define SM_SLEEP_COINS_DEFAULT 24u
+#define SM_SLEEP_GROW_DEFAULT 3u
 
 enum { SM_MOOD_CURIOUS = 0, SM_MOOD_REFLECTIVE, SM_MOOD_PLAYFUL, SM_MOOD_FOCUSED, SM_MOOD_FRANK };
 
@@ -420,6 +436,17 @@ typedef struct {
     void *map_base;
     size_t map_len;
     char path[512];
+    /* Appended after the arena's original layout, so brains written by an
+     * older build keep every earlier offset. Zero means "not set yet" and the
+     * accessors below fall back to the defaults. */
+    uint64_t y_params;        /* academy entry threshold */
+    uint64_t ram_budget_mb;   /* workspace the user slid to */
+    uint64_t ram_pinned_bytes;/* bytes advised MADV_WILLNEED */
+    uint32_t super_k;         /* live superposition width */
+    uint32_t sleep_coins;     /* symbols a single consolidation may mint */
+    uint32_t sleep_grow;      /* new branches a single consolidation may grow */
+    uint32_t hot_pins;
+    uint32_t stage_epoch;     /* increments on every stage crossing */
 } sm_brain;
 
 /* ---- tiny bounded string builder ---------------------------------------- */
@@ -514,6 +541,12 @@ void sm_greet(sm_brain *b, sm_result *out);
 void sm_sleep(sm_brain *b, sm_result *out);
 void sm_grow_params(sm_brain *b, uint64_t delta);
 void sm_update_stage(sm_brain *b);
+uint64_t sm_y_params(const sm_brain *b);
+uint32_t sm_super_k(const sm_brain *b);
+uint32_t sm_sleep_coins(const sm_brain *b);
+uint32_t sm_sleep_grow(const sm_brain *b);
+void sm_set_ram_budget(sm_brain *b, uint64_t mb);
+void sm_brain_pin_hot(sm_brain *b);
 int sm_body_html(sm_brain *b, char *out, size_t cap);
 int sm_toy_html(sm_brain *b, char *out, size_t cap);
 void sm_refresh_mood(sm_brain *b);

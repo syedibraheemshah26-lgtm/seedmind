@@ -3,9 +3,9 @@
 A seed does not get powerful self-modifying tools before it can judge them.
 
 * Womb (params < X): every external organ is locked. Pure nurture.
-* Guided Pathway (X <= params < Z): read-only sandbox organs only - a Python
-  sandbox with a hard timeout and a read-only workspace reader. Forging new
-  organs is strictly disabled.
+* Childhood and Academy (X <= params < Z): read-only sandbox organs only - a
+  Python sandbox with a hard timeout and a read-only workspace reader. Forging
+  new organs is strictly disabled.
 * Graduated (params >= Z): the seed may author, test, value-gate and register
   new organs in its own manifest.
 

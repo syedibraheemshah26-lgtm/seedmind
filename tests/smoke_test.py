@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""End-to-end smoke test: womb -> Mentalese coinage -> sleep -> pathway ->
-graduation -> dynamic speech -> pause/resume -> 1T virtual scale -> body canvas.
+"""End-to-end smoke test: womb -> childhood -> academy -> graduation, Mentalese
+coinage, the nurture library, the upbringing wave, the RAM workspace, dynamic
+speech, pause/resume, 1T virtual scale and the body canvas.
 
 Drives the real server over HTTP and the real C engine, no mocks.
 """
@@ -126,6 +127,45 @@ def main() -> int:
         print("\nbuild failed, aborting")
         return 1
 
+    print("\n\033[1m1b. curriculum, readiness and upbringing maths\033[0m")
+    sys.path.insert(0, str(ROOT / "server"))
+    import pathway  # noqa: PLC0415 - exercised directly, not over HTTP
+
+    X, Y, XY = 50 * 10**9, 10**12, 5 * 10**12
+    check("stage 0 below X", pathway.stage_of(10**9, X, Y, XY) == 0)
+    check("stage 1 between X and Y", pathway.stage_of(200 * 10**9, X, Y, XY) == 1)
+    check("stage 2 between Y and XY", pathway.stage_of(3 * 10**12, X, Y, XY) == 2)
+    check("stage 3 at XY", pathway.stage_of(5 * 10**12, X, Y, XY) == 3)
+    check("scaffolding is 100% in the womb",
+          pathway.scaffolding_level(10**9, X, Y, XY) == 1.0)
+    check("scaffolding is 50% at academy entry",
+          abs(pathway.scaffolding_level(Y, X, Y, XY) - 0.5) < 1e-6)
+    check("scaffolding is 0 at graduation",
+          pathway.scaffolding_level(XY, X, Y, XY) == 0.0)
+    ramp = [pathway.scaffolding_level(int(X * (XY / X) ** (i / 40.0)), X, Y, XY)
+            for i in range(41)]
+    check("scaffolding never rises", all(a >= b for a, b in zip(ramp, ramp[1:])),
+          f"{ramp[0]:.2f} -> {ramp[-1]:.2f}")
+    check("readiness opens across the academy",
+          pathway.readiness(Y + 1, Y, XY, 0.2) < pathway.readiness(XY, Y, XY, 0.2) == 1.0)
+    check("dissonance closes the readiness gate",
+          pathway.readiness(XY, Y, XY, 0.9) < pathway.readiness(XY, Y, XY, 0.2))
+    hard = "It is unclear which of the two competing designs survives the audit, and both costs must be named aloud."
+    held = pathway.filter_doc(hard, 2, 0.0, readiness_level=0.0)
+    open_ = pathway.filter_doc(hard, 2, 0.0, readiness_level=1.0)
+    check("the academy holds material it cannot carry yet",
+          held["verdict"] in ("held", "open") and open_["verdict"] == "open", held["verdict"])
+    check("graduation gates nothing",
+          pathway.filter_doc("a violent war destroys everything", 3, 0.0)["verdict"] == "open")
+    calm = pathway.upbringing(10**9, X, Y, XY, 0.05, 0.0)
+    tense = pathway.upbringing(10**9, X, Y, XY, 0.9, 0.0)
+    check("complacency injects constructive adversity", calm["state"] == "adversity",
+          calm["state"])
+    check("dissonance pulls back to grounding warmth", tense["state"] == "grounding",
+          tense["state"])
+    check("the wave always sums to one",
+          abs(calm["warmth"] + calm["explore"] + calm["grit"] - 1.0) < 0.01)
+
     port = free_port()
     base = f"http://127.0.0.1:{port}"
     env = dict(os.environ)
@@ -135,8 +175,9 @@ def main() -> int:
         "SEEDMIND_AUTOGROW": "0",  # the test drives development explicitly
         "PYTHONUNBUFFERED": "1",
     })
+    server_log = open(RUNTIME / "server.log", "wb")
     server = subprocess.Popen([PY, str(ROOT / "server" / "app.py")], env=env,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                              stdout=server_log, stderr=subprocess.STDOUT)
     client = Client(base)
 
     try:
@@ -158,11 +199,15 @@ def main() -> int:
         _, fresh = client.req("GET", f"/api/seeds/{sid}/state")
         check("default womb exit is 50B", int(fresh.get("x_params", 0)) == 50_000_000_000,
               str(fresh.get("x_params")))
-        check("default graduation is 1T", int(fresh.get("xy_params", 0)) == 1_000_000_000_000,
+        check("default academy entry is 1T", int(fresh.get("y_params", 0)) == 1_000_000_000_000,
+              str(fresh.get("y_params")))
+        check("default graduation is 5T", int(fresh.get("xy_params", 0)) == 5_000_000_000_000,
               str(fresh.get("xy_params")))
         code, cfg = client.req("POST", f"/api/seeds/{sid}/config",
-                               {"x_params": 2_000_000, "xy_params": 24_000_000})
-        check("thresholds configured", code == 200 and cfg.get("x_params") == 2_000_000)
+                               {"x_params": 2_000_000, "y_params": 6_000_000,
+                                "xy_params": 24_000_000})
+        check("thresholds configured", code == 200 and cfg.get("x_params") == 2_000_000
+              and cfg.get("y_params") == 6_000_000, str(cfg)[:120])
 
         _, st = client.req("GET", f"/api/seeds/{sid}/state")
         check("starts in the womb", st.get("stage") == 0, st.get("stage_name"))
@@ -236,25 +281,99 @@ def main() -> int:
         check("parameters grew from nurture", st2.get("params", 0) > before,
               f"{before} -> {st2.get('params')}")
 
-        print("\n\033[1m6. guided pathway with decaying scaffolding\033[0m")
+        print("\n\033[1m6. four-stage arc: childhood -> academy -> graduation\033[0m")
         scaffold_levels = []
-        stage_reached = 0
-        for _ in range(80):
+        stages_seen = []
+        readiness_seen = []
+        for _ in range(160):
             client.req("POST", f"/api/seeds/{sid}/nurture", {"source": "pathway", "docs": 2})
             _, snap = client.req("GET", f"/api/seeds/{sid}/state")
             stage_reached = snap.get("stage", 0)
+            if not stages_seen or stages_seen[-1] != stage_reached:
+                stages_seen.append(stage_reached)
+            readiness_seen.append(round(float(snap.get("readiness", 0)), 3))
             scaf = round(float(snap.get("scaffolding", 1.0)), 2)
             if not scaffold_levels or scaffold_levels[-1] != scaf:
                 scaffold_levels.append(scaf)
-            if stage_reached == 2:
+            if stage_reached == 3:
                 break
-        check("emerged from the womb into the pathway", stage_reached >= 1,
+        check("emerged from the womb into childhood", stage_reached >= 1,
               f"stage {stage_reached}")
-        check("scaffolding decayed 100 -> 0", scaffold_levels and scaffold_levels[0] == 1.0
-              and scaffold_levels[-1] == 0.0, str(scaffold_levels))
+        check("passed through the academy", 2 in stages_seen, str(stages_seen))
+        check("reached graduation", stage_reached == 3, f"stage {stage_reached}")
+        check("scaffolding decayed to zero across the arc",
+              bool(scaffold_levels) and scaffold_levels[0] <= 1.0
+              and scaffold_levels[-1] == 0.0, str(scaffold_levels[:6]) + " ... 0.0")
         check("decay only moves downward",
               all(a >= b for a, b in zip(scaffold_levels, scaffold_levels[1:])),
               str(scaffold_levels))
+        check("readiness opened as the seed matured",
+              max(readiness_seen) > min(readiness_seen) and max(readiness_seen) > 0.9,
+              f"{min(readiness_seen)} -> {max(readiness_seen)}")
+
+        print("\n\033[1m6b. custom nurture library\033[0m")
+        pack_text = ("A lighthouse keeper trims the wick each evening so ships can find the "
+                     "harbour in fog. When a storm takes the light, he climbs the stairs in the "
+                     "rain and relights it, and the crews come home warm and safe.")
+        code, pack = client.req("POST", f"/api/seeds/{sid}/library",
+                                {"title": "The lantern keeper", "stage": 0, "text": pack_text})
+        check("pack added to the library", code == 200 and bool(pack.get("pack", {}).get("id")),
+              str(pack)[:100])
+        _, lib = client.req("GET", f"/api/seeds/{sid}/library")
+        check("library lists the pack with a stage tag",
+              len(lib.get("packs", [])) == 1
+              and lib["packs"][0].get("stage_name") == "womb"
+              and int(lib.get("stats", {}).get("words", 0)) > 20, str(lib.get("stats")))
+        read_pack = False
+        for _ in range(40):
+            client.req("POST", f"/api/seeds/{sid}/nurture", {"source": "auto", "docs": 4})
+            _, snap = client.req("GET", f"/api/seeds/{sid}/state")
+            if any(c.get("source") == "library"
+                   and "lighthouse" in (c.get("topic") or "").lower()
+                   for c in snap.get("choices", [])):
+                read_pack = True
+                break
+        check("the seed actually reads the pack it was given", read_pack)
+        code, gone = client.req("POST", f"/api/seeds/{sid}/library",
+                                {"remove": pack["pack"]["id"]})
+        check("pack removed from the library", code == 200
+              and int(gone.get("stats", {}).get("packs", 1)) == 0, str(gone.get("stats")))
+
+        print("\n\033[1m6c. adaptive upbringing wave\033[0m")
+        _, base_wave = client.req("GET", f"/api/seeds/{sid}/state")
+        wave = base_wave.get("upbringing", {})
+        check("upbringing exposes warmth / explore / grit",
+              all(k in wave for k in ("warmth", "explore", "grit", "label", "state")),
+              str(wave))
+        check("the three weights form one mixture",
+              abs(sum(float(wave.get(k, 0)) for k in ("warmth", "explore", "grit")) - 1.0) < 0.01,
+              str(wave))
+        code, high = client.req("POST", f"/api/seeds/{sid}/upbringing", {"bias": 1.0})
+        code2, low = client.req("POST", f"/api/seeds/{sid}/upbringing", {"bias": -1.0})
+        check("grit slider tilts the mixture",
+              float(high["upbringing"]["grit"]) > float(low["upbringing"]["grit"])
+              and float(low["upbringing"]["warmth"]) > float(high["upbringing"]["warmth"]),
+              f"grit {low['upbringing']['grit']} -> {high['upbringing']['grit']}")
+        client.req("POST", f"/api/seeds/{sid}/upbringing", {"bias": 0.0})
+
+        print("\n\033[1m6d. RAM workspace scales speed and depth\033[0m")
+        _, host = client.req("GET", "/api/host")
+        check("host reports its own RAM ceiling", int(host.get("ram_ceiling_mb", 0)) >= 120,
+              str(host))
+        _, small = client.req("POST", f"/api/seeds/{sid}/rambudget", {"mb": 120})
+        check("floor workspace is 120 MB with 8 hypotheses",
+              small.get("ram_mb") == 120 and small["workspace"]["super_k"] == 8
+              and small["workspace"]["sleep_coins"] == 24, str(small.get("workspace")))
+        _, big = client.req("POST", f"/api/seeds/{sid}/rambudget", {"mb": 4096})
+        check("a bigger workspace widens the superposition",
+              big["workspace"]["super_k"] > 8, str(big.get("workspace")))
+        check("a bigger workspace deepens each sleep",
+              big["workspace"]["sleep_coins"] > 24
+              and big["workspace"]["sleep_grow"] > 3, str(big.get("workspace")))
+        _, huge = client.req("POST", f"/api/seeds/{sid}/rambudget", {"mb": 10 ** 9})
+        check("no rigid cap: the ceiling is the host's own RAM",
+              huge.get("clamped") is True and int(huge.get("ram_mb", 0)) >= 120,
+              f"{huge.get('ram_mb')} / ceiling {huge.get('ceiling_mb')}")
 
         print("\n\033[1m7. sleep coins Mentalese symbols\033[0m")
         code, sleep = client.req("POST", f"/api/seeds/{sid}/sleep")
@@ -274,9 +393,29 @@ def main() -> int:
         check("lexicon endpoint exposes invented words",
               any(e.get("coined") for e in lex.get("lexicon", [])))
 
+        print("\n\033[1m7b. RAM raises Mentalese coinage throughput\033[0m")
+        client.req("POST", f"/api/seeds/{sid}/rambudget", {"mb": 120})
+        client.req("POST", f"/api/seeds/{sid}/sleep")
+        _, warm = client.req("POST", f"/api/seeds/{sid}/sleep")
+        small_coins = len(warm.get("coined_symbols", []))
+        client.req("POST", f"/api/seeds/{sid}/rambudget", {"mb": 4096})
+        client.req("POST", f"/api/seeds/{sid}/sleep")
+        _, rich = client.req("POST", f"/api/seeds/{sid}/sleep")
+        big_coins = len(rich.get("coined_symbols", []))
+        check("a bigger workspace mints more symbols per sleep",
+              big_coins > small_coins, f"{small_coins} -> {big_coins} per sleep")
+        _, swork = client.req("GET", f"/api/seeds/{sid}/state")
+        check("the widened superposition is live in the engine",
+              int(swork.get("workspace", {}).get("super_k", 0)) > 8
+              and int(swork.get("branches", 0)) > 8,
+              f"k={swork.get('workspace', {}).get('super_k')} branches={swork.get('branches')}")
+        check("hot pages are pinned into RAM", int(swork.get("workspace", {})
+                                                   .get("pinned_bytes", 0)) > 0,
+              str(swork.get("workspace")))
+
         print("\n\033[1m8. graduation and spontaneous agency\033[0m")
         _, snap = client.req("GET", f"/api/seeds/{sid}/state")
-        check("graduated at XY", snap.get("stage") == 2,
+        check("graduated at XY", snap.get("stage") == 3,
               f"{snap.get('params')} / {snap.get('xy_params')}")
         check("external filter fully off", float(snap.get("scaffolding", 1)) == 0.0)
         check("autonomous choices were logged", len(snap.get("choices", [])) > 0,
@@ -426,15 +565,20 @@ def main() -> int:
         try:
             check("pace server boots", wait_health(c3, server3, 15.0))
             _, lst3 = c3.req("GET", "/api/seeds")
-            check("legacy 50M/500M arc migrates to 50B/1T",
-                  any(x.get("id") == "legacy0001" and int(x.get("x_params", 0)) == 50 * 10**9
-                      for x in lst3.get("seeds", [])), str(lst3)[:120])
+            check("legacy 50M/500M arc migrates to the 50B/1T/5T arc",
+                  any(x.get("id") == "legacy0001"
+                      and int(x.get("x_params", 0)) == 50 * 10**9
+                      and int(x.get("y_params", 0)) == 10**12
+                      and int(x.get("xy_params", 0)) == 5 * 10**12
+                      for x in lst3.get("seeds", [])), str(lst3)[:160])
             _, made3 = c3.req("POST", "/api/seeds", {"name": "Sprinter"})
             sid3 = made3.get("id", "")
             _, s0 = c3.req("GET", f"/api/seeds/{sid3}/state")
-            check("new seeds start on the 50B/1T arc",
+            check("new seeds start on the 50B/1T/5T arc",
                   int(s0.get("x_params", 0)) == 50 * 10**9
-                  and int(s0.get("xy_params", 0)) == 10**12, str(s0.get("x_params")))
+                  and int(s0.get("y_params", 0)) == 10**12
+                  and int(s0.get("xy_params", 0)) == 5 * 10**12,
+                  f"{s0.get('x_params')}/{s0.get('y_params')}/{s0.get('xy_params')}")
             check("default pace is 1x fast", abs(float(s0.get("pace", 0)) - 1.0) < 1e-6,
                   str(s0.get("pace")))
             code, p5 = c3.req("POST", f"/api/seeds/{sid3}/pace", {"pace": 5})
@@ -550,6 +694,7 @@ def main() -> int:
             server.wait(timeout=5)
         except subprocess.TimeoutExpired:
             server.kill()
+        server_log.close()
 
     print("\n" + "-" * 62)
     if FAILS:

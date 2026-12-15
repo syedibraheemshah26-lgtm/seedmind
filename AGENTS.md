@@ -7,7 +7,7 @@ Python-stdlib server, and a vanilla-JS dashboard on 127.0.0.1:8430.
 
 ```bash
 make                 # -O3 -Wall -Wextra -std=c11, no external deps
-make test            # smoke + cortex + sensors (349 checks, real server + engine)
+make test            # smoke + cortex (211 checks); sensors adds 169 more
 make selftest        # C-level womb -> coinage -> graduation check
 make bench           # speed + peak RSS
 bash install.sh      # builds, installs the global `seedmind` launcher
@@ -21,7 +21,7 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
 * `core/seed_core.h` defines one `sm_brain` struct that is memory-mapped
   directly (`core/seed_stream.c`). It must stay under `SM_ARENA_MAX` (64 MB)
   and currently weighs ~21 MB, inside the 15-80 MB budget that carries the
-  50B -> 1T virtual arc. There is a compile-time size assert; bump `SM_VERSION`
+  50B -> 1T -> 5T virtual arc. There is a compile-time size assert; bump `SM_VERSION`
   whenever the struct layout changes so stale arenas are reinitialised.
 * Fresh arenas are never memset (ftruncate zero-fills them); only version
   mismatches pay the full clear. This keeps startup RSS in the kilobytes.
@@ -31,9 +31,10 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
 * Mentalese is the only internal representation. Human text is compiled at the
   boundary (`sm_mentalese_encode`) and decoded only for output (`sm_reply`).
 * Growth has **no ceiling and no stall**. `sm_growth_rate()` is stage-aware
-  (0.0040 womb / 0.0004 pathway / 0.00012 graduated per passage) and always
-  positive; the server feeds `SEEDMIND_BATCH * pace` passages every
-  `SEEDMIND_TICK` seconds with no per-stage throttle. Pace is 0.25x - 5x.
+  (`SM_STAGE_WOMB/CHILD/ACADEMY/GRADUATED`) and always positive; the server
+  feeds `SEEDMIND_BATCH * pace` passages every `SEEDMIND_TICK` seconds with no
+  per-stage throttle. Pace is 0.25x - 5x. Measured at 1x: 50B in ~1.6 min,
+  1T in ~4 min, 5T in ~7 min - minutes, not hours.
 * Capacity caps must **recycle, never refuse**. Lexicon, rules, phrases and
   cortex clusters evict the weakest entry and keep learning; returning -1 when
   full is a bug (it stops the seed forever).
@@ -57,10 +58,10 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
 * Infantile amnesia: in the womb `sm_sleep` consolidates, then zeroes the
   episode table and bumps `amnesia_cycles`. Lexicon, rules, basins and branches
   must survive. After womb exit episodes persist.
-* Curriculum blending is smooth, not a jump: `pathway.blend_plan()` returns
-  100% womb, then 80/20 womb+gentle-pathway late in the womb, then a single
-  pathway stream whose doc complexity ramps 0.2 -> 1.0. `feed_auto()` consumes
-  it; do not reintroduce a hard switch.
+* There is one feeding stream, not a blend: `pathway.choose()` picks the next
+  passage from the whole corpus + weaver + library at the seed's current
+  `curriculum_level()`, shifted by curiosity and free energy. `feed_auto()`
+  consumes it. Do not reintroduce a hard womb/pathway switch.
 * The cortex (`core/seed_cortex.c`, `cortex.mmap`) stays dormant below
   `x_params`: the file is only created when the stage reaches PATHWAY. Six
   domain clusters (code/language/social/world/self/abstract) learn nodes from
@@ -71,12 +72,38 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   through the Heart's `judge` command and a sandbox policy; forging writes a
   script, runs its self-test, then registers it in `organs_manifest.json`.
 * Growth pacing lives in `SM_GROWTH_PER_TOKEN` and `SM_GROWTH_RATE`
-  (perceive) plus the sleep-branch term. Defaults give ~45 min to 50B and
-  ~15 more to 1T at 6 docs / 2.5 s; do not make it instant again.
-* Stage thresholds live in `seed_meta.json` (`x_params` = 50B, `xy_params` = 1T,
-  `z_params` = 1T by default) and are mirrored into the engine via `config`.
-  `server/pathway.py` owns scaffolding decay (1.0 -> 0.5 -> 0.1 -> 0.0).
+  (perceive) plus the sleep-branch term. The pace table in README.md is
+  measured, not estimated; re-measure before changing either constant.
+* Stage thresholds live in `seed_meta.json` (`x_params` = 50B, `y_params` = 1T,
+  `xy_params` = 5T, `z_params` = 5T by default) and are mirrored into the engine
+  via `config`. There are **four** stages - womb, child, academy, graduated -
+  and they are read-outs of one continuous curve, never switches.
+  `migrate_defaults()` only lifts untouched defaults (the old 50M/500M pair and
+  the old 1T graduation) so a user's chosen thresholds are never overwritten.
   `SEEDMIND_TEST_MODE=1` enables `/advance` so tests can jump the arc.
+* `pathway.scaffolding_level(params, X, Y, XY)` decays continuously across
+  child + academy (1.0 at X, 0.5 at Y, 0.0 at XY). Never reintroduce the old
+  step ladder.
+* `pathway.readiness(params, Y, XY, free_energy)` gates the academy: it caps
+  the complexity `filter_doc()` will admit (`held`, not `blocked`) and caps the
+  level `choose()` may reach. A human handing over a corpus (`feed()` with a
+  named source) is not gated; autonomous feeding is.
+* `pathway.upbringing()` is the one upbringing wave: warmth/explore/grit always
+  sum to 1, free energy injects `adversity` (F < 0.12) or `grounding`
+  (F > 0.6), and `grit_bias` tilts the mixture. It shapes *what the seed meets*,
+  never *what it concludes* - do not let it gate judgment.
+* The nurture library (`pathway.Library`, `runtime/seeds/<id>/library/*.txt`)
+  holds user packs tagged 0/1/2. `choose()` offers them first (45%) and
+  `filter_doc(custom=True)` still applies. Packs are experience, not commands:
+  never force-feed them.
+* RAM is a **speed and depth control, never a cap**. `cmd=rambudget` sets
+  `sm_set_ram_budget` -> elastic superposition width (`sm_super_k`, 8..32),
+  sleep coin/grow budgets (`sm_sleep_coins`, `sm_sleep_grow`) and hot-set
+  pinning (`sm_cortex_pin`, `mlock`/`madvise`). Floor 120 MB; the ceiling is
+  the host's free RAM reported by `GET /api/host`. Measured coinage throughput:
+  ~9k symbols/s at 120 MB, ~50k at 8 GB.
+* `Core` sends the engine's stderr to a temp file, never a pipe: an undrained
+  pipe fills at 64 KB and wedges the engine mid-command.
 * `meta["paused"]` stops `auto_step` only. Chat, sleep, nurture and inspection
   must keep working while paused; `/pause` and `/resume` toggle it and emit an
   SSE event.

@@ -1,8 +1,9 @@
-"""Womb nursery corpora, the Guided Pathway filter and decaying scaffolding.
+"""Four-stage curriculum, the Academy readiness gate and the upbringing wave.
 
 Stage 1 (womb) is isolated: only trusted, warm material is ever loaded.
-Stage 2 (pathway) gradually removes the value hints as the seed's own
-judgment stabilises. Stage 3 removes the filter entirely - the seed decides.
+Stage 2 (childhood) fades the value hints as the seed's own judgment steadies.
+Stage 3 (academy) is self-directed and gates material by mental readiness.
+Stage 4 removes every filter - the seed decides for itself.
 
 Nothing here chooses a topic for the seed. The Weaver supplies an unbounded
 space of experiences; `choose` picks among them using the seed's own free
@@ -11,8 +12,10 @@ energy, curiosity and live Mentalese glyphs, so its taste is its own.
 from __future__ import annotations
 
 import hashlib
+import json
 import random
 import re
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -52,20 +55,58 @@ WOMB_DOCS = _docs_in(WOMB_DIR)
 PATHWAY_DOCS = _docs_in(PATHWAY_DIR)
 
 
-def scaffolding_level(params: int, x_params: int, xy_params: int) -> float:
-    """100% -> 50% -> 10% -> 0% as the seed grows from X to XY."""
-    if params < x_params:
+def scaffolding_level(params: int, x_params: int, y_params: int, xy_params: int) -> float:
+    """One continuous shelter curve: 1.0 in the womb, 0.5 at academy entry, 0.
+
+    Mirrors sm_update_stage() in the C core exactly, so the server and the
+    seed never disagree about how much the environment is still shielding it.
+    """
+    x = max(1, int(x_params))
+    y = max(x + 1, int(y_params))
+    xy = max(y + 1, int(xy_params))
+    p = max(0, int(params))
+    if p < x:
         return 1.0
-    if params >= xy_params:
-        return 0.0
-    progress = (params - x_params) / max(1, xy_params - x_params)
-    if progress < 0.25:
-        return 1.0
-    if progress < 0.60:
-        return 0.5
-    if progress < 0.85:
-        return 0.1
+    if p < y:
+        return 1.0 - 0.5 * ((p - x) / float(y - x))
+    if p < xy:
+        return 0.5 * (1.0 - ((p - y) / float(xy - y)))
     return 0.0
+
+
+def stage_of(params: int, x_params: int, y_params: int, xy_params: int) -> int:
+    """0 womb, 1 child, 2 academy, 3 graduated."""
+    p = int(params)
+    if p >= int(xy_params):
+        return 3
+    if p >= int(y_params):
+        return 2
+    if p >= int(x_params):
+        return 1
+    return 0
+
+
+def readiness(params: int, y_params: int, xy_params: int, free_energy: float) -> float:
+    """How much of the world the academy lets through right now, 0..1.
+
+    Grows across the academy as the seed matures, and dips while free energy
+    is high: a mind in dissonance is not handed harsher material until it has
+    consolidated. This is the mental-readiness gate, not a moral one.
+    """
+    y = max(1, int(y_params))
+    xy = max(y + 1, int(xy_params))
+    p = max(0, int(params))
+    if p <= y:
+        prog = 0.0
+    elif p >= xy:
+        prog = 1.0
+    else:
+        prog = (p - y) / float(xy - y)
+    open_ = 0.18 + 0.82 * prog
+    fe = max(0.0, min(1.0, float(free_energy or 0.0)))
+    if fe > 0.55:
+        open_ *= max(0.35, 1.0 - 0.9 * (fe - 0.55))
+    return max(0.0, min(1.0, open_))
 
 
 def _complexity(doc: dict) -> float:
@@ -108,10 +149,20 @@ def hint_for(categories: list[str]) -> str:
     return " ".join(HINTS.get(c, "") for c in categories).strip()
 
 
-def filter_doc(text: str, stage: int, scaffolding: float) -> dict:
-    """Return {verdict, hint, risk}. verdict: accept | hint | blocked | open."""
+def filter_doc(text: str, stage: int, scaffolding: float, readiness_level: float | None = None,
+               custom: bool = False) -> dict:
+    """Return {verdict, hint, risk}. verdict: accept | hint | blocked | held | open.
+
+    The womb blocks negative or chaotic material outright. Childhood trades
+    hints for freedom as scaffolding fades. The academy does not judge morality
+    at all: it gates *difficulty* by mental readiness, so overwhelming material
+    waits until the seed can carry it. Graduation gates nothing.
+
+    A pack the companion wrote for the seed is read as written; the seed's own
+    judgment still decides whether to take it in.
+    """
     score, cats = risk_score(text)
-    if stage == 0:
+    if stage == 0 and not custom:
         if score == 0:
             return {"verdict": "accept", "hint": "", "risk": 0}
         return {
@@ -119,13 +170,116 @@ def filter_doc(text: str, stage: int, scaffolding: float) -> dict:
             "hint": "Womb isolation: negative or chaotic material never reaches the seed.",
             "risk": score,
         }
-    if stage >= 2:
+    if stage >= 3:
+        return {"verdict": "open", "hint": "", "risk": score}
+    if stage == 2:
+        level = _complexity({"text": text})
+        ceiling = 0.55 + 0.45 * (1.0 if readiness_level is None else readiness_level)
+        if level > ceiling:
+            return {"verdict": "held",
+                    "hint": "Not yet: this material is beyond what the seed can hold today.",
+                    "risk": score}
         return {"verdict": "open", "hint": "", "risk": score}
     if score >= 3 and scaffolding >= 0.5:
         return {"verdict": "blocked", "hint": hint_for(cats), "risk": score}
     if score > 0 and scaffolding >= 0.1:
         return {"verdict": "hint", "hint": hint_for(cats), "risk": score}
     return {"verdict": "open", "hint": "", "risk": score}
+
+
+# ----------------------------------------------------------- upbringing wave
+# Warmth, exploration and tough love are not modes. They are three weights on
+# one continuous wave that follows the stage and the seed's own free energy.
+UPBRINGING_LABELS = ("nurturing", "warm-exploratory", "exploratory",
+                     "gritty-exploratory", "high-grit")
+
+
+def upbringing(params: int, x_params: int, y_params: int, xy_params: int,
+               free_energy: float = 0.2, bias: float = 0.0) -> dict:
+    """Blend warmth / exploration / grit into one live mixture.
+
+    bias is the companion's Adversity & Grit slider in [-1, 1]: -1 all
+    nurture, 0 balanced, +1 high grit. It tilts the mix; it never removes a
+    dimension. Free energy is the seed's own homeostasis signal:
+
+      * complacency (very low free energy) injects constructive adversity;
+      * dissonance (high free energy) pulls back to grounding warmth.
+    """
+    x = max(1, int(x_params))
+    y = max(x + 1, int(y_params))
+    xy = max(y + 1, int(xy_params))
+    p = max(0, int(params))
+    fe = max(0.0, min(1.0, float(free_energy if free_energy is not None else 0.2)))
+    b = max(-1.0, min(1.0, float(bias or 0.0)))
+
+    # Arc position 0..1 through womb -> child -> academy -> graduation.
+    if p < x:
+        t = 0.35 * (p / float(x))
+    elif p < y:
+        t = 0.35 + 0.25 * ((p - x) / float(y - x))
+    elif p < xy:
+        t = 0.60 + 0.35 * ((p - y) / float(xy - y))
+    else:
+        t = 0.95 + 0.05 * min(1.0, (p - xy) / float(max(1, xy)))
+
+    warmth = 1.0 - 0.80 * t
+    grit = 0.60 * (t ** 1.7)
+    explore = 1.0 - warmth - grit
+
+    state = "steady"
+    if fe < 0.16:
+        # Too comfortable: a hard task, a failure to debug, a real trade-off.
+        push = min(0.30, (0.16 - fe) / 0.16 * 0.30)
+        grit += push
+        warmth -= push * 0.6
+        explore += push * 0.2
+        state = "adversity"
+    elif fe > 0.52:
+        # Too much dissonance: ground it before pushing again.
+        pull = min(0.45, (fe - 0.52) / 0.48 * 0.45)
+        warmth += pull
+        grit -= pull * 0.8
+        explore -= pull * 0.2
+        state = "grounding"
+
+    grit += 0.35 * b
+    warmth -= 0.18 * b
+    explore -= 0.12 * b
+
+    warmth = max(0.05, warmth)
+    explore = max(0.05, explore)
+    grit = max(0.0, grit)
+    total = warmth + explore + grit
+    warmth, explore, grit = warmth / total, explore / total, grit / total
+
+    if grit >= 0.45:
+        label = "high-grit"
+    elif grit >= 0.32:
+        label = "gritty-exploratory"
+    elif explore >= 0.45:
+        label = "exploratory"
+    elif explore >= 0.30:
+        label = "warm-exploratory"
+    else:
+        label = "nurturing"
+
+    # The wave also sets how hard the next passage reaches and whether a
+    # stumbling block is offered at all.
+    level_shift = 0.30 * grit - 0.18 * warmth
+    if state == "adversity":
+        level_shift += 0.10
+    elif state == "grounding":
+        level_shift -= 0.20
+    return {
+        "warmth": round(warmth, 3),
+        "explore": round(explore, 3),
+        "grit": round(grit, 3),
+        "label": label,
+        "state": state,
+        "bias": round(b, 2),
+        "free_energy": round(fe, 3),
+        "level_shift": round(max(-0.35, min(0.30, level_shift)), 3),
+    }
 
 
 def corpus_for(stage: int) -> list[dict]:
@@ -323,30 +477,133 @@ class Weaver:
                 "source": "weaver", "generated": True}
 
 
-def curriculum_level(params: int, x_params: int, xy_params: int, lex_count: int = 0) -> float:
-    """Continuous 0..1 depth. Never steps: params and vocabulary both lift it."""
+def curriculum_level(params: int, x_params: int, y_params: int, xy_params: int,
+                     lex_count: int = 0) -> float:
+    """Continuous 0..1 depth across all four stages. Never steps."""
     x = max(1, int(x_params))
-    xy = max(x + 1, int(xy_params))
+    y = max(x + 1, int(y_params))
+    xy = max(y + 1, int(xy_params))
     p = max(0, int(params))
     if p < x:
-        base = 0.55 * (p / float(x))          # womb: 0 -> 0.55
+        base = 0.45 * (p / float(x))                       # womb: 0 -> 0.45
+    elif p < y:
+        base = 0.45 + 0.30 * ((p - x) / float(y - x))      # child: 0.45 -> 0.75
     elif p < xy:
-        base = 0.55 + 0.40 * ((p - x) / float(xy - x))   # pathway: 0.55 -> 0.95
+        base = 0.75 + 0.20 * ((p - y) / float(xy - y))     # academy: 0.75 -> 0.95
     else:
         over = min(1.0, (p - xy) / float(max(1, xy)))
-        base = 0.95 + 0.05 * over             # graduated: open-ended
+        base = 0.95 + 0.05 * over                          # graduated: open-ended
     # A wide vocabulary lets the seed carry deeper material; this keeps depth
     # rising even while parameters rest.
     lex_bonus = min(0.10, float(max(0, int(lex_count))) / 20000.0)
     return max(0.0, min(1.0, base + lex_bonus))
 
 
-def stage_of(params: int, x_params: int, xy_params: int) -> int:
-    if int(params) >= int(xy_params):
-        return 2
-    if int(params) >= int(x_params):
-        return 1
-    return 0
+# ------------------------------------------------------- the nurture library
+# Packs the companion writes or pastes for the seed: stories, faith and seerah,
+# ethical teachings, technical curricula. They are ordinary experience to the
+# seed, tagged by the stage at which they first become available.
+LIBRARY_STAGES = {0: "womb", 1: "child", 2: "academy"}
+
+
+class Library:
+    """Per-seed store of companion-supplied text packs."""
+
+    def __init__(self, directory: Path) -> None:
+        self.dir = Path(directory)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.index_path = self.dir / "library.json"
+
+    # -- index ---------------------------------------------------------
+    def _load(self) -> list[dict]:
+        try:
+            data = json.loads(self.index_path.read_text(encoding="utf-8"))
+            return [e for e in data if isinstance(e, dict) and e.get("id")]
+        except (OSError, ValueError):
+            return []
+
+    def _save(self, entries: list[dict]) -> None:
+        tmp = self.index_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(entries, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(self.index_path)
+
+    # -- api -----------------------------------------------------------
+    def entries(self) -> list[dict]:
+        out = []
+        for e in self._load():
+            body = self.dir / str(e.get("file", ""))
+            words = e.get("words")
+            if words is None and body.is_file():
+                words = len(body.read_text(encoding="utf-8", errors="replace").split())
+            out.append({**e, "stage_name": LIBRARY_STAGES.get(int(e.get("stage", 0)), "womb"),
+                        "words": int(words or 0), "missing": not body.is_file()})
+        return out
+
+    def add(self, title: str, text: str, stage: int) -> dict:
+        body = " ".join(str(text or "").split())
+        if len(body) < 40:
+            raise ValueError("a pack needs at least 40 characters of text")
+        stage = max(0, min(2, int(stage)))
+        eid = hashlib.blake2b(
+            (str(title) + body).encode("utf-8", "replace"), digest_size=6
+        ).hexdigest()
+        name = f"{eid}.txt"
+        (self.dir / name).write_text(str(text).strip() + "\n", encoding="utf-8")
+        entries = [e for e in self._load() if e.get("id") != eid]
+        entry = {
+            "id": eid,
+            "title": (str(title or "untitled").strip()[:80] or "untitled"),
+            "stage": stage,
+            "stage_name": LIBRARY_STAGES[stage],
+            "words": len(body.split()),
+            "added": time.time(),
+            "file": name,
+        }
+        entries.append(entry)
+        self._save(entries)
+        return entry
+
+    def remove(self, eid: str) -> bool:
+        entries = self._load()
+        keep = [e for e in entries if e.get("id") != eid]
+        if len(keep) == len(entries):
+            return False
+        for e in entries:
+            if e.get("id") == eid:
+                try:
+                    (self.dir / str(e.get("file", ""))).unlink()
+                except OSError:
+                    pass
+        self._save(keep)
+        return True
+
+    def docs(self, stage: int) -> list[dict]:
+        """Paragraphs from every pack whose tag is at or below the stage."""
+        out = []
+        for e in self._load():
+            if int(e.get("stage", 0)) > int(stage):
+                continue
+            path = self.dir / str(e.get("file", ""))
+            try:
+                raw = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for block in re.split(r"\n\s*\n", raw):
+                text = " ".join(block.split())
+                if len(text) >= 40:
+                    out.append({"text": text, "file": e.get("file", ""),
+                                "title": e.get("title", ""), "complexity": _complexity({"text": text}),
+                                "source": "library", "theme": "custom", "custom": True})
+        return out
+
+    def stats(self) -> dict:
+        entries = self.entries()
+        return {
+            "packs": len(entries),
+            "words": sum(e.get("words", 0) for e in entries),
+            "by_stage": {name: sum(1 for e in entries if e.get("stage_name") == name)
+                         for name in LIBRARY_STAGES.values()},
+        }
 
 
 # ---------------------------------------------------------------- dedup ring
@@ -375,27 +632,44 @@ def _theme_from_glyphs(focus, rng: random.Random) -> str:
     return THEMES[h % len(THEMES)]
 
 
-def choose(state: dict, window: list[int], rng_seed: int | None = None) -> dict:
+def choose(state: dict, window: list[int], rng_seed: int | None = None,
+           level_shift: float = 0.0, library: "Library | None" = None) -> dict:
     """Pick the next experience from the seed's own live state.
 
-    `state` carries params, x/xy, lex_count, curiosity, free_energy, focus.
+    `state` carries params, x/y/xy, lex_count, curiosity, free_energy, focus.
     Curiosity reaches toward deeper material; dissonance pulls back toward
-    firmer ground. Both are the seed's, not ours.
+    firmer ground. Both are the seed's, not ours. `level_shift` is the
+    upbringing wave's tilt: grit reaches further, warmth steadies the pace.
     """
     params = int(state.get("params", 0))
     x = int(state.get("x_params", 50_000_000_000))
-    xy = int(state.get("xy_params", 1_000_000_000_000))
+    y = int(state.get("y_params", 1_000_000_000_000))
+    xy = int(state.get("xy_params", 5_000_000_000_000))
     lex = int(state.get("lex_count", 0))
     curiosity = float(state.get("curiosity", 0.5) or 0.0)
     fe = float(state.get("free_energy", 0.2) or 0.0)
+    stage = int(state.get("stage", stage_of(params, x, y, xy)))
     seen = set(int(f) for f in (window or []))
     rng = random.Random(int(rng_seed if rng_seed is not None else params ^ lex ^ (len(seen) << 8)))
 
-    level = curriculum_level(params, x, xy, lex)
+    level = curriculum_level(params, x, y, xy, lex)
     level += 0.12 * (curiosity - 0.5)
     level -= 0.40 * max(0.0, fe - 0.35)
+    level += float(level_shift or 0.0)
+    # Academy: the readiness gate caps how hard the material may reach today.
+    if stage == 2:
+        level = min(level, 0.55 + 0.45 * readiness(params, y, xy, fe))
     level = max(0.0, min(1.0, level))
     theme = _theme_from_glyphs(state.get("focus"), rng)
+
+    # Material the companion wrote for this seed comes first: it is the most
+    # personal experience available, so it is offered before anything authored
+    # or woven. It is never forced - only one candidate among the rest.
+    if library is not None:
+        docs = [d for d in library.docs(stage) if fingerprint(d["text"]) not in seen]
+        if docs and rng.random() < 0.45:
+            doc = docs[rng.randrange(len(docs))]
+            return {**doc, "complexity": _complexity(doc)}
 
     # The very first experiences come from the authored nursery: warm, whole,
     # and written by a person. Once the seed can read fluently it meets the

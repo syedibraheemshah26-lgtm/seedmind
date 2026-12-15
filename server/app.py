@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import math
 import os
 import queue
 import re
@@ -16,6 +17,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -41,10 +43,12 @@ PORT = int(os.environ.get("SEEDMIND_PORT", "8430"))
 # The vocal tract streams 40 ms frames; the server paces them to real time.
 SM_FRAME_SECONDS = 0.040
 SPEECH_MAX_FRAMES = 1500
-# Developmental arc: 1M seed -> 50B womb exit -> 1T graduation.
+# Developmental arc: 1M seed -> 50B womb exit -> 1T academy -> 5T graduation.
+# The four-stage arc: womb exit X, academy entry Y, graduation XY.
 DEFAULT_X = int(os.environ.get("SEEDMIND_X_PARAMS", "50000000000"))
-DEFAULT_XY = int(os.environ.get("SEEDMIND_XY_PARAMS", "1000000000000"))
-DEFAULT_Z = int(os.environ.get("SEEDMIND_Z_PARAMS", "1000000000000"))
+DEFAULT_Y = int(os.environ.get("SEEDMIND_Y_PARAMS", "1000000000000"))
+DEFAULT_XY = int(os.environ.get("SEEDMIND_XY_PARAMS", "5000000000000"))
+DEFAULT_Z = int(os.environ.get("SEEDMIND_Z_PARAMS", "5000000000000"))
 TEST_MODE = os.environ.get("SEEDMIND_TEST_MODE", "0") == "1"
 AUTO_GROW = os.environ.get("SEEDMIND_AUTOGROW", "1") == "1"
 BATCH = int(os.environ.get("SEEDMIND_BATCH", "10"))
@@ -55,6 +59,11 @@ DEFAULT_PACE = 1.0
 PACE_MIN, PACE_MAX = 0.25, 5.0
 # Seeds created before the arc was rescaled still carry these; migrate them.
 LEGACY_X, LEGACY_XY = 50_000_000, 500_000_000
+# The three-stage arc shipped these; the fourth stage only adds Y between them.
+PREV_X, PREV_XY = 50_000_000_000, 1_000_000_000_000
+# RAM slider: a workspace floor, and a ceiling that is simply the host's RAM.
+RAM_FLOOR_MB = 120
+DEFAULT_RAM_MB = 120
 CHOICE_LOG_CAP = 500  # rolling UI log, not a learning limit
 CORE_TIMEOUT = float(os.environ.get("SEEDMIND_CORE_TIMEOUT", "30"))
 # Cortex disk budget: 10 GB by default, custom above that, bounded only by the
@@ -65,8 +74,9 @@ BOND_RETURN_GAP = 1800  # seconds away before a visit counts as a return
 
 STAGE_META = {
     0: ("womb", "\U0001f95a", "Protected nurture"),
-    1: ("pathway", "\U0001f331", "Guided Pathway"),
-    2: ("graduated", "\u2728", "Graduated companion"),
+    1: ("child", "\U0001f331", "Early childhood"),
+    2: ("academy", "\U0001f3db", "Custom Academy"),
+    3: ("graduated", "\u2728", "Graduated companion"),
 }
 
 MIME = {
@@ -140,11 +150,14 @@ class Core:
             argv += ["--cortex", str(cortex_path)]
         if cortex_max:
             argv += ["--cortex-max", str(int(cortex_max))]
+        # stderr goes to a temp file, never a pipe: an undrained pipe fills and
+        # wedges the engine mid-command.
+        self._err = tempfile.TemporaryFile()
         self.proc = subprocess.Popen(
             argv,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=self._err,
             text=True,
             encoding="utf-8",
             bufsize=1,
@@ -160,15 +173,18 @@ class Core:
         except Exception:
             pass
 
+    def _stderr_tail(self, limit: int = 400) -> str:
+        try:
+            self._err.flush()
+            self._err.seek(0)
+            return self._err.read()[-limit:].decode("utf-8", "replace")
+        except Exception:
+            return ""
+
     def call(self, **payload) -> dict:
         with self.lock:
             if not self.alive():
-                err = ""
-                try:
-                    err = self.proc.stderr.read() if self.proc.stderr else ""
-                except Exception:
-                    pass
-                raise CoreError(f"core process is not running: {err[:300]}")
+                raise CoreError(f"core process is not running: {self._stderr_tail()}")
             assert self.proc.stdin and self.proc.stdout
             self.proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
             self.proc.stdin.flush()
@@ -203,26 +219,54 @@ class Core:
                 self.proc.kill()
             except Exception:
                 pass
+        try:
+            self._err.close()
+        except Exception:
+            pass
 
 
 # -------------------------------------------------------------------- seed
 def migrate_defaults(meta: dict) -> bool:
-    """Lift a seed still sitting on the old 50M / 500M arc to 50B / 1T.
+    """Lift an old seed onto the four-stage arc.
 
-    Only the untouched legacy pair is moved: a threshold the user chose on
-    purpose is left exactly where they put it.
+    Only untouched defaults are moved: a threshold the user chose on purpose
+    is left exactly where they put it. The three-stage arc had no Y, so it is
+    inserted at 1T and graduation moves out to 5T.
     """
     try:
         x = int(meta.get("x_params") or 0)
         xy = int(meta.get("xy_params") or 0)
     except (TypeError, ValueError):
         x = xy = 0
+    moved = False
     if (x, xy) == (LEGACY_X, LEGACY_XY):
         meta["x_params"] = DEFAULT_X
         meta["xy_params"] = DEFAULT_XY
         meta["migrated_from"] = "50M/500M"
-        return True
-    return False
+        moved = True
+    elif (x, xy) == (PREV_X, PREV_XY):
+        meta["xy_params"] = DEFAULT_XY
+        meta["migrated_from"] = "50B/1T three-stage arc"
+        moved = True
+    if "y_params" not in meta or int(meta.get("y_params") or 0) <= int(meta["x_params"]):
+        meta["y_params"] = DEFAULT_Y
+        moved = True
+    repair_thresholds(meta)
+    return moved
+
+
+def repair_thresholds(meta: dict) -> None:
+    """Keep X < Y < XY whatever the caller asked for."""
+    x = max(1_000_000, int(meta.get("x_params") or DEFAULT_X))
+    xy = max(x + 2, int(meta.get("xy_params") or DEFAULT_XY))
+    y = int(meta.get("y_params") or 0)
+    if not (x < y < xy):
+        y = int(round(math.sqrt(float(x) * float(xy))))
+        if y <= x:
+            y = x + 1
+        if y >= xy:
+            y = xy - 1
+    meta["x_params"], meta["y_params"], meta["xy_params"] = x, y, xy
 
 
 class Seed:
@@ -247,7 +291,10 @@ class Seed:
         self.meta.setdefault("inventions", [])
         self.meta.setdefault("pace", DEFAULT_PACE)
         self.meta.setdefault("feed_window", [])
+        self.meta.setdefault("ram_mb", DEFAULT_RAM_MB)
+        self.meta.setdefault("grit_bias", 0.0)
         migrate_defaults(self.meta)
+        self.library = pathway.Library(self.dir / "library")
         self.meta.setdefault(
             "sensors",
             {"mic_permission": sensors.PERM_AUTO, "cam_permission": sensors.PERM_AUTO,
@@ -348,18 +395,22 @@ class Seed:
         assert self.core
         cfg = (
             int(self.meta["x_params"]),
+            int(self.meta["y_params"]),
             int(self.meta["xy_params"]),
             round(float(self.meta.get("scaffolding", 1.0)), 3),
             int(self.meta.get("cortex_max", DEFAULT_CORTEX_MAX)),
+            int(self.meta.get("ram_mb", DEFAULT_RAM_MB)),
         )
         if cfg == self._last_config:
             return
         self.core.call(
             cmd="config",
             x_params=cfg[0],
-            xy_params=cfg[1],
-            scaffolding=cfg[2],
-            cortex_max=cfg[3],
+            y_params=cfg[1],
+            xy_params=cfg[2],
+            scaffolding=cfg[3],
+            cortex_max=cfg[4],
+            ram_mb=cfg[5],
         )
         self._last_config = cfg
 
@@ -804,10 +855,70 @@ class Seed:
         level = pathway.scaffolding_level(
             int(self.meta.get("params", 0)),
             int(self.meta["x_params"]),
+            int(self.meta["y_params"]),
             int(self.meta["xy_params"]),
         )
         self.meta["scaffolding"] = level
         return level
+
+    # -- upbringing ------------------------------------------------------
+    def upbringing(self) -> dict:
+        """The live warmth / exploration / grit mixture."""
+        return pathway.upbringing(
+            int(self.meta.get("params", 0)),
+            int(self.meta["x_params"]),
+            int(self.meta["y_params"]),
+            int(self.meta["xy_params"]),
+            float(self.meta.get("free_energy", 0.2) or 0.0),
+            float(self.meta.get("grit_bias", 0.0) or 0.0),
+        )
+
+    def readiness(self) -> float:
+        return pathway.readiness(
+            int(self.meta.get("params", 0)),
+            int(self.meta["y_params"]),
+            int(self.meta["xy_params"]),
+            float(self.meta.get("free_energy", 0.2) or 0.0),
+        )
+
+    def set_grit_bias(self, value) -> dict:
+        try:
+            bias = float(value)
+        except (TypeError, ValueError):
+            bias = 0.0
+        self.meta["grit_bias"] = round(max(-1.0, min(1.0, bias)), 2)
+        self.save()
+        return self.upbringing()
+
+    # -- elastic RAM workspace -------------------------------------------
+    def host_ram_mb(self) -> int:
+        return host_ram_mb()
+
+    def available_ram_mb(self) -> int:
+        return available_ram_mb()
+
+    def set_ram(self, mb) -> dict:
+        """Resize the workspace. RAM is only ever a speed and depth control."""
+        try:
+            want = int(float(mb))
+        except (TypeError, ValueError):
+            want = DEFAULT_RAM_MB
+        ceiling = self.available_ram_mb()
+        budget = max(RAM_FLOOR_MB, min(want, ceiling))
+        self.meta["ram_mb"] = budget
+        self._last_config = None
+        self.save()
+        result = {"ok": True, "ram_mb": budget, "requested_mb": want,
+                  "ceiling_mb": ceiling, "clamped": budget < want}
+        with self.lock:
+            self.start()
+            self._apply_config()
+            try:
+                st = self.core.call(cmd="rambudget", mb=budget)  # type: ignore[union-attr]
+                result["workspace"] = st.get("workspace", {})
+            except CoreError:
+                result["workspace"] = {}
+        return result
 
     # -- actions ----------------------------------------------------------
     def status(self) -> dict:
@@ -1050,7 +1161,9 @@ class Seed:
                 fed += 1
                 self.sync_from(r)
                 reason = verdict["hint"] or (
-                    "own judgment" if stage >= 2 else ("scaffolded" if scaf > 0 else "")
+                    "own judgment" if stage >= 3
+                    else "academy readiness" if stage == 2
+                    else ("scaffolded" if scaf > 0 else "")
                 )
                 if not r["accepted"]:
                     declined += 1
@@ -1066,7 +1179,7 @@ class Seed:
         it toward a topic, and the 250-passage window guarantees it never
         rereads the same experience back to back.
         """
-        fed = blocked = declined = 0
+        fed = blocked = declined = held = 0
         with self.lock:
             self.start()
             st = self.core.call(cmd="status")  # type: ignore[union-attr]
@@ -1075,6 +1188,7 @@ class Seed:
             state = {
                 "params": int(self.meta.get("params", 0)),
                 "x_params": int(self.meta["x_params"]),
+                "y_params": int(self.meta["y_params"]),
                 "xy_params": int(self.meta["xy_params"]),
                 "lex_count": int(self.meta.get("lex_count", 0)),
                 "curiosity": float(st.get("curiosity", 0.5)),
@@ -1082,20 +1196,30 @@ class Seed:
                 "focus": list(st.get("focus") or []),
             }
             for i in range(count):
+                # The upbringing wave sets how far this passage reaches and the
+                # readiness gate caps what the academy will carry today.
+                wave = self.upbringing()
+                state["stage"] = int(self.meta.get("stage", 0))
                 # A fresh seed per passage: a fixed one would replay the same
                 # candidate sequence every call and defeat the dedup window.
                 doc = pathway.choose(state, window,
                                      rng_seed=(int(self.meta.get("seed_value") or 0)
                                                ^ (self._tick << 16) ^ (i << 8)
-                                               ^ int(now() * 1e6)))
+                                               ^ int(now() * 1e6)),
+                                     level_shift=wave["level_shift"],
+                                     library=self.library)
                 pathway.remember(window, pathway.fingerprint(doc["text"]))
                 stage = int(self.meta.get("stage", 0))
                 scaf = self.refresh_scaffolding()
-                verdict = pathway.filter_doc(doc["text"], stage, scaf)
+                verdict = pathway.filter_doc(doc["text"], stage, scaf, self.readiness(),
+                                             custom=bool(doc.get("custom")))
                 source = doc.get("source", "auto")
-                if verdict["verdict"] == "blocked":
-                    blocked += 1
-                    self.log_choice(doc["text"], False, source, verdict["hint"] or "blocked")
+                if verdict["verdict"] in ("blocked", "held"):
+                    if verdict["verdict"] == "blocked":
+                        blocked += 1
+                    else:
+                        held += 1
+                    self.log_choice(doc["text"], False, source, verdict["hint"] or "held")
                     continue
                 r = self.core.call(cmd="nurture", text=doc["text"])  # type: ignore[union-attr]
                 fed += 1
@@ -1107,15 +1231,20 @@ class Seed:
                 if i % 10 == 9:
                     state["focus"] = list(self.core.call(cmd="status").get("focus") or [])
                 reason = verdict["hint"] or (
-                    "own judgment" if stage >= 2 else ("scaffolded" if scaf > 0 else "")
+                    "own judgment" if stage >= 3
+                    else "academy readiness" if stage == 2
+                    else ("scaffolded" if scaf > 0 else "")
                 )
                 if not r["accepted"]:
                     declined += 1
                 self.log_choice(doc["text"], bool(r["accepted"]), source, reason)
             self.save()
-        return {"fed": fed, "blocked": blocked, "declined": declined,
+        return {"fed": fed, "blocked": blocked, "declined": declined, "held": held,
                 "level": pathway.curriculum_level(state["params"], state["x_params"],
-                                                  state["xy_params"], state["lex_count"]),
+                                                  state["y_params"], state["xy_params"],
+                                                  state["lex_count"]),
+                "readiness": round(self.readiness(), 3),
+                "upbringing": self.upbringing(),
                 "source": doc.get("source", "auto") if fed else None}
 
     def create_body(self) -> dict:
@@ -1173,7 +1302,7 @@ class Seed:
             if self._tick % 4 == 0:
                 self.sync_proprio()
             docs = max(1, int(round(BATCH * pace)))
-            self.feed_auto(docs if stage < 2 else max(1, docs // 4))
+            self.feed_auto(docs if stage < 3 else max(1, docs // 4))
             # Phonetic self-practice rides along on every tick. It never blocks
             # a feeding tick and never runs while the user is speaking.
             if not self.sensor_view()["mic_active"]:
@@ -1204,7 +1333,8 @@ class Seed:
         stage = int(self.meta.get("stage", 0))
         name, icon, blurb = STAGE_META.get(stage, STAGE_META[0])
         x = max(1, int(self.meta["x_params"]))
-        xy = max(x + 1, int(self.meta["xy_params"]))
+        y = max(x + 1, int(self.meta["y_params"]))
+        xy = max(y + 1, int(self.meta["xy_params"]))
         params = int(self.meta.get("params", 0))
         progress = max(0.0, min(1.0, (params - 0) / float(xy)))
         return {
@@ -1216,10 +1346,18 @@ class Seed:
             "stage_blurb": blurb,
             "params": params,
             "x_params": x,
+            "y_params": int(self.meta["y_params"]),
             "xy_params": xy,
             "progress": progress,
             "x_progress": max(0.0, min(1.0, params / float(x))),
             "scaffolding": float(self.meta.get("scaffolding", 1.0)),
+            "readiness": round(self.readiness(), 3),
+            "upbringing": self.upbringing(),
+            "grit_bias": float(self.meta.get("grit_bias", 0.0)),
+            "ram_mb": int(self.meta.get("ram_mb", DEFAULT_RAM_MB)),
+            "ram_ceiling_mb": self.available_ram_mb(),
+            "workspace": st.get("workspace", {}),
+            "library": self.library.stats(),
             "lex_count": int(st.get("lex_count", self.meta.get("lex_count", 0))),
             "coined_count": int(st.get("coined_count", self.meta.get("coined", 0))),
             "rule_count": int(st.get("rule_count", 0)),
@@ -1276,11 +1414,38 @@ class Seed:
             "z_params": int(self.meta.get("z_params", DEFAULT_Z)),
             "pace": self.pace(),
             "curriculum_level": pathway.curriculum_level(
-                int(self.meta.get("params", 0)), x, xy, int(self.meta.get("lex_count", 0))),
+                int(self.meta.get("params", 0)), x, int(self.meta["y_params"]), xy,
+                int(self.meta.get("lex_count", 0))),
             "feed_window": len(self.meta.get("feed_window", [])),
             "feed_window_unique": len(set(self.meta.get("feed_window", []))),
             "dedup_window": pathway.DEDUP_WINDOW,
         }
+
+
+def host_ram_mb() -> int:
+    """Total RAM the host offers. The slider's ceiling is this, not a constant."""
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES")
+        size = os.sysconf("SC_PAGE_SIZE")
+        if pages > 0 and size > 0:
+            return max(RAM_FLOOR_MB, int(pages * size // (1024 * 1024)))
+    except (ValueError, OSError, AttributeError):
+        pass
+    return 4096
+
+
+def available_ram_mb() -> int:
+    """RAM the OS says is free right now (falls back to total)."""
+    try:
+        info = {}
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            key, _, rest = line.partition(":")
+            info[key] = int(rest.split()[0]) // 1024
+        if info.get("MemAvailable"):
+            return int(info["MemAvailable"])
+    except Exception:
+        pass
+    return host_ram_mb()
 
 
 # ----------------------------------------------------------------- manager
@@ -1314,6 +1479,7 @@ class Manager:
                 "created": now(),
                 "seed_value": int.from_bytes(os.urandom(6), "big"),
                 "x_params": DEFAULT_X,
+                "y_params": DEFAULT_Y,
                 "xy_params": DEFAULT_XY,
                 "z_params": DEFAULT_Z,
                 "stage": 0,
@@ -1332,6 +1498,8 @@ class Manager:
                 "cortex_path": "",
                 "invention": True,
                 "inventions": [],
+                "ram_mb": DEFAULT_RAM_MB,
+                "grit_bias": 0.0,
             }
             seed = Seed(sid, meta)
             seed.save()
@@ -1480,6 +1648,11 @@ class Handler(BaseHTTPRequestHandler):
                              "test_mode": TEST_MODE,
                              "pathway": pathway.corpus_stats()})
             return
+        if path == "/api/host":
+            self._json(200, {"ok": True, "ram_ceiling_mb": available_ram_mb(),
+                             "ram_total_mb": host_ram_mb(),
+                             "ram_floor_mb": RAM_FLOOR_MB})
+            return
         if path == "/api/sensors":
             self._json(200, {
                 "ok": True,
@@ -1503,6 +1676,7 @@ class Handler(BaseHTTPRequestHandler):
                     "stage": stage, "stage_name": name, "stage_icon": icon,
                     "params": int(seed.meta.get("params", 0)),
                     "x_params": int(seed.meta.get("x_params", DEFAULT_X)),
+                    "y_params": int(seed.meta.get("y_params", DEFAULT_Y)),
                     "xy_params": int(seed.meta.get("xy_params", DEFAULT_XY)),
                     "pace": seed.pace(),
                     "coined": int(seed.meta.get("coined", 0)),
@@ -1511,6 +1685,15 @@ class Handler(BaseHTTPRequestHandler):
                     "last_active": seed.meta.get("last_active", 0),
                 })
             self._json(200, {"seeds": out})
+            return
+        m = re.fullmatch(r"/api/seeds/([0-9a-f]+)/library", path)
+        if m:
+            seed = MANAGER.get(m.group(1))
+            if not seed:
+                self._json(404, {"error": "no such seed"})
+                return
+            self._json(200, {"ok": True, "packs": seed.library.entries(),
+                             "stats": seed.library.stats()})
             return
         m = re.fullmatch(r"/api/seeds/([0-9a-f]+)/(state|lexicon|events|export|creations)(?:/(.+))?", path)
         if not m:
@@ -1572,6 +1755,7 @@ class Handler(BaseHTTPRequestHandler):
         m = re.fullmatch(
             r"/api/seeds/([0-9a-f]+)/"
             r"(chat|sleep|config|nurture|body|rename|greet|pause|resume|cortexcap|advance|pace|"
+            r"rambudget|upbringing|library|"
             r"bond|invention|invent|organs/forge|organs/run|organs/trust|"
             r"sensors|audio|vision|voice|practice|bond_voice|speech|speech_frame|speech_stop)",
             path,
@@ -1605,24 +1789,54 @@ class Handler(BaseHTTPRequestHandler):
             return
         if action == "config":
             x = body.get("x_params")
+            y = body.get("y_params")
             xy = body.get("xy_params")
             if x is not None:
                 seed.meta["x_params"] = max(1_000_000, min(int(x), 2 * 10**12))
+            if y is not None:
+                seed.meta["y_params"] = max(1_000_000, min(int(y), 4 * 10**12))
             if xy is not None:
-                seed.meta["xy_params"] = max(2_000_000, min(int(xy), 4 * 10**12))
+                seed.meta["xy_params"] = max(2_000_000, min(int(xy), 8 * 10**12))
             z = body.get("z_params")
             if z is not None:
-                seed.meta["z_params"] = max(2_000_000, min(int(z), 4 * 10**12))
-            if seed.meta["xy_params"] <= seed.meta["x_params"]:
-                seed.meta["xy_params"] = seed.meta["x_params"] + 1
+                seed.meta["z_params"] = max(2_000_000, min(int(z), 8 * 10**12))
+            repair_thresholds(seed.meta)
             seed._last_config = None
             seed.save()
             seed.refresh_scaffolding()
             seed._apply_config()
             self._json(200, {"ok": True, "x_params": seed.meta["x_params"],
+                             "y_params": seed.meta["y_params"],
                              "xy_params": seed.meta["xy_params"],
                              "z_params": seed.meta.get("z_params", DEFAULT_Z),
-                             "scaffolding": seed.meta["scaffolding"]})
+                             "scaffolding": seed.meta["scaffolding"],
+                             "upbringing": seed.upbringing()})
+            return
+        if action == "rambudget":
+            result = seed.set_ram(body.get("mb", DEFAULT_RAM_MB))
+            BUS.emit(sid, "workspace", result)
+            self._json(200, result)
+            return
+        if action == "upbringing":
+            view = seed.set_grit_bias(body.get("bias", 0.0))
+            self._json(200, {"ok": True, "upbringing": view,
+                             "grit_bias": seed.meta["grit_bias"]})
+            return
+        if action == "library":
+            try:
+                if body.get("remove"):
+                    ok = seed.library.remove(str(body["remove"]))
+                    self._json(200 if ok else 404, {"ok": ok,
+                                                    "stats": seed.library.stats()})
+                    return
+                entry = seed.library.add(str(body.get("title", "")),
+                                         str(body.get("text", "")),
+                                         int(body.get("stage", 0)))
+            except (TypeError, ValueError) as exc:
+                self._json(400, {"error": str(exc)})
+                return
+            seed.save()
+            self._json(200, {"ok": True, "pack": entry, "stats": seed.library.stats()})
             return
         if action == "nurture":
             kind = str(body.get("source", "womb"))

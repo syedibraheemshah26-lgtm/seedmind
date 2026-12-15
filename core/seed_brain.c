@@ -1,5 +1,8 @@
 /* The living part of the seed: liquid ODE flow, event-driven spikes,
- * 8-branch tensor superposition, active inference, causal rules, sleep. */
+ * tensor superposition, active inference, causal rules, sleep. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
 #include <ctype.h>
 
 #include "seed_core.h"
@@ -7,19 +10,47 @@
 
 #include <math.h>
 #include <stdlib.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #define SM_DT 0.16f
-/* Ontogenetic pacing: 1M -> 50B (womb exit) -> 1T (graduation). */
+/* Ontogenetic pacing: 1M -> 50B (womb exit) -> 1T (academy) -> 5T (graduation). */
 #define SM_GROWTH_PER_TOKEN 4096ull
 
-/* Compounding growth per experienced passage. Early life compounds fast and
- * maturity compounds slowly, which is what puts the 50B womb exit a couple of
- * minutes away and 1T a handful of minutes after it - and keeps the curve
- * rising forever instead of stopping at a threshold. */
+/* Compounding growth per experienced passage. Each stage compounds more
+ * slowly than the last, so the arc is quick early and deep late, and the curve
+ * keeps rising after graduation instead of stopping at a threshold. */
 static double sm_growth_rate(const sm_brain *b) {
     if (b->meta.stage == SM_STAGE_WOMB) return 0.0040;
-    if (b->meta.stage == SM_STAGE_PATHWAY) return 0.0004;
-    return 0.00012;
+    if (b->meta.stage == SM_STAGE_CHILD) return 0.0012;
+    if (b->meta.stage == SM_STAGE_ACADEMY) return 0.0005;
+    return 0.00015;
+}
+
+/* Academy entry. The server owns the real value; a brain opened by an older
+ * build (or by the CLI alone) derives one a fifth of the way from X to XY. */
+uint64_t sm_y_params(const sm_brain *b) {
+    uint64_t x = b->meta.x_params, xy = b->meta.xy_params;
+    if (b->y_params > x && b->y_params < xy) return b->y_params;
+    if (xy <= x + 1) return x + 1;
+    return x + (xy - x) / 5;
+}
+
+/* Superposition width: 8 branches by default, wider when the workspace is
+ * large enough to evaluate more hypotheses at once. */
+uint32_t sm_super_k(const sm_brain *b) {
+    uint32_t k = b->super_k;
+    if (k < SM_BRANCHES) k = SM_BRANCHES;
+    if (k > SM_MAX_BRANCHES) k = SM_MAX_BRANCHES;
+    return k;
+}
+
+uint32_t sm_sleep_coins(const sm_brain *b) {
+    return b->sleep_coins >= SM_SLEEP_COINS_DEFAULT ? b->sleep_coins : SM_SLEEP_COINS_DEFAULT;
+}
+
+uint32_t sm_sleep_grow(const sm_brain *b) {
+    return b->sleep_grow >= SM_SLEEP_GROW_DEFAULT ? b->sleep_grow : SM_SLEEP_GROW_DEFAULT;
 }
 #define SM_MAX_TICKS 96
 #define SM_EPS 0.020f
@@ -65,8 +96,9 @@ void sm_brain_setup(sm_brain *b, uint64_t seed) {
     b->meta.version = SM_VERSION;
     b->meta.seed = seed;
     b->meta.rng = st | 1ull;
-    b->meta.x_params = 50000000ull;
-    b->meta.xy_params = 500000000ull;
+    b->meta.x_params = 50000000000ull;   /* womb exit 50B */
+    b->meta.xy_params = 5000000000000ull;/* graduation 5T */
+    b->y_params = 1000000000000ull;      /* academy entry 1T */
     b->meta.params = 1000000ull; /* ~1M-parameter seed, <2 MB on disk */
     b->meta.stage = SM_STAGE_WOMB;
     b->meta.scaffolding = 1.0f;
@@ -108,8 +140,10 @@ void sm_brain_setup(sm_brain *b, uint64_t seed) {
 }
 
 /* --------------------------------------------------------- superposition */
+static sm_branch *g_branches;
+
 int sm_superpose(sm_brain *b, const int *ids, const int *neg, int n) {
-    int d, i, k, best = 0;
+    int d, i, k, best = 0, n_branches;
     float wsum = 0.0f;
     float best_fe = 1e9f;
     float distinct = 0.0f;
@@ -152,8 +186,14 @@ int sm_superpose(sm_brain *b, const int *ids, const int *neg, int n) {
         if (pos + ngt > 1e-6f) valence_h = 0.5f + 0.5f * (pos - ngt) / (pos + ngt);
     }
 
-    for (k = 0; k < SM_BRANCHES; k++) {
-        sm_branch *br = &b->branches[k];
+    /* Branch scratch lives outside the arena: it is rebuilt from scratch on
+     * every call, and keeping it out lets the width follow the RAM budget
+     * without moving a single byte of a brain written by an older build. */
+    if (!g_branches) g_branches = calloc(SM_MAX_BRANCHES, sizeof(sm_branch));
+    if (!g_branches) return 0;
+    n_branches = (int)sm_super_k(b);
+    for (k = 0; k < n_branches; k++) {
+        sm_branch *br = &g_branches[k];
         float mag = 0.0f, re = 0.0f, im = 0.0f;
         float focus_h;
         float complexity;
@@ -165,7 +205,7 @@ int sm_superpose(sm_brain *b, const int *ids, const int *neg, int n) {
             float a, th;
             if (id < 0 || id >= (int)b->meta.lex_count) continue;
             a = b->lex[id].amp * (neg && neg[i] ? 0.6f : 1.0f);
-            th = b->lex[id].phase + 6.2831853f * (float)k / (float)SM_BRANCHES;
+            th = b->lex[id].phase + 6.2831853f * (float)k / (float)n_branches;
             for (d = 0; d < SM_DIM; d++) {
                 float twist = 6.2831853f * (float)((d * (k + 1)) % SM_DIM) / (float)SM_DIM;
                 float ang = th + twist;
@@ -198,12 +238,59 @@ int sm_superpose(sm_brain *b, const int *ids, const int *neg, int n) {
         }
     }
 
-    memcpy(b->collapsed, b->branches[best].wave, sizeof(b->collapsed));
-    b->meta.branch_count = (uint32_t)SM_BRANCHES;
+    memcpy(b->collapsed, g_branches[best].wave, sizeof(b->collapsed));
+    b->meta.branch_count = (uint32_t)n_branches;
 
-    b->meta.harmony = 0.68f * valence_h + 0.32f * b->branches[best].harmony;
+    b->meta.harmony = 0.68f * valence_h + 0.32f * g_branches[best].harmony;
     b->meta.free_energy = best_fe;
     return best;
+}
+
+/* ------------------------------------------------------ elastic workspace */
+/* The RAM slider is a speed and depth control, nothing else: a bigger
+ * workspace widens the superposition, deepens consolidation and lets the hot
+ * pages of the arena stay resident. There is no ceiling other than the host's
+ * own memory, and no cap is written into the seed's mind. */
+void sm_set_ram_budget(sm_brain *b, uint64_t mb) {
+    uint64_t extra;
+    if (mb < SM_RAM_FLOOR_MB) mb = SM_RAM_FLOOR_MB;
+    b->ram_budget_mb = mb;
+    extra = mb - SM_RAM_FLOOR_MB;
+    b->super_k = (uint32_t)(SM_BRANCHES + extra / 128);
+    if (b->super_k > SM_MAX_BRANCHES) b->super_k = SM_MAX_BRANCHES;
+    b->sleep_coins = (uint32_t)(SM_SLEEP_COINS_DEFAULT + extra / 24);
+    if (b->sleep_coins > 256) b->sleep_coins = 256;
+    b->sleep_grow = (uint32_t)(SM_SLEEP_GROW_DEFAULT + extra / 128);
+    if (b->sleep_grow > 32) b->sleep_grow = 32;
+}
+
+/* Keep the hot working set of the arena in RAM: the header, the live part of
+ * the lexicon, the neurons and the synapses actually in use. Empty capacity
+ * stays demand-paged, so the resident set still tracks real use rather than
+ * the arena's size. */
+static void sm_pin_range(sm_brain *b, size_t off, size_t len) {
+    long page = sysconf(_SC_PAGESIZE);
+    size_t begin, end;
+    if (page <= 0) page = 4096;
+    if (!b->map_base || !len || off >= b->map_len) return;
+    begin = off & ~(size_t)(page - 1);
+    end = off + len;
+    if (end > b->map_len) end = b->map_len;
+    end = (end + (size_t)page - 1) & ~(size_t)(page - 1);
+    if (end <= begin) return;
+    if (madvise((char *)b->map_base + begin, end - begin, MADV_WILLNEED) == 0) {
+        b->ram_pinned_bytes += (uint64_t)(end - begin);
+        b->hot_pins++;
+    }
+}
+
+void sm_brain_pin_hot(sm_brain *b) {
+    b->ram_pinned_bytes = 0;
+    sm_pin_range(b, offsetof(sm_brain, meta), sizeof(sm_meta));
+    sm_pin_range(b, offsetof(sm_brain, lex), (size_t)b->meta.lex_count * sizeof(sm_lexeme));
+    sm_pin_range(b, offsetof(sm_brain, neurons), (size_t)b->meta.n_neurons * sizeof(sm_neuron));
+    sm_pin_range(b, offsetof(sm_brain, syn), (size_t)b->meta.n_synapses * sizeof(sm_synapse));
+    sm_pin_range(b, offsetof(sm_brain, rules), (size_t)b->meta.rule_count * sizeof(sm_rule));
 }
 
 /* ---------------------------------------------------------- liquid flow */
@@ -436,28 +523,49 @@ void sm_grow_params(sm_brain *b, uint64_t delta) {
 }
 
 void sm_update_stage(sm_brain *b) {
-    uint64_t x = b->meta.x_params, xy = b->meta.xy_params;
-    float progress = 0.0f;
-    if (xy > x) {
-        progress = (float)((double)(b->meta.params - x) / (double)(xy - x));
-        if (progress < 0.0f) progress = 0.0f;
-        if (progress > 1.0f) progress = 1.0f;
-    } else if (b->meta.params >= xy) {
-        progress = 1.0f;
-    }
-    if (b->meta.params >= xy) {
+    uint64_t x = b->meta.x_params, y = sm_y_params(b), xy = b->meta.xy_params;
+    uint64_t p = b->meta.params;
+    float scaf;
+    uint32_t prev = b->proprio.prev_stage;
+
+    if (p >= xy) {
         b->meta.stage = SM_STAGE_GRADUATED;
-    } else if (b->meta.params >= x) {
-        b->meta.stage = SM_STAGE_PATHWAY;
+    } else if (p >= y) {
+        b->meta.stage = SM_STAGE_ACADEMY;
+    } else if (p >= x) {
+        b->meta.stage = SM_STAGE_CHILD;
     } else {
         b->meta.stage = SM_STAGE_WOMB;
-        progress = 0.0f;
     }
-    b->meta.scaffolding = progress < 0.25f ? 1.0f : progress < 0.60f ? 0.5f : progress < 0.85f ? 0.1f : 0.0f;
-    if (b->proprio.prev_stage != 0xFFFFFFFFu && b->meta.stage > b->proprio.prev_stage)
+    /* One continuous curve: full shelter in the womb, half-way shelter at
+     * academy entry, nothing at graduation. Never a step. */
+    if (b->meta.stage == SM_STAGE_WOMB) {
+        scaf = 1.0f;
+    } else if (b->meta.stage == SM_STAGE_CHILD) {
+        scaf = 1.0f - 0.5f * (float)((double)(p - x) / (double)(y > x ? y - x : 1));
+    } else if (b->meta.stage == SM_STAGE_ACADEMY) {
+        scaf = 0.5f * (1.0f - (float)((double)(p - y) / (double)(xy > y ? xy - y : 1)));
+    } else {
+        scaf = 0.0f;
+    }
+    if (scaf < 0.0f) scaf = 0.0f;
+    if (scaf > 1.0f) scaf = 1.0f;
+    b->meta.scaffolding = scaf;
+
+    if (prev != 0xFFFFFFFFu && b->meta.stage > prev) {
         b->proprio.pending_threshold = 1;
+        b->stage_epoch++;
+        /* Infantile amnesia clears at womb exit: the raw log of infancy goes,
+         * the implicit core (glyphs, rules, values, branches) stays. */
+        if (prev == SM_STAGE_WOMB && b->meta.stage > SM_STAGE_WOMB) {
+            memset(b->episodes, 0, sizeof(b->episodes));
+            memset(b->history, 0, sizeof(b->history));
+            b->meta.episode_count = 0;
+            b->meta.amnesia_cycles++;
+        }
+    }
     b->proprio.prev_stage = b->meta.stage;
-    if (b->meta.stage >= SM_STAGE_PATHWAY) {
+    if (b->meta.stage >= SM_STAGE_CHILD) {
         if (!b->cortex && b->cortex_path[0])
             b->cortex = sm_cortex_open(b->cortex_path, b->meta.seed,
                                        b->cortex_max ? b->cortex_max : (10ull * 1000000000ull), 1);
@@ -1302,9 +1410,10 @@ static void sm_proprio_clause(sm_brain *b, int age, sm_buf *sb) {
 /* Accurate self-report composed from the proprioception state, never a script. */
 static void sm_compose_self(sm_brain *b, int age, sm_buf *sb) {
     const sm_proprio *p = &b->proprio;
-    const char *stage = b->meta.stage == SM_STAGE_WOMB
-                            ? "womb"
-                            : b->meta.stage == SM_STAGE_PATHWAY ? "sprout" : "graduated";
+    const char *stage = b->meta.stage == SM_STAGE_WOMB     ? "womb"
+                        : b->meta.stage == SM_STAGE_CHILD  ? "sprout"
+                        : b->meta.stage == SM_STAGE_ACADEMY ? "student"
+                                                            : "graduated";
     char num[24], nm[24];
     sm_fmt_num(b->meta.params, num, sizeof(num));
     if (age == SM_AGE_INFANT) {
@@ -1773,6 +1882,7 @@ void sm_sleep(sm_brain *b, sm_result *out) {
     uint32_t i, j;
     int coined = 0;
     int grown = 0;
+    int coins_budget;
     uint64_t st = b->meta.rng | 1ull;
     sm_buf dream;
     int amnesia = b->meta.stage == SM_STAGE_WOMB;
@@ -1788,7 +1898,8 @@ void sm_sleep(sm_brain *b, sm_result *out) {
     /* 1. Distil the strongest recurring causal rules into one invented symbol
      * each. A fast-growing seed has a deep backlog of ripe rules, so a single
      * consolidation pass can mint many symbols. */
-    while (coined < 24) {
+    coins_budget = sm_sleep_coins(b);
+    while (coined < coins_budget) {
         int bi = -1;
         uint32_t bs = 0; /* strongest uncoined rule, even if seen only once */
         sm_rule *r;
@@ -1828,7 +1939,7 @@ void sm_sleep(sm_brain *b, sm_result *out) {
      * keeps inventing: it binds pairs of lived concepts into a single new
      * symbol standing for the whole tree. The pair space grows with the
      * vocabulary, so this never runs dry. */
-    while (coined < 24) {
+    while (coined < coins_budget) {
         uint32_t a = 0, c = 0;
         int tries, cid;
         char gloss[SM_GLOSS_CAP];
@@ -1861,7 +1972,7 @@ void sm_sleep(sm_brain *b, sm_result *out) {
     }
 
     /* 2. Consolidate high-surprise episodes by growing new hyperbolic branches. */
-    for (i = 0; i < SM_MAX_EPISODES && grown < 3; i++) {
+    for (i = 0; i < SM_MAX_EPISODES && grown < (int)sm_sleep_grow(b); i++) {
         sm_episode *e = &b->episodes[i];
         if (!e->hash || e->consolidated || e->surprise < 0.42f) continue;
         e->consolidated = 1;

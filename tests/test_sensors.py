@@ -625,7 +625,7 @@ def main() -> int:
         check("the coo sits in the infant register", 430 <= coo_f0 <= 620, f"{coo_f0:.0f} Hz")
         check("womb consonants are soft", coo_noise < 0.35, f"noise {coo_noise:.2f}")
 
-        client.req("POST", f"/api/seeds/{coo_id}/advance", {"params": 800_000_000_000})
+        client.req("POST", f"/api/seeds/{coo_id}/advance", {"params": 2_000_000_000_000})
         grown_meta, grown_frames = speak_all(coo_id, "You are my good friend")
         grown_artic = float(grown_meta.get("artic", 0))
         grown_f0 = max(f["f0"] for f in grown_frames)

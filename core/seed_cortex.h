@@ -15,4 +15,8 @@
 #define SM_CX_MIN_BYTES (10u * 1024u * 1024u)
 #define SM_CX_MIN_BUDGET (256ull * 1024ull * 1024ull)
 
+/* Advise the kernel that the mapped clusters are about to be read: the pages
+ * become resident now instead of faulting in one at a time during a lookup. */
+uint64_t sm_cortex_pin(sm_cortex *cx, uint64_t bytes);
+
 #endif /* SEED_CORTEX_H */

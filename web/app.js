@@ -2,6 +2,7 @@
 (() => {
   "use strict";
 
+  const STAGE_NAME = ["womb", "child", "academy", "graduated"];
   const $ = (sel, root = document) => root.querySelector(sel);
   const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
@@ -157,6 +158,9 @@
     } else if (kind === "stage" && data) {
       toast(`Stage change → ${data.name} at ${fmt(data.params)} params`);
       refreshState();
+    } else if (kind === "workspace" && data) {
+      toast(`Workspace ${fmt(data.ram_mb)} MB · ${data.workspace?.super_k || 8} hypotheses/step`);
+      refreshState();
     } else if (kind === "invention" && data) {
       toast("It invented: " + (data.title || "something new"));
       refreshState();
@@ -225,7 +229,8 @@
     $("#stage-blurb").textContent = s.stage_blurb;
 
     $("#stop-x").textContent = "0 params";
-    $("#stop-xy").textContent = fmt(s.x_params) + " params";
+    $("#stop-y").textContent = fmt(s.x_params) + " params";
+    $("#stop-xy").textContent = fmt(s.y_params) + " params";
     $("#stop-end").textContent = fmt(s.xy_params) + " params";
     $$(".stop").forEach((el) => {
       const st = Number(el.dataset.stage);
@@ -237,9 +242,11 @@
 
     if (!S.slidersTouched) {
       $("#x-slider").value = String(paramsToSlider(s.x_params));
+      $("#y-slider").value = String(paramsToSlider(s.y_params || s.x_params));
       $("#xy-slider").value = String(paramsToSlider(s.xy_params));
     }
     $("#x-out").textContent = fmt(s.x_params);
+    $("#y-out").textContent = fmt(s.y_params || s.x_params);
     $("#xy-out").textContent = fmt(s.xy_params);
 
     if (s.pace != null && document.activeElement !== $("#pace-slider")) {
@@ -256,7 +263,11 @@
         scaf > 20 ? "Hints fading — the seed is starting to judge for itself." :
         scaf > 0 ? "Nearly unsupervised; only a whisper of scaffolding remains." :
         "Scaffolding gone. The seed's own values decide.") :
+      s.stage === 2 ? `Readiness gate at ${Math.round((s.readiness || 0) * 100)}%: material beyond it waits.` :
       "Filter off. The seed accepts or declines on its own judgment.";
+
+    renderUpbringing(s);
+    renderRam(s);
 
     $("#stat-lex").textContent = s.lex_count;
     $("#stat-coined").textContent = s.coined_count;
@@ -283,7 +294,9 @@
     const badge = $("#growth-badge");
     if (badge) badge.classList.toggle("hidden", !paused);
     $("#dream").textContent = s.dream || s.last_thought || "";
-    $("#nurture-btn").textContent = s.stage === 0 ? "Feed womb batch" : "Feed pathway batch";
+    $("#nurture-btn").textContent = s.stage === 0 ? "Feed womb batch"
+      : s.stage === 1 ? "Feed childhood batch"
+      : s.stage === 2 ? "Feed academy batch" : "Feed batch";
 
     renderCortex();
     renderOrgans();
@@ -293,6 +306,99 @@
     renderChoices();
     loadLexicon();
     drawRadar();
+    if (!S.libAt || Date.now() - S.libAt > 5000) { S.libAt = Date.now(); loadLibrary(); }
+  }
+
+  /* ---------------------------------------------------- upbringing & RAM */
+  function renderUpbringing(s) {
+    const u = s.upbringing || {};
+    const set = (id, v) => { const el = $(id); if (el) el.style.width = Math.round((v || 0) * 100) + "%"; };
+    set("#bar-warmth", u.warmth);
+    set("#bar-explore", u.explore);
+    set("#bar-grit", u.grit);
+    $("#upbringing-chip").textContent = u.label || "steady";
+    $("#upbringing-note").textContent =
+      u.state === "adversity"
+        ? "Comfortable for too long: a harder task is being offered, then recovery."
+        : u.state === "grounding"
+          ? "Dissonance is high: the wave is grounding the seed in warmth before pushing again."
+          : `warmth ${Math.round((u.warmth || 0) * 100)}% · explore ${Math.round((u.explore || 0) * 100)}% · grit ${Math.round((u.grit || 0) * 100)}%`;
+    const bias = Number(s.grit_bias || 0);
+    if (document.activeElement !== $("#grit-slider")) {
+      $("#grit-slider").value = String(Math.round(bias * 100));
+    }
+    $("#grit-out").textContent =
+      bias < -0.25 ? "nurture" : bias > 0.25 ? "high grit" : "balanced";
+  }
+
+  const RAM_LO = Math.log(120);
+  const RAM_HI_DEFAULT = Math.log(8192);
+  let ramCeiling = 8192;
+  function ramToSlider(mb) {
+    const hi = Math.log(Math.max(ramCeiling, 240));
+    return clamp(Math.round(((Math.log(Math.max(120, mb)) - RAM_LO) / (hi - RAM_LO)) * 1000), 0, 1000);
+  }
+  function sliderToRam(v) {
+    const hi = Math.log(Math.max(ramCeiling, 240));
+    return Math.round(Math.exp(RAM_LO + (Number(v) / 1000) * (hi - RAM_LO)));
+  }
+
+  function renderRam(s) {
+    const w = s.workspace || {};
+    const mb = Number(s.ram_mb || 120);
+    if (document.activeElement !== $("#ram-slider")) {
+      $("#ram-slider").value = String(ramToSlider(mb));
+    }
+    $("#ram-out").textContent = fmt(mb) + " MB";
+    $("#ram-chip").textContent = "ceiling " + fmt(ramCeiling) + " MB";
+    $("#ram-k").textContent = String(w.super_k || 8);
+    $("#ram-coins").textContent = String(w.sleep_coins || 24);
+    $("#ram-pinned").textContent = fmt(Math.round((w.pinned_bytes || 0) / (1024 * 1024)));
+  }
+
+  async function loadHost() {
+    try {
+      const host = await api("/api/host");
+      if (host && host.ram_ceiling_mb) {
+        ramCeiling = host.ram_ceiling_mb;
+        $("#ram-note").textContent =
+          `Host offers ${fmt(host.ram_ceiling_mb)} MB free of ${fmt(host.ram_total_mb)} MB. ` +
+          "More RAM widens the superposition, deepens each sleep and keeps hot pages resident. " +
+          "It never caps what the seed can learn.";
+      }
+    } catch (e) { /* host info is optional */ }
+  }
+
+  /* ------------------------------------------------------ nurture library */
+  const STAGE_TAG = ["🥚 Womb", "🌱 Childhood", "🏛️ Academy"];
+
+  async function loadLibrary() {
+    if (!S.id) return;
+    try {
+      const r = await api(`/api/seeds/${S.id}/library`);
+      const packs = r.packs || [];
+      $("#lib-chip").textContent = `${packs.length} packs · ${fmt(r.stats?.words || 0)} words`;
+      const list = $("#lib-list");
+      list.innerHTML = packs.length
+        ? packs.map((p) => `
+            <li class="lib-item" data-id="${esc(p.id)}">
+              <div class="lib-meta">
+                <span class="lib-title">${esc(p.title)}</span>
+                <span class="lib-tag">${esc(STAGE_TAG[p.stage] || "womb")} · ${fmt(p.words)} words</span>
+              </div>
+              <button class="ghost" data-remove="${esc(p.id)}">remove</button>
+            </li>`).join("")
+        : `<li class="muted small">No packs yet. What you add here becomes lived experience for this seed.</li>`;
+      $$("#lib-list [data-remove]").forEach((b) => {
+        b.onclick = async () => {
+          try {
+            await post(`/api/seeds/${S.id}/library`, { remove: b.dataset.remove });
+            await loadLibrary();
+            toast("Pack removed");
+          } catch (e) { toast("remove failed: " + e.message); }
+        };
+      });
+    } catch (e) { /* library panel is optional */ }
   }
 
   /* --------------------------------------------------------------- senses */
@@ -994,9 +1100,9 @@
     if (el) el.style.width = clamp(Number(v) || 0, 0, 1) * 100 + "%";
   }
 
-  /* Slider spans 1M .. 2T on a log scale. */
+  /* Slider spans 1M .. 8T on a log scale. */
   const SLIDER_LO = 6;
-  const SLIDER_HI = Math.log10(2e12);
+  const SLIDER_HI = Math.log10(8e12);
   function paramsToSlider(p) {
     p = Math.max(1e6, Number(p) || 1e6);
     return clamp(Math.round(((Math.log10(p) - SLIDER_LO) / (SLIDER_HI - SLIDER_LO)) * 1000), 0, 1000);
@@ -1216,7 +1322,7 @@
         trace: r.trace, free_energy: r.free_energy, harmony: r.harmony,
         ticks: r.ticks, spikes: r.spikes, accepted: r.accepted,
         basin: r.basin, basin_resonance: r.basin_resonance,
-        stage: r.stage, stage_name: r.stage === 0 ? "womb" : r.stage === 1 ? "pathway" : "graduated",
+        stage: r.stage, stage_name: STAGE_NAME[r.stage] || "womb",
       });
       if (!r.accepted) toast("The seed declined that input on its own judgment.");
       refreshState();
@@ -1285,7 +1391,7 @@
           trace: r.trace, free_energy: r.free_energy, harmony: r.harmony,
           ticks: r.ticks, spikes: r.spikes, accepted: 1, stage: r.stage,
           basin: r.basin, basin_resonance: r.basin_resonance,
-          stage_name: r.stage === 0 ? "womb" : r.stage === 1 ? "pathway" : "graduated",
+          stage_name: STAGE_NAME[r.stage] || "womb",
         };
         if (r.invention) meta.invention = r.invention;
         pushSeedMessage(r.reply, meta);
@@ -1318,9 +1424,10 @@
     $("#nurture-btn").onclick = async () => {
       if (!S.id) return;
       try {
-        const source = S.snap?.stage === 0 ? "womb" : "pathway";
+        const source = S.snap?.stage === 0 ? "womb" : "auto";
         const r = await post(`/api/seeds/${S.id}/nurture`, { source, docs: 6 });
-        toast(`Fed ${r.fed} docs (${r.blocked} blocked, ${r.declined} declined)`);
+        const held = r.held ? `, ${r.held} held` : "";
+        toast(`Fed ${r.fed} passages (${r.blocked} blocked${held}, ${r.declined} declined)`);
         await refreshState();
       } catch (e) { toast("nurture failed: " + e.message); }
     };
@@ -1417,13 +1524,15 @@
     const commitSliders = debounce(async () => {
       if (!S.id) return;
       let x = sliderToParams($("#x-slider").value);
+      let y = sliderToParams($("#y-slider").value);
       let xy = sliderToParams($("#xy-slider").value);
-      if (xy <= x) { xy = Math.round(x * 1.5); }
+      if (y <= x) y = Math.round(x * 3);
+      if (xy <= y) xy = Math.round(y * 2);
       try {
-        await post(`/api/seeds/${S.id}/config`, { x_params: x, xy_params: xy });
+        await post(`/api/seeds/${S.id}/config`, { x_params: x, y_params: y, xy_params: xy });
         S.slidersTouched = false;
         await refreshState();
-        toast(`Thresholds: womb exit ${fmt(x)}, graduation ${fmt(xy)}`);
+        toast(`Arc: womb exit ${fmt(x)} · academy ${fmt(y)} · graduation ${fmt(xy)}`);
       } catch (e) { toast("config failed: " + e.message); }
     }, 450);
 
@@ -1440,15 +1549,70 @@
       } catch (e) { toast("pace failed: " + e.message); }
     }, 300);
 
-    ["#x-slider", "#xy-slider"].forEach((sel) => {
-      const el = $(sel);
-      el.oninput = () => {
-        S.slidersTouched = true;
-        if (sel === "#x-slider") $("#x-out").textContent = fmt(sliderToParams(el.value));
-        else $("#xy-out").textContent = fmt(sliderToParams(el.value));
+    [["#x-slider", "#x-out"], ["#y-slider", "#y-out"], ["#xy-slider", "#xy-out"]]
+      .forEach(([sel, out]) => {
+        const el = $(sel);
+        if (!el) return;
+        el.oninput = () => {
+          S.slidersTouched = true;
+          $(out).textContent = fmt(sliderToParams(el.value));
+        };
+        el.onchange = commitSliders;
+      });
+
+    const grit = $("#grit-slider");
+    if (grit) {
+      grit.oninput = () => {
+        const v = Number(grit.value) / 100;
+        $("#grit-out").textContent = v < -0.25 ? "nurture" : v > 0.25 ? "high grit" : "balanced";
       };
-      el.onchange = commitSliders;
-    });
+      grit.onchange = debounce(async () => {
+        if (!S.id) return;
+        try {
+          const r = await post(`/api/seeds/${S.id}/upbringing`, { bias: Number(grit.value) / 100 });
+          toast("Upbringing: " + (r.upbringing?.label || "adjusted"));
+          await refreshState();
+        } catch (e) { toast("upbringing failed: " + e.message); }
+      }, 300);
+    }
+
+    const ram = $("#ram-slider");
+    if (ram) {
+      ram.oninput = () => {
+        $("#ram-out").textContent = fmt(sliderToRam(ram.value)) + " MB";
+      };
+      ram.onchange = debounce(async () => {
+        if (!S.id) return;
+        try {
+          const r = await post(`/api/seeds/${S.id}/rambudget`, { mb: sliderToRam(ram.value) });
+          toast(`Workspace ${fmt(r.ram_mb)} MB · ${r.workspace?.super_k || 8} hypotheses/step` +
+                (r.clamped ? " (clamped to free RAM)" : ""));
+          await refreshState();
+        } catch (e) { toast("RAM budget failed: " + e.message); }
+      }, 300);
+    }
+
+    const libAdd = $("#lib-add");
+    if (libAdd) {
+      libAdd.onclick = async () => {
+        if (!S.id) return;
+        const text = $("#lib-text").value.trim();
+        if (text.length < 40) { toast("A pack needs at least 40 characters"); return; }
+        libAdd.disabled = true;
+        try {
+          await post(`/api/seeds/${S.id}/library`, {
+            title: $("#lib-title").value.trim() || "untitled pack",
+            stage: Number($("#lib-stage").value),
+            text,
+          });
+          $("#lib-title").value = "";
+          $("#lib-text").value = "";
+          await loadLibrary();
+          toast("Pack added to the nurture library");
+        } catch (e) { toast("library failed: " + e.message); }
+        libAdd.disabled = false;
+      };
+    }
 
     $("#menu-btn").onclick = (e) => {
       e.stopPropagation();
@@ -1492,6 +1656,7 @@
   /* ----------------------------------------------------------------- boot */
   async function boot() {
     wire();
+    loadHost().catch(() => {});
     try {
       const health = await api("/api/health");
       $("#core-status").textContent = health.core_built ? "built" : "missing";

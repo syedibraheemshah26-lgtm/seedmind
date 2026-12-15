@@ -67,10 +67,11 @@
 
           <div class="timeline">
             <div class="track"><div id="track-fill" class="track-fill"></div></div>
-            <div class="stops">
+            <div class="stops four">
               <div class="stop" data-stage="0"><b>🥚 Womb</b><span id="stop-x">0</span></div>
-              <div class="stop" data-stage="1"><b>🌱 Guided Pathway</b><span id="stop-xy">X</span></div>
-              <div class="stop" data-stage="2"><b>✨ Graduated</b><span id="stop-end">XY</span></div>
+              <div class="stop" data-stage="1"><b>🌱 Childhood</b><span id="stop-y">X</span></div>
+              <div class="stop" data-stage="2"><b>🏛️ Academy</b><span id="stop-xy">Y</span></div>
+              <div class="stop" data-stage="3"><b>✨ Graduated</b><span id="stop-end">XY</span></div>
             </div>
           </div>
 
@@ -78,8 +79,11 @@
             <label>Womb exit X <output id="x-out">50B</output>
               <input id="x-slider" type="range" min="0" max="1000" value="746">
             </label>
-            <label>Graduation XY <output id="xy-out">1T</output>
-              <input id="xy-slider" type="range" min="0" max="1000" value="952">
+            <label>Academy entry Y <output id="y-out">1T</output>
+              <input id="y-slider" type="range" min="0" max="1000" value="890">
+            </label>
+            <label>Graduation XY <output id="xy-out">5T</output>
+              <input id="xy-slider" type="range" min="0" max="1000" value="978">
             </label>
           </div>
         </div>
@@ -98,6 +102,48 @@
             <div class="stat"><span id="stat-coined">0</span><label>invented symbols</label></div>
             <div class="stat"><span id="stat-rules">0</span><label>causal rules</label></div>
           </div>
+        </div>
+
+        <div class="panel" id="upbringing-card">
+          <div class="panel-head"><h3>Upbringing wave</h3><span id="upbringing-chip" class="chip">nurturing</span></div>
+          <div class="wave-bars">
+            <div class="wave"><label>warmth</label><div class="bar"><i id="bar-warmth"></i></div></div>
+            <div class="wave"><label>explore</label><div class="bar"><i id="bar-explore"></i></div></div>
+            <div class="wave"><label>grit</label><div class="bar"><i id="bar-grit"></i></div></div>
+          </div>
+          <label class="ram-field">Adversity &amp; grit <output id="grit-out">balanced</output>
+            <input id="grit-slider" type="range" min="-100" max="100" value="0">
+          </label>
+          <p class="muted small" id="upbringing-note">Warmth, exploration and grit blend continuously; free energy tips the balance.</p>
+        </div>
+
+        <div class="panel" id="ram-card">
+          <div class="panel-head"><h3>RAM performance</h3><span id="ram-chip" class="chip">120 MB</span></div>
+          <label class="ram-field">Workspace <output id="ram-out">120 MB</output>
+            <input id="ram-slider" type="range" min="0" max="1000" value="0">
+          </label>
+          <div class="stat-row">
+            <div class="stat"><span id="ram-k">8</span><label>hypotheses / step</label></div>
+            <div class="stat"><span id="ram-coins">24</span><label>symbols / sleep</label></div>
+            <div class="stat"><span id="ram-pinned">0</span><label>MB pinned hot</label></div>
+          </div>
+          <p class="muted small" id="ram-note">More RAM widens the superposition, deepens each sleep and keeps hot pages resident. It never caps what the seed can learn.</p>
+        </div>
+
+        <div class="panel span2" id="library-card">
+          <div class="panel-head"><h3>Nurture library</h3><span id="lib-chip" class="chip">0 packs</span></div>
+          <p class="muted small">Packs you write for this seed: stories, faith and seerah, ethical teachings, technical curricula. Each is tagged with the stage where it first becomes available.</p>
+          <div class="lib-form">
+            <input id="lib-title" type="text" maxlength="80" placeholder="Pack title">
+            <select id="lib-stage">
+              <option value="0">🥚 Womb · foundations</option>
+              <option value="1">🌱 Childhood · stories &amp; ethics</option>
+              <option value="2">🏛️ Academy · advanced material</option>
+            </select>
+            <textarea id="lib-text" rows="3" placeholder="Paste the text your seed should grow up with…"></textarea>
+            <button id="lib-add" class="primary">Add pack</button>
+          </div>
+          <ul id="lib-list" class="choices lib-list"></ul>
         </div>
 
         <div class="panel" id="bond-card">

@@ -131,15 +131,17 @@ def main() -> int:
         sid = made.get("id", "")
         client.req("POST", f"/api/seeds/{sid}/nurture", {"source": "auto", "docs": 24})
         _, st = client.req("GET", f"/api/seeds/{sid}/state")
-        check("default arc is 50B -> 1T", st["x_params"] == 50_000_000_000
-              and st["xy_params"] == 1_000_000_000_000, f"{st['x_params']} -> {st['xy_params']}")
+        check("default arc is 50B -> 1T -> 5T", st["x_params"] == 50_000_000_000
+              and st["y_params"] == 1_000_000_000_000
+              and st["xy_params"] == 5_000_000_000_000,
+              f"{st['x_params']} -> {st['y_params']} -> {st['xy_params']}")
 
         replies: dict[str, str] = {}
         for target, expect in [
             (5_000_000_000, "infant"),
             (30_000_000_000, "toddler"),
-            (100_000_000_000, "child"),
-            (300_000_000_000, "fluent"),
+            (300_000_000_000, "child"),
+            (2_000_000_000_000, "fluent"),
         ]:
             _, adv = client.req("POST", f"/api/seeds/{sid}/advance", {"params": target})
             check(f"advanced to {expect}", adv.get("age_name") == expect, adv.get("age_name"))
@@ -173,11 +175,11 @@ def main() -> int:
         check("all four ages differ", len(set(replies.values())) == 4)
 
         print("\n\033[1m2. continuous curriculum, infinite weaver, no repeats\033[0m")
-        x, xy = 50_000_000_000, 1_000_000_000_000
+        x, y, xy = 50_000_000_000, 1_000_000_000_000, 5_000_000_000_000
         ranked = pathway.PATHWAY_RANKED
         check("pathway docs are ranked by complexity",
               pathway._complexity(ranked[0]) <= pathway._complexity(ranked[-1]))
-        levels = [pathway.curriculum_level(int(1e6 * (1.01 ** i)), x, xy, 0)
+        levels = [pathway.curriculum_level(int(1e6 * (1.01 ** i)), x, y, xy, 0)
                   for i in range(0, 1600)]
         check("curriculum depth never decreases",
               all(levels[i] <= levels[i + 1] + 1e-12 for i in range(len(levels) - 1)))
@@ -186,9 +188,13 @@ def main() -> int:
               f"max step {max(abs(levels[i + 1] - levels[i]) for i in range(len(levels) - 1)):.4f}")
         check("curriculum spans womb to graduated",
               levels[0] < 0.05 and levels[-1] > 0.95, f"{levels[0]:.2f} -> {levels[-1]:.2f}")
-        check("vocabulary widens the curriculum", 
-              pathway.curriculum_level(10**9, x, xy, 20000)
-              > pathway.curriculum_level(10**9, x, xy, 0))
+        check("curriculum marks every stage boundary",
+              pathway.curriculum_level(x, x, y, xy) < 0.5
+              < pathway.curriculum_level(y, x, y, xy) < 0.8
+              < pathway.curriculum_level(xy, x, y, xy))
+        check("vocabulary widens the curriculum",
+              pathway.curriculum_level(10**9, x, y, xy, 20000)
+              > pathway.curriculum_level(10**9, x, y, xy, 0))
 
         weaver = pathway.Weaver(1234)
         texts = [weaver.passage(0.2 + 0.7 * (i % 11) / 10.0)["text"] for i in range(400)]
@@ -196,8 +202,9 @@ def main() -> int:
               f"{len(set(texts))}/{len(texts)} unique")
 
         window: list = []
-        state = {"params": 10**7, "x_params": x, "xy_params": xy, "lex_count": 400,
-                 "curiosity": 0.7, "free_energy": 0.2, "focus": [7, 31, 900]}
+        state = {"params": 10**7, "x_params": x, "y_params": y, "xy_params": xy,
+                 "lex_count": 400, "curiosity": 0.7, "free_energy": 0.2,
+                 "focus": [7, 31, 900]}
         picked = []
         for i in range(300):
             doc = pathway.choose(state, window, rng_seed=i)
@@ -277,7 +284,7 @@ def main() -> int:
 
         print("\n\033[1m5. maturity-gated organs\033[0m")
         _, o0 = client.req("GET", f"/api/seeds/{sid3}/state")
-        check("stage-2 organs are sandbox tier", o0["organs"]["tier"] == "sandbox",
+        check("child-stage organs are sandbox tier", o0["organs"]["tier"] == "sandbox",
               o0["organs"]["tier"])
         check("forging disabled below Z", o0["organs"]["forging"] is False)
         code, blocked = client.req("POST", f"/api/seeds/{sid3}/organs/forge",
@@ -286,7 +293,7 @@ def main() -> int:
               str(blocked)[:90])
         _, run_locked = client.req("POST", f"/api/seeds/{sid3}/organs/run",
                                    {"name": "workspace_reader", "input": "womb/care.txt"})
-        check("workspace reader usable in stage 2", run_locked.get("ok") is True,
+        check("workspace reader usable in childhood", run_locked.get("ok") is True,
               str(run_locked)[:70])
         _, sandbox_trust = client.req("POST", f"/api/seeds/{sid3}/organs/trust",
                                       {"external": True})
@@ -294,7 +301,7 @@ def main() -> int:
               sandbox_trust["organs"]["trust"]["external"] is False,
               str(sandbox_trust["organs"]["trust"]))
 
-        _, o1 = client.req("POST", f"/api/seeds/{sid3}/advance", {"params": 1_000_000_000_000})
+        _, o1 = client.req("POST", f"/api/seeds/{sid3}/advance", {"params": 5_000_000_000_000})
         check("organs unlock at Z", o1["organs"]["tier"] == "open", o1["organs"]["tier"])
         check("forging enabled at Z", o1["organs"]["forging"] is True)
         code, forged = client.req("POST", f"/api/seeds/{sid3}/organs/forge",

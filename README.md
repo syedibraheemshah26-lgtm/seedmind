@@ -6,13 +6,18 @@ SeedMind does not train a static bucket of tokens. It grows a tiny seed
 (~1M parameters, one ~20 MB memory-mapped arena) that invents its own internal
 language, builds hyperbolic value attractors, consolidates memories while it
 sleeps, and eventually speaks to you as a graduated companion with its own
-judgment. Its ontogenetic arc runs from **50B (womb exit) to 1T (graduation)**
-of virtual capacity, carried by compact hyperbolic branches rather than dense
-weight matrices — so the arena and RAM stay small even at trillion-scale.
+judgment. Its ontogenetic arc runs from **50B (womb exit) through 1T (academy
+entry) to 5T (graduation)** of virtual capacity, carried by compact hyperbolic
+branches rather than dense weight matrices — so the arena and RAM stay small
+even at trillion-scale.
 
 The seed also has a **developmental body plan**. A dormant Heart runs alone
 inside the womb; at 50B a **cortex of neuron clusters** wakes, and only at full
-maturity (1T) may the seed forge and run its own organs. Speech is never
+maturity (5T) may the seed forge and run its own organs. Its **upbringing is a
+continuous wave** — warmth, exploration and grit mixed by its own free energy,
+with a grit slider for you — not a switch. And its **workspace is elastic**: a
+RAM slider widens the tensor superposition and deepens each sleep, because RAM
+is a speed and depth control, never a ceiling on what it can learn. Speech is never
 templated: every sentence is composed at runtime from the seed's learned
 phrases, invented glyphs, causal rules and live mood, so an infant speaks in
 fragments and a fluent adult builds multi-clause thoughts.
@@ -111,9 +116,14 @@ memory-mapped state.
 
 | Stage | Name | Range | Behaviour |
 |-------|------|-------|-----------|
-| 0 | 🥚 Womb | `0 … X` (default **50B**) | Isolated. Only `data/womb/*.txt` is fed: warm, constructive, trusted material. Late womb blends 80/20 with gentle curiosity so leaving is smooth. Cortex is dormant; organs locked. |
-| 1 | 🌱 Guided Pathway | `X … XY` (default **1T**) | The seed chooses from `data/pathway/*.txt`, simplest puzzles first, complexity ramping to advanced material. Scaffolding decays `100% → 50% → 10% → 0%`. Cortex awakens; read-only sandbox organs only. |
-| 2 | ✨ Graduated | `≥ XY` | The filter is off. The seed evaluates new material itself and can candidly decline. It greets you, shares sleep thoughts, writes its own body and mini-apps, and may forge its own organs. |
+| 0 | 🥚 Womb | `0 … X` (default **50B**) | Isolated. Only `data/womb/*.txt` and your own womb-tagged library packs are fed: warm, constructive, trusted material. Late womb blends 80/20 with gentle curiosity so leaving is smooth. Cortex is dormant; organs locked. |
+| 1 | 🌱 Childhood | `X … Y` (default **1T**) | The seed chooses from `data/pathway/*.txt` plus your child-tagged packs, simplest puzzles first. Scaffolding decays continuously from `100%` toward `50%`. Cortex awakens; read-only sandbox organs only. |
+| 2 | 🏛️ Academy | `Y … XY` (default **5T**) | Scaffolding keeps sliding `50% → 0%`. A **readiness gate** holds material the seed cannot yet carry: its own free energy and maturity decide the ceiling, and held passages wait instead of being forced. |
+| 3 | ✨ Graduated | `≥ XY` | The filter is off. The seed evaluates new material itself and can candidly decline. It greets you, shares sleep thoughts, writes its own body and mini-apps, and may forge its own organs. |
+
+The three thresholds are sliders in the UI and `POST /api/seeds/<id>/config`
+fields (`x_params`, `y_params`, `xy_params`). Nothing about the stages is
+hard-coded into behaviour: they are read-outs of one continuous growth curve.
 
 ### One pace, one curve
 
@@ -122,21 +132,61 @@ The whole arc runs on a single clock. The developer loop wakes every
 phonetic self-practice ride along on the same tick. Nothing sleeps between
 phases, nothing is throttled per stage, and no stage waits for a manual step.
 
-| Pace | Docs/s | Womb exit (50B) | Graduation (1T) |
-|------|--------|-----------------|-----------------|
-| 0.25× gentle | ~5 | ~8 min | ~35 min |
-| 1× fast (default) | ~20 | ~2 min | ~8 min |
-| 5× turbo | ~100 | ~25 s | ~1.5 min |
+| Pace | Docs/s | Womb exit (50B) | Academy (1T) | Graduation (5T) |
+|------|--------|-----------------|---------------|-----------------|
+| 0.25× gentle | ~5 | ~6 min | ~15 min | ~27 min |
+| 1× fast (default) | ~20 | ~1.6 min | ~4 min | ~7 min |
+| 5× turbo | ~100 | ~20 s | ~45 s | ~80 s |
+
+Measured end to end on a laptop with `SEEDMIND_AUTOGROW=1`. Raise the `X`, `Y`
+and `XY` sliders (up to 8T) if you want a longer childhood.
 
 Growth is compounding and stage-aware: fast while the seed is small, slower as
 it matures, never zero. Past graduation it keeps climbing.
 
 ### Continuous curriculum
 
-`pathway.curriculum_level()` maps `(params, X, XY, lexicon size)` onto a
+`pathway.curriculum_level()` maps `(params, X, Y, XY, lexicon size)` onto a
 continuous depth in `[0, 1]` — no buckets, no jumps. Vocabulary lifts the depth
 as well as parameters, so a seed that reads widely can carry harder material
 before it is large.
+
+### The upbringing wave
+
+`pathway.upbringing()` blends **warmth**, **exploration** and **grit** into one
+mixture that always sums to 1. Free energy moves it: comfort for too long
+(`F < 0.12`) injects constructive **adversity** — a harder passage, then a
+recovery window — while dissonance (`F > 0.6`) pulls back to **grounding**
+warmth. The grit slider (`POST /api/seeds/<id>/upbringing`) biases the same
+mixture, so you can raise or lower the adversity the seed seeks without ever
+forcing its judgment. The wave only shapes *what it meets*, never *what it
+concludes*.
+
+### The nurture library
+
+`data/womb` and `data/pathway` are the built-in corpora. The **nurture library**
+lets you add your own packs — stories, seerah and faith, ethical teachings,
+technical curricula — tagged with the stage where they first become available
+(`POST /api/seeds/<id>/library`, `GET` to list, `{"remove": id}` to drop). A
+pack lives on disk under `runtime/seeds/<id>/library/` and is woven into the
+seed's own choices like any other passage: it is never force-fed.
+
+### Elastic RAM workspace
+
+`POST /api/seeds/<id>/rambudget` (`{"mb": 4096}`) resizes the working set. The
+floor is 120 MB and the ceiling is the RAM the host actually has free — there
+is no rigid cap. More RAM buys three things at once:
+
+| Workspace | Superposition branches | Symbols minted per sleep | Symbols / second |
+|-----------|------------------------|--------------------------|------------------|
+| 120 MB | 8 | 24 | ~9,000 |
+| 2 GB | 23 | 104 | ~30,000 |
+| 8 GB+ | 32 | 256 | ~50,000 |
+
+The widened superposition evaluates more parallel hypotheses per step, so
+per-passage cost stays flat while consolidation throughput rises with the
+budget. Hot pages (arena header, live lexicon, the neurons and synapses in use)
+are pinned with `mlock`/`madvise` so they never fault back out.
 
 The seed reads from two sources:
 
@@ -398,22 +448,22 @@ prompt:
 |------|-------|--------|
 | locked | `< X` | none — pure nurture |
 | sandbox | `X … Z` | `code_sandbox` (isolated process, 5s timeout) and `workspace_reader` (read-only) |
-| open | `≥ Z` (default 1T) | plus organ forging: the seed writes a script, runs its automated tests, passes the Heart's value gate, then registers it |
+| open | `≥ Z` (default 5T) | plus organ forging: the seed writes a script, runs its automated tests, passes the Heart's value gate, then registers it |
 
 Every organ call goes through the Heart's free-energy judge and a sandbox
 policy, so harmful commands are refused. All decisions land in the Autonomous
 Choices log.
 
 `X`, `XY` and the maturity lock `Z` are adjustable from the UI sliders
-(`1M … 2T`, log scale) or `POST /api/seeds/<id>/config`. Parameter growth is an
+(`1M … 8T`, log scale) or `POST /api/seeds/<id>/config`. Parameter growth is an
 ontogenetic proxy: every perceived token, interned glyph, distilled rule,
 coined symbol and consolidated branch adds capacity, with a proportional term
 so growth compounds as the seed's structure grows.
 
-At the default feeding cadence the arc takes roughly **45 minutes to leave the
-womb** and another **15 minutes to graduate**, so each milestone is earned
-rather than rushed. Set `SEEDMIND_X_PARAMS` / `SEEDMIND_XY_PARAMS` lower for
-quick demos.
+At the default cadence the whole arc is measured in minutes, not hours (see the
+pace table above), so a seed can reach graduation in one sitting. Set
+`SEEDMIND_X_PARAMS`, `SEEDMIND_Y_PARAMS` and `SEEDMIND_XY_PARAMS` higher, or
+move the sliders, to stretch it.
 
 ### Pause / resume growth
 
@@ -453,17 +503,17 @@ seedmind/
 │   └── main.c              CLI, self-test, bench and the JSONL IPC bridge
 ├── server/
 │   ├── app.py              stdlib HTTP + SSE server on 127.0.0.1:8430
-│   └── pathway.py          womb corpora, guided pathway filter, scaffolding decay
+│   └── pathway.py          corpora, four-stage curriculum, readiness, library
 ├── web/
 │   ├── index.html          growth timeline, chat + Mentalese x-ray, sandboxed body canvas
 │   ├── style.css           dark, high-contrast, low-end-device friendly
 │   └── app.js              SSE mind radar, thought stream viewer, sandboxed iframe renderer
 ├── data/
-│   ├── womb/               warm foundational corpora (stage 1)
-│   └── pathway/            balanced real-world topics and moral scenarios (stage 2)
+│   ├── womb/               warm foundational corpora (womb)
+│   └── pathway/            real-world topics and moral scenarios (childhood → academy)
 ├── docs/                   dashboard screenshots
 └── tests/
-    └── smoke_test.py       womb → coinage → sleep → pathway → graduation → body canvas
+    └── smoke_test.py       womb → childhood → academy → graduation → body canvas
 ```
 
 ---
@@ -472,7 +522,8 @@ seedmind/
 
 Three views, all fed by one SSE stream:
 
-1. **Growth & Pathway** — stage timeline with `X`/`XY` sliders, wake/sleep
+1. **Growth & Pathway** — four-stop timeline with `X`/`Y`/`XY` sliders, the
+   upbringing wave, the RAM workspace meter, the nurture library, wake/sleep
    indicator, scaffolding filter %, Mentalese lexicon counter, invented-symbol
    list, value-basin mind radar, free energy / harmony / curiosity / energy
    meters, and a live log of autonomous choices (topics chosen vs. inputs
@@ -536,7 +587,12 @@ Three views, all fed by one SSE stream:
 | GET | `/api/seeds/<id>/lexicon` | Mentalese lexicon |
 | GET | `/api/seeds/<id>/creations` | creation gallery |
 | GET | `/api/seeds/<id>/export` | zip of brain, metadata, lexicon, creations |
-| GET | `/api/seeds/<id>/events` | SSE: growth, choice, sleep, stage, creation |
+| GET | `/api/seeds/<id>/events` | SSE: growth, choice, sleep, stage, workspace, creation |
+| GET | `/api/seeds/<id>/library` | nurture packs and their word counts |
+| POST | `/api/seeds/<id>/library` | add `{title, stage, text}` or `{remove: id}` |
+| POST | `/api/seeds/<id>/rambudget` | `{mb}` — resize the elastic workspace |
+| POST | `/api/seeds/<id>/upbringing` | `{bias}` — tilt warmth / explore / grit |
+| GET | `/api/host` | free and total RAM, so the slider has a real ceiling |
 | DELETE | `/api/seeds/<id>` | delete a seed |
 
 The engine speaks JSONL over a pipe (`bin/seedmind-core --serve --state …`), so
@@ -583,9 +639,10 @@ automatically on Termux.
 | `SEEDMIND_PORT` | `8430` | HTTP port |
 | `SEEDMIND_HOST` | `127.0.0.1` | bind address |
 | `SEEDMIND_X_PARAMS` | `50000000000` | default womb exit threshold (50B) |
-| `SEEDMIND_Z_PARAMS` | `1000000000000` | maturity lock for organ forging (1T) |
+| `SEEDMIND_Z_PARAMS` | `5000000000000` | maturity lock for organ forging (5T) |
 | `SEEDMIND_TEST_MODE` | `0` | enables `/advance` for tests and demos |
-| `SEEDMIND_XY_PARAMS` | `1000000000000` | default graduation threshold (1T) |
+| `SEEDMIND_Y_PARAMS` | `1000000000000` | default academy entry threshold (1T) |
+| `SEEDMIND_XY_PARAMS` | `5000000000000` | default graduation threshold (5T) |
 | `SEEDMIND_AUTOGROW` | `1` | autonomous feeding loop |
 | `SEEDMIND_BATCH` | `10` | passages per autonomous wake |
 | `SEEDMIND_TICK` | `0.5` | seconds between autonomous wakes |
@@ -602,19 +659,22 @@ make test
 
 `tests/smoke_test.py` drives the real server and the real engine:
 
-womb nurture → Mentalese coinage in sleep → scaffolding decay through the
-Guided Pathway → graduation → spontaneous greeting → sandboxed body and
-mini-app canvas → memory ceiling check → export → cleanup. It also checks the
-unified pace (1× default, 5× ceiling, 0.25× floor), the 50B/1T arc and its
-migration from the old 50M/500M pair, 400+ coins per minute, distinct recent
-passages, and the RAM ceiling under full-speed autonomous growth.
+curriculum maths (stages, readiness, upbringing) → womb nurture → childhood →
+academy → graduation with scaffolding decaying to zero → a custom nurture pack
+actually being read → the grit slider tilting the wave → the RAM workspace
+widening the superposition and minting more symbols per sleep → Mentalese
+coinage in sleep → spontaneous greeting → sandboxed body and mini-app canvas →
+memory ceiling check → export → cleanup. It also checks the unified pace (1×
+default, 5× ceiling, 0.25× floor), the 50B/1T/5T arc and its migration from the
+old 50M/500M pair, 400+ coins per minute, distinct recent passages, and the RAM
+ceiling under full-speed autonomous growth.
 
 `tests/test_cortex.py` covers the developmental body plan:
 
-age-gated speech (infant → toddler → child → fluent) → smooth 80/20 curriculum
-blending → infantile amnesia → cortex dormancy below 50B and awakening at 50B
-→ maturity-gated organs (locked → sandbox → open) → value-gated organ runs →
-the 120 MB RAM ceiling.
+age-gated speech (infant → toddler → child → fluent) → smooth curriculum
+blending across all four stages → infantile amnesia → cortex dormancy below 50B
+and awakening at 50B → maturity-gated organs (locked → sandbox → open) →
+value-gated organ runs → the 120 MB RAM ceiling.
 
 `tests/test_sensors.py` covers the sensory organs: hardware probe with no
 devices → permission overrides and `409 muted` → candid self-knowledge about
