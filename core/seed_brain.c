@@ -2240,19 +2240,17 @@ void sm_sleep(sm_brain *b, sm_result *out) {
     b->meta.temp = 0.12f;
     sm_refresh_mood(b);
 
-    /* 6. Dream report: a listing of what changed, not a scripted paragraph. */
+    /* 6. Dream report: a listing of what changed, not a scripted paragraph.
+     * Numbers belong to the dashboard, not to a dream, so the night is told
+     * in what it found: new names, new branches, or quiet. */
     if (grown) {
         char num[24];
         sm_fmt_num((uint64_t)grown, num, sizeof(num));
-        sm_buf_printf(&dream, "%s \xe2\x9c\xa6 ", num);
+        sm_buf_printf(&dream, "Grew %s new branches in the night. ", num);
     }
-    {
-        char num[24];
-        sm_fmt_num(b->meta.params, num, sizeof(num));
-        sm_buf_printf(&dream, "%s ", num);
-        sm_buf_printf(&dream, "%u ", b->meta.lex_count);
-        sm_buf_printf(&dream, "%u", b->meta.rule_count);
-        sm_buf_puts(&dream, "? ");
+    if (!coined && !grown) {
+        sm_buf_puts(&dream, amnesia ? "Slept without words. "
+                                    : "Nothing new surfaced; the night was quiet. ");
     }
 
     sm_utf8_trim(out->reply);
