@@ -137,6 +137,48 @@ typedef struct {
     uint8_t alive;
 } sm_rule;
 
+/* ------------------------------------------------------------ grammar ---- */
+/* Every lexeme's grammatical role is read from where the word actually sits
+ * in the passages the seed has read: clause-initial, clause-final, next to a
+ * function word, or strictly inside. No part-of-speech table exists here, so
+ * the grammar is the seed's own induction from its own reading. */
+enum {
+    SM_ROLE_CONTENT = 0,
+    SM_ROLE_HUB,      /* function word: glue, carries no topic */
+    SM_ROLE_ENTITY,   /* opens a clause, names the thing thought about */
+    SM_ROLE_VERB,     /* sits between a name and what follows it */
+    SM_ROLE_OBJECT,   /* closes a clause */
+    SM_ROLE_MODIFIER, /* leans on a function word, qualifies a name */
+    SM_ROLE_COUNT
+};
+
+typedef struct {
+    uint16_t first;    /* times seen clause-initial */
+    uint16_t last;     /* times seen clause-final */
+    uint16_t prev_hub; /* times seen directly after a function word */
+    uint16_t next_hub; /* times seen directly before a function word */
+    uint16_t mid;      /* times seen strictly inside a clause */
+    uint16_t total;
+    uint8_t role;      /* derived SM_ROLE_* */
+    uint8_t conf;      /* 0..100 confidence in that role */
+} sm_role;
+
+typedef struct {
+    sm_role lex[SM_MAX_LEXICON];
+    uint32_t clauses;      /* clauses read */
+    uint32_t tokens;       /* tokens scored */
+    uint32_t hub_uses;     /* frequency above which a word is glue */
+    uint32_t next_induce;  /* clause count that triggers the next induction */
+    uint32_t induced;      /* times roles have been recomputed */
+    float topic_pull;      /* EMA of how tightly clauses hold their topic */
+    float last_coherence;  /* 0..1: how tightly the last reply held its topic */
+    /* Words the seed has just said, so it does not rewrite last turn's
+     * sentence. Refreshed once per reply, not per candidate. */
+    uint32_t recent_id[64];
+    uint8_t recent_count[64];
+    uint32_t recent_n;
+} sm_syntax;
+
 typedef struct {
     uint64_t hash;
     uint32_t tick;
@@ -268,6 +310,8 @@ typedef struct {
     char intent[16];
     int age;
     float sleep_depth;   /* 0..1: how deep this consolidation was */
+    float coherence;     /* 0..1: how tightly the reply held its topic */
+    int repeats;         /* consecutive duplicate words in the reply */
     char age_name[16];
     char thought[256];
 } sm_result;
@@ -503,6 +547,7 @@ typedef struct {
     uint32_t hot_pins;
     uint32_t stage_epoch;     /* increments on every stage crossing */
     sm_seen seen;             /* adaptive visual organ (appended, zero = fresh) */
+    sm_syntax syntax;         /* induced grammar (appended, zero = fresh) */
 } sm_brain;
 
 /* ---- tiny bounded string builder ---------------------------------------- */
@@ -584,9 +629,17 @@ void sm_utf8_sanitize(char *s);
 int sm_mentalese_encode(sm_brain *b, const char *text, int *ids, int max_ids);
 void sm_mentalese_decode(const sm_brain *b, const int *ids, int n, char *out, size_t cap);
 void sm_mentalese_trace(const sm_brain *b, const int *ids, int n, char *out, size_t cap);
+/* Induced grammar: roles from position alone, and topic anchoring in the ball. */
+int sm_tokenize_marks(const char *text, char out[][32], int max, uint8_t *start, uint8_t *end);
+void sm_syntax_observe(sm_brain *b, const char *text, const int *ids, int n);
+void sm_syntax_induce(sm_brain *b);
+int sm_lex_role(const sm_brain *b, uint32_t id);
+void sm_topic_anchor(const sm_brain *b, const uint32_t *ids, int n, sm_point *out);
+float sm_topic_gate(const sm_brain *b, const uint32_t *ids, int n, const sm_point *topic);
 int sm_lex_save(const sm_brain *b, const char *path);
 int sm_lex_load(sm_brain *b, const char *path);
 const char *sm_mood_name(int mood_id);
+void sm_seed_label(const sm_brain *b, char *out, size_t cap);
 
 /* ---- brain -------------------------------------------------------------- */
 void sm_brain_setup(sm_brain *b, uint64_t seed);

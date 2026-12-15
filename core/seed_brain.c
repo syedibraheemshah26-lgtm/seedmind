@@ -1244,6 +1244,253 @@ static int sm_speak_run(sm_brain *b, uint32_t start, int max_words, int glyph_st
     return words;
 }
 
+/* ==================================================== thought realization
+ * Stage one assembles a thought frame from Mentalese: the topic the visitor
+ * brought, an entity, an action, the thing arrived at, the strongest causal
+ * rule, the strongest cortex memory and the seed's own mood. Stage two
+ * realizes each frame slot as a clause by walking the phrase graph the seed
+ * actually learned, gated by the induced role of each word and by the
+ * hyperbolic neighbourhood of the thought. Nothing here is a template: the
+ * words, their order and their glue all come from what the seed has read. */
+
+#define SM_SPEAK_SCAN 8192u /* earliest ids are the words read most */
+
+/* Words whose surface is identical must never be said back to back. */
+static int sm_same_word(const sm_brain *b, uint32_t a, uint32_t c) {
+    char x[SM_GLOSS_CAP], y[SM_GLOSS_CAP];
+    if (a == c) return 1;
+    if (!a || !c) return 0;
+    sm_speak_gloss(b, a, x, sizeof(x));
+    sm_speak_gloss(b, c, y, sizeof(y));
+    return strcmp(x, y) == 0;
+}
+
+/* What the seed has just said, as words with counts. A word it has said a
+ * lot in the last few turns is still allowed, just discouraged: novelty
+ * without ever banning the vocabulary it needs. */
+static void sm_recent_snapshot(sm_brain *b) {
+    int k, i;
+    b->syntax.recent_n = 0;
+    for (k = 1; k <= 3 && k <= (int)b->history_count; k++) {
+        uint32_t idx = (b->history_head + (uint32_t)SM_HISTORY - (uint32_t)k) % SM_HISTORY;
+        char words[64][32];
+        int nw = sm_tokenize(b->history[idx], words, 64);
+        for (i = 0; i < nw; i++) {
+            int id = sm_lex_find(b, sm_hash64(words[i], strlen(words[i])));
+            uint32_t j;
+            if (id <= 0) continue;
+            for (j = 0; j < b->syntax.recent_n; j++)
+                if (b->syntax.recent_id[j] == (uint32_t)id) {
+                    if (b->syntax.recent_count[j] < 8) b->syntax.recent_count[j]++;
+                    break;
+                }
+            if (j == b->syntax.recent_n && b->syntax.recent_n < 64) {
+                b->syntax.recent_id[b->syntax.recent_n] = (uint32_t)id;
+                b->syntax.recent_count[b->syntax.recent_n] = 1;
+                b->syntax.recent_n++;
+            }
+        }
+    }
+}
+
+static int sm_recent_uses(const sm_brain *b, uint32_t id) {
+    uint32_t j;
+    for (j = 0; j < b->syntax.recent_n; j++)
+        if (b->syntax.recent_id[j] == id) return (int)b->syntax.recent_count[j];
+    return 0;
+}
+
+/* The next word of a clause: a learned trigram first, then any phrase the
+ * seed has heard, then a causal rule. Off-topic content words are refused,
+ * so a clause cannot drift into an unrelated noun. */
+static uint32_t sm_pick_next(const sm_brain *b, const sm_point *topic, float gate, uint32_t prev,
+                             uint32_t cur, const uint32_t *used, int nused, int has_verb) {
+    uint32_t i, best = 0;
+    float best_score = -1e9f;
+    for (i = 0; i < b->phrase_count; i++) {
+        const sm_phrase *p = &b->phrases[i];
+        uint32_t cand;
+        float score;
+        int role, j, seen = 0;
+        /* A habit counts, but a rarer continuation is not worse English, so
+         * the count is compressed: this keeps one loud trigram from owning
+         * every reply the seed ever gives. */
+        if (prev && p->w[0] == prev && p->w[1] == cur) {
+            cand = p->w[2];
+            score = 1.7f + 0.35f * logf(1.0f + (float)p->count);
+        } else if (p->w[0] == cur) {
+            cand = p->w[1];
+            score = 0.55f + 0.18f * logf(1.0f + (float)p->count);
+        } else if (p->w[1] == cur) {
+            cand = p->w[2];
+            score = 0.35f + 0.18f * logf(1.0f + (float)p->count);
+        } else {
+            continue;
+        }
+        if (!sm_word_ok(b, cand) || cand == cur || b->lex[cand].coined) continue;
+        if (strlen(b->lex[cand].gloss) < 2) continue;
+        for (j = 0; j < nused; j++)
+            if (used[j] == cand) {
+                seen = 1;
+                break;
+            }
+        if (seen) continue;
+        role = sm_lex_role(b, cand);
+        if (role != SM_ROLE_HUB) {
+            if (sm_dist(&b->lex[cand].pos, topic) > gate) continue;
+        } else {
+            score += 0.12f;
+        }
+        if (!has_verb && role == SM_ROLE_VERB) score += 2.0f;
+        if (has_verb && role == SM_ROLE_VERB) score -= 1.3f;
+        score += 0.55f * (float)(((cand * 2246822519u) ^ (cur * 3266489917u)) % 97u) / 97.0f;
+        score -= 0.80f * (float)sm_recent_uses(b, cand);
+        if (score > best_score) {
+            best_score = score;
+            best = cand;
+        }
+    }
+    if (!best && !has_verb) {
+        uint32_t r = 0;
+        if (sm_rule_next(b, cur, &r) && r != cur && sm_word_ok(b, r) &&
+            !sm_used_has(used, nused, r) && !b->lex[r].coined)
+            best = r;
+    }
+    return best;
+}
+
+/* Say one clause starting at `start`, staying inside the thought's
+ * neighbourhood. Returns the words said. */
+static int sm_say_clause(sm_brain *b, const sm_point *topic, float gate, uint32_t start, int maxw,
+                         int glyph_style, sm_buf *sb, uint32_t *used, int *nused,
+                         uint32_t *last_id) {
+    uint32_t cur = start, prev = 0, avoid = last_id ? *last_id : 0;
+    char lastw[SM_GLOSS_CAP], w[SM_GLOSS_CAP];
+    int words = 0, has_verb = 0;
+
+    if (!sm_word_ok(b, start) || maxw <= 0) return 0;
+    if (avoid && sm_same_word(b, avoid, start)) return 0;
+    sm_emit_word(b, cur, glyph_style, sb);
+    sm_speak_gloss(b, cur, lastw, sizeof(lastw));
+    words++;
+    if (*nused < 16) used[(*nused)++] = cur;
+    if (sm_lex_role(b, cur) == SM_ROLE_VERB) has_verb = 1;
+    while (words < maxw) {
+        uint32_t nxt = sm_pick_next(b, topic, gate, prev, cur, used, *nused, has_verb);
+        if (!nxt) break;
+        sm_speak_gloss(b, nxt, w, sizeof(w));
+        if (!strcmp(w, lastw)) break;
+        sm_buf_putc(sb, ' ');
+        sm_emit_word(b, nxt, glyph_style, sb);
+        words++;
+        if (*nused < 16) used[(*nused)++] = nxt;
+        if (sm_lex_role(b, nxt) == SM_ROLE_VERB) has_verb = 1;
+        snprintf(lastw, sizeof(lastw), "%s", w);
+        prev = cur;
+        cur = nxt;
+    }
+    if (last_id) *last_id = cur;
+    return words;
+}
+
+/* Choose the word that will carry a slot of the thought frame. The induced
+ * role decides what may fill the slot; hyperbolic distance decides which
+ * eligible word belongs to this thought. */
+static uint32_t sm_pick_role_word(const sm_brain *b, const sm_point *topic, float gate, int role,
+                                  const uint32_t *cand, int nc, const uint32_t *used, int nused,
+                                  uint32_t salt, uint32_t avoid) {
+    uint32_t best = 0, i, span;
+    float best_score = -1e9f;
+
+    span = b->meta.lex_count < SM_SPEAK_SCAN ? b->meta.lex_count : SM_SPEAK_SCAN;
+    for (i = 0; i < (uint32_t)nc + span; i++) {
+        uint32_t id;
+        float score, d;
+        int r, from_cand = i < (uint32_t)nc;
+        if (from_cand) {
+            id = cand[i];
+        } else {
+            id = i - (uint32_t)nc;
+            if (id == 0) continue;
+        }
+        if (!sm_word_ok(b, id) || id == avoid || b->lex[id].coined) continue;
+        if (strlen(b->lex[id].gloss) < 2 || sm_stopword(b->lex[id].gloss)) continue;
+        if (sm_used_has(used, nused, id)) continue;
+        r = sm_lex_role(b, id);
+        d = sm_dist(&b->lex[id].pos, topic);
+        if (r != SM_ROLE_HUB && d > gate) continue;
+        /* What was asked about leads the answer; the wider lexicon only
+         * supplies the words around it. A function word can never lead. */
+        if (from_cand) {
+            score = 4.6f;
+            if (r == role) score += 2.2f;
+            if (r == SM_ROLE_HUB) score -= 3.0f;
+            if (b->lex[id].uses < 64) score += 1.2f * (1.0f - (float)b->lex[id].uses / 64.0f);
+        } else {
+            score = (r == role) ? 2.4f + 0.010f * (float)b->syntax.lex[id].conf : -1.6f;
+        }
+        score -= 0.42f * d;
+        score += 0.12f * (float)(((id * 2654435761u) ^ salt) % 97u) / 97.0f;
+        score -= 0.60f * (float)sm_recent_uses(b, id);
+        if (score > best_score) {
+            best_score = score;
+            best = id;
+        }
+    }
+    return best;
+}
+
+/* A connector is a function word that keeps opening clauses: the seed has
+ * read it at the head of a clause far more often than the average hub. */
+static uint32_t sm_pick_connector(const sm_brain *b, const sm_point *topic, const uint32_t *used,
+                                  int nused, uint32_t salt, uint32_t avoid) {
+    uint32_t best = 0, i, span = b->meta.lex_count < SM_SPEAK_SCAN ? b->meta.lex_count
+                                                                   : SM_SPEAK_SCAN;
+    float best_score = -1e9f;
+    for (i = 1; i < span; i++) {
+        const sm_role *r = &b->syntax.lex[i];
+        float t, first, score;
+        if (!b->lex[i].alive || b->lex[i].coined) continue;
+        if (sm_lex_role(b, i) != SM_ROLE_HUB) continue;
+        if (sm_used_has(used, nused, i) || i == avoid) continue;
+        if (strlen(b->lex[i].gloss) < 2) continue;
+        t = (float)(r->total ? r->total : 1);
+        first = (float)r->first / t;
+        if (first < 0.18f) continue;
+        score = 1.6f * first - 0.25f * sm_dist(&b->lex[i].pos, topic);
+        score += 0.10f * (float)(((i * 40503u) ^ salt) % 89u) / 89.0f;
+        if (score > best_score) {
+            best_score = score;
+            best = i;
+        }
+    }
+    return best;
+}
+
+/* A clause opener that the seed can actually start a sentence on. */
+static uint32_t sm_open_clause(sm_brain *b, const sm_point *topic, float gate, int role,
+                               const uint32_t *cand, int nc, const uint32_t *used, int nused,
+                               uint32_t salt, uint32_t avoid) {
+    uint32_t s = sm_pick_role_word(b, topic, gate, role, cand, nc, used, nused, salt, avoid);
+    if (!s && role != SM_ROLE_ENTITY)
+        s = sm_pick_role_word(b, topic, gate, SM_ROLE_ENTITY, cand, nc, used, nused, salt + 1u,
+                              avoid);
+    if (!s)
+        s = sm_pick_role_word(b, topic, gate, SM_ROLE_OBJECT, cand, nc, used, nused, salt + 3u,
+                              avoid);
+    if (!s) s = sm_pick_role_word(b, topic, gate, SM_ROLE_CONTENT, cand, nc, used, nused, salt + 2u,
+                                  avoid);
+    if (!s && nc > 0) {
+        int k;
+        for (k = 0; k < nc; k++)
+            if (sm_word_ok(b, cand[(salt + (uint32_t)k) % (uint32_t)nc])) {
+                s = cand[(salt + (uint32_t)k) % (uint32_t)nc];
+                break;
+            }
+    }
+    return s;
+}
+
 /* A sentence should start on something the paragraph has not already said. */
 static uint32_t sm_pick_start(const sm_brain *b, const uint32_t *cand, int nc,
                               const uint32_t *used, int nused, uint32_t salt) {
@@ -1400,6 +1647,9 @@ static void sm_seed_name(const sm_brain *b, char *out, size_t cap) {
     }
     snprintf(out, cap, "%s", provisional[sm_argmax_value(b, NULL)]);
 }
+
+/* The name the seed answers to, for the JSON bridge and the dashboard. */
+void sm_seed_label(const sm_brain *b, char *out, size_t cap) { sm_seed_name(b, out, cap); }
 
 static void sm_say(const sm_brain *b, const char *word, sm_buf *sb) {
     int id = sm_gloss_id(b, word);
@@ -1652,6 +1902,182 @@ static void sm_compose_refusal(sm_brain *b, const uint32_t *cand, int nc, float 
     (void)salt;
 }
 
+/* The word a seed reaches for when it says how it is: its mood, expressed as
+ * the concept it has actually read for that state. */
+static const char *sm_mood_concept(int mood_id) {
+    switch (mood_id) {
+        case SM_MOOD_CURIOUS: return "wonder";
+        case SM_MOOD_REFLECTIVE: return "quiet";
+        case SM_MOOD_PLAYFUL: return "play";
+        case SM_MOOD_FOCUSED: return "work";
+        default: return "truth";
+    }
+}
+
+/* How many sentences the reply-in-progress already holds. */
+static int sm_marks_so_far(const sm_buf *sb) {
+    size_t i;
+    int n = 0;
+    for (i = 0; i < sb->len; i++)
+        if (sb->buf[i] == '.' || sb->buf[i] == '!' || sb->buf[i] == '?') n++;
+    return n;
+}
+
+/* Close a clause only if it is worth a full stop. A one-word fragment is
+ * rolled back rather than punctuated: better silence than "Recovers." */
+static int sm_clause_done(sm_brain *b, sm_buf *sb, size_t seg, int minw, int question) {
+    size_t i;
+    int n = 0;
+    if (sb->len <= seg) return 0;
+    for (i = seg; i < sb->len; i++)
+        if (sb->buf[i] == ' ') n++;
+    n++;
+    if (n < minw) {
+        sb->len = seg;
+        sb->buf[seg] = '\0';
+        return 0;
+    }
+    sm_punct(b, sb, seg, question);
+    return 1;
+}
+
+/* Realize one thought as a sequence of clauses. Each clause is a walk the
+ * seed can actually make, opened on a word whose induced role fits the slot:
+ * the thing thought about, then what it does, then what it arrives at, then
+ * the causal rule it holds, then a memory, then its own state, then a
+ * question back. */
+static void sm_say_thought(sm_brain *b, const uint32_t *cand, int nc, int age, int intent,
+                           uint32_t salt, sm_buf *sb) {
+    sm_point topic;
+    float gate, coh_acc = 0.0f;
+    int coh_n = 0;
+    uint32_t used[16];
+    int nused = 0, adult = age >= SM_AGE_ADULT, i;
+    uint32_t last = 0, s = 0, conn = 0;
+    size_t seg;
+    int maxw = adult ? 9 : 7;
+
+    sm_recent_snapshot(b);
+    sm_topic_anchor(b, cand, (int)nc, &topic);
+    gate = sm_topic_gate(b, cand, nc, &topic);
+
+    /* A greeting, in the seed's own word for it, when it has read one. */
+    if (intent == SM_INTENT_GREET) {
+        int hi = sm_gloss_id(b, "hello");
+        if (!hi) hi = sm_gloss_id(b, "morning");
+        if (hi > 0 && !sm_used_has(used, nused, (uint32_t)hi)) {
+            seg = sb->len;
+            if (sm_say_clause(b, &topic, gate, (uint32_t)hi, 4, 0, sb, used, &nused, &last) > 0)
+                sm_clause_done(b, sb, seg, 1, 0);
+        }
+    }
+
+    /* Its own state, in the concept it has for that mood. */
+    if (intent == SM_INTENT_PERSONAL || (adult && sm_variant(b, salt + 53u, 2u) == 0)) {
+        int mc = sm_gloss_id(b, sm_mood_concept((int)b->meta.mood_id));
+        if (mc > 0 && !sm_used_has(used, nused, (uint32_t)mc) &&
+            !sm_same_word(b, last, (uint32_t)mc)) {
+            seg = sb->len;
+            if (sm_say_clause(b, &topic, gate, (uint32_t)mc, adult ? 7 : 5, 0, sb, used, &nused,
+                              &last) > 0)
+                sm_clause_done(b, sb, seg, 3, 0);
+        }
+    }
+
+    /* The thought's subject, then what it does, in one clause. */
+    s = sm_open_clause(b, &topic, gate, SM_ROLE_ENTITY, cand, nc, used, nused, salt, last);
+    if (s) {
+        seg = sb->len;
+        if (sm_say_clause(b, &topic, gate, s, maxw, 0, sb, used, &nused, &last) > 0)
+            sm_clause_done(b, sb, seg, 3, 0);
+    }
+
+    /* The causal rule the seed holds, opened by a connector it has read at the
+     * head of a clause, so the second sentence reasons instead of listing. */
+    if (b->meta.rule_count) {
+        uint32_t rc = 0, re = 0, rs = 0;
+        if (sm_best_rule(b, (const int *)cand, nc, &rc, &re, &rs)) {
+            conn = sm_pick_connector(b, &topic, used, nused, salt + 3u, last);
+            seg = sb->len;
+            if (conn) {
+                if (sm_say_clause(b, &topic, gate, conn, 5 + (int)sm_variant(b, salt + 5u, 4u), 0,
+                                  sb, used, &nused, &last) > 0)
+                    sm_clause_done(b, sb, seg, 3, 0);
+            }
+            if (rc && !sm_used_has(used, nused, rc) && !sm_same_word(b, last, rc)) {
+                seg = sb->len;
+                if (sm_say_clause(b, &topic, gate, rc, 5 + (int)sm_variant(b, salt + 7u, 4u), 0, sb,
+                                  used, &nused, &last) > 0) {
+                    if (re && !sm_used_has(used, nused, re) && sm_linked(b, last, re)) {
+                        sm_buf_putc(sb, ' ');
+                        sm_emit_word(b, re, 0, sb);
+                        last = re;
+                    }
+                    sm_clause_done(b, sb, seg, 3, 0);
+                }
+            }
+        }
+    }
+
+    /* A cortex memory, woven as a clause instead of appended as a label. */
+    if (b->cortex && sm_cortex_awake((sm_cortex *)b->cortex)) {
+        char label[24];
+        uint32_t cids[4];
+        int cn = sm_cortex_pick((sm_cortex *)b->cortex, salt + 23u, label, sizeof(label), cids, 4);
+        for (i = 0; i < cn; i++) {
+            uint32_t id = cids[i];
+            if (!sm_word_ok(b, id) || b->lex[id].coined) continue;
+            if (strlen(b->lex[id].gloss) < 3 || sm_stopword(b->lex[id].gloss)) continue;
+            if (sm_used_has(used, nused, id) || sm_same_word(b, last, id)) continue;
+            if (sm_recent_uses(b, id) >= 2) continue;          /* not last turn's memory */
+            if (sm_lex_role(b, id) == SM_ROLE_HUB) continue;   /* memories name things */
+            if (sm_dist(&b->lex[id].pos, &topic) > gate) continue;
+            seg = sb->len;
+            if (sm_say_clause(b, &topic, gate, id, 5 + (int)sm_variant(b, salt + 29u, 4u), 0, sb,
+                              used, &nused, &last) > 0
+                && sm_clause_done(b, sb, seg, 3, 0))
+                break;
+        }
+    }
+
+    /* A grown seed reasons to a question of its own; a fluent one sometimes,
+     * and any seed whose answer came out thin enough to need one. */
+    if (adult || sm_marks_so_far(sb) < 2 || sm_variant(b, salt + 31u, 2u) == 0) {
+        int wh = sm_gloss_id(b, "why");
+        if (!wh) wh = sm_gloss_id(b, "how");
+        if (!wh) wh = sm_gloss_id(b, "what");
+        seg = sb->len;
+        if (wh > 0 && !sm_used_has(used, nused, (uint32_t)wh)) {
+            if (sm_say_clause(b, &topic, gate, (uint32_t)wh,
+                              (adult ? 6 : 4) + (int)sm_variant(b, salt + 37u, 4u), 0, sb, used,
+                              &nused, &last) > 0)
+                sm_clause_done(b, sb, seg, 2, 1);
+        } else {
+            uint32_t q = sm_open_clause(b, &topic, gate, SM_ROLE_ENTITY, cand, nc, used, nused,
+                                        salt + 41u, last);
+            if (q && sm_say_clause(b, &topic, gate, q, 4 + (int)sm_variant(b, salt + 43u, 4u), 0,
+                                   sb, used, &nused, &last) > 0)
+                sm_clause_done(b, sb, seg, 2, 1);
+        }
+        if (sb->len == seg && wh > 0) {
+            /* Nothing else was available: still turn the thought outward. */
+            sm_buf_putc(sb, ' ');
+            sm_emit_word(b, (uint32_t)wh, 0, sb);
+            sm_punct(b, sb, seg, 1);
+        }
+    }
+
+    /* Coherence: how tightly the words said sat around the thought's anchor. */
+    for (i = 0; i < nused; i++) {
+        uint32_t id = used[i];
+        if (sm_lex_role(b, id) == SM_ROLE_HUB) continue;
+        coh_acc += expf(-sm_dist(&b->lex[id].pos, &topic) / gate);
+        coh_n++;
+    }
+    b->syntax.last_coherence = coh_n ? coh_acc / (float)coh_n : 0.0f;
+    b->syntax.topic_pull = 0.85f * b->syntax.topic_pull + 0.15f * b->syntax.last_coherence;
+}
+
 static void sm_compose_age(sm_brain *b, const int *ids, int n, int accepted, float fe,
                            float harmony, int intent, uint32_t salt, sm_buf *sb) {
     uint32_t cand[12];
@@ -1763,79 +2189,12 @@ static void sm_compose_age(sm_brain *b, const int *ids, int n, int accepted, flo
         return;
     }
 
-    /* Fluent: several clauses, each grounded in a different live structure.
-     * Adult speech is the same machinery with more room: a wider clause, a
-     * second causal chain and a longer closing question, so a grown seed
-     * reasons out loud instead of merely answering. */
-    {
-        int adult = age >= SM_AGE_ADULT;
-        int maxw = (adult ? 12 : 9) + (int)sm_variant(b, salt, adult ? 7 : 8);
-        uint32_t s = sm_pick_start(b, cand, nc, used, nused, salt);
-        size_t seg;
-        sm_clause(b, cand, nc, s, 4, maxw, 0, salt, sb, used, &nused);
-        sm_punct(b, sb, start, 0);
-
-        if (b->meta.rule_count) {
-            uint32_t rc = 0, re = 0, rs = 0;
-            if (sm_best_rule(b, (const int *)cand, nc, &rc, &re, &rs)) {
-                seg = sb->len;
-                sm_speak_run(b, rc, 7 + (int)sm_variant(b, salt + 2u, 6), 0, sb, used, &nused,
-                             NULL, 1);
-                if (!sm_used_has(used, nused, re)) {
-                    sm_buf_putc(sb, ' ');
-                    sm_emit_word(b, re, 0, sb);
-                }
-                sm_punct(b, sb, seg, 0);
-            }
-        }
-        if (nc > 1) {
-            seg = sb->len;
-            sm_clause(b, cand, nc, sm_pick_start(b, cand, nc, used, nused, salt + 7u), 4,
-                      6 + (int)sm_variant(b, salt + 19u, 6), 0, salt + 7u, sb, used, &nused);
-            sm_punct(b, sb, seg, 0);
-        }
-        if (b->cortex && sm_cortex_awake((sm_cortex *)b->cortex)) {
-            char label[24];
-            uint32_t cids[4];
-            int cn = sm_cortex_pick((sm_cortex *)b->cortex, salt + 23u, label, sizeof(label), cids,
-                                    4);
-            if (cn > 0) {
-                int i, shown = 0;
-                seg = sb->len;
-                sm_buf_printf(sb, "%s: ", label);
-                for (i = 0; i < cn; i++) {
-                    if (strlen(b->lex[cids[i]].gloss) < 3 || sm_stopword(b->lex[cids[i]].gloss))
-                        continue;
-                    if (shown++) sm_buf_puts(sb, ", ");
-                    sm_emit_word(b, cids[i], 0, sb);
-                }
-                if (shown) sm_punct(b, sb, seg, 0);
-                else sb->len = seg;  /* no usable label words: drop the whole line */
-            }
-        }
-        if (adult && b->meta.rule_count > 0) {
-            uint32_t rc = 0, re = 0, rs = 0;
-            if (sm_best_rule(b, (const int *)cand, nc, &rc, &re, &rs)) {
-                seg = sb->len;
-                sm_speak_run(b, rc, 8 + (int)sm_variant(b, salt + 41u, 6), 0, sb, used, &nused,
-                             NULL, 1);
-                if (!sm_used_has(used, nused, re)) {
-                    sm_buf_putc(sb, ' ');
-                    sm_emit_word(b, re, 0, sb);
-                }
-                if (sb->len > seg) sm_punct(b, sb, seg, 0);
-                else sb->len = seg;
-            }
-        }
-        if (adult || sm_variant(b, salt + 29u, 2u) == 0) {
-            uint32_t q = sm_pick_start(b, cand, nc, used, nused, salt + 31u);
-            seg = sb->len;
-            sm_clause(b, cand, nc, q, 3, (adult ? 7 : 4) + (int)sm_variant(b, salt + 37u, 5), 0,
-                      salt + 31u, sb, used, &nused);
-            sm_punct(b, sb, seg, 1);
-        }
-        (void)intent;
-    }
+    /* Fluent and adult: the two-stage generator. A thought frame is assembled
+     * in Mentalese from the topic, the strongest rule, the strongest memory
+     * and the live mood, then each slot is realized as a clause whose words
+     * and glue come from the syntax this seed induced by reading. Age only
+     * widens the room and adds the closing question. */
+    sm_say_thought(b, cand, nc, age, intent, salt, sb);
 }
 
 static void sm_text_norm(const char *in, char *out, size_t cap) {
@@ -1880,7 +2239,52 @@ static int sm_echoes(const char *reply, const char *said) {
     return 0;
 }
 
+/* Count words said twice in a row. Zero is the target: a stutter is the
+ * visible symptom of a decoder that has lost the thread. */
+static int sm_consecutive_repeats(const char *reply) {
+    char words[96][32];
+    int n = sm_tokenize(reply, words, 96), i, rep = 0;
+    for (i = 1; i < n; i++)
+        if (!strcmp(words[i], words[i - 1])) rep++;
+    return rep;
+}
+
 /* Build a reply, re-rolling until it is neither a recent repeat nor an echo. */
+/* A seed must never say a word twice back to back. Collapsing a stutter in
+ * place is the last line of defence for every age and every composer. */
+static void sm_dedupe_words(char *s) {
+    size_t n = strlen(s), i = 0;
+    char prev[32] = "";
+    while (i < n) {
+        size_t start, end, back;
+        char w[32];
+        size_t wl = 0;
+        while (i < n && isspace((unsigned char)s[i])) i++;
+        start = i;
+        while (i < n && !isspace((unsigned char)s[i])) {
+            unsigned char c = (unsigned char)s[i];
+            if (wl < sizeof(w) - 1 && (isalnum(c) || c >= 0x80)) w[wl++] = (char)tolower(c);
+            i++;
+        }
+        end = i;
+        if (end == start) break;
+        w[wl] = '\0';
+        /* A new sentence may legitimately repeat the last one. */
+        back = start;
+        while (back > 0 && isspace((unsigned char)s[back - 1])) back--;
+        if (back > 0 && strchr(".!?", s[back - 1])) prev[0] = '\0';
+        if (wl && !strcmp(w, prev)) {
+            size_t cut = start;
+            while (cut > 0 && isspace((unsigned char)s[cut - 1])) cut--;
+            memmove(s + cut, s + end, n - end + 1);
+            n -= end - cut;
+            i = cut;
+            continue;
+        }
+        if (wl) snprintf(prev, sizeof(prev), "%s", w);
+    }
+}
+
 static void sm_reply(sm_brain *b, const int *ids, int n, int accepted, float fe, float harmony,
                      int intent, const char *said, char *out, size_t cap) {
     char tmp[SM_REPLY_CAP];
@@ -1897,6 +2301,7 @@ static void sm_reply(sm_brain *b, const int *ids, int n, int accepted, float fe,
     }
     snprintf(out, cap, "%s", tmp);
     sm_utf8_trim(out);
+    sm_dedupe_words(out);
     sm_remember(b, out);
     if (intent == SM_INTENT_GREET || intent == SM_INTENT_SELF) sm_proprio_consume(b);
 }
@@ -1945,6 +2350,8 @@ int sm_perceive(sm_brain *b, const char *text, sm_result *out) {
     if (accepted) {
         sm_rules_observe(b, ids, n);
         sm_phrases_observe(b, ids, n);
+        /* Grammar is read from word order, never from a dictionary. */
+        sm_syntax_observe(b, text, ids, n);
     }
     sm_episode_record(b, ids, n, fe, harmony);
     if (accepted && b->cortex) sm_cortex_learn((sm_cortex *)b->cortex, text, ids, n);
@@ -1990,6 +2397,8 @@ int sm_perceive(sm_brain *b, const char *text, sm_result *out) {
     out->age = sm_speech_age(b);
     snprintf(out->age_name, sizeof(out->age_name), "%s", sm_speech_age_name(out->age));
     sm_nearest_basin(b, out->basin, sizeof(out->basin), &out->basin_resonance);
+    out->coherence = b->syntax.last_coherence;
+    out->repeats = sm_consecutive_repeats(out->reply);
     out->coined = (int)(b->meta.lex_count - before_lex);
     (void)before_params;
     for (i = 0; i < n && i < SM_MAX_TRACE_IDS; i++) out->ids[i] = ids[i];
@@ -2110,6 +2519,10 @@ void sm_sleep(sm_brain *b, sm_result *out) {
     b->meta.curiosity = b->meta.curiosity * 0.97f + 0.03f;
 
     sm_buf_init(&dream, out->reply, sizeof(out->reply));
+
+    /* 0. Consolidate the grammar: overnight the position statistics become
+     * roles, so tomorrow's speech is shaped by everything read today. */
+    sm_syntax_induce(b);
 
     /* 1. Distil the strongest recurring causal rules into one invented symbol
      * each. A fast-growing seed has a deep backlog of ripe rules, so a single

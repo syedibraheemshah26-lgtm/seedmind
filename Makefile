@@ -37,6 +37,7 @@ run: $(BIN)
 test: $(BIN)
 	$(PYTHON) tests/smoke_test.py
 	$(PYTHON) tests/test_cortex.py
+	$(PYTHON) tests/test_syntax.py
 	$(PYTHON) tests/test_sensors.py
 
 selftest: $(BIN)

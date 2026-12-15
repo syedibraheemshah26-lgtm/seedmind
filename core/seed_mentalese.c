@@ -412,6 +412,211 @@ int sm_tokenize(const char *text, char out[][32], int max) {
     return n;
 }
 
+/* --------------------------------------------------------------- grammar */
+/* Tokenize exactly like sm_tokenize, but also mark which tokens open and close
+ * a clause. Same character loop, so index i here is index i in the id array. */
+int sm_tokenize_marks(const char *text, char out[][32], int max, uint8_t *start, uint8_t *end) {
+    int n = 0, len = 0, next_start = 1;
+    char cur[32];
+    const char *p = text;
+    while (*p && n < max) {
+        unsigned char c = (unsigned char)*p;
+        if (isalnum(c) || c == '\'' || c >= 0x80) {
+            if (len < 31) cur[len++] = (char)tolower(c);
+            p++;
+            continue;
+        }
+        if (len > 0) {
+            cur[len] = '\0';
+            snprintf(out[n], 32, "%s", cur);
+            if (start) start[n] = (uint8_t)next_start;
+            if (end) end[n] = 0;
+            next_start = 0;
+            n++;
+            len = 0;
+        }
+        if (c == '.' || c == '!' || c == '?' || c == ';' || c == ',' || c == ':') {
+            if (n > 0 && end) end[n - 1] = 1;
+            next_start = 1;
+        }
+        p++;
+    }
+    if (len > 0 && n < max) {
+        cur[len] = '\0';
+        snprintf(out[n], 32, "%s", cur);
+        if (start) start[n] = (uint8_t)next_start;
+        if (end) end[n] = 1;
+        n++;
+    }
+    if (n > 0 && end) end[n - 1] = 1;
+    return n;
+}
+
+/* A word the seed has met far more often than the average word is glue: it
+ * carries no topic of its own and can appear anywhere in a clause. This is the
+ * only definition of a function word in the engine, and it is a frequency. */
+static uint32_t sm_hub_cut(const sm_brain *b) {
+    uint32_t cut = b->syntax.hub_uses;
+    if (!cut) cut = 24u;
+    return cut;
+}
+
+static int sm_is_hub(const sm_brain *b, int id) {
+    if (id <= 0 || id >= (int)b->meta.lex_count || !b->lex[id].alive) return 0;
+    return b->lex[id].uses >= sm_hub_cut(b);
+}
+
+static void sm_bump(uint16_t *c) {
+    if (*c < 60000u) (*c)++;
+}
+
+/* Score one passage's word order. Nothing here knows what a noun is: a word
+ * that keeps opening clauses is treated as the thing thought about, a word
+ * that keeps sitting between a name and what follows it as an action, and a
+ * word that keeps closing clauses as the thing arrived at. */
+void sm_syntax_observe(sm_brain *b, const char *text, const int *ids, int n) {
+    char words[128][32];
+    uint8_t st[128], en[128];
+    int nw, i, clauses = 0;
+
+    if (!b || !text || !ids || n <= 0) return;
+    nw = sm_tokenize_marks(text, words, 128, st, en);
+    if (nw > n) nw = n;
+    if (nw <= 0) return;
+
+    for (i = 0; i < nw; i++) {
+        int id = ids[i];
+        sm_role *r;
+        int ph, nh;
+        if (id <= 0 || id >= (int)b->meta.lex_count || !b->lex[id].alive) continue;
+        if (b->lex[id].coined) continue;
+        if (strlen(b->lex[id].gloss) < 2) continue;
+        r = &b->syntax.lex[id];
+        ph = i > 0 && sm_is_hub(b, ids[i - 1]);
+        nh = i + 1 < nw && sm_is_hub(b, ids[i + 1]);
+        if (st[i]) { sm_bump(&r->first); clauses++; }
+        if (en[i]) sm_bump(&r->last);
+        if (!st[i] && !en[i]) sm_bump(&r->mid);
+        if (ph) sm_bump(&r->prev_hub);
+        if (nh) sm_bump(&r->next_hub);
+        sm_bump(&r->total);
+        b->syntax.tokens++;
+    }
+    b->syntax.clauses += (uint32_t)clauses;
+    if (!b->syntax.next_induce) b->syntax.next_induce = b->syntax.clauses + 128u;
+    if (b->syntax.clauses >= b->syntax.next_induce) sm_syntax_induce(b);
+}
+
+/* Turn the position counts into roles. Called every few hundred clauses, so
+ * the grammar keeps improving as the seed reads, and cheap enough to run at
+ * any age. */
+void sm_syntax_induce(sm_brain *b) {
+    uint32_t i, hub;
+    if (!b) return;
+    /* Function words are the top of the frequency curve, an order of
+     * magnitude above the average word, not merely a few times above it. */
+    hub = b->meta.lex_count ? (10u * b->syntax.tokens) / b->meta.lex_count : 0u;
+    if (hub < 16u) hub = 16u;
+    b->syntax.hub_uses = hub;
+    for (i = 1; i < b->meta.lex_count && i < SM_MAX_LEXICON; i++) {
+        sm_role *r = &b->syntax.lex[i];
+        float t = (float)r->total, first, last, ph, nh;
+        int role = SM_ROLE_CONTENT, conf = 0;
+        if (!b->lex[i].alive || t < 3.0f) {
+            r->role = SM_ROLE_CONTENT;
+            r->conf = 0;
+            continue;
+        }
+        first = (float)r->first / t;
+        last = (float)r->last / t;
+        ph = (float)r->prev_hub / t;
+        nh = (float)r->next_hub / t;
+        if (b->lex[i].uses >= hub && t >= 5.0f) {
+            role = SM_ROLE_HUB;
+            conf = 70 + (int)(20.0f * (1.0f - first));
+        } else if (first >= 0.34f) {
+            role = SM_ROLE_ENTITY;
+            conf = (int)(first * 130.0f);
+        } else if (last >= 0.30f) {
+            role = SM_ROLE_OBJECT;
+            conf = (int)(last * 130.0f);
+        } else if (nh >= 0.26f && ph <= 0.34f) {
+            role = SM_ROLE_VERB;
+            conf = (int)(nh * 130.0f);
+        } else if (ph >= 0.44f) {
+            role = SM_ROLE_MODIFIER;
+            conf = (int)(ph * 110.0f);
+        } else if (ph >= 0.26f) {
+            role = SM_ROLE_ENTITY;
+            conf = (int)(ph * 110.0f);
+        } else {
+            role = SM_ROLE_CONTENT;
+            conf = 15;
+        }
+        r->role = (uint8_t)role;
+        r->conf = (uint8_t)(conf > 100 ? 100 : conf);
+    }
+    b->syntax.induced++;
+    b->syntax.next_induce = b->syntax.clauses + 256u;
+}
+
+int sm_lex_role(const sm_brain *b, uint32_t id) {
+    if (!b || id == 0 || id >= b->meta.lex_count || id >= SM_MAX_LEXICON) return SM_ROLE_CONTENT;
+    if (b->syntax.lex[id].conf < 35) return SM_ROLE_CONTENT;
+    return (int)b->syntax.lex[id].role;
+}
+
+/* The thought's anchor: the hyperbolic centroid of what is being talked about.
+ * Rare words weigh more, because a common word is mostly glue. */
+void sm_topic_anchor(const sm_brain *b, const uint32_t *ids, int n, sm_point *out) {
+    int i, k;
+    float wsum = 0.0f;
+    sm_point_zero(out);
+    for (i = 0; i < n; i++) {
+        uint32_t id = ids[i];
+        float w;
+        if (id == 0 || id >= b->meta.lex_count || !b->lex[id].alive) continue;
+        if (b->lex[id].coined) continue;
+        if (sm_lex_role(b, id) == SM_ROLE_HUB) continue;   /* glue carries no topic */
+        w = 1.0f / (1.0f + (float)b->lex[id].uses / 160.0f);
+        if (w < 0.06f) w = 0.06f;
+        for (k = 0; k < SM_DIM; k++) out->p[k] += w * b->lex[id].pos.p[k];
+        wsum += w;
+    }
+    if (wsum <= 0.0f) {
+        for (i = 0; i < (int)b->n_focus && i < 8; i++) {
+            uint32_t id = b->focus[i];
+            if (id == 0 || id >= b->meta.lex_count || !b->lex[id].alive) continue;
+            for (k = 0; k < SM_DIM; k++) out->p[k] += b->lex[id].pos.p[k];
+            wsum += 1.0f;
+        }
+    }
+    if (wsum > 0.0f) {
+        for (k = 0; k < SM_DIM; k++) out->p[k] /= wsum;
+        sm_project(out);
+    }
+}
+
+/* How wide the current thought is: the spread of its own words around the
+ * anchor. A clause may wander to twice that spread and no further. */
+float sm_topic_gate(const sm_brain *b, const uint32_t *ids, int n, const sm_point *topic) {
+    float sum = 0.0f, gate;
+    int i, c = 0;
+    for (i = 0; i < n; i++) {
+        uint32_t id = ids[i];
+        if (id == 0 || id >= b->meta.lex_count || !b->lex[id].alive) continue;
+        if (b->lex[id].coined) continue;
+        if (sm_lex_role(b, id) == SM_ROLE_HUB) continue;
+        sum += sm_dist(&b->lex[id].pos, topic);
+        c++;
+    }
+    if (!c) return 2.4f;
+    gate = 1.1f + 2.1f * (sum / (float)c);
+    if (gate < 1.4f) gate = 1.4f;
+    if (gate > 4.0f) gate = 4.0f;
+    return gate;
+}
+
 int sm_mentalese_encode(sm_brain *b, const char *text, int *ids, int max_ids) {
     char words[128][32];
     int nw = sm_tokenize(text, words, 128);

@@ -275,8 +275,45 @@ parameter mass, and `sm_speak()` composes accordingly:
 | infant | `< 0.4·X` | 2–6 content words, no punctuation, glyph fragments |
 | toddler | `< X` | one short sentence with a terminator |
 | child | `< 250B` | 2–3 clauses, invented glyphs, the seed's chosen name |
-| fluent | `250B … 5T` | 4–6 clauses plus a cortex-cluster line, moods colour the close |
-| adult | `≥ 5T` | wider clauses, a second causal chain, a longer closing question |
+| fluent | `250B … 5T` | 4–6 planned clauses: subject, causal rule, memory, mood |
+| adult | `≥ 5T` | wider clauses, deeper topic walk, always closes on a question |
+
+Fluent speech is not a trigram walk. Two stages produce a sentence:
+
+1. **Thought frame** — the subject the visitor asked about, the strongest causal
+   rule for it, the strongest cortex memory, and the seed's live mood are
+   assembled as Mentalese glyphs.
+2. **Clause realization** — each slot becomes a clause by walking the phrase
+   graph the seed actually read, where every candidate must pass two gates:
+   its *induced role* fits the slot, and it sits inside the thought's
+   hyperbolic neighbourhood. A clause that would drift into an unrelated noun
+   simply ends instead.
+
+### Grammar from word order alone
+
+`seed_mentalese.c` scores where every word sits in every clause it reads:
+clause-initial, clause-final, strictly inside, or leaning on a function word.
+No part-of-speech table exists anywhere in the engine. `sm_syntax_induce()`
+turns those counts into roles every 256 clauses and once more on every sleep:
+
+| Role | Evidence | Use in speech |
+|------|----------|---------------|
+| hub | frequency an order of magnitude above the average word | glue, can sit anywhere, never carries the topic |
+| entity | opens clauses | fills the subject slot |
+| verb | sits between a name and what follows it | carries the action |
+| object | closes clauses | fills the object slot |
+| modifier | leans on a function word | qualifies a name |
+
+`sm_topic_anchor()` is the hyperbolic centroid of the content words in the
+utterance, and `sm_topic_gate()` is the spread of those words around it. A
+clause may wander twice that spread and no further, which is what stops
+`"Friend can use it without asking what it is nothing else wants"` and turns it
+into `"Friend has no shade the council plants."`
+
+`status.syntax` reports the induced grammar (`clauses`, `hubs`, `entities`,
+`verbs`, `objects`, `coherence`), the dashboard shows it under the scaffolding
+filter, and every reply carries `coherence` (0–1) and `repeats` (always 0: a
+stutter is collapsed before the reply leaves the engine).
 
 The last three ranges are absolute parameter counts, not fractions of `XY`: a
 seed with a `1Q` graduation still talks like an adult from 5T onward.

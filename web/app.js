@@ -322,6 +322,17 @@
     $("#stat-coined").textContent = s.coined_count;
     $("#stat-rules").textContent = s.rule_count;
 
+    // The grammar the seed induced for itself, read from word order alone.
+    const g = s.syntax || {};
+    const note = $("#syntax-note");
+    if (note) {
+      note.textContent = (g.induced || 0) === 0
+        ? "No grammar yet: the seed has not read enough clauses."
+        : `${g.clauses || 0} clauses read · ${g.hubs || 0} glue words · `
+          + `${g.entities || 0} subjects · ${g.verbs || 0} verbs · ${g.objects || 0} objects`
+          + (g.coherence ? ` · last reply held topic at ${Math.round(g.coherence * 100)}%` : "");
+    }
+
     setBar("#bar-fe", s.free_energy); $("#m-fe").textContent = Number(s.free_energy).toFixed(2);
     setBar("#bar-harm", s.harmony); $("#m-harm").textContent = Number(s.harmony).toFixed(2);
     setBar("#bar-cur", s.curiosity); $("#m-cur").textContent = Number(s.curiosity).toFixed(2);

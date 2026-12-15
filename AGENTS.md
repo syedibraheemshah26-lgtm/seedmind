@@ -58,11 +58,48 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   (`SM_SPEECH_CHILD_PARAMS` 250B, `SM_SPEECH_ADULT_PARAMS` 5T). Never scale
   these by `xy_params`: stretching graduation must not delay speech. The
   cortex gate is likewise `SM_CORTEX_AWAKE_PARAMS` (50B) or womb exit,
-  whichever comes first; `sm_speak()` composes from
-  the learned phrase-trigram graph, Mentalese glyphs, causal rules, value
-  basins and mood; `sm_reply` re-rolls against `history[]` / `last_variant[]`
-  and `sm_echoes()` rejects any reply that repeats a four-word run of the
-  prompt. Adding a canned sentence back is a regression.
+  whichever comes first; `sm_reply` re-rolls against `history[]` /
+  `last_variant[]` and `sm_echoes()` rejects any reply that repeats a
+  four-word run of the prompt. Adding a canned sentence back is a regression.
+
+## The syntactic planner (fluent and adult)
+
+* Grammar is **induced, never declared**. `sm_syntax_observe()` runs on every
+  accepted passage and scores each token's position (clause-initial,
+  clause-final, strictly inside, `prev_hub`, `next_hub`) into
+  `b->syntax.lex[id]`. `sm_syntax_induce()` converts the counts into roles
+  (`hub`, `entity`, `verb`, `object`, `modifier`) every 256 clauses and at the
+  top of every `sm_sleep()`. There is no part-of-speech table in the tree; if
+  you add one, the induction tests in `tests/test_syntax.py` stop meaning
+  anything. A hub is defined only as a frequency far above the average word
+  (`10 * tokens / lex_count`, floor 16).
+* `sm_say_thought()` is the fluent/adult generator and it is two-stage: build
+  the frame (asked-about entity, strongest `sm_best_rule`, strongest cortex
+  node, live mood), then realize each slot with `sm_say_clause()`. Every step
+  of a walk must pass `sm_pick_next()`, which refuses an off-topic content
+  word, a used word, a coined glyph and a role that does not fit the slot.
+* Topic control is hyperbolic: `sm_topic_anchor()` (centroid of the content
+  words, hubs excluded) and `sm_topic_gate()` (1.1 + 2.1 × mean spread). If you
+  widen the gate the seed drifts back into mid-clause nonsense; if you narrow
+  it the clauses collapse to one word. Tune with `status.syntax.coherence`,
+  which the reply also carries.
+* Candidate words from the visitor always lead (`from_cand` bonus), because the
+  reply must be about what was asked. Do not "fix" a wrong-looking opener by
+  re-ranking candidates ahead of the topics — that is what produced
+  `"World: ..."` style label dumps before.
+* `sm_dedupe_words()` is the last line of defence against stutters and runs on
+  every reply of every age. `sm_say_clause()` also refuses a surface repeat
+  inside a clause. Both must stay.
+* Observables contract: `status.syntax` (`clauses`, `tokens`, `induced`,
+  `hub_uses`, `hubs`, `content`, `entities`, `verbs`, `objects`,
+  `modifiers`, `topic_pull`, `coherence`), per-lexeme `role`/`role_conf` in
+  `lexicon`, and `coherence`/`repeats` on every perception result. The
+  dashboard reads `seed_name` and `syntax` from `/api/seeds/<id>/state`; both
+  are passed through `Seed.snapshot()` and must not be dropped.
+* `tests/test_syntax.py` drives the real binary over the JSONL bridge and the
+  real server over HTTP. It asserts no stutters, no `label:` dumps, ≥3
+  sentences, coherence ≥ 0.5, topic words in the reply, the age arc, and
+  <100 MB RSS. Keep it green when touching speech.
 * Infantile amnesia: in the womb `sm_sleep` consolidates, then zeroes the
   episode table and bumps `amnesia_cycles`. Lexicon, rules, basins and branches
   must survive. After womb exit episodes persist.

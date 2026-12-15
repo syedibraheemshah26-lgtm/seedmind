@@ -193,6 +193,20 @@ static long rss_kb(const char *field) {
     return v;
 }
 
+static void put_syntax(sm_buf *sb, const sm_brain *b);
+
+static const char *role_name(int role) {
+    switch (role) {
+        case SM_ROLE_HUB: return "hub";
+        case SM_ROLE_ENTITY: return "entity";
+        case SM_ROLE_VERB: return "verb";
+        case SM_ROLE_OBJECT: return "object";
+        case SM_ROLE_MODIFIER: return "modifier";
+        default: return "content";
+    }
+}
+
+
 static const char *stage_name(int stage) {
     switch (stage) {
     case SM_STAGE_WOMB: return "womb";
@@ -238,6 +252,13 @@ static void put_state_fields(sm_buf *sb, const sm_brain *b) {
                           "\"amnesia_cycles\":%u,\"cortex_awake\":%u,\"cortex\":%s",
                       sm_speech_age(b), sm_speech_age_name(sm_speech_age(b)), b->phrase_count,
                       b->meta.amnesia_cycles, b->meta.cortex_awake, cstats);
+        {
+            char nm[32];
+            sm_seed_label(b, nm, sizeof(nm));
+            sm_buf_puts(sb, ",\"seed_name\":");
+            json_escape(sb, nm);
+        }
+        put_syntax(sb, b);
     }
     sm_buf_printf(sb,
                   ",\"workspace\":{\"ram_budget_mb\":%llu,\"super_k\":%u,\"sleep_coins\":%u,"
@@ -312,10 +333,32 @@ static void put_result_fields(sm_buf *sb, const sm_result *r) {
     sm_buf_puts(sb, ",\"intent\":");
     json_escape(sb, r->intent);
     sm_buf_printf(sb, ",\"basin_resonance\":%.3f,\"age\":%d,\"age_name\":\"%s\","
-                      "\"sleep_depth\":%.3f",
-                  (double)r->basin_resonance, r->age, r->age_name, (double)r->sleep_depth);
+                      "\"sleep_depth\":%.3f,\"coherence\":%.3f,\"repeats\":%d",
+                  (double)r->basin_resonance, r->age, r->age_name, (double)r->sleep_depth,
+                  (double)r->coherence, r->repeats);
     sm_buf_puts(sb, ",\"thought\":");
     json_escape(sb, r->thought);
+}
+
+/* The grammar the seed induced for itself: how many words it has placed in
+ * each role, and how tightly its thoughts have held their topic. */
+static void put_syntax(sm_buf *sb, const sm_brain *b) {
+    uint32_t i, n[SM_ROLE_COUNT] = {0};
+    uint32_t hub = 0;
+    for (i = 1; i < b->meta.lex_count; i++) {
+        if (!b->lex[i].alive) continue;
+        n[(uint32_t)sm_lex_role(b, i)]++;
+    }
+    for (i = 1; i < b->meta.lex_count; i++)
+        if (b->lex[i].alive && b->lex[i].uses >= b->syntax.hub_uses) hub++;
+    sm_buf_printf(sb,
+                  ",\"syntax\":{\"clauses\":%u,\"tokens\":%u,\"induced\":%u,\"hub_uses\":%u,"
+                  "\"hubs\":%u,\"content\":%u,\"entities\":%u,\"verbs\":%u,\"objects\":%u,"
+                  "\"modifiers\":%u,\"topic_pull\":%.3f,\"coherence\":%.3f}",
+                  b->syntax.clauses, b->syntax.tokens, b->syntax.induced, b->syntax.hub_uses, hub,
+                  n[SM_ROLE_CONTENT], n[SM_ROLE_ENTITY], n[SM_ROLE_VERB], n[SM_ROLE_OBJECT],
+                  n[SM_ROLE_MODIFIER], (double)b->syntax.topic_pull,
+                  (double)b->syntax.last_coherence);
 }
 
 static void put_perception(sm_buf *sb, const sm_brain *b) {
@@ -472,9 +515,12 @@ static void cmd_lexicon(sm_buf *sb, sm_brain *b, int limit) {
         json_escape(sb, b->lex[i].glyph);
         sm_buf_puts(sb, ",\"gloss\":");
         json_escape(sb, b->lex[i].gloss);
-        sm_buf_printf(sb, ",\"coined\":%u,\"uses\":%u,\"depth\":%u,\"valence\":%.2f}",
+        sm_buf_printf(sb, ",\"coined\":%u,\"uses\":%u,\"depth\":%u,\"valence\":%.2f,"
+                          "\"role\":\"%s\",\"role_conf\":%u}",
                       (unsigned)b->lex[i].coined, b->lex[i].uses, (unsigned)b->lex[i].depth,
-                      (double)b->lex[i].valence);
+                      (double)b->lex[i].valence,
+                      role_name(sm_lex_role(b, (uint32_t)i)),
+                      (unsigned)b->syntax.lex[i].conf);
         first = 0;
     }
     sm_buf_printf(sb, "],\"lex_count\":%u,\"coined_count\":%u}", b->meta.lex_count,

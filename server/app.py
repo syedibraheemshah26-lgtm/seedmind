@@ -1675,6 +1675,8 @@ class Seed:
             "age": int(st.get("age", 0)),
             "age_name": st.get("age_name", "infant"),
             "phrase_count": int(st.get("phrase_count", 0)),
+            "seed_name": st.get("seed_name", ""),
+            "syntax": st.get("syntax", {}),
             "amnesia_cycles": int(st.get("amnesia_cycles", 0)),
             "cortex": self._cortex_view(st),
             "cortex_awake": bool(st.get("cortex_awake", 0)),
