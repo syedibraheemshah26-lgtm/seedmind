@@ -317,6 +317,7 @@
     renderUpbringing(s);
     renderRam(s);
     renderWeb(s);
+    renderWorld(s);
 
     $("#stat-lex").textContent = s.lex_count;
     $("#stat-coined").textContent = s.coined_count;
@@ -392,6 +393,95 @@
   }
 
   /* ---------------------------------------------------- upbringing & RAM */
+  function renderWorld(s) {
+    const w = s?.world;
+    if (!w) return;
+    const chip = $("#world-chip");
+    const home = (w.regions || []).find((r) => r.id === w.home);
+    chip.textContent = home ? home.name : "nursery";
+    chip.className = "chip";
+    $("#world-entries").textContent = fmt(w.entries || 0);
+    $("#world-visited").textContent = fmt(w.visits || 0);
+    $("#world-focus").textContent = fmt(w.focused || 0);
+    $("#world-absorb").textContent = fmt(w.absorbed || 0);
+    $("#world-depth").textContent = Math.round((w.depth || 0) * 100) + "%";
+    $("#world-screen").textContent = Math.round((w.screening ?? 1) * 100) + "%";
+    $("#world-absorbed-docs").textContent = fmt(s.absorbed_docs || 0);
+    $("#world-numbers").textContent = fmt(s.numbers || 0);
+
+    const list = $("#world-regions");
+    list.innerHTML = "";
+    for (const r of w.regions || []) {
+      const li = document.createElement("li");
+      li.className = "world-region" + (r.unlocked ? "" : " locked") +
+        (r.id === w.home ? " home" : "");
+      const name = document.createElement("b");
+      name.textContent = r.unlocked ? r.name : "🔒 " + r.name;
+      const meta = document.createElement("span");
+      meta.className = "muted small";
+      meta.textContent = r.unlocked
+        ? `${fmt(r.discovered)} passages · opens at ${fmt(r.unlock_at)} params`
+        : `opens at ${fmt(r.unlock_at)} params`;
+      li.append(name, meta);
+      if (r.unlocked) {
+        const b = document.createElement("button");
+        b.className = "btn small";
+        b.textContent = "visit";
+        b.addEventListener("click", () => visitRegion(r.id));
+        li.append(b);
+      }
+      list.append(li);
+    }
+
+    const next = w.next;
+    $("#world-note").textContent = next
+      ? `${next.name} opens at ${fmt(next.at)} params — ${fmt(next.need)} to go.`
+      : "Every region is open. The seed goes where its curiosity leads.";
+
+    const p = w.prosody || {};
+    const last = p.last || {};
+    const heard = (p.clips || 0) + (p.sketches || 0);
+    const learned = Number(s.general_pitch || 0) > 0
+      ? ` · its own ear: ${Math.round(s.general_pitch)} Hz, span ${s.general_span} st, ${s.general_cadence}/s`
+      : "";
+    $("#world-prosody").textContent = heard
+      ? `${heard} contour${heard === 1 ? "" : "s"} heard · last ${last.pitch || 0} Hz, span ${last.span || 0} st, ${last.cadence || 0}/s${learned}`
+      : "no voices heard yet";
+
+    const box = $("#world-online");
+    if (box) box.checked = !!w.online;
+    const btn = $("#world-visit");
+    btn.disabled = !(w.regions || []).some((r) => r.unlocked);
+  }
+
+  async function visitRegion(region) {
+    if (!S.id) return;
+    try {
+      const r = await post(`/api/seeds/${S.id}/world`, region ? { region } : {});
+      if (r.ok) {
+        toast(r.mode === "focus"
+          ? `Focused on: ${r.passage?.title || "a passage"}`
+          : `Heard in the background: ${r.passage?.title || "a passage"}`);
+      } else {
+        toast(r.reason || "nothing new there yet");
+      }
+      await refreshState();
+    } catch (e) {
+      toast("visit failed: " + e.message);
+    }
+  }
+
+  async function toggleWorldOnline(on) {
+    if (!S.id) return;
+    try {
+      await post(`/api/seeds/${S.id}/world_online`, { online: !!on });
+      toast(on ? "External sources on: the world reaches the network." : "External sources off: the world is composed locally.");
+      await refreshState();
+    } catch (e) {
+      toast("could not change the world: " + e.message);
+    }
+  }
+
   function renderUpbringing(s) {
     const u = s.upbringing || {};
     const set = (id, v) => { const el = $(id); if (el) el.style.width = Math.round((v || 0) * 100) + "%"; };
@@ -1655,6 +1745,9 @@
     };
 
     $("#web-btn").onclick = () => studyNow();
+
+    $("#world-visit").onclick = () => visitRegion(null);
+    $("#world-online").onchange = (e) => toggleWorldOnline(e.target.checked);
 
     $("#pause-btn").onclick = async () => {
       if (!S.id) return;

@@ -39,6 +39,7 @@ test: $(BIN)
 	$(PYTHON) tests/test_cortex.py
 	$(PYTHON) tests/test_syntax.py
 	$(PYTHON) tests/test_sensors.py
+	$(PYTHON) tests/test_world.py
 
 selftest: $(BIN)
 	./$(BIN) --selftest

@@ -612,6 +612,60 @@ and `/state.web` reports the mode, the last discovery and the running count.
 Set `SEEDMIND_WEB_FIXTURES=1` to replace the network with deterministic offline
 snippets — that is how the test suites exercise the whole loop without a socket.
 
+### Living world: regions, attention and background reading
+
+The seed does not read a static list. It *lives in a world* that opens as it
+grows (`server/world_room.py`), and it decides, passage by passage, whether to
+meet what it finds with attention or simply let it pass.
+
+| Region | Opens at | What lives there |
+|--------|----------|------------------|
+| `nursery` | birth | warm, concrete, foundational passages |
+| `backyard` | `X` | stories, practical skills, cooperative problem-solving |
+| `open_world` | `Y` | science, history, argument, balanced real-world scenarios |
+| `unbounded` | `XY` | anything, in the seed's own judgment |
+
+Each passage carries a *depth* inside its region's band, and the seed's band
+widens with growth, so it never meets text far above or below where it is.
+Passages come from three sources, in this order: fetched snippets when external
+sources are on, the shipped corpora in `data/womb` and `data/pathway`, and a
+composer that writes fresh prose from per-region sentence banks.
+
+**Attention or background.** The engine scores each passage on novelty (the
+fraction of words it has never met), curiosity and free energy
+(`cmd:"ingest"` in `core/main.c`). Above threshold the passage becomes an
+episode: it spikes, encodes into the Mentalese stream and earns a reply. Below
+threshold it is *absorbed*: counted, its words and word-order interned, its
+grammar folded into the same tables — but no spike, no episode, no reply, at
+almost no CPU cost. A region's `bias` leans the decision; it never overrules
+novelty.
+
+Reading in the background is what makes the seed's vocabulary grow during
+ordinary life, and it is exactly what a person does in a busy room: most of what
+is said is heard, a little of it is attended to.
+
+`/state.world` reports the regions, their unlock thresholds, the passage pool,
+encounters, attention vs. background, screening, depth and the prosody the seed
+has heard. `POST /api/seeds/<id>/world` (optional `{"region": "backyard"}`)
+reads one passage on demand; `POST /api/seeds/<id>/world_online`
+(`{"online": true}`) turns external sources on. They are **off by default**: the
+shipped corpora and the composer already are a world, and nothing reaches the
+network until the companion asks for it (`SEEDMIND_WORLD_ONLINE=1` sets the
+default).
+
+### Heard prosody
+
+A companion that only reads text never learns how people *sound*. Every ten
+seconds of living, the world hands the seed one short human contour
+(`world_room.listen`), measured for pitch, pitch span in semitones, cadence and
+breath pauses, then fed to the **general audio stream** — never the bond
+voiceprint. Clips are read from a small allowlist of public speech pages; when
+none can be fetched, a contour is synthesised instead (syllables, pauses, a
+rising or falling cadence), so a seed on a plane still hears human shape. The
+learned pitch centre, span and cadence are reported in `/state` and shown in the
+Living world card, and the articulatory tract borrows that shape when the seed
+speaks.
+
 ### Pause / resume growth
 
 Autonomous development runs whenever `seedmind` is up (`SEEDMIND_AUTOGROW=1`,
@@ -650,7 +704,9 @@ seedmind/
 │   └── main.c              CLI, self-test, bench and the JSONL IPC bridge
 ├── server/
 │   ├── app.py              stdlib HTTP + SSE server on 127.0.0.1:8430
-│   └── pathway.py          corpora, four-stage curriculum, readiness, library
+│   ├── pathway.py          corpora, four-stage curriculum, readiness, library
+│   ├── world_room.py       living world: regions, passage pool, attention, heard prosody
+│   └── world_prose.py      per-region sentence banks that compose fresh passages
 ├── web/
 │   ├── index.html          growth timeline, chat + Mentalese x-ray, sandboxed body canvas
 │   ├── style.css           dark, high-contrast, low-end-device friendly
@@ -660,7 +716,11 @@ seedmind/
 │   └── pathway/            real-world topics and moral scenarios (childhood → academy)
 ├── docs/                   dashboard screenshots
 └── tests/
-    └── smoke_test.py       womb → childhood → academy → graduation → body canvas
+    ├── smoke_test.py       womb → childhood → academy → graduation → body canvas
+    ├── test_cortex.py      body plan, curriculum blending, organs, RAM ceiling
+    ├── test_syntax.py      intent, grammar, mood and coherence
+    ├── test_sensors.py     hearing, vision, voiceprint, restraint
+    └── test_world.py       regions, attention vs background, heard prosody
 ```
 
 ---
@@ -735,6 +795,8 @@ Three views, all fed by one SSE stream:
 | POST | `/api/seeds/<id>/advance` | `{params}` jump the arc (test mode only) |
 | POST | `/api/seeds/<id>/tick` | one developmental tick by hand (test mode only) |
 | POST | `/api/seeds/<id>/web` | `{query?}` one supervised web read |
+| POST | `/api/seeds/<id>/world` | `{region?}` read one passage from the living world |
+| POST | `/api/seeds/<id>/world_online` | `{online}` turn external sources on or off |
 | GET | `/api/seeds/<id>/lexicon` | Mentalese lexicon |
 | GET | `/api/seeds/<id>/creations` | creation gallery |
 | GET | `/api/seeds/<id>/export` | zip of brain, metadata, lexicon, creations |
@@ -801,6 +863,9 @@ automatically on Termux.
 | `SEEDMIND_TICK` | `0.5` | seconds between autonomous wakes |
 | `SEEDMIND_NO_UPDATE` | `0` | disable git auto-update in the launcher |
 | `SEEDMIND_SENSORS` | auto | `off` skips hardware probing, `on` forces it |
+| `SEEDMIND_WORLD_ONLINE` | `0` | `1` lets the living world fetch external passages |
+| `SEEDMIND_WORLD_DIR` | `<runtime>/world` | where the world index lives |
+| `SEEDMIND_CONTOUR_EVERY` | `10` | seconds between heard human contours |
 
 ---
 
@@ -828,6 +893,16 @@ age-gated speech (infant → toddler → child → fluent) → smooth curriculum
 blending across all four stages → infantile amnesia → cortex dormancy below 50B
 and awakening at 50B → maturity-gated organs (locked → sandbox → open) →
 value-gated organ runs → the 120 MB RAM ceiling.
+
+`tests/test_world.py` covers the living world: region unlocks following
+`X`/`Y`/`XY` → screening fading to zero → composed passages all distinct and
+inside their depth bands → the shipped corpora feeding the world → a passage
+taken once never offered again inside the dedup window → synthesised contours
+measured for pitch, span and cadence → the engine choosing attention for a novel
+passage and background for the same one twice → absorbed docs and tokens
+accruing → numbers read as magnitude → heard contours reaching the general
+stream without touching the bond → the server stocking, visiting and toggling
+the world, and the seed hearing a contour while it lives.
 
 `tests/test_sensors.py` covers the sensory organs: hardware probe with no
 devices → permission overrides and `409 muted` → candid self-knowledge about

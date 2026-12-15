@@ -260,6 +260,34 @@ static int sm_lex_alloc(sm_brain *b) {
     return (int)b->meta.lex_count++;
 }
 
+/* Numbers are a concept class of their own: digits only, at most one point. */
+int sm_is_number(const char *word) {
+    int digits = 0, dots = 0;
+    const char *p = word;
+    if (!p || !*p) return 0;
+    for (; *p; p++) {
+        if (isdigit((unsigned char)*p)) digits++;
+        else if (*p == '.' && !dots++) continue;
+        else return 0;
+    }
+    return digits > 0 && dots <= 1;
+}
+
+/* One radial axis for every number: zero at the centre, magnitude outward,
+ * so 3 < 42 < 100 in hyperbolic distance and the seed can compare sizes. */
+static void sm_number_anchor(double v, sm_point *out) {
+    sm_point axis;
+    double mag = log10(1.0 + (v < 0.0 ? -v : v));
+    double r = 0.10 + 0.145 * mag;
+    int i;
+    if (r > 0.94) r = 0.94;
+    if (r < 0.04) r = 0.04;
+    sm_point_from_hash(0x6e756d626572ull, &axis);   /* "number" */
+    for (i = 0; i < SM_DIM; i++) out->p[i] = axis.p[i] * (float)r;
+    if (v < 0.0) out->p[0] = -out->p[0];
+    sm_project(out);
+}
+
 int sm_lex_intern(sm_brain *b, const char *word) {
     uint64_t h = sm_hash64(word, strlen(word));
     int id = sm_lex_find(b, h);
@@ -285,7 +313,12 @@ int sm_lex_intern(sm_brain *b, const char *word) {
     sm_glyph_for(h, lx->glyph, sizeof(lx->glyph));
     snprintf(lx->gloss, sizeof(lx->gloss), "%s", word);
     v = sm_anchor_value(word);
-    if (v >= 0 && v < SM_VALUES) {
+    if (sm_is_number(word)) {
+        sm_number_anchor(strtod(word, NULL), &lx->pos);
+        lx->valence = 0.05f;
+        lx->amp = 0.9f;
+        b->syntax.numbers++;
+    } else if (v >= 0 && v < SM_VALUES) {
         uint64_t st = h | 1ull;
         int i;
         for (i = 0; i < SM_DIM; i++)
@@ -385,13 +418,19 @@ void sm_utf8_sanitize(char *s) {
 }
 
 /* ------------------------------------------------------------- tokenizer */
+/* A decimal point belongs to the number it sits inside: 3.14 is one concept. */
+static int sm_decimal_dot(const char *p, int len, const char *cur) {
+    return p[0] == '.' && p[1] && isdigit((unsigned char)p[1]) && len > 0 &&
+           isdigit((unsigned char)cur[len - 1]);
+}
+
 int sm_tokenize(const char *text, char out[][32], int max) {
     int n = 0, len = 0;
     char cur[32];
     const char *p = text;
     while (*p && n < max) {
         unsigned char c = (unsigned char)*p;
-        if (isalnum(c) || c == '\'' || c >= 0x80) {
+        if (isalnum(c) || c == '\'' || c >= 0x80 || sm_decimal_dot(p, len, cur)) {
             if (len < 31) cur[len++] = (char)tolower(c);
             p++;
         } else {
@@ -421,7 +460,7 @@ int sm_tokenize_marks(const char *text, char out[][32], int max, uint8_t *start,
     const char *p = text;
     while (*p && n < max) {
         unsigned char c = (unsigned char)*p;
-        if (isalnum(c) || c == '\'' || c >= 0x80) {
+        if (isalnum(c) || c == '\'' || c >= 0x80 || sm_decimal_dot(p, len, cur)) {
             if (len < 31) cur[len++] = (char)tolower(c);
             p++;
             continue;
