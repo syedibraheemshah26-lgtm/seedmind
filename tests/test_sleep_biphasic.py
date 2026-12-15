@@ -259,6 +259,59 @@ def main() -> int:
         finally:
             core.close()
 
+    print("\n\033[1m5b. a newborn fed a living world still sleeps on time\033[0m")
+    # Contemplation alone is only half the day. The seed also meets ten world
+    # passages a tick, most of them below the attention threshold, and those
+    # background passages must push the pressure too -- otherwise a busy womb
+    # would never sleep at all.
+    sys.path.insert(0, str(ROOT / "server"))
+    import pathway  # noqa: E402  (the real corpora, no mocks)
+
+    for params, label in ((1_000_000, "1M fed"), (10_000_000, "10M fed")):
+        core = Core(RUNTIME / f"fed-{params}.mmap")
+        try:
+            core.call(cmd="setparams", params=params)
+            st = {"params": params, "x_params": 50 * 10**9, "y_params": 10**12,
+                  "xy_params": 5 * 10**12, "lex_count": 0, "curiosity": 0.5,
+                  "free_energy": 0.3, "focus": [], "stage": 0}
+            window, pressure, nights, absorbed = [], [], 0, 0
+            fe, cur = [], []
+            first_night_at = None
+            for tick in range(int(30 * TICK_HZ)):
+                for i in range(10):
+                    doc = pathway.choose(st, window, rng_seed=tick * 10 + i, library=None)
+                    pathway.remember(window, pathway.fingerprint(doc["text"]))
+                    r = core.call(cmd="ingest", text=doc["text"], bias=-0.3)
+                    st["params"] = int(r.get("params", st["params"]))
+                core.call(cmd="contemplate")
+                snap = core.call(cmd="status")
+                st.update(params=int(snap["params"]), lex_count=int(snap["lex_count"]),
+                          curiosity=float(snap["curiosity"]),
+                          free_energy=float(snap["free_energy"]))
+                pressure.append(float(snap["sleep_pressure"]))
+                absorbed = int(snap.get("absorbed_docs", absorbed))
+                fe.append(float(snap["free_energy"]))
+                cur.append(float(snap["curiosity"]))
+                if float(snap["sleep_pressure"]) >= 0.995:
+                    core.call(cmd="sleep")
+                    nights += 1
+                    if first_night_at is None:
+                        first_night_at = tick / TICK_HZ
+            check(f"{label}: the world is mostly met below attention",
+                  absorbed > 100, f"{absorbed} absorbed")
+            check(f"{label}: pressure reaches 1.0 with a full stream",
+                  max(pressure) >= 0.999, f"peak {max(pressure):.3f}")
+            check(f"{label}: two biphasic nights inside 30 s",
+                  nights >= 2, f"{nights} nights, first at "
+                  f"{first_night_at:.1f}s" if first_night_at else f"{nights} nights")
+            for name, series in (("free energy", fe), ("curiosity", cur)):
+                mean = sum(series) / len(series)
+                var = sum((v - mean) ** 2 for v in series) / len(series)
+                check(f"{label}: {name} still breathes", var > 1e-4,
+                      f"var {var:.5f}")
+        finally:
+            core.close()
+
     print("\n\033[1m6. the share is the proportion of a life spent asleep\033[0m")
     sys.path.insert(0, str(ROOT / "server"))
     import app  # noqa: E402  (the real server module, no mocks)

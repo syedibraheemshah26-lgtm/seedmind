@@ -37,6 +37,8 @@ import urllib.request
 import wave
 from pathlib import Path
 
+import fsutil
+
 import world_prose
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -375,9 +377,7 @@ class WorldRoom:
                 "last": self.prosody.get("last", {}),
                 "history": self.prosody.get("history", [])[-40:],
             }}
-            tmp = self.index_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(payload), encoding="utf-8")
-            tmp.replace(self.index_path)
+            fsutil.atomic_write_json(self.index_path, payload, indent=None)
         except Exception as exc:
             self.last_error = f"{type(exc).__name__}: {exc}"[:160]
 
@@ -435,6 +435,47 @@ class WorldRoom:
                 pass
             self._evict()
         return entry
+
+    # -------------------------------------------------------------- explore
+    def region_entries(self, region_id: str, limit: int = 24,
+                       state: dict | None = None) -> dict:
+        """What is actually inside one region, for the dashboard explorer.
+
+        Returns the region's own card (name, depth band, unlock status) plus
+        the passages it holds, newest first, capped so a low-end browser never
+        receives the whole world at once.
+        """
+        region = REGION_BY_ID.get(region_id) or REGIONS[0]
+        state = state or {}
+        params = int(state.get("params", 0))
+        x = int(state.get("x_params", 50_000_000_000))
+        y = int(state.get("y_params", 1_000_000_000_000))
+        xy = int(state.get("xy_params", 15_000_000_000_000))
+        at = _unlock_params(region, x, y, xy)
+        limit = max(1, min(120, int(limit or 24)))
+        with self.lock:
+            mine = [e for e in self.entries if e["region"] == region["id"]]
+            total = len(mine)
+            sample = list(mine[-limit:])
+        sample.reverse()
+        passages = [{
+            "id": e["id"], "region": e["region"], "title": e["title"], "kind": e["kind"],
+            "depth": round(float(e.get("depth", 0.0)), 3),
+            "dialogue": bool(e.get("dialogue")),
+            "source": e.get("source", ""), "url": e.get("url", ""),
+            "t": e.get("t", 0.0), "fp": e.get("fp"),
+            "text": e.get("text", ""),
+        } for e in sample]
+        return {
+            "id": region["id"], "name": region["name"], "icon": region["icon"],
+            "blurb": region["blurb"], "kinds": list(region["kinds"]),
+            "depth": list(region["depth"]),
+            "unlocked": params >= at, "unlock_at": at,
+            "progress": round(min(1.0, params / at), 4) if at else 1.0,
+            "discovered": total, "returned": len(passages),
+            "reading_depth": round(depth_for(params, x, y, xy), 3),
+            "passages": passages,
+        }
 
     # ----------------------------------------------------------- harvesting
     def _fetch_online(self, region: dict, n: int) -> list[dict]:

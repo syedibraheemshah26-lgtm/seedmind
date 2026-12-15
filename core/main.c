@@ -539,7 +539,14 @@ static void cmd_ingest(sm_buf *sb, sm_brain *b, const char *line) {
     novelty = sm_novelty(b, text);
     drive = 0.55f * novelty + 0.30f * b->meta.curiosity +
             0.15f * (1.0f - b->meta.free_energy) + bias;
+    /* Attention is punctuated, not continuous. Once a passage stops being
+     * novel the drive falls below the threshold forever, which is how a lived
+     * world collapsed to one conscious step in a hundred. Every fifth passage
+     * in the background therefore earns a spike: the seed keeps sampling its
+     * own stream instead of only spiking on surprise it has exhausted. */
+    if (b->meta.lex_count > 8 && b->meta.since_focus >= 4) drive += 1.0f;
     if (drive >= 0.62f) {
+        b->meta.since_focus = 0;
         sm_perceive(b, text, &r);
         sm_buf_puts(sb, "{\"ok\":true,\"mode\":\"focus\",");
         sm_buf_printf(sb, "\"novelty\":%.3f,\"drive\":%.3f,", (double)novelty, (double)drive);
@@ -552,6 +559,7 @@ static void cmd_ingest(sm_buf *sb, sm_brain *b, const char *line) {
                       stage_name((int)b->meta.stage));
         return;
     }
+    b->meta.since_focus++;
     n = sm_absorb(b, text, &nlex, &nph);
     sm_buf_printf(sb, "{\"ok\":true,\"mode\":\"absorb\",\"novelty\":%.3f,\"drive\":%.3f,"
                       "\"absorbed\":%d,\"new_lex\":%d,\"new_phrases\":%d,"

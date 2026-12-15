@@ -121,6 +121,40 @@ process.exit(bad === 0 ? 0 : 1);
     check("the log contains its own overscroll", "overscroll-behavior: contain" in block)
     check("no scroll snapping is forced on the log", "scroll-snap" not in block)
 
+    print("\n\033[1m5. heavy panels re-render only when their data changed\033[0m")
+    html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+    check("the change helper fingerprints values", "function changed(key, value)" in src
+          and "S.seen" in src)
+    for fn in ("renderChoices", "loadLexicon", "renderGallery", "renderWorld"):
+        body = function_body(src, fn)
+        check(f"{fn} is guarded by a fingerprint", "changed(" in body, fn)
+    check("the lexicon is not re-fetched on every tick",
+          "now - lexAt < 4000" in src, "4 s floor")
+    check("the radar draws only on the visible tab",
+          'S.view !== "growth" || document.hidden' in function_body(src, "drawRadar"))
+    check("lists page in instead of rendering everything",
+          'id="choices-more"' in html and 'id="lex-more"' in html
+          and "S.choiceLimit" in src and "S.lexLimit" in src)
+    check("switching seeds resets the fingerprints", "S.seen.clear()" in src)
+    body = function_body(src, "renderGrowth")
+    check("telemetry is patched with textContent, not rebuilt",
+          "textContent" in body and 'innerHTML = ""' not in body.split("renderChoices()")[0])
+
+    print("\n\033[1m6. the living world region explorer\033[0m")
+    check("the drawer markup exists", 'id="region-drawer"' in html
+          and 'id="region-passages"' in html and 'id="region-recent"' in html)
+    body = function_body(src, "openRegion")
+    check("opening a region asks the server for its passages",
+          "/world/regions/" in body and "limit=" in body, body.strip()[:60])
+    body = function_body(src, "renderRegion")
+    check("passages are rendered with their text", "p.text" in body and "p.title" in body)
+    check("visits and background hearing are told apart",
+          "attended" in body and "background" in body)
+    check("regions are clickable", "openRegion(r.id)" in src)
+    check("the drawer closes on Escape and on the backdrop",
+          "Escape" in src and "region-drawer" in src)
+    check("the drawer styles exist", ".drawer-card" in css and ".region-passages" in css)
+
     print("\n" + "-" * 62)
     if FAILS:
         print(f"\033[31m{len(FAILS)} check(s) failed: {', '.join(FAILS)}\033[0m")

@@ -18,6 +18,8 @@ import re
 import time
 from pathlib import Path
 
+import fsutil
+
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
 WOMB_DIR = DATA / "womb"
@@ -575,9 +577,7 @@ class Library:
             return []
 
     def _save(self, entries: list[dict]) -> None:
-        tmp = self.index_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(entries, indent=2, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(self.index_path)
+        fsutil.atomic_write_json(self.index_path, entries)
 
     # -- api -----------------------------------------------------------
     def entries(self) -> list[dict]:

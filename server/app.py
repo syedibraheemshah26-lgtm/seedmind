@@ -28,6 +28,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fsutil  # noqa: E402
 import invention  # noqa: E402
 import organs  # noqa: E402
 import pathway  # noqa: E402
@@ -334,6 +335,9 @@ class Seed:
         self.meta = meta
         self.core: Core | None = None
         self.lock = threading.RLock()
+        # Saves are serialised per seed and staged under a unique name, so the
+        # auto-grow loop and an HTTP handler never fight over one temp file.
+        self._save_lock = threading.RLock()
         self._last_config = None
         self._last_sleep_emit = 0.0
         self._sleep_until = 0.0
@@ -412,14 +416,12 @@ class Seed:
         return base
 
     def save_bond(self) -> None:
-        tmp = self.bond_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.bond, indent=2, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(self.bond_path)
+        with self._save_lock:
+            fsutil.atomic_write_json(self.bond_path, self.bond)
 
     def save(self) -> None:
-        tmp = self.meta_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.meta, indent=2, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(self.meta_path)
+        with self._save_lock:
+            fsutil.atomic_write_json(self.meta_path, self.meta)
 
     # -- lifecycle --------------------------------------------------------
     def start(self) -> None:
@@ -1473,6 +1475,42 @@ class Seed:
         view["home"] = self.meta.get("world_home", "nursery")
         return view
 
+    def world_region(self, region: str, limit: int = 24) -> dict:
+        """One region's interior: what it holds, and how this seed met it.
+
+        The explorer shows the passages themselves, not a count, and separates
+        the ones the seed walked to on purpose from the ones that went past it
+        in the background.
+        """
+        with self.lock:
+            self.start()
+            st = self.core.call(cmd="status") if self.core else {}  # type: ignore[union-attr]
+            if st:
+                self.sync_from(st)
+            state = self.world_state(st or {})
+            view = self.world.region_entries(region, limit, state)
+            if view["unlocked"] and view["discovered"] < 3:
+                # Opening a region should show the region, not an empty room:
+                # the world composes from the shipped corpora, never the net.
+                self.world.harvest(view["id"], 6)
+                view = self.world.region_entries(region, limit, state)
+            recent, focused, absorbed = [], 0, 0
+            for c in self.meta.get("choices", []):
+                if str(c.get("source") or "") != "world:" + view["id"]:
+                    continue
+                is_focus = "focus" in str(c.get("reason") or "")
+                focused += 1 if is_focus else 0
+                absorbed += 0 if is_focus else 1
+                recent.append({"topic": c.get("topic", ""), "t": c.get("t", 0.0),
+                               "accepted": bool(c.get("accepted")),
+                               "reason": c.get("reason", ""),
+                               "mode": "focus" if is_focus else "absorb"})
+            view["recent"] = list(reversed(recent))[:12]
+            view["visited"] = focused
+            view["absorbed"] = absorbed
+            view["home"] = self.meta.get("world_home", "nursery") == view["id"]
+            return view
+
     def world_online(self, value=None) -> dict:
         if value is not None:
             self.world.set_online(bool(value))
@@ -2214,6 +2252,24 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._json(200, {"ok": True, "packs": seed.library.entries(),
                              "stats": seed.library.stats()})
+            return
+        m = re.fullmatch(r"/api/seeds/([0-9a-f]+)/world/regions/([a-z_]+)", path)
+        if m:
+            seed = MANAGER.get(m.group(1))
+            if not seed:
+                self._json(404, {"error": "no such seed"})
+                return
+            self._json(200, seed.world_region(m.group(2), int(query.get("limit", ["24"])[0])))
+            return
+        m = re.fullmatch(r"/api/world/regions/([a-z_]+)", path)
+        if m:
+            seeds = MANAGER.all()
+            want = (query.get("seed", [""])[0] or "").strip()
+            seed = MANAGER.get(want) if want else (seeds[0] if seeds else None)
+            if not seed:
+                self._json(404, {"error": "no seed yet"})
+                return
+            self._json(200, seed.world_region(m.group(1), int(query.get("limit", ["24"])[0])))
             return
         m = re.fullmatch(r"/api/seeds/([0-9a-f]+)/(state|lexicon|events|export|creations)(?:/(.+))?", path)
         if not m:

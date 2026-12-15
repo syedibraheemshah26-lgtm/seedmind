@@ -27,6 +27,10 @@
     prevLum: null,
     voiceOn: false,
     hearing: null,
+    choiceLimit: 8,
+    lexLimit: 20,
+    region: null,
+    seen: new Map(),
   };
 
   /* ---------------------------------------------------------------- utils */
@@ -66,6 +70,16 @@
     const el = $(sel);
     if (el && document.activeElement !== el) el.value = fmtHorizon(p);
   }
+
+  /* Heavy panels are rebuilt only when their own data changed. A half-second
+   * SSE tick must never re-create hundreds of nodes on a weak laptop. */
+  function changed(key, value) {
+    const fp = typeof value === "string" ? value : JSON.stringify(value);
+    if (S.seen.get(key) === fp) return false;
+    S.seen.set(key, fp);
+    return true;
+  }
+  function forget(key) { S.seen.delete(key); }
 
   /* The milestones are absolute; the arc is whatever the user chose. */
   function renderMilestones(s) {
@@ -153,6 +167,9 @@
     S.id = id;
     S.chat = [];
     S.slidersTouched = false;
+    S.seen.clear();
+    S.choiceLimit = 8;
+    S.lexLimit = 20;
     closeSSE();
     openSSE();
     renderSidebar();
@@ -418,27 +435,31 @@
     $("#world-numbers").textContent = fmt(s.numbers || 0);
 
     const list = $("#world-regions");
-    list.innerHTML = "";
-    for (const r of w.regions || []) {
-      const li = document.createElement("li");
-      li.className = "world-region" + (r.unlocked ? "" : " locked") +
-        (r.id === w.home ? " home" : "");
-      const name = document.createElement("b");
-      name.textContent = r.unlocked ? r.name : "🔒 " + r.name;
-      const meta = document.createElement("span");
-      meta.className = "muted small";
-      meta.textContent = r.unlocked
-        ? `${fmt(r.discovered)} passages · opens at ${fmt(r.unlock_at)} params`
-        : `opens at ${fmt(r.unlock_at)} params`;
-      li.append(name, meta);
-      if (r.unlocked) {
-        const b = document.createElement("button");
-        b.className = "btn small";
-        b.textContent = "visit";
-        b.addEventListener("click", () => visitRegion(r.id));
-        li.append(b);
+    const regions = w.regions || [];
+    if (changed("regions", [regions.map((r) => [r.id, r.unlocked, r.discovered, r.id === w.home]), S.region])) {
+      list.innerHTML = "";
+      for (const r of regions) {
+        const li = document.createElement("li");
+        li.className = "world-region" + (r.unlocked ? "" : " locked") +
+          (r.id === w.home ? " home" : "");
+        const name = document.createElement("b");
+        name.textContent = r.unlocked ? r.name : "🔒 " + r.name;
+        const meta = document.createElement("span");
+        meta.className = "muted small";
+        meta.textContent = r.unlocked
+          ? `${fmt(r.discovered)} passages · opens at ${fmt(r.unlock_at)} params`
+          : `opens at ${fmt(r.unlock_at)} params`;
+        li.append(name, meta);
+        if (r.unlocked) {
+          const b = document.createElement("button");
+          b.className = "btn small";
+          b.textContent = "visit";
+          b.addEventListener("click", (e) => { e.stopPropagation(); visitRegion(r.id); });
+          li.append(b);
+        }
+        li.addEventListener("click", () => openRegion(r.id));
+        list.append(li);
       }
-      list.append(li);
     }
 
     const next = w.next;
@@ -460,6 +481,109 @@
     if (box) box.checked = !!w.online;
     const btn = $("#world-visit");
     btn.disabled = !(w.regions || []).some((r) => r.unlocked);
+  }
+
+  /* ------------------------------------------------------ region explorer */
+  async function openRegion(region) {
+    if (!S.id) return;
+    S.region = region;
+    const drawer = $("#region-drawer");
+    $("#region-title").textContent = "opening…";
+    $("#region-icon").textContent = "🌍";
+    $("#region-blurb").textContent = "";
+    $("#region-meta").innerHTML = "";
+    $("#region-passages").innerHTML = "";
+    $("#region-recent").innerHTML = "";
+    drawer.classList.remove("hidden");
+    try {
+      const r = await api(`/api/seeds/${S.id}/world/regions/${encodeURIComponent(region)}?limit=24`);
+      renderRegion(r);
+    } catch (e) {
+      $("#region-title").textContent = "could not open region";
+      $("#region-blurb").textContent = e.message;
+    }
+  }
+
+  function closeRegion() {
+    S.region = null;
+    $("#region-drawer").classList.add("hidden");
+    forget("regions");
+  }
+
+  function renderRegion(r) {
+    if (!r || S.region !== r.id) return;
+    $("#region-icon").textContent = r.icon || "🌍";
+    $("#region-title").textContent = r.name + (r.home ? " · home" : "");
+    $("#region-blurb").textContent = r.blurb || "";
+    const meta = $("#region-meta");
+    meta.innerHTML = "";
+    const stat = (value, label) => {
+      const d = document.createElement("div");
+      d.className = "stat";
+      const v = document.createElement("span");
+      v.textContent = value;
+      const l = document.createElement("label");
+      l.textContent = label;
+      d.append(v, l);
+      meta.append(d);
+    };
+    stat(r.unlocked ? "open" : "locked", r.unlocked ? "for this seed" : `opens at ${fmt(r.unlock_at)}`);
+    stat(fmt(r.discovered || 0), "passages held");
+    stat(fmt(r.visited || 0), "met with attention");
+    stat(fmt(r.absorbed || 0), "heard in the background");
+    stat(Math.round((r.reading_depth || 0) * 100) + "%", "reading depth");
+    stat(`${Math.round((r.depth?.[0] ?? 0) * 100)}–${Math.round((r.depth?.[1] ?? 1) * 100)}%`, "depth band");
+
+    const ul = $("#region-passages");
+    ul.innerHTML = "";
+    const passages = r.passages || [];
+    if (!passages.length) {
+      ul.innerHTML = `<li class="muted small">Nothing has been discovered here yet.</li>`;
+    }
+    for (const p of passages) {
+      const li = document.createElement("li");
+      const head = document.createElement("div");
+      head.className = "r-head";
+      const title = document.createElement("span");
+      title.className = "r-title";
+      title.textContent = p.title || "(untitled)";
+      const depth = document.createElement("span");
+      depth.className = "muted small";
+      depth.textContent = `${p.kind} · ${Math.round((p.depth || 0) * 100)}%`;
+      head.append(title, depth);
+      const body = document.createElement("div");
+      body.className = "r-body";
+      const text = String(p.text || "");
+      body.textContent = text.length > 220 ? text.slice(0, 220) + "…" : text;
+      const tags = document.createElement("div");
+      tags.className = "r-tags";
+      tags.textContent = [p.dialogue ? "dialogue" : "", p.source || "", p.url ? "external" : ""]
+        .filter(Boolean).join(" · ");
+      li.append(head, body, tags);
+      ul.append(li);
+    }
+
+    const recent = $("#region-recent");
+    recent.innerHTML = "";
+    const items = r.recent || [];
+    if (!items.length) {
+      recent.innerHTML = `<li class="muted small">This seed has not met this region yet.</li>`;
+    }
+    for (const c of items) {
+      const li = document.createElement("li");
+      const mark = document.createElement("span");
+      mark.className = c.accepted ? "ok" : "no";
+      mark.textContent = c.mode === "focus" ? "◆" : "·";
+      const wrap = document.createElement("span");
+      const topic = document.createElement("span");
+      topic.textContent = (c.topic || "").slice(0, 120);
+      const why = document.createElement("div");
+      why.className = "why";
+      why.textContent = `${c.mode === "focus" ? "attended" : "background"} · ${c.reason || ""}`;
+      wrap.append(topic, why);
+      li.append(mark, wrap);
+      recent.append(li);
+    }
   }
 
   async function visitRegion(region) {
@@ -1470,7 +1594,11 @@
 
   function renderChoices() {
     const ul = $("#choices");
-    const list = (S.snap?.choices || []).slice(-18).reverse();
+    const all = (S.snap?.choices || []).slice().reverse();
+    const more = $("#choices-more");
+    if (more) more.classList.toggle("hidden", all.length <= S.choiceLimit);
+    const list = all.slice(0, S.choiceLimit);
+    if (!changed("choices", [S.choiceLimit, list])) return;
     /* Re-rendering an open list must not jump it back to the top. */
     const keep = ul.scrollTop;
     ul.innerHTML = "";
@@ -1494,16 +1622,28 @@
   }
 
   let lexTimer = null;
-  async function loadLexicon() {
+  let lexAt = 0;
+  let lexCount = -1;
+  async function loadLexicon(force) {
     if (!S.id) return;
+    /* The lexicon only changes when the seed coins or learns a word, so the
+     * panel is refreshed on that signal at most every few seconds. */
+    const now = Date.now();
+    const count = Number(S.snap?.lex_count ?? -1);
+    if (!force && count === lexCount && now - lexAt < 4000) return;
+    lexCount = count;
+    lexAt = now;
     clearTimeout(lexTimer);
     lexTimer = setTimeout(async () => {
       try {
-        const data = await api(`/api/seeds/${S.id}/lexicon?limit=24`);
+        const data = await api(`/api/seeds/${S.id}/lexicon?limit=${S.lexLimit}`);
+        const items = (data.lexicon || []).slice(0, S.lexLimit);
+        const more = $("#lex-more");
+        if (more) more.classList.toggle("hidden", items.length < S.lexLimit);
+        if (!changed("lexicon", [S.lexLimit, items])) return;
         const ul = $("#lexicon");
         const keep = ul.scrollTop;
         ul.innerHTML = "";
-        const items = (data.lexicon || []).slice(0, 20);
         if (!items.length) {
           ul.innerHTML = `<li class="muted small">The lexicon is still empty.</li>`;
           return;
@@ -1524,7 +1664,8 @@
   /* ---------------------------------------------------------------- radar */
   function drawRadar() {
     const c = $("#radar");
-    if (!c) return;
+    /* Nothing off-screen is drawn: an inactive tab costs zero frames. */
+    if (!c || S.view !== "growth" || document.hidden) return;
     const ctx = c.getContext("2d");
     const w = c.clientWidth || 320;
     const h = 240;
@@ -1591,7 +1732,7 @@
     ctx.textAlign = "left";
     ctx.fillText(`F ${(s?.free_energy ?? 0).toFixed(2)}  H ${(s?.harmony ?? 0).toFixed(2)}`, 8, 14);
   }
-  setInterval(() => { if (S.view === "growth") drawRadar(); }, 900);
+  setInterval(() => { drawRadar(); }, 1200);
 
   /* ----------------------------------------------------------------- chat */
   function pushSeedMessage(text, meta) {
@@ -1725,6 +1866,7 @@
   function renderGallery() {
     const g = $("#gallery");
     const list = (S.snap?.creations || []).slice().reverse();
+    if (!changed("gallery", list.map((c) => c.id || c.title))) return;
     g.innerHTML = "";
     if (!list.length) {
       g.innerHTML = `<div class="muted small">No creations yet.</div>`;
@@ -1784,6 +1926,24 @@
     };
 
     $("#web-btn").onclick = () => studyNow();
+
+    $("#choices-more").onclick = () => {
+      S.choiceLimit = Math.min(40, S.choiceLimit + 8);
+      forget("choices");
+      renderChoices();
+    };
+    $("#lex-more").onclick = () => {
+      S.lexLimit = Math.min(120, S.lexLimit + 20);
+      forget("lexicon");
+      loadLexicon(true);
+    };
+    $("#region-close").onclick = closeRegion;
+    $("#region-drawer").addEventListener("click", (e) => {
+      if (e.target === $("#region-drawer")) closeRegion();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && S.region) closeRegion();
+    });
 
     $("#world-visit").onclick = () => visitRegion(null);
     $("#world-online").onchange = (e) => toggleWorldOnline(e.target.checked);

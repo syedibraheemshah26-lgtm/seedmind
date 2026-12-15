@@ -27,7 +27,8 @@
  * seed's own size, so the pace is a constant percentage per passage and the
  * arc has a fixed shape. Each stage compounds more slowly than the last: a
  * womb minute is worth a childhood hour, which is how a childhood should feel.
- * Measured at 1x: 50B in ~16 min, 1T in ~63 min, 5T in ~123 min. */
+ * Measured at 1x (ten passages a tick, a fifth of them attended, immersion
+ * counted at the same rate): 50B in ~18 min, 1T in ~52 min, 5T in ~105 min. */
 static double sm_growth_rate(const sm_brain *b) {
     if (b->meta.stage == SM_STAGE_WOMB) return 0.00050;
     if (b->meta.stage == SM_STAGE_CHILD) return 0.000068;
@@ -1082,80 +1083,202 @@ static int sm_used_has(const uint32_t *used, int n, uint32_t id) {
 }
 
 /* ---------------------------------------------------- learned phrase memory */
-static void sm_phrases_observe(sm_brain *b, const int *ids, int n) {
-    int i, k;
-    if (n < 3) return;
-    for (i = 0; i + 2 < n; i++) {
-        uint32_t a = (uint32_t)ids[i], c = (uint32_t)ids[i + 1], d = (uint32_t)ids[i + 2];
-        int found = -1;
-        if (!sm_word_ok(b, a) || !sm_word_ok(b, c) || !sm_word_ok(b, d)) continue;
-        for (k = 0; k < (int)b->phrase_count; k++) {
-            if (b->phrases[k].w[0] == a && b->phrases[k].w[1] == c && b->phrases[k].w[2] == d) {
-                found = k;
+static uint32_t sm_phrase_slot(uint32_t a, uint32_t c, uint32_t d) {
+    uint32_t h = (a * 73856093u) ^ (c * 19349663u) ^ (d * 83492791u);
+    return h & (SM_PHRASE_INDEX - 1u);
+}
+
+static uint32_t sm_pair_slot(uint32_t a, uint32_t c) {
+    uint32_t h = (a * 2654435761u) ^ (c * 40503u);
+    return h & (SM_PAIR_INDEX - 1u);
+}
+
+/* The pair table keeps, per key, the phrase heard most often with that pair,
+ * so "what usually follows these two words" is a single probe. Both writers
+ * below are bounded: a table that somehow fills must never spin. */
+static void sm_pair_slot_update(sm_brain *b, uint32_t idx, int insert) {
+    const sm_phrase *p = &b->phrases[idx];
+    uint32_t k;
+    for (k = 0; k < 2; k++) {
+        uint32_t a = p->w[k], c = p->w[k + 1];
+        uint32_t i = sm_pair_slot(a, c), probes = 0;
+        int placed = 0;
+        while (probes++ < SM_PAIR_INDEX) {
+            uint32_t slot = b->pair_index[i];
+            const sm_phrase *q;
+            if (!slot) break;
+            q = &b->phrases[slot - 1u];
+            if (q->w[0] == a && q->w[1] == c) {
+                if (q->count < p->count) b->pair_index[i] = idx + 1u;
+                placed = 1;
                 break;
             }
+            i = (i + 1u) & (SM_PAIR_INDEX - 1u);
         }
+        if (placed || !insert) continue;
+        probes = 0;
+        while (probes++ < SM_PAIR_INDEX && b->pair_index[i])
+            i = (i + 1u) & (SM_PAIR_INDEX - 1u);
+        if (!b->pair_index[i]) b->pair_index[i] = idx + 1u;
+    }
+}
+
+static void sm_phrase_index_add(sm_brain *b, uint32_t idx) {
+    sm_phrase *p = &b->phrases[idx];
+    uint32_t i = sm_phrase_slot(p->w[0], p->w[1], p->w[2]), probes = 0;
+    while (probes++ < SM_PHRASE_INDEX && b->phrase_index[i])
+        i = (i + 1u) & (SM_PHRASE_INDEX - 1u);
+    if (!b->phrase_index[i]) b->phrase_index[i] = idx + 1u;
+    p->link0 = b->head0[p->w[0]];
+    b->head0[p->w[0]] = idx + 1u;
+    p->link1 = b->head1[p->w[1]];
+    b->head1[p->w[1]] = idx + 1u;
+    sm_pair_slot_update(b, idx, 1);
+}
+
+/* A habit that just got louder may now own its pair key. */
+static void sm_pair_index_refresh(sm_brain *b, uint32_t idx) {
+    sm_pair_slot_update(b, idx, 0);
+}
+
+static void sm_phrase_index_rebuild(sm_brain *b) {
+    uint32_t k;
+    memset(b->phrase_index, 0, sizeof(b->phrase_index));
+    memset(b->pair_index, 0, sizeof(b->pair_index));
+    memset(b->head0, 0, sizeof(b->head0));
+    memset(b->head1, 0, sizeof(b->head1));
+    for (k = 0; k < b->phrase_count; k++) {
+        b->phrases[k].link0 = 0;
+        b->phrases[k].link1 = 0;
+        sm_phrase_index_add(b, k);
+    }
+    b->phrase_index_ready = 1;
+}
+
+static void sm_phrase_index_ensure(sm_brain *b) {
+    if (!b->phrase_index_ready) sm_phrase_index_rebuild(b);
+}
+
+static int sm_phrase_find(sm_brain *b, uint32_t a, uint32_t c, uint32_t d) {
+    uint32_t i, probes = 0;
+    sm_phrase_index_ensure(b);
+    i = sm_phrase_slot(a, c, d);
+    while (probes++ < SM_PHRASE_INDEX) {
+        uint32_t slot = b->phrase_index[i];
+        const sm_phrase *p;
+        if (!slot) return -1;
+        p = &b->phrases[slot - 1u];
+        if (p->w[0] == a && p->w[1] == c && p->w[2] == d) return (int)(slot - 1u);
+        i = (i + 1u) & (SM_PHRASE_INDEX - 1u);
+    }
+    return -1;
+}
+
+/* Is (a, c) part of any phrase the seed has heard? */
+static int sm_pair_known(sm_brain *b, uint32_t a, uint32_t c) {
+    uint32_t i, probes = 0;
+    sm_phrase_index_ensure(b);
+    i = sm_pair_slot(a, c);
+    while (probes++ < SM_PAIR_INDEX) {
+        uint32_t slot = b->pair_index[i];
+        const sm_phrase *p;
+        if (!slot) return 0;
+        p = &b->phrases[slot - 1u];
+        if ((p->w[0] == a && p->w[1] == c) || (p->w[1] == a && p->w[2] == c)) return 1;
+        i = (i + 1u) & (SM_PAIR_INDEX - 1u);
+    }
+    return 0;
+}
+
+static void sm_phrases_observe(sm_brain *b, const int *ids, int n) {
+    int i;
+    if (n < 3) return;
+    sm_phrase_index_ensure(b);
+    for (i = 0; i + 2 < n; i++) {
+        uint32_t a = (uint32_t)ids[i], c = (uint32_t)ids[i + 1], d = (uint32_t)ids[i + 2];
+        int found;
+        if (!sm_word_ok(b, a) || !sm_word_ok(b, c) || !sm_word_ok(b, d)) continue;
+        found = sm_phrase_find(b, a, c, d);
         if (found >= 0) {
-            if (b->phrases[found].count < 1000000u) b->phrases[found].count++;
+            if (b->phrases[found].count < 1000000u) {
+                b->phrases[found].count++;
+                sm_pair_index_refresh(b, (uint32_t)found);
+            }
             continue;
         }
         if (b->phrase_count < SM_MAX_PHRASES) {
-            sm_phrase *ph = &b->phrases[b->phrase_count++];
+            sm_phrase *ph = &b->phrases[b->phrase_count];
             ph->w[0] = a;
             ph->w[1] = c;
             ph->w[2] = d;
             ph->count = 1;
+            sm_phrase_index_add(b, b->phrase_count);
+            b->phrase_count++;
         }
     }
 }
 
-/* Best continuation of the pair (a, c): exact trigram first, then any phrase
- * starting with a, then a causal rule. Purely learned associations. A phrase
- * heard more than once is a habit, not a coincidence, so fluent speech asks
- * for those first. */
-static int sm_phrase_next_min(const sm_brain *b, uint32_t a, uint32_t c, uint32_t min_count,
+/* Best continuation of the pair (a, c). A phrase heard more than once is a
+ * habit, not a coincidence, so fluent speech asks for those first; the pair
+ * table already holds the loudest one for that key. */
+static int sm_phrase_next_min(sm_brain *b, uint32_t a, uint32_t c, uint32_t min_count,
                               uint32_t *out) {
-    uint32_t i, best = 0;
-    for (i = 0; i < b->phrase_count; i++) {
-        const sm_phrase *p = &b->phrases[i];
-        if (p->w[0] == a && p->w[1] == c && p->count >= min_count && p->count > best) {
-            best = p->count;
+    uint32_t i, probes = 0;
+    sm_phrase_index_ensure(b);
+    i = sm_pair_slot(a, c);
+    while (probes++ < SM_PAIR_INDEX) {
+        uint32_t slot = b->pair_index[i];
+        const sm_phrase *p;
+        if (!slot) return 0;
+        p = &b->phrases[slot - 1u];
+        if (p->w[0] == a && p->w[1] == c) {
+            if (p->count < min_count) return 0;
             *out = p->w[2];
+            return 1;
         }
+        i = (i + 1u) & (SM_PAIR_INDEX - 1u);
     }
-    if (best) return 1;
     return 0;
 }
 
-static int sm_phrase_next(const sm_brain *b, uint32_t a, uint32_t c, uint32_t *out) {
+static int sm_phrase_next(sm_brain *b, uint32_t a, uint32_t c, uint32_t *out) {
     return sm_phrase_next_min(b, a, c, 1, out);
 }
 
-static int sm_phrase_start(const sm_brain *b, uint32_t a, uint32_t *out) {
-    uint32_t i, best = 0;
-    for (i = 0; i < b->phrase_count; i++) {
-        const sm_phrase *p = &b->phrases[i];
-        if (p->w[0] == a && p->count > best) {
+/* The word that most often follows `a`, in either position. */
+static int sm_phrase_start(sm_brain *b, uint32_t a, uint32_t *out) {
+    uint32_t i, best = 0, word = 0;
+    sm_phrase_index_ensure(b);
+    for (i = b->head0[a]; i; i = b->phrases[i - 1u].link0) {
+        const sm_phrase *p = &b->phrases[i - 1u];
+        if (p->count > best) {
             best = p->count;
-            *out = p->w[1];
+            word = p->w[1];
         }
     }
+    if (best) *out = word;
     return best ? 1 : 0;
 }
 
 /* Any learned phrase in which `cur` appears: continue with its neighbour. */
-static int sm_phrase_follow(const sm_brain *b, uint32_t cur, uint32_t *out) {
-    uint32_t i, best = 0;
-    for (i = 0; i < b->phrase_count; i++) {
-        const sm_phrase *p = &b->phrases[i];
-        if (p->w[0] == cur && p->count > best) {
+static int sm_phrase_follow(sm_brain *b, uint32_t cur, uint32_t *out) {
+    uint32_t i, best = 0, word = 0;
+    sm_phrase_index_ensure(b);
+    for (i = b->head0[cur]; i; i = b->phrases[i - 1u].link0) {
+        const sm_phrase *p = &b->phrases[i - 1u];
+        if (p->count > best) {
             best = p->count;
-            *out = p->w[1];
-        } else if (p->w[1] == cur && p->count > best) {
-            best = p->count;
-            *out = p->w[2];
+            word = p->w[1];
         }
     }
+    for (i = b->head1[cur]; i; i = b->phrases[i - 1u].link1) {
+        const sm_phrase *p = &b->phrases[i - 1u];
+        if (p->count > best) {
+            best = p->count;
+            word = p->w[2];
+        }
+    }
+    if (best) *out = word;
     return best ? 1 : 0;
 }
 
@@ -1214,15 +1337,25 @@ static void sm_emit_word(const sm_brain *b, uint32_t id, int glyph_style, sm_buf
 /* Two concepts count as linked when the seed has heard them together, in a
  * learned phrase or a causal rule. Topping a clause up with an unlinked word
  * is what turns a sentence into word salad. */
-static int sm_linked(const sm_brain *b, uint32_t a, uint32_t c) {
+static int sm_linked(sm_brain *b, uint32_t a, uint32_t c) {
     uint32_t i;
     if (a == c) return 1;
-    for (i = 0; i < b->phrase_count; i++) {
-        const sm_phrase *p = &b->phrases[i];
-        if ((p->w[0] == a && p->w[1] == c) || (p->w[1] == a && p->w[2] == c) ||
-            (p->w[0] == a && p->w[2] == c) || (p->w[0] == c && p->w[1] == a) ||
-            (p->w[1] == c && p->w[2] == a) || (p->w[0] == c && p->w[2] == a))
-            return 1;
+    sm_phrase_index_ensure(b);
+    for (i = b->head0[a]; i; i = b->phrases[i - 1u].link0) {
+        const sm_phrase *p = &b->phrases[i - 1u];
+        if (p->w[1] == c || p->w[2] == c) return 1;
+    }
+    for (i = b->head1[a]; i; i = b->phrases[i - 1u].link1) {
+        const sm_phrase *p = &b->phrases[i - 1u];
+        if (p->w[2] == c) return 1;
+    }
+    for (i = b->head0[c]; i; i = b->phrases[i - 1u].link0) {
+        const sm_phrase *p = &b->phrases[i - 1u];
+        if (p->w[1] == a || p->w[2] == a) return 1;
+    }
+    for (i = b->head1[c]; i; i = b->phrases[i - 1u].link1) {
+        const sm_phrase *p = &b->phrases[i - 1u];
+        if (p->w[2] == a) return 1;
     }
     for (i = 0; i < b->meta.rule_count && i < SM_MAX_RULES; i++) {
         const sm_rule *r = &b->rules[i];
@@ -1384,9 +1517,40 @@ static int sm_recent_uses(const sm_brain *b, uint32_t id) {
 /* The next word of a clause: a learned trigram first, then any phrase the
  * seed has heard, then a causal rule. Off-topic content words are refused,
  * so a clause cannot drift into an unrelated noun. */
-static uint32_t sm_pick_next(const sm_brain *b, const sm_point *topic, float gate, uint32_t prev,
+/* A bitmap of every word the seed has seen in the same phrase or rule as one
+ * given word: the adjacency question asked once per clause instead of once
+ * per candidate. */
+static uint8_t g_link_mask[(SM_MAX_LEXICON + 7u) / 8u];
+
+static void sm_link_mask_build(sm_brain *b, uint32_t anchor) {
+    uint32_t i;
+    memset(g_link_mask, 0, sizeof(g_link_mask));
+    for (i = b->head0[anchor]; i; i = b->phrases[i - 1u].link0) {
+        const sm_phrase *p = &b->phrases[i - 1u];
+        g_link_mask[p->w[1] >> 3] |= (uint8_t)(1u << (p->w[1] & 7u));
+        g_link_mask[p->w[2] >> 3] |= (uint8_t)(1u << (p->w[2] & 7u));
+    }
+    for (i = b->head1[anchor]; i; i = b->phrases[i - 1u].link1) {
+        const sm_phrase *p = &b->phrases[i - 1u];
+        g_link_mask[p->w[0] >> 3] |= (uint8_t)(1u << (p->w[0] & 7u));
+        g_link_mask[p->w[2] >> 3] |= (uint8_t)(1u << (p->w[2] & 7u));
+    }
+    for (i = 0; i < b->meta.rule_count && i < SM_MAX_RULES; i++) {
+        const sm_rule *r = &b->rules[i];
+        if (!r->alive) continue;
+        if (r->cause == anchor) g_link_mask[r->effect >> 3] |= (uint8_t)(1u << (r->effect & 7u));
+        else if (r->effect == anchor) g_link_mask[r->cause >> 3] |= (uint8_t)(1u << (r->cause & 7u));
+    }
+}
+
+static int sm_link_mask_has(uint32_t id) {
+    return (g_link_mask[id >> 3] >> (id & 7u)) & 1u;
+}
+
+static uint32_t sm_pick_next(sm_brain *b, const sm_point *topic, float gate, uint32_t prev,
                              uint32_t cur, const uint32_t *used, int nused, int has_verb) {
     uint32_t i, best = 0, last_content = 0, probe = 0;
+    int pass, has_phrase_bridge = 0, has_rule_bridge = 0;
     float best_score = -1e9f;
     /* The last word of substance in this clause. Glue may bridge two ideas;
      * a content word may only follow one it is causally or phrasally tied to,
@@ -1396,8 +1560,20 @@ static uint32_t sm_pick_next(const sm_brain *b, const sm_point *topic, float gat
             last_content = used[i];
             break;
         }
-    for (i = 0; i < b->phrase_count; i++) {
-        const sm_phrase *p = &b->phrases[i];
+    /* Only phrases that mention `cur` can continue it, and those are filed
+     * under its two buckets, so a clause costs its own length, not the size
+     * of the phrase memory. */
+    sm_phrase_index_ensure(b);
+    /* Whether a candidate may follow the last word of substance does not
+     * depend on the candidate's score, so the co-occurrence map is built once
+     * per call instead of rescanning buckets for every phrase. */
+    if (last_content) sm_link_mask_build(b, last_content);
+    has_phrase_bridge = last_content && sm_phrase_next(b, last_content, cur, &probe);
+    has_rule_bridge = last_content && sm_rule_next(b, last_content, &probe);
+    for (pass = 0; pass < 2; pass++) {
+      for (i = pass ? b->head1[cur] : b->head0[cur]; i;
+           i = pass ? b->phrases[i - 1u].link1 : b->phrases[i - 1u].link0) {
+        const sm_phrase *p = &b->phrases[i - 1u];
         uint32_t cand;
         float score;
         int role, j, seen = 0;
@@ -1427,9 +1603,8 @@ static uint32_t sm_pick_next(const sm_brain *b, const sm_point *topic, float gat
         role = sm_lex_role(b, cand);
         if (role != SM_ROLE_HUB) {
             if (sm_dist(&b->lex[cand].pos, topic) > gate) continue;
-            if (last_content && cand != last_content && !sm_linked(b, last_content, cand) &&
-                !sm_phrase_next(b, last_content, cur, &probe) &&
-                !sm_rule_next(b, last_content, &probe))
+            if (last_content && cand != last_content && !sm_link_mask_has(cand) &&
+                !has_phrase_bridge && !has_rule_bridge)
                 score -= 2.2f;
         } else {
             score += 0.12f;
@@ -1442,6 +1617,7 @@ static uint32_t sm_pick_next(const sm_brain *b, const sm_point *topic, float gat
             best_score = score;
             best = cand;
         }
+      }
     }
     if (!best && !has_verb) {
         uint32_t r = 0;
@@ -2551,7 +2727,7 @@ int sm_perceive(sm_brain *b, const char *text, sm_result *out) {
 /* How much of a passage is new to the seed: words it has never held, or has
  * held only once or twice. Read before interning, so it is not inflated by
  * the act of reading. */
-float sm_novelty(const sm_brain *b, const char *text) {
+float sm_novelty(sm_brain *b, const char *text) {
     char words[128][32];
     int ids[128];
     int nw = sm_tokenize(text, words, 128), i, novel_w = 0, novel_p = 0, pairs = 0;
@@ -2565,20 +2741,15 @@ float sm_novelty(const sm_brain *b, const char *text) {
      * is familiar: "the robin carried the ladder" is not the same experience
      * as "the robin carried the bench", and the seed should notice. */
     for (i = 1; i < nw; i++) {
-        int j, seen = 0;
+        int seen = 0;
         pairs++;
         if (ids[i - 1] <= 0 || ids[i] <= 0) {
             novel_p++;
             continue;
         }
-        for (j = 0; j < (int)b->phrase_count; j++) {
-            const sm_phrase *p = &b->phrases[j];
-            if ((p->w[0] == (uint32_t)ids[i - 1] && p->w[1] == (uint32_t)ids[i]) ||
-                (p->w[1] == (uint32_t)ids[i - 1] && p->w[2] == (uint32_t)ids[i])) {
-                seen = 1;
-                break;
-            }
-        }
+        /* A pairing is familiar when it closes a known trigram in either
+         * direction; both lookups are O(1) through the phrase index. */
+        seen = sm_pair_known(b, (uint32_t)ids[i - 1], (uint32_t)ids[i]);
         if (!seen) novel_p++;
     }
     return 0.45f * ((float)novel_w / (float)nw) +
@@ -2607,11 +2778,16 @@ int sm_absorb(sm_brain *b, const char *text, int *new_lex, int *new_phrases) {
     sm_syntax_observe(b, text, ids, n);
     b->meta.absorbed_docs++;
     b->meta.absorbed_tokens += (uint32_t)n;
-    /* Background language still grows the seed, but a quarter as fast per
-     * token: what it attends to should always outweigh what it overhears. */
+    /* Immersion builds the map at the same rate attention does, because most
+     * of a life is lived in the background: if only spiking passages grew the
+     * seed, a familiar world would slow it twenty-fold. What it attends to
+     * still outweighs what it overhears per token, never per second. */
     sm_grow_params(b, (uint64_t)n * (SM_GROWTH_PER_TOKEN / 2) +
-                          (uint64_t)((double)b->meta.params * sm_growth_rate(b) * 0.5) +
+                          (uint64_t)((double)b->meta.params * sm_growth_rate(b)) +
                           (uint64_t)(b->meta.lex_count - before_lex) * 32ull);
+    /* Time passes in the background too. */
+    b->meta.sleep_pressure += sleep_gain(b) * SM_SLEEP_READ * 0.5f;
+    if (b->meta.sleep_pressure > 1.0f) b->meta.sleep_pressure = 1.0f;
     if (new_lex) *new_lex = (int)(b->meta.lex_count - before_lex);
     if (new_phrases) *new_phrases = (int)(b->phrase_count - before_ph);
     return n;

@@ -224,8 +224,42 @@ static void sm_harm_anchor(const sm_brain *b, uint64_t h, sm_point *out) {
 }
 
 /* --------------------------------------------------------------- lexicon */
+/* Open addressing over the lexeme hashes. The index is derived state: it is
+ * rebuilt whenever the lexicon changes shape (a word interned or recycled),
+ * and a lookup against a stale index falls back to the exact scan rather than
+ * ever answering from a moved entry. */
+static uint32_t sm_lex_slot(uint64_t hash) {
+    return (uint32_t)(hash ^ (hash >> 32)) & (SM_LEX_INDEX - 1u);
+}
+
+void sm_lex_index_sync(sm_brain *b) {
+    uint32_t i;
+    if (b->lex_index_n == b->meta.lex_count && b->lex_index_rec == b->meta.lex_recycled)
+        return;
+    memset(b->lex_index, 0, sizeof(b->lex_index));
+    for (i = 1; i < b->meta.lex_count && i < SM_MAX_LEXICON; i++) {
+        uint32_t j, probes = 0;
+        if (!b->lex[i].alive) continue;
+        j = sm_lex_slot(b->lex[i].hash);
+        while (probes++ < SM_LEX_INDEX && b->lex_index[j]) j = (j + 1u) & (SM_LEX_INDEX - 1u);
+        if (!b->lex_index[j]) b->lex_index[j] = i + 1u;
+    }
+    b->lex_index_n = b->meta.lex_count;
+    b->lex_index_rec = b->meta.lex_recycled;
+}
+
 int sm_lex_find(const sm_brain *b, uint64_t hash) {
     uint32_t i;
+    if (b->lex_index_n == b->meta.lex_count && b->lex_index_rec == b->meta.lex_recycled) {
+        uint32_t j = sm_lex_slot(hash), probes = 0;
+        while (probes++ < SM_LEX_INDEX) {
+            uint32_t slot = b->lex_index[j];
+            if (!slot) return -1;
+            if (b->lex[slot - 1u].alive && b->lex[slot - 1u].hash == hash) return (int)(slot - 1u);
+            j = (j + 1u) & (SM_LEX_INDEX - 1u);
+        }
+        return -1;
+    }
     for (i = 0; i < b->meta.lex_count && i < SM_MAX_LEXICON; i++)
         if (b->lex[i].alive && b->lex[i].hash == hash) return (int)i;
     return -1;
@@ -660,6 +694,7 @@ int sm_mentalese_encode(sm_brain *b, const char *text, int *ids, int max_ids) {
     char words[128][32];
     int nw = sm_tokenize(text, words, 128);
     int i, n = 0;
+    sm_lex_index_sync(b);
     for (i = 0; i < nw && n < max_ids; i++)
         ids[n++] = sm_lex_intern(b, words[i]);
     if (n == 0 && max_ids > 0) ids[n++] = 0;

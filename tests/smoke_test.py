@@ -834,6 +834,97 @@ def main() -> int:
             except subprocess.TimeoutExpired:
                 server3.kill()
 
+        print("\n\033[1m11d. the whole 1x arc, driven tick for tick\033[0m")
+        # The live stall: a newborn routed ~99% of the world into background
+        # absorption, and only conscious steps grew it, so 15 minutes bought
+        # 40M. This drives the real engine exactly the way the server does --
+        # ten passages and one contemplation per half-second tick -- and times
+        # the womb itself.
+        sys.path.insert(0, str(ROOT / "server"))
+        import pathway as pathway_mod  # noqa: E402  (real corpora, no mocks)
+
+        arc_state = RUNTIME / "arc.mmap"
+        arc_state.unlink(missing_ok=True)
+        core_proc = subprocess.Popen(
+            [str(CORE), "--state", str(arc_state), "--serve"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+
+        def arc_call(**kw):
+            core_proc.stdin.write(json.dumps(kw) + "\n")
+            core_proc.stdin.flush()
+            return json.loads(core_proc.stdout.readline())
+
+        try:
+            arc_call(cmd="setparams", params=1_000_000)
+            st = {"params": 1_000_000, "x_params": 50 * 10**9, "y_params": 10**12,
+                  "xy_params": 5 * 10**12, "lex_count": 0, "curiosity": 0.5,
+                  "free_energy": 0.3, "focus": [], "stage": 0}
+            window, focus, absorb = [], 0, 0
+            tick, exit_tick = 0, None
+            while tick < int(40 * 60 * 2) and exit_tick is None:
+                for i in range(10):
+                    doc = pathway_mod.choose(st, window, rng_seed=tick * 10 + i,
+                                             library=None)
+                    pathway_mod.remember(window, pathway_mod.fingerprint(doc["text"]))
+                    r = arc_call(cmd="ingest", text=doc["text"], bias=-0.3)
+                    if r.get("mode") == "focus":
+                        focus += 1
+                    else:
+                        absorb += 1
+                    st["params"] = int(r.get("params", st["params"]))
+                arc_call(cmd="contemplate")
+                snap = arc_call(cmd="status")
+                st.update(params=int(snap["params"]), stage=int(snap["stage"]),
+                          lex_count=int(snap["lex_count"]),
+                          curiosity=float(snap["curiosity"]),
+                          free_energy=float(snap["free_energy"]))
+                if float(snap["sleep_pressure"]) >= 0.995:
+                    arc_call(cmd="sleep")
+                tick += 1
+                if st["params"] >= 50 * 10**9:
+                    exit_tick = tick
+            minutes = (exit_tick or tick) / 120.0
+            check("the womb is left inside the arc (50B reached)", exit_tick is not None,
+                  f"{st['params'] / 1e9:.1f}B after {minutes:.1f} min")
+            check("1x reaches 50B in 15-20 minutes", 15.0 <= minutes <= 20.0,
+                  f"{minutes:.1f} min")
+            share = focus / max(1, focus + absorb)
+            check("attention is punctuated, not exhausted (15-25%)",
+                  0.15 <= share <= 0.25, f"{share:.0%} conscious")
+            check("background immersion still grows the seed",
+                  absorb > 0 and st["params"] > 1_000_000, f"{absorb} absorbed")
+        finally:
+            try:
+                core_proc.stdin.write('{"cmd":"quit"}\n')
+                core_proc.stdin.flush()
+                core_proc.wait(timeout=5)
+            except Exception:
+                core_proc.kill()
+
+        print("\n\033[1m11e. every living world region can be opened\033[0m")
+        client.req("POST", f"/api/seeds/{sid}/advance", {"params": 2 * 10**12})
+        for region in ("nursery", "backyard", "open_world", "unbounded"):
+            # The global route reads the first seed unless one is named, and
+            # this suite keeps several; name the seed the arc just grew.
+            code, rv = client.req("GET", f"/api/world/regions/{region}?limit=5&seed={sid}")
+            check(f"{region} opens with its passages",
+                  code == 200 and rv.get("id") == region
+                  and isinstance(rv.get("passages"), list) and bool(rv["passages"]),
+                  f"HTTP {code}, {len(rv.get('passages') or [])} passages")
+            if rv.get("passages"):
+                first = rv["passages"][0]
+                check(f"{region} passages carry what the explorer shows",
+                      bool(first.get("title")) and bool(first.get("text"))
+                      and first.get("region", region) == region
+                      and "depth" in first,
+                      f"{first.get('title', '')[:40]}")
+        code, rv = client.req("GET", f"/api/seeds/{sid}/world/regions/nursery?limit=3")
+        check("the per-seed region route answers too",
+              code == 200 and len(rv.get("passages") or []) > 0, f"HTTP {code}")
+        check("the explorer separates visits from background hearing",
+              "visited" in rv and "absorbed" in rv and "recent" in rv,
+              f"{rv.get('visited')} attended / {rv.get('absorbed')} background")
+
         print("\n\033[1m12. proprioception, bond and autonomous invention\033[0m")
         client.req("POST", f"/api/seeds/{sid}/advance", {"params": 15 * 10**12})
         code, bond = client.req("POST", f"/api/seeds/{sid}/bond", {"callsign": "Ada"})

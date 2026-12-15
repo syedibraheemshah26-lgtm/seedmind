@@ -30,6 +30,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+import fsutil
+
 TIER_LOCKED = "locked"
 TIER_SANDBOX = "sandbox"
 TIER_OPEN = "open"
@@ -235,9 +237,7 @@ class Organs:
         return {"organs": [], "trust": dict(DEFAULT_TRUST), "forged": 0, "runs": 0}
 
     def save(self) -> None:
-        tmp = self.manifest_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.data, indent=2, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(self.manifest_path)
+        fsutil.atomic_write_json(self.manifest_path, self.data)
 
     def _ensure_builtins(self) -> None:
         names = {o["name"] for o in self.data["organs"]}

@@ -369,11 +369,13 @@
         <div class="panel">
           <div class="panel-head"><h3>Mentalese lexicon</h3><span class="muted">self-invented</span></div>
           <ul id="lexicon" class="lexicon"></ul>
+          <button id="lex-more" class="btn ghost small hidden" type="button">Load more</button>
         </div>
 
         <div class="panel">
           <div class="panel-head"><h3>Autonomous choices</h3><span class="muted">topics vs. refusals</span></div>
           <ul id="choices" class="choices"></ul>
+          <button id="choices-more" class="btn ghost small hidden" type="button">Load more</button>
         </div>
       </div>
     </section>
@@ -417,6 +419,26 @@
       </div>
     </section>
   </main>
+</div>
+<div id="region-drawer" class="drawer hidden" role="dialog" aria-modal="true" aria-labelledby="region-title">
+  <div class="drawer-card">
+    <div class="panel-head">
+      <h3><span id="region-icon">🌍</span> <span id="region-title">Region</span></h3>
+      <button id="region-close" class="btn ghost small" type="button">close</button>
+    </div>
+    <p class="muted small" id="region-blurb"></p>
+    <div class="world-meta" id="region-meta"></div>
+    <div class="region-cols">
+      <div>
+        <h4 class="small-head">Passages inside</h4>
+        <ul id="region-passages" class="region-passages"></ul>
+      </div>
+      <div>
+        <h4 class="small-head">How this seed met it</h4>
+        <ul id="region-recent" class="choices"></ul>
+      </div>
+    </div>
+  </div>
 </div>
 <div id="toast" class="toast"></div>
 <script src="app.js"></script>

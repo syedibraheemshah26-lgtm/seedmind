@@ -30,6 +30,9 @@ enum { SM_VALUE_CURIOSITY = 0, SM_VALUE_HONESTY, SM_VALUE_EMPATHY, SM_VALUE_CREA
 #define SM_MAX_EPISODES 16384
 #define SM_MAX_RULES 65536
 #define SM_MAX_PHRASES 65536
+#define SM_PHRASE_INDEX 131072u  /* power of two, 2x the table: ~50% load */
+#define SM_PAIR_INDEX 262144u    /* two pair keys per phrase, same load */
+#define SM_LEX_INDEX 262144u     /* lexicon hash, ~2.6x the table */
 #define SM_MAX_TRACE_IDS 64
 #define SM_GLYPH_CAP 24
 #define SM_GLOSS_CAP 96
@@ -38,7 +41,7 @@ enum { SM_VALUE_CURIOSITY = 0, SM_VALUE_HONESTY, SM_VALUE_EMPATHY, SM_VALUE_CREA
 #define SM_ARENA_MAX (64u * 1024u * 1024u)
 
 #define SM_MAGIC 0x53454544u /* "SEED" */
-#define SM_VERSION 14u
+#define SM_VERSION 17u
 
 /* Four stages: protected womb, early childhood, the self-directed academy,
  * and graduation. Thresholds are x (womb exit), y (academy entry) and xy
@@ -125,6 +128,11 @@ typedef struct {
 typedef struct {
     uint32_t w[3];
     uint32_t count;
+    /* Intrusive bucket links (phrase index + 1, 0 = end). Phrases are filed
+     * under their first and their second word so speech can ask "what
+     * usually follows this word" without scanning the whole table. */
+    uint32_t link0;
+    uint32_t link1;
 } sm_phrase;
 
 typedef struct {
@@ -284,6 +292,7 @@ typedef struct {
     uint32_t last_spikes;
     uint32_t absorbed_docs;       /* passages taken in below the focus threshold */
     uint32_t absorbed_tokens;
+    uint32_t since_focus;         /* background passages since the last spike */
     uint32_t amnesia_cycles;
     uint32_t lex_recycled;
     uint32_t rules_recycled;
@@ -578,6 +587,18 @@ typedef struct {
     uint32_t stage_epoch;     /* increments on every stage crossing */
     sm_seen seen;             /* adaptive visual organ (appended, zero = fresh) */
     sm_syntax syntax;         /* induced grammar (appended, zero = fresh) */
+    /* Open-addressed index over the phrase table, so intake stays O(1) per
+     * trigram instead of scanning 64k phrases for every word it reads. */
+    uint32_t phrase_index[SM_PHRASE_INDEX];
+    uint32_t pair_index[SM_PAIR_INDEX];
+    uint32_t head0[SM_MAX_LEXICON];  /* phrases whose first word is this id */
+    uint32_t head1[SM_MAX_LEXICON];  /* phrases whose second word is this id */
+    uint32_t phrase_index_ready;
+    /* Lexicon hash, derived from the table: rebuilt whenever a word is
+     * interned or recycled, so reading a passage never scans the dictionary. */
+    uint32_t lex_index[SM_LEX_INDEX];
+    uint32_t lex_index_n;
+    uint32_t lex_index_rec;
 } sm_brain;
 
 /* ---- tiny bounded string builder ---------------------------------------- */
@@ -650,6 +671,7 @@ void sm_point_lerp(sm_point *dst, const sm_point *target, float alpha);
 /* ---- mentalese ---------------------------------------------------------- */
 void sm_glyph_for(uint64_t hash, char *out, size_t cap);
 int sm_lex_find(const sm_brain *b, uint64_t hash);
+void sm_lex_index_sync(sm_brain *b);
 int sm_tokenize(const char *text, char out[][32], int max);
 int sm_anchor_value(const char *word);
 void sm_values_setup(sm_brain *b);
@@ -684,7 +706,7 @@ int sm_perceive(sm_brain *b, const char *text, sm_result *out);
  * surge, no reply. Used for the broad background of everyday language. */
 int sm_absorb(sm_brain *b, const char *text, int *new_lex, int *new_phrases);
 /* The share of a passage the seed has not met before. */
-float sm_novelty(const sm_brain *b, const char *text);
+float sm_novelty(sm_brain *b, const char *text);
 void sm_greet(sm_brain *b, sm_result *out);
 void sm_contemplate(sm_brain *b, sm_result *out);
 void sm_sleep(sm_brain *b, sm_result *out);

@@ -20,9 +20,15 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
 
 * `core/seed_core.h` defines one `sm_brain` struct that is memory-mapped
   directly (`core/seed_stream.c`). It must stay under `SM_ARENA_MAX` (64 MB)
-  and currently weighs ~21 MB, inside the 15-80 MB budget that carries the
+  and currently weighs ~42 MB, inside the 15-80 MB budget that carries the
   50B -> 1T -> 15T virtual arc. There is a compile-time size assert; bump `SM_VERSION`
   whenever the struct layout changes so stale arenas are reinitialised.
+* The phrase and lexicon lookups are served by derived indexes living in the
+  arena (`phrase_index`, `pair_index`, `head0`/`head1` buckets, `lex_index`).
+  They are caches, never truth: rebuild them from the tables (`sm_phrase_index_rebuild`,
+  `sm_lex_index_sync`) instead of trusting them, and bound every probe loop so a
+  full table can never spin. Speech used to scan all phrases and all lexemes per
+  word, which is what stalled the arc at ~35B parameters.
 * Fresh arenas are never memset (ftruncate zero-fills them); only version
   mismatches pay the full clear. This keeps startup RSS in the kilobytes.
 * All brain state lives in that struct. Do not add heap pointers to it.
