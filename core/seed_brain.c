@@ -20,6 +20,8 @@
  * and graduation near an hour and a half. Every organic growth term passes
  * through sm_grow_params(), so this one constant sets the whole curve. */
 #define SM_GROWTH_PER_TOKEN 12ull
+/* Average passage length, used to price a sleeping tick's growth. */
+#define SM_PASSAGE_TOKENS 24ull
 
 /* Compounding growth per experienced passage. Growth is proportional to the
  * seed's own size, so the pace is a constant percentage per passage and the
@@ -73,6 +75,47 @@ float sm_sleep_share(const sm_brain *b) {
     if (u < 0.0f) u = 0.0f;
     if (u > 1.0f) u = 1.0f;
     return 0.50f - 0.23f * u;
+}
+
+/* How fast living tires a seed. Sleep pressure is time, not a document count:
+ * a quiet tick is the unit, and a passage adds a fraction of one, so reading
+ * hurries the night along without a corpus deciding when a seed rests. The
+ * rate carries the same share that sizes the night, so a seed that rests half
+ * its life also tires twice as fast as one that rests a quarter. */
+static float sleep_gain(const sm_brain *b) {
+    return 0.035f * (sm_sleep_share(b) / 0.50f);
+}
+#define SM_SLEEP_QUIET 1.00f /* a contemplative tick */
+#define SM_SLEEP_READ  0.10f /* one passage, weighted by what it cost */
+
+/* Growth does not stop when reading does. A sleeping seed is still building:
+ * this advances the ontogenetic clock alone, at the rate a passage-fed tick
+ * would have carried, so a night costs reading but not maturity. Called by the
+ * server once per asleep tick; it never touches sleep pressure, which is what
+ * keeps a night from feeding itself. */
+void sm_mature(sm_brain *b, uint32_t docs) {
+    /* A passage averages about two dozen tokens in this tree, so a night that
+     * carries `docs` passages of growth keeps the same wall-clock pace a day of
+     * reading would have: sleeping costs reading, never maturity. */
+    uint64_t delta = (uint64_t)docs * SM_PASSAGE_TOKENS * SM_GROWTH_PER_TOKEN +
+                     (uint64_t)((double)b->meta.params * sm_growth_rate(b));
+    sm_grow_params(b, delta);
+}
+
+/* Even a blank mind has a resting rhythm: the slow oscillation of an idle
+ * pool. It is what makes a newborn's free energy and curiosity breathe before
+ * it owns a single word, and it dies away as real input takes over. */
+static float resting_breath(const sm_brain *b) {
+    return sinf(0.31f * (float)b->meta.ticks);
+}
+
+/* How excited the liquid pool was on its last run: spikes per neuron. It is
+ * the measured arousal that keeps free energy and curiosity moving instead of
+ * settling into a constant. */
+static float liquid_arousal(const sm_brain *b) {
+    float n = (float)(b->meta.n_neurons + 1);
+    float a = (float)b->meta.last_spikes / n;
+    return a > 1.0f ? 1.0f : a;
 }
 
 /* Consolidation is heavy work for a small brain: sixteen passes in the womb,
@@ -2456,7 +2499,8 @@ int sm_perceive(sm_brain *b, const char *text, sm_result *out) {
     if (b->meta.curiosity > 1.0f) b->meta.curiosity = 1.0f;
     b->meta.energy -= accepted ? 0.006f : 0.012f;
     if (b->meta.energy < 0.05f) b->meta.energy = 0.05f;
-    b->meta.sleep_pressure += 0.0018f + 0.0060f * fe;
+    /* Sleep pressure accrues with time and with what the passage cost. */
+    b->meta.sleep_pressure += sleep_gain(b) * SM_SLEEP_READ * (0.5f + 1.4f * fe);
     if (b->meta.sleep_pressure > 1.0f) b->meta.sleep_pressure = 1.0f;
     sm_refresh_mood(b);
 
@@ -2580,10 +2624,12 @@ int sm_absorb(sm_brain *b, const char *text, int *new_lex, int *new_phrases) {
  * drifts toward reflection. This is why the dials breathe instead of sitting
  * at a floor: the seed is never idle between inputs. */
 void sm_contemplate(sm_brain *b, sm_result *out) {
-    float unresolved = 0.0f, surprise = 0.0f, live, target, fe = b->meta.free_energy;
+    float unresolved = 0.0f, surprise = 0.0f, live, target, arousal;
+    float fe = b->meta.free_energy;
     uint32_t i, ripe = 0;
 
     memset(out, 0, sizeof(*out));
+    arousal = liquid_arousal(b);
     for (i = 0; i < b->meta.rule_count && i < SM_MAX_RULES; i++)
         if (b->rules[i].alive && !b->rules[i].coined && b->rules[i].support >= 2) ripe++;
     if (b->meta.rule_count)
@@ -2595,17 +2641,30 @@ void sm_contemplate(sm_brain *b, sm_result *out) {
             surprise = b->episodes[i].surprise;
     live = (float)b->n_focus / 8.0f;
 
-    target = 0.30f + 0.42f * unresolved + 0.26f * surprise;
+    /* A quiet mind still wanders: with nothing in focus the seed picks one of
+     * its own glyphs and thinks it through. That is why free energy, curiosity
+     * and energy move from birth instead of settling into a constant. */
+    if (!b->n_focus && b->meta.lex_count > 1) {
+        b->focus[0] = (uint32_t)(sm_rand01(&b->meta.rng) *
+                                 (float)(b->meta.lex_count - 1)) + 1u;
+        b->n_focus = 1;
+    }
+
+    target = 0.30f + 0.42f * unresolved + 0.26f * surprise + 0.18f * arousal +
+             0.07f * resting_breath(b);
     if (target > 0.97f) target = 0.97f;
     b->meta.curiosity += 0.22f * (target - b->meta.curiosity);
     if (b->meta.curiosity < 0.18f) b->meta.curiosity = 0.18f;
     if (b->meta.curiosity > 1.0f) b->meta.curiosity = 1.0f;
 
-    target = 0.10f + 0.42f * surprise + 0.20f * (1.0f - live) + 0.10f * unresolved;
+    target = 0.10f + 0.42f * surprise + 0.20f * (1.0f - live) + 0.10f * unresolved +
+             0.16f * arousal + 0.055f * resting_breath(b);
     if (target > 0.85f) target = 0.85f;
     b->meta.free_energy += 0.18f * (target - b->meta.free_energy);
-    b->meta.energy -= 0.0015f;
+    /* Energy breathes: quiet restores it, excitement spends it. */
+    b->meta.energy += 0.020f * ((0.62f + 0.20f * (1.0f - arousal)) - b->meta.energy);
     if (b->meta.energy < 0.05f) b->meta.energy = 0.05f;
+    if (b->meta.energy > 1.0f) b->meta.energy = 1.0f;
 
     if (b->n_focus) {
         int ids[8];
@@ -2614,6 +2673,13 @@ void sm_contemplate(sm_brain *b, sm_result *out) {
         sm_inject(b, ids, k);
         sm_liquid_run(b, &fe);
     }
+    /* Time passes whether or not anything arrives. A tick of living fills a
+     * fixed part of the way to sleep, so a seed with nothing left to read
+     * still grows sleepy instead of stalling short of its first night. */
+    b->meta.sleep_pressure += sleep_gain(b) * SM_SLEEP_QUIET *
+                              (0.85f + 0.45f * b->meta.free_energy);
+    if (b->meta.sleep_pressure > 1.0f) b->meta.sleep_pressure = 1.0f;
+
     b->meta.ticks++;
     sm_refresh_mood(b);
 

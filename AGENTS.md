@@ -295,6 +295,27 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   synaptic decay is normalised by the pass count (`powf(0.997, 1/passes)`), so
   raising the pass count must never stiffen the night — the language tests
   catch it if it does.
+* Sleep pressure is **time, not a document count** (`sleep_gain()`,
+  `SM_SLEEP_QUIET`, `SM_SLEEP_READ`). Every `sm_contemplate` tick advances it,
+  every `sm_perceive` adds a fraction, and the rate carries `sm_sleep_share()`
+  so a seed that rests half its life also tires twice as fast. Never let
+  pressure depend on a corpus being unread: that is exactly how a live seed
+  stalled at 0.40 with no night and no coinage. `tests/test_sleep_biphasic.py`
+  section 5 pins it (two nights inside thirty simulated seconds, from 1M).
+* Free energy, curiosity and energy must breathe from birth: a wandering glyph
+  when `n_focus == 0`, `liquid_arousal()` (measured spikes per neuron) and
+  `resting_breath()` (slow endogenous rhythm) are what keep them moving before
+  the seed owns a word. Removing any of the three pins the numbers to a
+  constant target and the dashboard goes dead.
+* A night still grows the seed. `sm_mature(docs)` is called once per asleep
+  tick by `step()` and carries the growth a feeding tick would have carried
+  (`SM_PASSAGE_TOKENS`), so sleeping costs reading, never maturity. Without it
+  the womb takes twice as long in wall-clock time and the growth-pace check in
+  `smoke_test.py` fails at ~55 min to 50B.
+* `Seed.night_seconds()` is the only place a night's length is computed:
+  `asleep = awake * share / (1 - share)`, nudged by depth and clamped to
+  `NIGHT_MIN..NIGHT_MAX`. Keep the share as the driver, or the rest fraction
+  stops matching `sm_sleep_share()`.
 * `_begin_sleep()` sizes the server-side interval from the awake stretch
   (`asleep = awake * share / (1 - share)`, clamped 0.8-8 s) and returns the
   consolidation payload plus the night shape. The manual sleep action uses it

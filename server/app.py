@@ -69,6 +69,10 @@ CONTOUR_EVERY = float(os.environ.get("SEEDMIND_CONTOUR_EVERY", "10"))
 # Growth pace: the developer loop wakes this often and feeds BATCH * pace
 # passages per wake. 1x is the default and the fast path.
 GROW_TICK_SECONDS = float(os.environ.get("SEEDMIND_TICK", "0.5"))
+# A night is sized from the day it follows: asleep = awake * share / (1 - share),
+# where the share is the core's own sm_sleep_share() (0.50 in the womb, 0.27
+# graduated). The clamp keeps a night visible but never longer than a minute.
+NIGHT_MIN, NIGHT_MAX = 0.8, 30.0
 DEFAULT_PACE = 1.0
 PACE_MIN, PACE_MAX = 0.25, 5.0
 # Seeds created before the arc was rescaled still carry these; migrate them.
@@ -1073,6 +1077,19 @@ class Seed:
             self.sync_from(r)
             return r
 
+    @staticmethod
+    def night_seconds(awake: float, share: float, depth: float) -> float:
+        """How long this night lasts, given the day that just ended.
+
+        The share is what makes a newborn rest half its life and a grown
+        companion a quarter: solving asleep/(awake+asleep) = share gives
+        asleep = awake * share/(1-share). Depth only nudges it, so a hard day
+        is a slightly longer night, never a different proportion."""
+        share = max(0.10, min(0.60, float(share)))
+        seconds = max(0.0, float(awake)) * share / (1.0 - share)
+        seconds *= 0.85 + 0.30 * max(0.0, min(1.0, float(depth)))
+        return max(NIGHT_MIN, min(NIGHT_MAX, seconds))
+
     def _begin_sleep(self, st: dict) -> dict:
         """Consolidate, then hold the seed asleep for a visible interval.
 
@@ -1082,14 +1099,11 @@ class Seed:
         r = self.sleep()
         depth = max(0.0, min(1.0, float(r.get("sleep_depth", 0.25) or 0.25)))
         # A newborn sleeps half its life and an adult a quarter, so the night
-        # is sized from the awake stretch that just ended: asleep = awake *
-        # share / (1 - share). The core reports the share, so waking stretches
-        # lengthen on their own as the seed matures.
+        # is sized from the awake stretch that just ended. The core reports the
+        # share, so waking stretches lengthen on their own as it matures.
         share = max(0.10, min(0.60, float(r.get("sleep_share", 0.35) or 0.35)))
         awake = max(0.0, now() - self._awake_since)
-        seconds = 0.8 + 2.4 * depth
-        seconds = max(seconds, awake * share / (1.0 - share))
-        seconds = max(0.8, min(8.0, seconds))
+        seconds = self.night_seconds(awake, share, depth)
         self._sleep_started = now()
         self._sleep_until = self._sleep_started + seconds
         self._sleep_depth = depth
@@ -1745,8 +1759,12 @@ class Seed:
             if not self.core or not self.core.alive():
                 return
             # Sleep is a real interval, not an instant: while it lasts the seed
-            # reads nothing and the dashboard shows it resting.
+            # reads nothing and the dashboard shows it resting. It keeps
+            # growing, though: an infant builds mostly while asleep, so the
+            # night advances the ontogenetic clock without reading a word.
+            docs = max(1, int(round(BATCH * self.pace_gain(pace))))
             if self._sleep_until > now():
+                self.core.call(cmd="mature", docs=docs)  # type: ignore[union-attr]
                 return
             if self._sleep_until:
                 self._wake_notes.append({"at": now(), "passes": self._sleep_passes,
@@ -1761,7 +1779,6 @@ class Seed:
             self._tick += 1
             if self._tick % 4 == 0:
                 self.sync_proprio()
-            docs = max(1, int(round(BATCH * self.pace_gain(pace))))
             self.feed_auto(docs if stage < 3 else max(1, docs // 4))
             # Between passages the mind keeps moving on its own: one
             # contemplation wave per tick keeps curiosity and free energy live.

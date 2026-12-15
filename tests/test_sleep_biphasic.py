@@ -196,7 +196,7 @@ def main() -> int:
                 check("the seed is visibly asleep", bool(st.get("sleeping")),
                       f"{st.get('sleep_left')}s left")
                 check("the night lasts a visible interval",
-                      0.5 <= float(st.get("sleep_left", 0) or 0) <= 8.5,
+                      0.5 <= float(st.get("sleep_left", 0) or 0) <= 31.0,
                       f"{st.get('sleep_left')}s")
                 code, reply = client.req("POST", f"/api/seeds/{sid}/chat",
                                          {"text": "are you awake?"})
@@ -213,6 +213,71 @@ def main() -> int:
                 server.kill()
     finally:
         core.close()
+
+    print("\n\033[1m5. a newborn actually falls asleep\033[0m")
+    # The live stall: a blank seed read a little, the corpora ran dry, and
+    # nothing advanced sleep pressure any more, so it sat at 0.40 with no
+    # night and no coinage. Ticks are simulated at the server's own rate.
+    TICK_HZ = 2.0
+    for params, label in ((1_000_000, "1M"), (10_000_000, "10M")):
+        core = Core(RUNTIME / f"newborn-{label}.mmap")
+        try:
+            core.call(cmd="setparams", params=params)
+            pressure, nights = [], 0
+            fe, cur, en = [], [], []
+            first_night_at = None
+            for tick in range(int(30 * TICK_HZ)):
+                core.call(cmd="contemplate")
+                st = core.call(cmd="status")
+                p_now = float(st["sleep_pressure"])
+                pressure.append(p_now)
+                fe.append(float(st["free_energy"]))
+                cur.append(float(st["curiosity"]))
+                en.append(float(st["energy"]))
+                if p_now >= 0.995:
+                    core.call(cmd="sleep")
+                    nights += 1
+                    if first_night_at is None:
+                        first_night_at = tick / TICK_HZ
+            check(f"{label}: a quiet tick alone advances sleep pressure",
+                  pressure[3] > pressure[0] > 0,
+                  f"{pressure[0]:.3f} -> {pressure[3]:.3f}")
+            check(f"{label}: pressure reaches 1.0 within 30 s",
+                  max(pressure) >= 0.999, f"peak {max(pressure):.3f}")
+            check(f"{label}: the first night arrives inside the window",
+                  first_night_at is not None and first_night_at <= 25.0,
+                  f"{first_night_at:.1f}s" if first_night_at is not None else "never")
+            check(f"{label}: at least two nights complete", nights >= 2, f"{nights} nights")
+            for name, series in (("free energy", fe), ("curiosity", cur), ("energy", en)):
+                mean = sum(series) / len(series)
+                var = sum((v - mean) ** 2 for v in series) / len(series)
+                check(f"{label}: {name} breathes from birth", var > 1e-4,
+                      f"var {var:.5f}, {min(series):.3f}-{max(series):.3f}")
+            rising = all(b >= a - 1e-6 for a, b in zip(pressure[:20], pressure[1:21]))
+            check(f"{label}: pressure never stalls while awake", rising,
+                  f"{pressure[0]:.2f} -> {pressure[20]:.2f}")
+        finally:
+            core.close()
+
+    print("\n\033[1m6. the share is the proportion of a life spent asleep\033[0m")
+    sys.path.insert(0, str(ROOT / "server"))
+    import app  # noqa: E402  (the real server module, no mocks)
+
+    for share, want, label in ((0.50, 0.50, "womb"), (0.27, 0.27, "graduated")):
+        awake = 24.0
+        asleep = app.Seed.night_seconds(awake, share, 0.30)
+        got = asleep / (awake + asleep)
+        check(f"{label}: rest is {want:.0%} of the cycle", abs(got - want) < 0.06,
+              f"{got:.0%} ({asleep:.1f}s asleep after {awake:.0f}s awake)")
+    check("a newborn's night is longer than a grown seed's",
+          app.Seed.night_seconds(24.0, 0.50, 0.3) > app.Seed.night_seconds(24.0, 0.27, 0.3),
+          f"{app.Seed.night_seconds(24.0, 0.50, 0.3):.1f}s vs "
+          f"{app.Seed.night_seconds(24.0, 0.27, 0.3):.1f}s")
+    check("a night is never invisible", app.Seed.night_seconds(0.0, 0.5, 0.0) >= 0.8,
+          f"{app.Seed.night_seconds(0.0, 0.5, 0.0):.2f}s")
+    check("a night is never longer than the cap",
+          app.Seed.night_seconds(600.0, 0.5, 1.0) <= 30.0,
+          f"{app.Seed.night_seconds(600.0, 0.5, 1.0):.1f}s")
 
     print("\n" + "-" * 62)
     if FAILS:

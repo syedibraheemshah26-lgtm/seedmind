@@ -1109,6 +1109,16 @@ static int serve(sm_brain *b) {
             cmd_perceive(&sb, b, text, 0);
         } else if (!strcmp(cmd, "contemplate")) {
             cmd_contemplate(&sb, b);
+        } else if (!strcmp(cmd, "mature")) {
+            /* One asleep tick: the seed keeps building while it rests. */
+            double docs = 1;
+            json_get_num(line, "docs", &docs);
+            sm_mature(b, docs > 0 ? (uint32_t)docs : 1u);
+            sm_buf_printf(&sb, "{\"ok\":true,\"params\":%llu,\"stage\":%d,"
+                               "\"sleep_pressure\":%.4f,\"sleep_share\":%.3f}",
+                          (unsigned long long)b->meta.params, (int)b->meta.stage,
+                          (double)b->meta.sleep_pressure,
+                          (double)sm_sleep_share(b));
         } else if (!strcmp(cmd, "sleep")) {
             cmd_sleep(&sb, b);
         } else if (!strcmp(cmd, "greet")) {

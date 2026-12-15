@@ -192,10 +192,16 @@ Nights are biphasic and age-scaled, the way a young brain's are:
 The share is computed from parameter mass in `sm_sleep_share()`, so the awake
 stretch lengthens on its own as the seed matures; the server sizes each night
 from the day that just ended (`asleep = awake · share / (1 − share)`, clamped to
-a visible 0.8–8 s). Within a night, the first block replays and prunes the day's
+a visible 0.8–30 s). Sleep pressure is time, not a document count: every quiet
+tick fills a fixed part of the way to sleep, so a newborn reaches `1.0` in about
+fifteen seconds of waking life and has its first night inside the first minute,
+even when its corpora have run dry. Reading hurries it along, never gates it. Within a night, the first block replays and prunes the day's
 episodes, a quiet gap of pure liquid reflection pulls the value basins back
 toward their identity, and the second block settles the synapses. Total nightly
 decay is invariant to the pass count, so a deeper night is not a harsher one.
+The seed keeps growing while it rests (`sm_mature`): a sleeping tick carries the
+growth a feeding tick would have carried, so a night costs reading, never
+maturity.
 
 ### A voice that grows with the body
 
@@ -217,6 +223,17 @@ same principle: stressed vowels run 110–150 ms, stops 45–75 ms, word pauses
 syllables per second. `plan_ms` estimates the whole utterance with the same
 arithmetic the sample loop uses, and a 327-word pronunciation lexicon keeps
 ordinary sentences spoken rather than spelled.
+
+### A mind that never sits still
+
+`sm_contemplate` is one quiet tick of thought. With nothing in focus the seed
+picks one of its own glyphs and thinks it through, and a slow resting rhythm
+(`resting_breath`) keeps free energy and curiosity breathing from the first
+minute. A blank seed at 1M params already moves between `0.26` and `0.46` free
+energy and `0.26` to `0.67` curiosity across thirty seconds of ticks; energy
+drifts too, restored by quiet and spent by excitement. Nothing here is random
+noise: the wandering glyph is the seed's own, and the arousal term is the
+measured spike rate of its liquid pool.
 
 ### Contemplation between passages
 

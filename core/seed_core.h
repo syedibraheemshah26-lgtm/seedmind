@@ -689,6 +689,8 @@ void sm_greet(sm_brain *b, sm_result *out);
 void sm_contemplate(sm_brain *b, sm_result *out);
 void sm_sleep(sm_brain *b, sm_result *out);
 void sm_grow_params(sm_brain *b, uint64_t delta);
+/* Advance the ontogenetic clock alone: a sleeping seed is still growing. */
+void sm_mature(sm_brain *b, uint32_t docs);
 void sm_update_stage(sm_brain *b);
 uint64_t sm_y_params(const sm_brain *b);
 uint32_t sm_super_k(const sm_brain *b);
