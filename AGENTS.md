@@ -270,6 +270,41 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   and would swallow the first interruption.
 * `sm_tract_articulation()` is recomputed in `sm_voice_begin()`. Caching it in
   the tract makes a seed that just grew keep cooing.
+* The formant table in `SM_PH` holds **adult** loci; `phon_targets()` multiplies
+  every F1-F4 and glide by `t->scale` from `sm_tract_scale()`. Never bake age
+  into the table, and never scale only some of them, or a young seed's voice
+  splits into a child's vowel over an adult's consonant.
+* The source is an LF glottal flow derivative (`lf_source()`), continuous in
+  value with a closed phase that radiates nothing. Do not replace it with an
+  impulse or a naive saw: `tests/test_voice.py` checks that the harmonics roll
+  off monotonically and that the largest sample-to-sample step stays under 60%
+  of the peak.
+* Pacing lives in three places that must stay consistent: `SM_PH[].dur` (adult
+  segment lengths), the stress multiplier in `phon_targets()`, and
+  `word_gap`/`clause_gap` set in `sm_voice_begin()`. `tract_estimate()` repeats
+  the sample loop's arithmetic on a copy to report `plan_ms`; if you change one
+  side, change the other or the estimate drifts from the render.
+* Punctuation never reaches the phoneme pass. `tract_punctuation()` fills
+  `tract.punct[]` per plan glyph, and the gap after a word's last phoneme reads
+  it. A mismatch between the word count and the plan zeroes the array, so a
+  partially encoded utterance degrades to plain word gaps.
+* Sleep is **biphasic and age-scaled**: `sm_sleep_share()` (0.50 in the womb,
+  0.27 graduated) and `sm_sleep_passes()` (16 -> 8) drive
+  `sleep_replay_pass()` (block 1), `sleep_contemplation_gap()` (the quiet gap,
+  value re-anchoring with no input) and the settle loop (block 2). Total nightly
+  synaptic decay is normalised by the pass count (`powf(0.997, 1/passes)`), so
+  raising the pass count must never stiffen the night — the language tests
+  catch it if it does.
+* `_begin_sleep()` sizes the server-side interval from the awake stretch
+  (`asleep = awake * share / (1 - share)`, clamped 0.8-8 s) and returns the
+  consolidation payload plus the night shape. The manual sleep action uses it
+  too, so the dashboard always shows a real night. `wake_for_companion()` ends
+  it early when the user speaks.
+* The chat log appends (`chatMessageNode` + `chatRendered`) instead of
+  rebuilding, and only follows the newest message when `chatStuck()` says the
+  reader is at the bottom. Rebuilding `innerHTML` resets scrollTop and is what
+  made the log snap; `tests/test_ui.py` guards both the geometry and the shape
+  of `renderChat`.
 * Adding fields to `sm_brain` (like `sm_tract`) changes the mmap arena layout:
   bump `SM_VERSION`, or a stale `brain.mmap` is read with the wrong offsets.
 * `sm_reflect_senses()` writes the perception line: coined glyphs, measured

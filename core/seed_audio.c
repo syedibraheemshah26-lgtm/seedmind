@@ -650,47 +650,46 @@ typedef struct {
 
 static const sm_phon SM_PH[PH_COUNT] = {
     /* name   F1    F2    F3    F4    g1    g2   vc    noise  nzHz  nasal  dur    kind */
-    {"_",     500, 1500, 2500, 3500,  500, 1500, 0.00f, 0.00f, 1000, 0.00f, 0.055f, K_SIL},
-    {"P",     400, 1100, 2300, 3400,  400, 1100, 0.00f, 0.95f,  900, 0.00f, 0.085f, K_STOP},
-    {"B",     380, 1050, 2250, 3400,  380, 1050, 1.00f, 0.55f,  800, 0.00f, 0.075f, K_STOP},
-    {"T",     420, 1700, 2600, 3400,  420, 1700, 0.00f, 0.95f, 3600, 0.00f, 0.080f, K_STOP},
-    {"D",     400, 1650, 2550, 3400,  400, 1650, 1.00f, 0.50f, 3000, 0.00f, 0.070f, K_STOP},
-    {"K",     450, 1900, 2500, 3400,  450, 1900, 0.00f, 0.90f, 2200, 0.00f, 0.085f, K_STOP},
-    {"G",     430, 1850, 2450, 3400,  430, 1850, 1.00f, 0.50f, 1800, 0.00f, 0.075f, K_STOP},
-    {"F",     480, 1400, 2400, 3500,  480, 1400, 0.00f, 0.55f, 4200, 0.00f, 0.095f, K_FRIC},
-    {"V",     470, 1350, 2350, 3500,  470, 1350, 1.00f, 0.38f, 3600, 0.00f, 0.080f, K_FRIC},
-    {"TH",    480, 1450, 2500, 3500,  480, 1450, 0.00f, 0.48f, 5200, 0.00f, 0.090f, K_FRIC},
-    {"DH",    470, 1400, 2450, 3500,  470, 1400, 1.00f, 0.32f, 4200, 0.00f, 0.070f, K_FRIC},
-    {"S",     500, 1600, 2600, 3600,  500, 1600, 0.00f, 0.90f, 6200, 0.00f, 0.100f, K_FRIC},
-    {"Z",     490, 1550, 2550, 3600,  490, 1550, 1.00f, 0.55f, 5200, 0.00f, 0.090f, K_FRIC},
-    {"SH",    520, 1800, 2500, 3500,  520, 1800, 0.00f, 0.85f, 3000, 0.00f, 0.105f, K_FRIC},
-    {"ZH",    510, 1750, 2450, 3500,  510, 1750, 1.00f, 0.55f, 2800, 0.00f, 0.095f, K_FRIC},
-    {"HH",    500, 1500, 2500, 3500,  500, 1500, 0.00f, 0.55f, 1600, 0.00f, 0.070f, K_FRIC},
-    {"CH",    500, 1700, 2500, 3500,  500, 1700, 0.00f, 0.85f, 3000, 0.00f, 0.115f, K_STOP},
-    {"JH",    490, 1700, 2450, 3500,  490, 1700, 1.00f, 0.62f, 2600, 0.00f, 0.100f, K_STOP},
-    {"M",     260, 1100, 2200, 3300,  260, 1100, 1.00f, 0.00f, 1000, 1.00f, 0.075f, K_NASAL},
-    {"N",     260, 1600, 2500, 3300,  260, 1600, 1.00f, 0.00f, 1000, 1.00f, 0.070f, K_NASAL},
-    {"NG",    260, 2000, 2600, 3300,  260, 2000, 1.00f, 0.00f, 1000, 1.00f, 0.078f, K_NASAL},
-    {"L",     380, 1300, 2700, 3400,  380, 1300, 1.00f, 0.00f, 1000, 0.18f, 0.070f, K_LIQ},
-    {"R",     440, 1200, 1600, 3300,  440, 1200, 1.00f, 0.00f, 1000, 0.10f, 0.070f, K_LIQ},
-    {"W",     320,  700, 2200, 3200,  320,  700, 1.00f, 0.00f, 1000, 0.00f, 0.060f, K_LIQ},
-    {"Y",     290, 2200, 3000, 3400,  290, 2200, 1.00f, 0.00f, 1000, 0.00f, 0.055f, K_LIQ},
-    {"IY",    270, 2290, 3010, 3500,  300, 2200, 1.00f, 0.00f, 1000, 0.00f, 0.135f, K_VOWEL},
-    {"IH",    390, 1990, 2550, 3400,  400, 1900, 1.00f, 0.00f, 1000, 0.00f, 0.105f, K_VOWEL},
-    {"EH",    530, 1840, 2480, 3400,  540, 1780, 1.00f, 0.00f, 1000, 0.00f, 0.115f, K_VOWEL},
-    {"AE",    660, 1720, 2410, 3400,  640, 1650, 1.00f, 0.00f, 1000, 0.00f, 0.135f, K_VOWEL},
-    {"AA",    730, 1090, 2440, 3400,  700, 1150, 1.00f, 0.00f, 1000, 0.00f, 0.145f, K_VOWEL},
-    {"AO",    570,  840, 2410, 3400,  560,  880, 1.00f, 0.00f, 1000, 0.00f, 0.140f, K_VOWEL},
-    {"UH",    440, 1020, 2240, 3300,  450, 1050, 1.00f, 0.00f, 1000, 0.00f, 0.105f, K_VOWEL},
-    {"UW",    300,  870, 2240, 3300,  320,  900, 1.00f, 0.00f, 1000, 0.00f, 0.125f, K_VOWEL},
-    {"AH",    640, 1190, 2390, 3400,  620, 1250, 1.00f, 0.00f, 1000, 0.00f, 0.095f, K_VOWEL},
-    {"ER",    490, 1350, 1690, 3300,  480, 1400, 1.00f, 0.00f, 1000, 0.00f, 0.120f, K_VOWEL},
-    {"EY",    400, 1900, 2550, 3400,  350, 2250, 1.00f, 0.00f, 1000, 0.00f, 0.150f, K_VOWEL},
-    {"AY",    700, 1200, 2500, 3400,  400, 2100, 1.00f, 0.00f, 1000, 0.00f, 0.155f, K_VOWEL},
-    {"OY",    520,  900, 2400, 3400,  360, 1900, 1.00f, 0.00f, 1000, 0.00f, 0.155f, K_VOWEL},
-    {"OW",    470,  820, 2400, 3400,  340,  900, 1.00f, 0.00f, 1000, 0.00f, 0.150f, K_VOWEL},
-    {"AW",    700, 1100, 2400, 3400,  450,  850, 1.00f, 0.00f, 1000, 0.00f, 0.155f, K_VOWEL},
-};
+    {"_",500, 1500, 2500, 3500, 500, 1500, 0.00f, 0.00f, 1000, 0.00f, 0.100f, K_SIL},
+    {"P",400, 1100, 2300, 3400, 400, 1100, 0.00f, 0.95f, 900, 0.00f, 0.062f, K_STOP},
+    {"B",380, 1050, 2250, 3400, 380, 1050, 1.00f, 0.55f, 800, 0.00f, 0.058f, K_STOP},
+    {"T",420, 1700, 2600, 3400, 420, 1700, 0.00f, 0.95f, 3600, 0.00f, 0.060f, K_STOP},
+    {"D",400, 1650, 2550, 3400, 400, 1650, 1.00f, 0.50f, 3000, 0.00f, 0.055f, K_STOP},
+    {"K",450, 1900, 2500, 3400, 450, 1900, 0.00f, 0.90f, 2200, 0.00f, 0.064f, K_STOP},
+    {"G",430, 1850, 2450, 3400, 430, 1850, 1.00f, 0.50f, 1800, 0.00f, 0.058f, K_STOP},
+    {"F",480, 1400, 2400, 3500, 480, 1400, 0.00f, 0.55f, 4200, 0.00f, 0.085f, K_FRIC},
+    {"V",470, 1350, 2350, 3500, 470, 1350, 1.00f, 0.38f, 3600, 0.00f, 0.072f, K_FRIC},
+    {"TH",480, 1450, 2500, 3500, 480, 1450, 0.00f, 0.48f, 5200, 0.00f, 0.085f, K_FRIC},
+    {"DH",470, 1400, 2450, 3500, 470, 1400, 1.00f, 0.32f, 4200, 0.00f, 0.065f, K_FRIC},
+    {"S",500, 1600, 2600, 3600, 500, 1600, 0.00f, 0.90f, 6200, 0.00f, 0.092f, K_FRIC},
+    {"Z",490, 1550, 2550, 3600, 490, 1550, 1.00f, 0.55f, 5200, 0.00f, 0.085f, K_FRIC},
+    {"SH",520, 1800, 2500, 3500, 520, 1800, 0.00f, 0.85f, 3000, 0.00f, 0.095f, K_FRIC},
+    {"ZH",510, 1750, 2450, 3500, 510, 1750, 1.00f, 0.55f, 2800, 0.00f, 0.088f, K_FRIC},
+    {"HH",500, 1500, 2500, 3500, 500, 1500, 0.00f, 0.55f, 1600, 0.00f, 0.062f, K_FRIC},
+    {"CH",500, 1700, 2500, 3500, 500, 1700, 0.00f, 0.85f, 3000, 0.00f, 0.072f, K_STOP},
+    {"JH",490, 1700, 2450, 3500, 490, 1700, 1.00f, 0.62f, 2600, 0.00f, 0.068f, K_STOP},
+    {"M",260, 1100, 2200, 3300, 260, 1100, 1.00f, 0.00f, 1000, 1.00f, 0.062f, K_NASAL},
+    {"N",260, 1600, 2500, 3300, 260, 1600, 1.00f, 0.00f, 1000, 1.00f, 0.060f, K_NASAL},
+    {"NG",260, 2000, 2600, 3300, 260, 2000, 1.00f, 0.00f, 1000, 1.00f, 0.066f, K_NASAL},
+    {"L",380, 1300, 2700, 3400, 380, 1300, 1.00f, 0.00f, 1000, 0.18f, 0.064f, K_LIQ},
+    {"R",440, 1200, 1600, 3300, 440, 1200, 1.00f, 0.00f, 1000, 0.10f, 0.064f, K_LIQ},
+    {"W",320, 700, 2200, 3200, 320, 700, 1.00f, 0.00f, 1000, 0.00f, 0.058f, K_LIQ},
+    {"Y",290, 2200, 3000, 3400, 290, 2200, 1.00f, 0.00f, 1000, 0.00f, 0.055f, K_LIQ},
+    {"IY",270, 2290, 3010, 3500, 300, 2200, 1.00f, 0.00f, 1000, 0.00f, 0.130f, K_VOWEL},
+    {"IH",390, 1990, 2550, 3400, 400, 1900, 1.00f, 0.00f, 1000, 0.00f, 0.112f, K_VOWEL},
+    {"EH",530, 1840, 2480, 3400, 540, 1780, 1.00f, 0.00f, 1000, 0.00f, 0.118f, K_VOWEL},
+    {"AE",660, 1720, 2410, 3400, 640, 1650, 1.00f, 0.00f, 1000, 0.00f, 0.132f, K_VOWEL},
+    {"AA",730, 1090, 2440, 3400, 700, 1150, 1.00f, 0.00f, 1000, 0.00f, 0.140f, K_VOWEL},
+    {"AO",570, 840, 2410, 3400, 560, 880, 1.00f, 0.00f, 1000, 0.00f, 0.136f, K_VOWEL},
+    {"UH",440, 1020, 2240, 3300, 450, 1050, 1.00f, 0.00f, 1000, 0.00f, 0.112f, K_VOWEL},
+    {"UW",300, 870, 2240, 3300, 320, 900, 1.00f, 0.00f, 1000, 0.00f, 0.124f, K_VOWEL},
+    {"AH",640, 1190, 2390, 3400, 620, 1250, 1.00f, 0.00f, 1000, 0.00f, 0.105f, K_VOWEL},
+    {"ER",490, 1350, 1690, 3300, 480, 1400, 1.00f, 0.00f, 1000, 0.00f, 0.120f, K_VOWEL},
+    {"EY",400, 1900, 2550, 3400, 350, 2250, 1.00f, 0.00f, 1000, 0.00f, 0.140f, K_VOWEL},
+    {"AY",700, 1200, 2500, 3400, 400, 2100, 1.00f, 0.00f, 1000, 0.00f, 0.145f, K_VOWEL},
+    {"OY",520, 900, 2400, 3400, 360, 1900, 1.00f, 0.00f, 1000, 0.00f, 0.145f, K_VOWEL},
+    {"OW",470, 820, 2400, 3400, 340, 900, 1.00f, 0.00f, 1000, 0.00f, 0.142f, K_VOWEL},
+    {"AW",700, 1100, 2400, 3400, 450, 850, 1.00f, 0.00f, 1000, 0.00f, 0.145f, K_VOWEL},};
 
 const char *sm_ph_name(int ph) { return (ph >= 0 && ph < PH_COUNT) ? SM_PH[ph].name : "_"; }
 
@@ -700,6 +699,31 @@ static float tract_noise(uint64_t *r) {
 }
 
 static float tract01(float x) { return x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x); }
+
+/* Liljencrants-Fant glottal flow derivative, the physiological source a real
+ * larynx produces. The flow opens on a slow hump, closes on a sharp negative
+ * lobe, and stays shut for the rest of the period: continuous in value, with
+ * the spectral tilt of a human voice instead of an impulse train's buzz. */
+static float lf_source(float phase) {
+    const float tp = 0.42f;       /* peak flow, as a fraction of the period */
+    const float te = 0.62f;       /* glottal closure instant */
+    if (phase < tp) return 0.60f * sinf(3.14159265f * phase / tp);
+    if (phase < te) return -sinf(3.14159265f * (phase - tp) / (te - tp));
+    return 0.0f;                  /* closed phase: no flow, no excitation */
+}
+
+int sm_glottal_render(float hz, int16_t *out, int max_samples, int rate) {
+    float phase = 0.0f;
+    int i;
+    if (rate <= 0) rate = SM_VOICE_RATE_HZ;
+    if (hz < 40.0f) hz = 220.0f;
+    for (i = 0; i < max_samples; i++) {
+        phase += hz / (float)rate;
+        if (phase >= 1.0f) phase -= floorf(phase);
+        out[i] = (int16_t)(lf_source(phase) * 0.90f * 32767.0f);
+    }
+    return max_samples;
+}
 
 static char tract_lower(char c) { return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c; }
 
@@ -713,16 +737,50 @@ float sm_tract_articulation(const sm_brain *b) {
     return tract01(a);
 }
 
+/* A body grows before a voice does. The tract lengthens with maturity, so
+ * every formant comes down together: a short infant tube rings 35% higher
+ * than an adult's, and the fundamental falls with it. Both curves are read
+ * from the seed's own parameter count, never from a stage switch. */
+float sm_tract_scale(const sm_brain *b) {
+    uint64_t p = b->meta.params;
+    uint64_t x = b->meta.x_params ? b->meta.x_params : 50000000000ull;
+    uint64_t y = sm_y_params(b);
+    float u;
+    if (p < x) {
+        u = (float)((double)p / (double)x);
+        return 1.35f - 0.17f * tract01(u); /* 1.35 coo -> 1.18 at the womb door */
+    }
+    if (p < y) {
+        u = (float)((double)(p - x) / (double)(y - x));
+        return 1.18f - 0.18f * tract01(u); /* childhood shortens toward adult */
+    }
+    return 1.00f;
+}
+
+float sm_tract_base_hz(const sm_brain *b) {
+    uint64_t p = b->meta.params;
+    uint64_t x = b->meta.x_params ? b->meta.x_params : 50000000000ull;
+    uint64_t y = sm_y_params(b);
+    float u;
+    if (p < x) {
+        u = (float)((double)p / (double)x);
+        return 452.0f - 112.0f * tract01(u); /* 452 Hz coo -> 340 Hz toddler */
+    }
+    if (p < y) {
+        u = (float)((double)(p - x) / (double)(y - x));
+        return 340.0f - 112.0f * tract01(u); /* 340 child -> 228 adult */
+    }
+    return 228.0f;
+}
+
 static float tract_base_pitch(const sm_brain *b, float artic) {
-    static const float base[5] = {430.0f, 380.0f, 300.0f, 235.0f, 222.0f};
-    int age = sm_speech_age(b);
     int mood = (int)b->meta.mood_id;
-    float f0 = base[age < 0 ? 0 : age > 4 ? 4 : age];
+    float f0 = sm_tract_base_hz(b);
     if (mood == SM_MOOD_PLAYFUL) f0 *= 1.08f;
     else if (mood == SM_MOOD_FRANK) f0 *= 0.95f;
     else if (mood == SM_MOOD_REFLECTIVE) f0 *= 0.97f;
     if (b->audio.self_pitch > 1.0f) f0 = 0.75f * f0 + 0.25f * b->audio.self_pitch;
-    return f0 * (1.14f - 0.14f * artic);
+    return f0 * (1.06f - 0.06f * artic);
 }
 
 /* --------------------------------------------------- grapheme to phoneme
@@ -793,8 +851,87 @@ static const struct { const char *w; const char *p; } SM_SMALL[] = {
     {"there", "DH EH R"},{"here", "HH IY R"},  {"glad", "G L AE D"},
     {"friend", "F R EH N D"}, {"good", "G UH D"}, {"see", "S IY"},
     {"love", "L AH V"},  {"thank", "TH AE NG K"}, {"saw", "S AO"},
+    {"time", "T AY M"}, {"day", "D EY"}, {"night", "N AY T"}, {"life", "L AY F"},
+    {"world", "W ER L D"}, {"mind", "M AY N D"}, {"heart", "HH AA R T"}, {"voice", "V OY S"},
+    {"word", "W ER D"}, {"name", "N EY M"}, {"home", "HH OW M"}, {"house", "HH AW S"},
+    {"room", "R UW M"}, {"door", "D AO R"}, {"light", "L AY T"}, {"sun", "S AH N"},
+    {"moon", "M UW N"}, {"star", "S T AA R"}, {"sky", "S K AY"}, {"rain", "R EY N"},
+    {"wind", "W IH N D"}, {"water", "W AO T ER"}, {"fire", "F AY ER"}, {"earth", "ER TH"},
+    {"tree", "T R IY"}, {"leaf", "L IY F"}, {"flower", "F L AW ER"}, {"bird", "B ER D"},
+    {"fish", "F IH SH"}, {"cat", "K AE T"}, {"dog", "D AO G"}, {"hand", "HH AE N D"},
+    {"eye", "AY"}, {"ear", "IY R"}, {"face", "F EY S"}, {"smile", "S M AY L"},
+    {"laugh", "L AE F"}, {"cry", "K R AY"}, {"sleep", "S L IY P"}, {"dream", "D R IY M"},
+    {"wake", "W EY K"}, {"walk", "W AO K"}, {"run", "R AH N"}, {"sit", "S IH T"},
+    {"stand", "S T AE N D"}, {"open", "OW P AH N"}, {"close", "K L OW Z"}, {"look", "L UH K"},
+    {"listen", "L IH S AH N"}, {"speak", "S P IY K"}, {"say", "S EY"}, {"tell", "T EH L"},
+    {"ask", "AE S K"}, {"answer", "AE N S ER"}, {"think", "TH IH NG K"}, {"know", "N OW"},
+    {"learn", "L ER N"}, {"read", "R IY D"}, {"write", "R AY T"}, {"make", "M EY K"},
+    {"build", "B IH L D"}, {"work", "W ER K"}, {"play", "P L EY"}, {"help", "HH EH L P"},
+    {"share", "SH EH R"}, {"give", "G IH V"}, {"take", "T EY K"}, {"find", "F AY N D"},
+    {"keep", "K IY P"}, {"hold", "HH OW L D"}, {"wait", "W EY T"}, {"stop", "S T AA P"},
+    {"start", "S T AA R T"}, {"grow", "G R OW"}, {"change", "CH EY N J"}, {"move", "M UW V"},
+    {"feel", "F IY L"}, {"want", "W AA N T"}, {"need", "N IY D"}, {"try", "T R AY"},
+    {"hope", "HH OW P"}, {"care", "K EH R"}, {"trust", "T R AH S T"}, {"truth", "T R UW TH"},
+    {"kind", "K AY N D"}, {"gentle", "JH EH N T AH L"}, {"warm", "W AO R M"},
+    {"soft", "S AO F T"}, {"quiet", "K W AY AH T"}, {"small", "S M AO L"}, {"big", "B IH G"},
+    {"new", "N UW"}, {"old", "OW L D"}, {"young", "Y AH NG"}, {"happy", "HH AE P IY"},
+    {"sad", "S AE D"}, {"angry", "AE NG G R IY"}, {"afraid", "AH F R EY D"},
+    {"proud", "P R AW D"}, {"tired", "T AY ER D"}, {"calm", "K AA M"}, {"clear", "K L IY R"},
+    {"bright", "B R AY T"}, {"green", "G R IY N"}, {"blue", "B L UW"}, {"red", "R EH D"},
+    {"white", "W AY T"}, {"black", "B L AE K"}, {"one", "W AH N"}, {"two", "T UW"},
+    {"three", "TH R IY"}, {"four", "F AO R"}, {"five", "F AY V"}, {"six", "S IH K S"},
+    {"seven", "S EH V AH N"}, {"eight", "EY T"}, {"nine", "N AY N"}, {"ten", "T EH N"},
+    {"first", "F ER S T"}, {"last", "L AE S T"}, {"next", "N EH K S T"}, {"again", "AH G EH N"},
+    {"always", "AO L W EY Z"}, {"never", "N EH V ER"}, {"often", "AO F AH N"},
+    {"today", "T AH D EY"}, {"tomorrow", "T AH M AA R OW"}, {"morning", "M AO R N IH NG"},
+    {"evening", "IY V N IH NG"}, {"week", "W IY K"}, {"month", "M AH N TH"}, {"year", "Y IY R"},
+    {"hour", "AW ER"}, {"minute", "M IH N AH T"}, {"moment", "M OW M AH N T"},
+    {"place", "P L EY S"}, {"thing", "TH IH NG"}, {"people", "P IY P AH L"},
+    {"person", "P ER S AH N"}, {"child", "CH AY L D"}, {"mother", "M AH DH ER"},
+    {"father", "F AA DH ER"}, {"family", "F AE M AH L IY"}, {"brother", "B R AH DH ER"},
+    {"sister", "S IH S T ER"}, {"teacher", "T IY CH ER"}, {"student", "S T UW D AH N T"},
+    {"book", "B UH K"}, {"story", "S T AO R IY"}, {"music", "M Y UW Z IH K"},
+    {"song", "S AO NG"}, {"color", "K AH L ER"}, {"shape", "SH EY P"}, {"line", "L AY N"},
+    {"circle", "S ER K AH L"}, {"square", "S K W EH R"}, {"number", "N AH M B ER"},
+    {"count", "K AW N T"}, {"reason", "R IY Z AH N"}, {"idea", "AY D IY AH"},
+    {"question", "K W EH S CH AH N"}, {"problem", "P R AA B L AH M"},
+    {"because", "B IH K AH Z"}, {"before", "B IH F AO R"}, {"after", "AE F T ER"},
+    {"between", "B IH T W IY N"}, {"through", "TH R UW"}, {"without", "W IH DH AW T"},
+    {"around", "AH R AW N D"}, {"under", "AH N D ER"}, {"over", "OW V ER"},
+    {"inside", "IH N S AY D"}, {"outside", "AW T S AY D"}, {"together", "T AH G EH DH ER"},
+    {"alone", "AH L OW N"}, {"maybe", "M EY B IY"}, {"really", "R IY L IY"},
+    {"very", "V EH R IY"}, {"much", "M AH CH"}, {"little", "L IH T AH L"},
+    {"enough", "IH N AH F"}, {"more", "M AO R"}, {"less", "L EH S"}, {"still", "S T IH L"},
+    {"almost", "AO L M OW S T"}, {"only", "OW N L IY"}, {"also", "AO L S OW"},
+    {"just", "JH AH S T"}, {"then", "DH EH N"}, {"now", "N AW"}, {"soon", "S UW N"},
+    {"later", "L EY T ER"}, {"where", "W EH R"}, {"when", "W EH N"}, {"who", "HH UW"},
+    {"which", "W IH CH"}, {"while", "W AY L"}, {"about", "AH B AW T"}, {"above", "AH B AH V"},
+    {"across", "AH K R AO S"}, {"along", "AH L AO NG"}, {"become", "B IH K AH M"},
+    {"begin", "B IH G IH N"}, {"believe", "B IH L IY V"}, {"bring", "B R IH NG"},
+    {"call", "K AO L"}, {"carry", "K AE R IY"}, {"catch", "K AE CH"}, {"choose", "CH UW Z"},
+    {"come", "K AH M"}, {"could", "K UH D"}, {"create", "K R IY EY T"}, {"draw", "D R AO"},
+    {"drink", "D R IH NG K"}, {"drive", "D R AY V"}, {"eat", "IY T"}, {"end", "EH N D"},
+    {"enjoy", "IH N JH OY"}, {"explain", "IH K S P L EY N"}, {"fall", "F AO L"},
+    {"follow", "F AA L OW"}, {"forget", "F ER G EH T"}, {"get", "G EH T"}, {"go", "G OW"},
+    {"hear", "HH IY R"}, {"hurt", "HH ER T"}, {"imagine", "IH M AE JH IH N"},
+    {"leave", "L IY V"}, {"let", "L EH T"}, {"live", "L IH V"}, {"mean", "M IY N"},
+    {"meet", "M IY T"}, {"notice", "N OW T IH S"}, {"offer", "AO F ER"}, {"pay", "P EY"},
+    {"pick", "P IH K"}, {"put", "P UH T"}, {"reach", "R IY CH"},
+    {"remember", "R IH M EH M B ER"}, {"rest", "R EH S T"}, {"return", "R IH T ER N"},
+    {"ride", "R AY D"}, {"rise", "R AY Z"}, {"send", "S EH N D"}, {"show", "SH OW"},
+    {"sing", "S IH NG"}, {"sound", "S AW N D"}, {"stay", "S T EY"}, {"step", "S T EH P"},
+    {"teach", "T IY CH"}, {"touch", "T AH CH"}, {"turn", "T ER N"},
+    {"understand", "AH N D ER S T AE N D"}, {"use", "Y UW Z"}, {"visit", "V IH Z IH T"},
+    {"watch", "W AA CH"}, {"wear", "W EH R"}, {"wonder", "W AH N D ER"}, {"worry", "W ER IY"},
+    {"goodbye", "G UH D B AY"}, {"please", "P L IY Z"}, {"sorry", "S AA R IY"},
+    {"welcome", "W EH L K AH M"}, {"beautiful", "B Y UW T IH F AH L"},
+    {"strong", "S T R AO NG"}, {"safe", "S EY F"}, {"free", "F R IY"}, {"full", "F UH L"},
+    {"empty", "EH M P T IY"}, {"deep", "D IY P"}, {"wide", "W AY D"}, {"slow", "S L OW"},
+    {"fast", "F AE S T"},
 };
 
+/* How many everyday words the tract knows by heart. */
+int sm_pron_lexicon_size(void) { return (int)(sizeof(SM_SMALL) / sizeof(SM_SMALL[0])); }
 static int small_word(const char *w, int n, uint8_t *ph, float *st, int o, int max, float ws) {
     size_t k;
     for (k = 0; k < sizeof(SM_SMALL) / sizeof(SM_SMALL[0]); k++) {
@@ -1058,12 +1195,14 @@ static void phon_targets(sm_brain *b, sm_tract *t, uint8_t ph, float stress) {
         f3 = (1.0f - blend) * P->f3 + blend * N->f3;
         f4 = (1.0f - blend) * P->f4 + blend * N->f4;
     }
-    t->t_f1 = f1;
-    t->t_f2 = f2;
-    t->t_f3 = f3;
-    t->t_f4 = f4;
-    t->g1 = (P->kind == K_VOWEL) ? P->g1 : f1;
-    t->g2 = (P->kind == K_VOWEL) ? P->g2 : f2;
+    /* The table holds adult loci. A shorter tract rings every formant higher,
+     * so one multiplier moves the whole voice from infant to grown-up. */
+    t->t_f1 = f1 * t->scale;
+    t->t_f2 = f2 * t->scale;
+    t->t_f3 = f3 * t->scale;
+    t->t_f4 = f4 * t->scale;
+    t->g1 = ((P->kind == K_VOWEL) ? P->g1 : f1) * t->scale;
+    t->g2 = ((P->kind == K_VOWEL) ? P->g2 : f2) * t->scale;
 
     /* Its own voice borrows the shape of the human prosody it has heard:
      * a wider heard range widens its emphasis, a quicker cadence tightens its
@@ -1093,8 +1232,11 @@ static void phon_targets(sm_brain *b, sm_tract *t, uint8_t ph, float stress) {
     t->kind = P->kind;
     t->voiced_ph = P->voiced > 0.5f ? 1 : 0;
     t->cur_ph = ph;
-    t->seg_len = P->dur * (1.45f - 0.45f * art) * t->pros_pace * (0.85f + 0.35f * stress) *
-                 (1.0f - 0.10f * b->audio.prosody_rich);
+    /* Segment lengths stay near their human values at every age: a coo is
+     * slower through its glides and gaps, not through stretched vowels. */
+    t->seg_len = P->dur * (0.94f + 0.06f * art) * t->pros_pace *
+                 (0.72f + 0.28f * stress) * (1.0f - 0.06f * b->audio.prosody_rich);
+    if (ph == PH_SIL) t->seg_len = t->word_gap; /* silence is the breath between words */
 }
 
 static void tract_next(sm_brain *b, sm_tract *t) {
@@ -1110,6 +1252,7 @@ static void tract_next(sm_brain *b, sm_tract *t) {
         id = t->plan[t->at];
         stress = t->stress[t->at];
         t->at++;
+        t->words++;
         if (id >= b->meta.lex_count) id = 0;
         compile_gloss(b, t, id, stress);
         t->glyphs++;
@@ -1125,6 +1268,7 @@ static void tract_next(sm_brain *b, sm_tract *t) {
         t->ph_at++;
         phon_targets(b, t, ph, stress);
         t->phonemes++;
+        if (SM_PH[ph].kind == K_VOWEL) t->syllables++;
     }
     t->seg_t = 0.0f;
     t->phonating = 1;
@@ -1178,6 +1322,57 @@ void sm_voice_stop(sm_brain *b) {
 
 int sm_voice_active(const sm_brain *b) { return b->tract.active ? 1 : 0; }
 
+/* How long the plan will take, measured on a copy of the tract. The server
+ * paces speech from this and the tests read it, so the estimate has to be the
+ * same arithmetic the sample loop uses. */
+static float tract_estimate(sm_brain *b, const sm_tract *src) {
+    sm_tract t = *src;
+    float total = 0.0f;
+    int i, guard = 0;
+    t.at = 0;
+    t.ph_at = 0;
+    t.n_ph = 0;
+    t.active = 1;
+    t.phonating = 0;
+    while (t.at < t.n_plan && guard++ < SM_VOICE_PLAN * 4) {
+        int id = (int)t.plan[t.at];
+        float stress = t.stress[t.at];
+        int p;
+        t.at++;
+        if (id >= (int)b->meta.lex_count) id = 0;
+        compile_gloss(b, &t, (uint32_t)id, stress);
+        for (i = 0; i < (int)t.n_ph; i++) {
+            phon_targets(b, &t, t.ph[i], t.ph_stress[i]);
+            total += t.seg_len + 0.008f + 0.012f * (1.0f - t.artic);
+        }
+        p = (t.at > 0 && t.at <= SM_VOICE_PLAN) ? (int)t.punct[t.at - 1] : 0;
+        if (p > 1) total += 0.280f + 0.070f * (1.0f - t.artic);
+        else if (p == 1) total += t.clause_gap;
+        else total += t.word_gap;
+    }
+    return total;
+}
+
+/* Which words end a clause. Punctuation never reaches the phoneme pass, so it
+ * is read here, once, into a pause level per plan glyph. */
+static int tract_punctuation(const char *text, uint8_t *punct, int cap) {
+    int i = 0, k = 0, n = (int)strlen(text);
+    while (i < n && k < cap) {
+        char c;
+        while (i < n && !((text[i] >= 'a' && text[i] <= 'z') || (text[i] >= 'A' && text[i] <= 'Z')))
+            i++;
+        if (i >= n) break;
+        while (i < n && ((text[i] >= 'a' && text[i] <= 'z') || (text[i] >= 'A' && text[i] <= 'Z')))
+            i++;
+        while (i < n && (text[i] == ' ' || text[i] == '\t')) i++;
+        c = i < n ? text[i] : '\0';
+        if (c == ',' || c == ';' || c == ':') punct[k] = 1;
+        else if (c == '.' || c == '!' || c == '?') punct[k] = 2;
+        k++;
+    }
+    return k;
+}
+
 int sm_voice_begin(sm_brain *b, const char *text) {
     sm_tract *t = &b->tract;
     int ids[64], n = 0, i, o = 0;
@@ -1202,6 +1397,17 @@ int sm_voice_begin(sm_brain *b, const char *text) {
     }
     if (o == 0) return 0;
     t->n_plan = (uint16_t)o;
+    /* The body sets the voice: tract length, chest and pacing all follow it. */
+    t->scale = sm_tract_scale(b);
+    t->chest_hz = 150.0f * t->scale;
+    t->chest_gain = tract01(0.30f - 0.22f * ((t->scale - 1.0f) / 0.35f));
+    if (t->chest_gain < 0.05f) t->chest_gain = 0.05f;
+    t->word_gap = 0.090f + 0.035f * (1.0f - artic);   /* 90..125 ms between words */
+    t->clause_gap = 0.250f + 0.100f * (1.0f - artic); /* 250..350 ms at a comma */
+    if (text && text[0]) {
+        int pw = tract_punctuation(text, t->punct, SM_VOICE_PLAN);
+        if (pw != (int)t->n_plan) memset(t->punct, 0, sizeof(t->punct));
+    }
     t->active = 1;
     t->phonating = 0;
     t->gap_len = 0.03f;
@@ -1214,6 +1420,7 @@ int sm_voice_begin(sm_brain *b, const char *text) {
     t->amp = 0.3f;
     t->voicing = 1.0f;
     t->last_yield_at = -10.0f;
+    t->plan_ms = tract_estimate(b, t) * 1000.0f; /* seconds -> ms for the UI */
     tract_next(b, t);
     return (int)t->n_plan;
 }
@@ -1238,6 +1445,7 @@ int sm_voice_frame(sm_brain *b, int16_t *out, int max_samples, int *rate) {
     }
     for (i = 0; i < n; i++) {
         float env = 1.0f, u, voic, nz, amp, src, exc, v, vib, jit, shim, f1t, f2t, band, nzr;
+        t->spoken += dt; /* the clock runs through pauses as well as phonemes */
         if (t->yield > 0.0f) {
             t->yield -= dt;
             t->clock += dt;
@@ -1256,7 +1464,22 @@ int sm_voice_frame(sm_brain *b, int16_t *out, int max_samples, int *rate) {
         if (t->seg_t >= t->seg_len) {
             t->phonating = 0;
             t->gap_t = 0.0f;
-            t->gap_len = 0.010f + 0.030f * (1.0f - t->artic);
+            if (t->ph_at >= t->n_ph) {
+                /* The word is over. Breathe between words, rest at punctuation. */
+                int p = (t->at > 0 && t->at <= SM_VOICE_PLAN) ? (int)t->punct[t->at - 1] : 0;
+                if (p > 1) {
+                    t->gap_len = 0.280f + 0.070f * (1.0f - t->artic);
+                    t->clause_gaps++;
+                } else if (p == 1) {
+                    t->gap_len = t->clause_gap;
+                    t->clause_gaps++;
+                } else {
+                    t->gap_len = t->word_gap;
+                    t->word_gaps++;
+                }
+            } else {
+                t->gap_len = 0.008f + 0.012f * (1.0f - t->artic);
+            }
             out[i] = (int16_t)(tract_noise(&t->rng) * 0.004f * 32767.0f);
             continue;
         }
@@ -1316,10 +1539,9 @@ int sm_voice_frame(sm_brain *b, int16_t *out, int max_samples, int *rate) {
         shim = 1.0f + (0.08f - 0.05f * t->artic) * tract_noise(&t->rng);
         t->phase += t->f0 * vib * jit * dt;
         if (t->phase >= 1.0f) t->phase -= floorf(t->phase);
-        src = 2.0f * t->phase - 1.0f;
-        src = src - 0.35f * src * src * src;
-        /* lip radiation: one-pole pre-emphasis lifts F2-F4 back into hearing */
-        exc = src - 0.92f * t->src_prev;
+        src = lf_source(t->phase);
+        /* lip radiation: mild pre-emphasis lifts F2-F4 back into hearing */
+        exc = src - 0.55f * t->src_prev;
         t->src_prev = src;
         src = exc;
 
@@ -1340,6 +1562,10 @@ int sm_voice_frame(sm_brain *b, int16_t *out, int max_samples, int *rate) {
                       300.0f - 120.0f * t->artic, SM_VOICE_RATE_HZ);
         v += resonator(exc, &t->y1[4], &t->y2[4], 260.0f, 200.0f, SM_VOICE_RATE_HZ) *
              t->nasal * 0.35f;
+        /* Subglottal chest: the body under the voice. A grown chest rings;
+         * an infant's hardly does. */
+        v += resonator(exc, &t->y1[6], &t->y2[6], t->chest_hz, 110.0f, SM_VOICE_RATE_HZ) *
+             t->chest_gain;
         v *= 0.70f;
         v = v / (1.0f + fabsf(v));
         v *= env * amp * shim * gain;

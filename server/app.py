@@ -335,6 +335,12 @@ class Seed:
         self._sleep_until = 0.0
         self._sleep_started = 0.0
         self._sleep_depth = 0.0
+        self._sleep_passes = 0
+        self._sleep_blocks = 2
+        self._sleep_gap_ms = 0.0
+        self._sleep_share = 0.35
+        self._awake_since = now()
+        self._wake_notes = []
         self._last_invent = 0.0
         self._last_lex_write = 0.0
         self._tick = 0
@@ -796,8 +802,14 @@ class Seed:
             if r.get("held"):
                 BUS.emit(self.id, "voice", {"held": True})
             else:
+                # The body behind the voice travels with the plan, so the
+                # dashboard can show the tract it is hearing.
                 BUS.emit(self.id, "speech", {"start": True, "plan": int(r.get("plan", 0)),
-                                             "artic": float(r.get("artic", 0) or 0)})
+                                             "artic": float(r.get("artic", 0) or 0),
+                                             "scale": float(r.get("scale", 1.0) or 1.0),
+                                             "f0": float(r.get("f0_base", 0) or 0),
+                                             "plan_ms": float(r.get("plan_ms", 0) or 0),
+                                             "word_gap_ms": float(r.get("word_gap_ms", 0) or 0)})
             return r
 
     def speech_frame(self) -> dict:
@@ -1022,7 +1034,21 @@ class Seed:
             self.sync_from(st)
             return st
 
+    def wake_for_companion(self) -> bool:
+        """Being addressed is reason enough to wake: a companion answers.
+
+        A night that is cut short still consolidated; the remaining interval is
+        simply dropped, and the next tick resumes feeding from the fresh state."""
+        if self._sleep_until <= now():
+            return False
+        self._sleep_until = 0.0
+        self._awake_since = now()
+        BUS.emit(self.id, "wake", {"by": "companion", "passes": self._sleep_passes,
+                                   "gap_ms": round(self._sleep_gap_ms, 1)})
+        return True
+
     def chat(self, text: str) -> dict:
+        self.wake_for_companion()
         with self.lock:
             self.start()
             self.refresh_scaffolding()
@@ -1047,7 +1073,7 @@ class Seed:
             self.sync_from(r)
             return r
 
-    def _begin_sleep(self, st: dict) -> None:
+    def _begin_sleep(self, st: dict) -> dict:
         """Consolidate, then hold the seed asleep for a visible interval.
 
         Depth comes from the mean surprise of the episodes consolidated, so a
@@ -1055,14 +1081,34 @@ class Seed:
         the interval ends."""
         r = self.sleep()
         depth = max(0.0, min(1.0, float(r.get("sleep_depth", 0.25) or 0.25)))
+        # A newborn sleeps half its life and an adult a quarter, so the night
+        # is sized from the awake stretch that just ended: asleep = awake *
+        # share / (1 - share). The core reports the share, so waking stretches
+        # lengthen on their own as the seed matures.
+        share = max(0.10, min(0.60, float(r.get("sleep_share", 0.35) or 0.35)))
+        awake = max(0.0, now() - self._awake_since)
         seconds = 0.8 + 2.4 * depth
+        seconds = max(seconds, awake * share / (1.0 - share))
+        seconds = max(0.8, min(8.0, seconds))
         self._sleep_started = now()
         self._sleep_until = self._sleep_started + seconds
         self._sleep_depth = depth
+        self._sleep_passes = int(r.get("passes", 0) or 0)
+        self._sleep_blocks = int(r.get("blocks", 2) or 2)
+        self._sleep_gap_ms = float(r.get("gap_ms", 0.0) or 0.0)
+        self._sleep_share = share
         self._last_sleep_emit = self._sleep_started
         BUS.emit(self.id, "sleeping", {"seconds": round(seconds, 2),
                                        "depth": round(depth, 3),
+                                       "share": round(share, 3),
+                                       "passes": self._sleep_passes,
+                                       "blocks": self._sleep_blocks,
                                        "coined": r.get("coined_symbols", [])})
+        out = dict(r)
+        out.update({"seconds": round(seconds, 2), "share": round(share, 3),
+                    "blocks": self._sleep_blocks, "passes": self._sleep_passes,
+                    "gap_ms": round(self._sleep_gap_ms, 1)})
+        return out
 
     def sleep(self) -> dict:
         with self.lock:
@@ -1702,6 +1748,10 @@ class Seed:
             # reads nothing and the dashboard shows it resting.
             if self._sleep_until > now():
                 return
+            if self._sleep_until:
+                self._wake_notes.append({"at": now(), "passes": self._sleep_passes,
+                                         "gap_ms": self._sleep_gap_ms})
+                self._awake_since = now()
             self._sleep_until = 0.0
             st = self.core.call(cmd="status")
             self.sync_from(st)
@@ -1806,6 +1856,10 @@ class Seed:
             "sleep_left": round(max(0.0, self._sleep_until - now()), 2),
             "sleep_total": round(max(0.0, self._sleep_until - self._sleep_started), 2),
             "sleep_depth": round(self._sleep_depth, 3),
+            "sleep_passes": self._sleep_passes,
+            "sleep_blocks": self._sleep_blocks,
+            "sleep_gap_ms": round(self._sleep_gap_ms, 1),
+            "sleep_share": round(self._sleep_share, 3),
             "sleep_cycles": int(st.get("sleep_cycles", 0)),
             "wake_cycles": int(st.get("wake_cycles", 0)),
             "ticks": int(st.get("ticks", 0)),
@@ -2227,7 +2281,9 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, r)
             return
         if action == "sleep":
-            self._json(200, seed.sleep())
+            # A night is a lived interval: consolidate, then stay asleep long
+            # enough for the dashboard to show it resting.
+            self._json(200, seed._begin_sleep({}))
             return
         if action == "pace":
             pace = seed.set_pace(body.get("pace", DEFAULT_PACE))

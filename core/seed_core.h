@@ -38,7 +38,7 @@ enum { SM_VALUE_CURIOSITY = 0, SM_VALUE_HONESTY, SM_VALUE_EMPATHY, SM_VALUE_CREA
 #define SM_ARENA_MAX (64u * 1024u * 1024u)
 
 #define SM_MAGIC 0x53454544u /* "SEED" */
-#define SM_VERSION 13u
+#define SM_VERSION 14u
 
 /* Four stages: protected womb, early childhood, the self-directed academy,
  * and graduation. Thresholds are x (womb exit), y (academy entry) and xy
@@ -254,6 +254,9 @@ typedef struct {
     uint64_t ticks;
     uint64_t wake_cycles;
     uint64_t sleep_cycles;
+    uint32_t sleep_passes;    /* consolidation passes in the last night */
+    uint32_t sleep_blocks;    /* consolidation blocks (2 = biphasic) */
+    uint32_t sleep_gap_waves; /* reflection waves in the quiet gap */
     uint64_t params;
     uint64_t x_params;
     uint64_t xy_params;
@@ -313,6 +316,9 @@ typedef struct {
     char intent[16];
     int age;
     float sleep_depth;   /* 0..1: how deep this consolidation was */
+    int sleep_passes;    /* replay/settle passes this night */
+    int sleep_blocks;    /* 2 when the night was biphasic */
+    float sleep_gap_ms;  /* time spent in the quiet contemplation gap */
     float coherence;     /* 0..1: how tightly the reply held its topic */
     int repeats;         /* consecutive duplicate words in the reply */
     char age_name[16];
@@ -508,6 +514,18 @@ typedef struct {
     uint32_t frames, glyphs, interjects, yields, phonemes;
     float last_yield_at;            /* speech clock of the last yield, s */
     uint64_t rng;
+    /* Vocal-tract growth. The formant loci above are adult values; `scale`
+     * is the short-tract multiplier a younger seed applies (1.35 infant ->
+     * 1.00 adult), and `chest_gain` is how much subglottal body rings under
+     * the glottis. Both are set from the seed's own maturity at `begin`. */
+    float scale;
+    float chest_hz, chest_gain;
+    /* Pacing. `word_gap` is the breath between words, `clause_gap` the rest at
+     * punctuation, and the counters are what the dashboard reports. */
+    float word_gap, clause_gap, spoken;
+    uint32_t words, syllables, word_gaps, clause_gaps;
+    float plan_ms;                  /* estimated length of the whole plan */
+    uint8_t punct[SM_VOICE_PLAN];   /* pause after each plan glyph */
     uint8_t active, phonating, question;
 } sm_tract;
 
@@ -714,7 +732,20 @@ int sm_voice_frame(sm_brain *b, int16_t *out, int max_samples, int *rate);
 void sm_voice_interject(sm_brain *b, const uint32_t *ids, int n, float emphasis);
 int sm_voice_active(const sm_brain *b);
 float sm_tract_articulation(const sm_brain *b);
+/* Vocal-tract length multiplier: 1.35 in the womb, 1.18 in childhood, 1.00
+ * once grown. Formant loci and chest resonance follow it. */
+float sm_tract_scale(const sm_brain *b);
+/* The glottal fundamental the tract aims for at this maturity, in Hz. */
+float sm_tract_base_hz(const sm_brain *b);
+/* How much of a life is spent asleep: ~0.50 in the womb, tapering to ~0.27. */
+float sm_sleep_share(const sm_brain *b);
+/* Consolidation passes in one night: 16 in the womb, 8 once graduated. */
+int sm_sleep_passes(const sm_brain *b);
+/* Render the bare LF glottal source (no tract) for inspection and tests. */
+int sm_glottal_render(float hz, int16_t *out, int max_samples, int rate);
 const char *sm_ph_name(int ph);
+/* Size of the built-in English pronunciation lexicon. */
+int sm_pron_lexicon_size(void);
 int sm_voice_ipa(sm_brain *b, const char *text, char *out, int cap);
 uint64_t sm_audio_timbre(const sm_brain *b);
 int sm_audio_synthesize(sm_brain *b, const char *text, int16_t *out, int max_samples, int *rate);

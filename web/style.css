@@ -269,7 +269,14 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
 
 /* ----------------------------------------------------------------- chat */
 .chat-wrap { display: flex; flex-direction: column; height: 100%; max-height: calc(100vh - 92px); }
-.chat-log { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; padding: 4px 2px 12px; }
+.chat-log {
+  flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 12px;
+  padding: 4px 2px 12px;
+  /* Keep the conversation's own momentum: no chaining to the page behind it,
+   * and no snapping when a reply arrives while the reader is further up. */
+  overscroll-behavior: contain;
+  scroll-behavior: auto;
+}
 .msg { max-width: 780px; border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 12px; background: var(--panel); }
 .msg.user { align-self: flex-end; background: #101b26; border-color: #1e3245; }
 .msg.seed { align-self: flex-start; }
