@@ -822,7 +822,8 @@ enum {
     SM_INTENT_CREATIVE,
     SM_INTENT_PERSONAL,
     SM_INTENT_CURIOSITY,
-    SM_INTENT_SELF
+    SM_INTENT_SELF,
+    SM_INTENT_FEELING
 };
 
 static const char *sm_intent_name(int intent) {
@@ -834,6 +835,7 @@ static const char *sm_intent_name(int intent) {
     case SM_INTENT_PERSONAL: return "personal";
     case SM_INTENT_CURIOSITY: return "curiosity";
     case SM_INTENT_SELF: return "self";
+    case SM_INTENT_FEELING: return "feeling";
     default: return "statement";
     }
 }
@@ -856,13 +858,19 @@ static int sm_detect_intent(char words[][32], int nw) {
     static const char *const curiosity[] = {"why", "how", "what", "explain", "understand", "learn",
                                             "science", "curious", "wonder", "question", "know",
                                             "meaning", "puzzle"};
+    static const char *const feeling[] = {"feel", "feeling", "feelings", "mood", "okay", "ok",
+                                          "doing", "happy", "glad", "sad", "tired", "energy",
+                                          "alive", "uneasy", "lonely", "content", "calm"};
     static const char *const self[] = {"yourself", "capabilities", "capability", "state", "status",
                                        "settings", "budget", "disk", "cortex", "organs", "organ",
                                        "configuration", "config", "aware", "conscious",
                                        "parameters", "params", "memory", "environment", "limits",
                                        "unlocked", "stage", "grow"};
     int i;
-    int g = 0, id = 0, mo = 0, cr = 0, pe = 0, cu = 0, se = 0, you = 0, can = 0;
+    int g = 0, id = 0, mo = 0, cr = 0, pe = 0, cu = 0, se = 0, you = 0, can = 0, fl = 0;
+    int asks = nw > 0 && (!strcmp(words[0], "how") || !strcmp(words[0], "are") ||
+                          !strcmp(words[0], "do") || !strcmp(words[0], "does") ||
+                          !strcmp(words[0], "is") || !strcmp(words[0], "was"));
     int first_greet = nw > 0 &&
                       sm_in_set(words[0], greet, sizeof(greet) / sizeof(greet[0]));
 
@@ -874,6 +882,7 @@ static int sm_detect_intent(char words[][32], int nw) {
         if (sm_in_set(words[i], personal, sizeof(personal) / sizeof(personal[0]))) pe = 1;
         if (sm_in_set(words[i], curiosity, sizeof(curiosity) / sizeof(curiosity[0]))) cu = 1;
         if (sm_in_set(words[i], self, sizeof(self) / sizeof(self[0]))) se = 1;
+        if (sm_in_set(words[i], feeling, sizeof(feeling) / sizeof(feeling[0]))) fl = 1;
         if (!strcmp(words[i], "you") || !strcmp(words[i], "your") || !strcmp(words[i], "u") ||
             !strcmp(words[i], "ur"))
             you = 1;
@@ -881,6 +890,9 @@ static int sm_detect_intent(char words[][32], int nw) {
             can = 1;
     }
     if (id) return SM_INTENT_IDENTITY;
+    /* "how are you", "are you feeling good": the seed answers from its own
+     * live state, so this is asked before the moral and personal rules. */
+    if (fl && (you || asks)) return SM_INTENT_FEELING;
     if (se) return SM_INTENT_SELF;
     if (you && can && !cr) return SM_INTENT_SELF;
     if (first_greet) return SM_INTENT_GREET;
@@ -1305,8 +1317,16 @@ static int sm_recent_uses(const sm_brain *b, uint32_t id) {
  * so a clause cannot drift into an unrelated noun. */
 static uint32_t sm_pick_next(const sm_brain *b, const sm_point *topic, float gate, uint32_t prev,
                              uint32_t cur, const uint32_t *used, int nused, int has_verb) {
-    uint32_t i, best = 0;
+    uint32_t i, best = 0, last_content = 0, probe = 0;
     float best_score = -1e9f;
+    /* The last word of substance in this clause. Glue may bridge two ideas;
+     * a content word may only follow one it is causally or phrasally tied to,
+     * so a sentence cannot splice two unrelated stories together. */
+    for (i = (uint32_t)nused; i-- > 0;)
+        if (sm_lex_role(b, used[i]) != SM_ROLE_HUB && used[i] != cur) {
+            last_content = used[i];
+            break;
+        }
     for (i = 0; i < b->phrase_count; i++) {
         const sm_phrase *p = &b->phrases[i];
         uint32_t cand;
@@ -1338,6 +1358,10 @@ static uint32_t sm_pick_next(const sm_brain *b, const sm_point *topic, float gat
         role = sm_lex_role(b, cand);
         if (role != SM_ROLE_HUB) {
             if (sm_dist(&b->lex[cand].pos, topic) > gate) continue;
+            if (last_content && cand != last_content && !sm_linked(b, last_content, cand) &&
+                !sm_phrase_next(b, last_content, cur, &probe) &&
+                !sm_rule_next(b, last_content, &probe))
+                score -= 2.2f;
         } else {
             score += 0.12f;
         }
@@ -1946,6 +1970,28 @@ static int sm_clause_done(sm_brain *b, sm_buf *sb, size_t seg, int minw, int que
  * the thing thought about, then what it does, then what it arrives at, then
  * the causal rule it holds, then a memory, then its own state, then a
  * question back. */
+/* The word the seed has for how it is right now. Chosen from energy, free
+ * energy, harmony and curiosity - the same dials the dashboard shows - so a
+ * feeling answer is a reading of live state, not a script. */
+static const char *sm_state_word(const sm_brain *b) {
+    static const char *const low_energy[] = {"tired", "slow", "quiet"};
+    static const char *const high_fe[] = {"uneasy", "unsettled", "restless"};
+    static const char *const good[] = {"good", "well", "calm"};
+    static const char *const eager[] = {"curious", "eager", "wonder"};
+    static const char *const warm[] = {"warm", "glad", "content"};
+    const char *const *set;
+    int i, n = 3;
+
+    if (b->meta.energy < 0.32f) set = low_energy;
+    else if (b->meta.free_energy > 0.55f) set = high_fe;
+    else if (b->meta.harmony > 0.62f && b->meta.curiosity > 0.55f) set = good;
+    else if (b->meta.curiosity > 0.62f) set = eager;
+    else set = warm;
+    for (i = 0; i < n; i++)
+        if (sm_gloss_id(b, set[i]) > 0) return set[i];
+    return sm_mood_concept((int)b->meta.mood_id);
+}
+
 static void sm_say_thought(sm_brain *b, const uint32_t *cand, int nc, int age, int intent,
                            uint32_t salt, sm_buf *sb) {
     sm_point topic;
@@ -1972,8 +2018,30 @@ static void sm_say_thought(sm_brain *b, const uint32_t *cand, int nc, int age, i
         }
     }
 
-    /* Its own state, in the concept it has for that mood. */
-    if (intent == SM_INTENT_PERSONAL || (adult && sm_variant(b, salt + 53u, 2u) == 0)) {
+    /* A feeling question is answered from the live dials: "Feel <state> ...",
+     * where the descriptor is read off energy, free energy, harmony and
+     * curiosity, and the rest of the clause is a walk the seed has read. */
+    if (intent == SM_INTENT_FEELING) {
+        int sid = sm_gloss_id(b, sm_state_word(b));
+        int fid = sm_gloss_id(b, "feel");
+        if (sid > 0 && !sm_used_has(used, nused, (uint32_t)sid) && !sm_same_word(b, last, (uint32_t)sid)) {
+            seg = sb->len;
+            if (fid > 0 && !sm_used_has(used, nused, (uint32_t)fid)) {
+                sm_emit_word(b, (uint32_t)fid, 0, sb);
+                sm_buf_putc(sb, ' ');
+                if (nused < 16) used[nused++] = (uint32_t)fid;
+            }
+            if (sm_say_clause(b, &topic, gate, (uint32_t)sid, adult ? 6 : 5, 0, sb, used, &nused,
+                              &last) > 0)
+                sm_clause_done(b, sb, seg, 2, 0);
+        }
+    }
+
+    /* Its own state, in the concept it has for that mood. A feeling question
+     * gets it too: "feel good" is a dial reading, the mood concept is what
+     * that reading means to the seed. */
+    if (intent == SM_INTENT_PERSONAL || intent == SM_INTENT_FEELING ||
+        (adult && sm_variant(b, salt + 53u, 2u) == 0)) {
         int mc = sm_gloss_id(b, sm_mood_concept((int)b->meta.mood_id));
         if (mc > 0 && !sm_used_has(used, nused, (uint32_t)mc) &&
             !sm_same_word(b, last, (uint32_t)mc)) {
@@ -2408,6 +2476,75 @@ int sm_perceive(sm_brain *b, const char *text, sm_result *out) {
     snprintf(out->thought, sizeof(out->thought), "I am %s about %s.",
              sm_mood_name((int)b->meta.mood_id), b->n_focus ? b->lex[b->focus[0]].gloss : "nothing yet");
     return accepted;
+}
+
+/* How much of a passage is new to the seed: words it has never held, or has
+ * held only once or twice. Read before interning, so it is not inflated by
+ * the act of reading. */
+float sm_novelty(const sm_brain *b, const char *text) {
+    char words[128][32];
+    int ids[128];
+    int nw = sm_tokenize(text, words, 128), i, novel_w = 0, novel_p = 0, pairs = 0;
+    if (nw <= 0) return 0.0f;
+    for (i = 0; i < nw; i++) {
+        int id = sm_gloss_id(b, words[i]);
+        ids[i] = id;
+        if (id <= 0 || b->lex[id].uses <= 2) novel_w++;
+    }
+    /* A passage is also new when its *pairings* are new, even if every word
+     * is familiar: "the robin carried the ladder" is not the same experience
+     * as "the robin carried the bench", and the seed should notice. */
+    for (i = 1; i < nw; i++) {
+        int j, seen = 0;
+        pairs++;
+        if (ids[i - 1] <= 0 || ids[i] <= 0) {
+            novel_p++;
+            continue;
+        }
+        for (j = 0; j < (int)b->phrase_count; j++) {
+            const sm_phrase *p = &b->phrases[j];
+            if ((p->w[0] == (uint32_t)ids[i - 1] && p->w[1] == (uint32_t)ids[i]) ||
+                (p->w[1] == (uint32_t)ids[i - 1] && p->w[2] == (uint32_t)ids[i])) {
+                seen = 1;
+                break;
+            }
+        }
+        if (!seen) novel_p++;
+    }
+    return 0.45f * ((float)novel_w / (float)nw) +
+           0.55f * (pairs ? (float)novel_p / (float)pairs : 0.0f);
+}
+
+/* ------------------------------------------------------------- absorb */
+/* The background stream. Everyday language passes through the same tokenizer
+ * and the same grammar statistics as a passage the seed attends to, but at an
+ * energy too low to spike: no episode, no causal rule, no free-energy surge.
+ * This is how a wide world enriches vocabulary without overwhelming a mind
+ * that is still deciding what matters. */
+int sm_absorb(sm_brain *b, const char *text, int *new_lex, int *new_phrases) {
+    int ids[SM_MAX_TRACE_IDS];
+    char words[128][32];
+    uint32_t before_lex = b->meta.lex_count, before_ph = b->phrase_count;
+    int n, nw;
+
+    if (!text || !*text) return 0;
+    nw = sm_tokenize(text, words, 128);
+    n = sm_mentalese_encode(b, text, ids, SM_MAX_TRACE_IDS);
+    if (n > nw) n = nw;
+    if (n <= 0) return 0;
+
+    sm_phrases_observe(b, ids, n);
+    sm_syntax_observe(b, text, ids, n);
+    b->meta.absorbed_docs++;
+    b->meta.absorbed_tokens += (uint32_t)n;
+    /* Background language still grows the seed, but a quarter as fast per
+     * token: what it attends to should always outweigh what it overhears. */
+    sm_grow_params(b, (uint64_t)n * (SM_GROWTH_PER_TOKEN / 2) +
+                          (uint64_t)((double)b->meta.params * sm_growth_rate(b) * 0.5) +
+                          (uint64_t)(b->meta.lex_count - before_lex) * 32ull);
+    if (new_lex) *new_lex = (int)(b->meta.lex_count - before_lex);
+    if (new_phrases) *new_phrases = (int)(b->phrase_count - before_ph);
+    return n;
 }
 
 /* ---------------------------------------------------------- contemplation */

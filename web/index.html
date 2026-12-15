@@ -165,6 +165,33 @@
           </div>
         </div>
 
+        <div class="panel span2" id="world-card">
+          <div class="panel-head">
+            <h3>Living world</h3>
+            <span id="world-chip" class="chip">nursery</span>
+          </div>
+          <p class="muted small" id="world-note">Regions open as the seed grows. Everything it meets there still passes its own judgment.</p>
+          <div class="world-meta">
+            <div class="stat"><span id="world-entries">0</span><label>passages held</label></div>
+            <div class="stat"><span id="world-visited">0</span><label>encounters</label></div>
+            <div class="stat"><span id="world-focus">0</span><label>met with attention</label></div>
+            <div class="stat"><span id="world-absorb">0</span><label>heard in the background</label></div>
+            <div class="stat"><span id="world-depth">0%</span><label>depth it carries</label></div>
+            <div class="stat"><span id="world-screen">100%</span><label>screening</label></div>
+            <div class="stat"><span id="world-absorbed-docs">0</span><label>read below notice</label></div>
+            <div class="stat"><span id="world-numbers">0</span><label>number senses</label></div>
+          </div>
+          <ul id="world-regions" class="world-regions"></ul>
+          <div class="world-foot">
+            <button id="world-visit" class="btn small">Visit the newest region</button>
+            <label class="switch">
+              <input id="world-online" type="checkbox">
+              <span>external sources</span>
+            </label>
+            <span class="muted small" id="world-prosody">no voices heard yet</span>
+          </div>
+        </div>
+
         <div class="panel span2" id="library-card">
           <div class="panel-head"><h3>Nurture library</h3><span id="lib-chip" class="chip">0 packs</span></div>
           <p class="muted small">Packs you write for this seed: stories, faith and seerah, ethical teachings, technical curricula. Each is tagged with the stage where it first becomes available.</p>

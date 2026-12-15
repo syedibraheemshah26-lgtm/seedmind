@@ -285,6 +285,9 @@ static void audio_analyse(sm_brain *b, const int16_t *pcm, int n, int rate, int 
 
     if (!a->voiced) {
         a->energy_ema = 0.85f * a->energy_ema + 0.15f * rms;
+        /* A silence inside the training stream is a breath: the seed learns
+         * how often human speech pauses, not just how it sounds. */
+        if (source == SM_SRC_GENERAL) a->general_pause = 0.98f * a->general_pause + 0.02f;
         if (source != SM_SRC_GENERAL) {
             a->heard = 0;
             a->bystander = 0;
@@ -386,6 +389,22 @@ static void audio_analyse(sm_brain *b, const int16_t *pcm, int n, int rate, int 
             for (i = 0; i < SM_AUDIO_BANDS; i++)
                 a->general_band[i] = 0.97f * a->general_band[i] + 0.03f * a->band[i];
             band_normalise(a->general_band);
+        }
+        /* Learn the shape of human prosody: where the voice sits, how far it
+         * travels, how quickly it moves and how often it breathes. The bond
+         * profile is never read or written here. */
+        if (a->pitch > 60.0f) {
+            float shape, cover;
+            if (a->general_pitch <= 0.0f) a->general_pitch = a->pitch;
+            a->general_pitch = 0.96f * a->general_pitch + 0.04f * a->pitch;
+            a->general_span = 0.96f * a->general_span + 0.04f * a->excitement;
+            a->general_cadence = 0.96f * a->general_cadence + 0.04f * (a->cadence / 8.0f);
+            a->general_warmth = 0.97f * a->general_warmth + 0.03f * a->warmth;
+            cover = (float)a->general_frames / 90.0f;
+            if (cover > 1.0f) cover = 1.0f;
+            shape = 3.0f * a->general_span + 1.2f * a->general_cadence + a->general_pause;
+            if (shape > 1.0f) shape = 1.0f;
+            a->prosody_rich = cover * shape;
         }
         a->match = a->bond_norm > 0.0f ? cos_sim(a->band, a->bond_band, SM_AUDIO_BANDS) : 0.0f;
         a->attention = 0.0f;
@@ -1033,7 +1052,6 @@ static void phon_targets(sm_brain *b, sm_tract *t, uint8_t ph, float stress) {
     float prog = t->n_plan ? (float)t->at / (float)t->n_plan : 0.0f;
     float f0;
 
-    (void)b;
     if (N) {
         f1 = (1.0f - blend) * P->f1 + blend * N->f1;
         f2 = (1.0f - blend) * P->f2 + blend * N->f2;
@@ -1047,7 +1065,21 @@ static void phon_targets(sm_brain *b, sm_tract *t, uint8_t ph, float stress) {
     t->g1 = (P->kind == K_VOWEL) ? P->g1 : f1;
     t->g2 = (P->kind == K_VOWEL) ? P->g2 : f2;
 
-    f0 = t->pros_f0 * (0.88f + 0.24f * stress);
+    /* Its own voice borrows the shape of the human prosody it has heard:
+     * a wider heard range widens its emphasis, a quicker cadence tightens its
+     * rhythm, and its centre drifts toward the pitch of human speech. */
+    {
+        float rich = b->audio.prosody_rich;
+        float emphasis = 0.24f + 0.12f * rich;
+        float centre = 1.0f;
+        if (rich > 0.0f && b->audio.general_pitch > 60.0f) {
+            float want = b->audio.general_pitch / (t->pros_f0 > 1.0f ? t->pros_f0 : 1.0f);
+            if (want < 0.70f) want = 0.70f;
+            if (want > 1.40f) want = 1.40f;
+            centre = 1.0f + 0.35f * rich * (want - 1.0f);
+        }
+        f0 = t->pros_f0 * centre * (0.88f + emphasis * stress);
+    }
     if (t->question && t->at + 1 >= t->n_plan) f0 *= 1.16f; /* rising question tail */
     else f0 *= 1.0f - 0.10f * prog;                        /* statement falls */
     t->t_f0 = f0;
@@ -1061,7 +1093,8 @@ static void phon_targets(sm_brain *b, sm_tract *t, uint8_t ph, float stress) {
     t->kind = P->kind;
     t->voiced_ph = P->voiced > 0.5f ? 1 : 0;
     t->cur_ph = ph;
-    t->seg_len = P->dur * (1.45f - 0.45f * art) * t->pros_pace * (0.85f + 0.35f * stress);
+    t->seg_len = P->dur * (1.45f - 0.45f * art) * t->pros_pace * (0.85f + 0.35f * stress) *
+                 (1.0f - 0.10f * b->audio.prosody_rich);
 }
 
 static void tract_next(sm_brain *b, sm_tract *t) {

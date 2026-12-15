@@ -62,6 +62,42 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   `last_variant[]` and `sm_echoes()` rejects any reply that repeats a
   four-word run of the prompt. Adding a canned sentence back is a regression.
 
+## The living world (regions, attention, heard prosody)
+
+* `server/world_room.py` owns the world: four regions (`nursery`, `backyard`,
+  `open_world`, `unbounded`) unlocked by `X`/`Y`/`XY`, each with a depth band.
+  `unlocked_ids()`, `screening()`, `depth_for()` and `next_unlock()` are the
+  single source of truth; never duplicate the thresholds elsewhere.
+* Passages come from three sources in this order: fetched snippets (only when
+  `world.online`), the shipped corpora in `data/womb` + `data/pathway`
+  (`_corpus_docs`, cached, cursor per region), then `world_prose.compose()`.
+  The corpora are what keep the vocabulary rich; the composer keeps it moving.
+  Dropping the corpora makes vocabulary saturate and growth stall.
+* `world.online` is **off by default** (`SEEDMIND_WORLD_ONLINE=0`); fixtures no
+  longer force it off, so the toggle stays honest. `WEB.fetch` still returns
+  deterministic fixtures when `SEEDMIND_WEB_FIXTURES` is set.
+* `take()` calls `refresh()` so the pool tops up in the background while the
+  seed reads; a passage in the caller's `window` is never handed back. The pool
+  is kept deeper than the 250-entry dedup window (`TARGET_POOL`).
+* Attention is the engine's decision (`cmd:"ingest"` in `core/main.c`): novelty
+  (`sm_novelty`, fraction of unseen words and bigrams) + curiosity + inverse
+  free energy + a region `bias` that leans but never overrules. Above the
+  threshold it is an episode (spike, encode, reply); below it is *absorbed*
+  (`sm_absorb`: interns words and word-order, counts `absorbed_docs` /
+  `absorbed_tokens`, no spike, no reply). Background reading is what grows the
+  lexicon during ordinary life, so do not route world passages through
+  `sm_perceive` unconditionally.
+* Heard prosody: `sketch_pcm()` synthesises a contour (syllables, pauses,
+  rising/falling cadence) when no clip can be fetched, and `analyse_prosody()`
+  measures pitch, span in semitones and cadence. Contours go to the **general**
+  audio stream (`cmd:"audio"` with `source:"general"`), never the bond
+  voiceprint, at most one every `SEEDMIND_CONTOUR_EVERY` (10 s) seconds, off the
+  tick path. `_pitch` is coarse-to-fine on purpose: a full autocorrelation over
+  every frame costs seconds in pure Python.
+* `sm_state_word()` prefers generic descriptors ("good") when harmony is high,
+  so a feeling question also emits the mood concept (`wonder`, `quiet`, ...).
+  The syntax test depends on it; do not remove that clause.
+
 ## The syntactic planner (fluent and adult)
 
 * Grammar is **induced, never declared**. `sm_syntax_observe()` runs on every

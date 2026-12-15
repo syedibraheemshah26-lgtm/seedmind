@@ -32,6 +32,7 @@ import invention  # noqa: E402
 import organs  # noqa: E402
 import pathway  # noqa: E402
 import sensors  # noqa: E402
+import world_room  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 WEB = ROOT / "web"
@@ -63,6 +64,8 @@ MILESTONE_WEB = 5 * 10**12
 TEST_MODE = os.environ.get("SEEDMIND_TEST_MODE", "0") == "1"
 AUTO_GROW = os.environ.get("SEEDMIND_AUTOGROW", "1") == "1"
 BATCH = int(os.environ.get("SEEDMIND_BATCH", "10"))
+# One heard human contour every this many seconds of living, off the tick path.
+CONTOUR_EVERY = float(os.environ.get("SEEDMIND_CONTOUR_EVERY", "10"))
 # Growth pace: the developer loop wakes this often and feeds BATCH * pace
 # passages per wake. 1x is the default and the fast path.
 GROW_TICK_SECONDS = float(os.environ.get("SEEDMIND_TICK", "0.5"))
@@ -339,6 +342,8 @@ class Seed:
         self._web_busy = False
         self.organs = organs.Organs(self.dir)
         self.web = organs.WEB
+        self.world = world_room.WORLD
+        self._last_contour = 0.0
         self.meta.setdefault("cortex_max", DEFAULT_CORTEX_MAX)
         self.meta.setdefault("cortex_path", "")
         self.meta.setdefault("invention", True)
@@ -1386,6 +1391,122 @@ class Seed:
 
         threading.Thread(target=run, daemon=True, name=f"web-{self.id}").start()
 
+    # ------------------------------------------------------------- world
+    def world_state(self, st: dict | None = None) -> dict:
+        st = st or {}
+        return {
+            "params": int(self.meta.get("params", 0)),
+            "x_params": int(self.meta["x_params"]),
+            "y_params": int(self.meta["y_params"]),
+            "xy_params": int(self.meta["xy_params"]),
+            "lex_count": int(self.meta.get("lex_count", 0)),
+            "curiosity": float(st.get("curiosity", self.meta.get("curiosity", 0.5)) or 0.0),
+            "free_energy": float(st.get("free_energy", self.meta.get("free_energy", 0.2)) or 0.0),
+            "focus": list(st.get("focus") or []),
+        }
+
+    def world_view(self, st: dict | None = None) -> dict:
+        view = self.world.view(self.world_state(st))
+        view["visits"] = int(self.meta.get("world_visits", 0))
+        view["focused"] = int(self.meta.get("world_focus", 0))
+        view["absorbed"] = int(self.meta.get("world_absorb", 0))
+        view["home"] = self.meta.get("world_home", "nursery")
+        return view
+
+    def world_online(self, value=None) -> dict:
+        if value is not None:
+            self.world.set_online(bool(value))
+            self.meta["world_online"] = bool(value)
+            self.save()
+        return self.world_view()
+
+    def world_visit(self, region: str | None = None) -> dict:
+        """Walk to one region on purpose and take one passage from it.
+
+        The region must already be open; the passage still passes the same
+        filter and the same judgment as anything else the seed meets.
+        """
+        with self.lock:
+            self.start()
+            st = self.core.call(cmd="status")  # type: ignore[union-attr]
+            self.sync_from(st)
+            state = self.world_state(st)
+            open_ids = world_room.unlocked_ids(state["params"], state["x_params"],
+                                               state["y_params"], state["xy_params"])
+            region = region if region in open_ids else (open_ids[-1] if open_ids else None)
+            if not region:
+                return {"ok": False, "reason": "no region is open yet", "world": self.world_view(st)}
+            doc = None
+            for _ in range(3):
+                doc = self.world.take({**state, "curiosity": 0.9}, self.meta.get("feed_window", []))
+                if doc and doc["region"] == region:
+                    break
+                doc = None
+                self.world.harvest(region, 3)
+            if doc is None:
+                return {"ok": False, "reason": "nothing new in that region yet",
+                        "world": self.world_view(st)}
+            pathway.remember(self.meta.setdefault("feed_window", []),
+                             pathway.fingerprint(doc["text"]))
+            verdict = pathway.filter_doc(doc["text"], int(self.meta.get("stage", 0)),
+                                         self.refresh_scaffolding(), self.readiness(),
+                                         custom=True)
+            if verdict["verdict"] in ("blocked", "held"):
+                self.log_choice(doc["text"], False, "world:" + region,
+                                verdict["hint"] or "held")
+                self.save()
+                return {"ok": False, "reason": verdict["hint"] or "held",
+                        "world": self.world_view(st)}
+            r = self._ingest(doc, "world:" + region, bias=0.10)
+            self.save()
+            return {"ok": True, "passage": {k: doc[k] for k in ("title", "region", "kind", "depth")},
+                    "mode": r.get("mode"), "reply": r.get("reply", ""),
+                    "world": self.world_view(st)}
+
+    def _ingest(self, doc: dict, source: str, bias: float = 0.0) -> dict:
+        """Read one passage; the engine decides focus vs background."""
+        text = doc["text"]
+        r = self.core.call(cmd="ingest", text=text, bias=bias)  # type: ignore[union-attr]
+        self.sync_from(r)
+        if r.get("mode") == "focus":
+            self.meta["world_focus"] = int(self.meta.get("world_focus", 0)) + 1
+        else:
+            self.meta["world_absorb"] = int(self.meta.get("world_absorb", 0)) + 1
+        self.meta["world_visits"] = int(self.meta.get("world_visits", 0)) + 1
+        self.meta["world_home"] = doc.get("region", self.meta.get("world_home", "nursery"))
+        self.log_choice(text, bool(r.get("accepted", r.get("mode") == "absorb")), source,
+                        "conscious focus" if r.get("mode") == "focus" else "background absorption")
+        return r
+
+    def world_step(self, st: dict) -> None:
+        """Keep the world rolling and let the seed hear one contour, off-tick."""
+        state = self.world_state(st)
+        self.world.refresh(state)
+        heard = self.world.prosody.get("clips", 0) + self.world.prosody.get("sketches", 0)
+        if now() - self._last_contour >= CONTOUR_EVERY and heard < 4000:
+            self._last_contour = now()
+            self.world.listen_async(self._feed_general_audio)
+
+    def _feed_general_audio(self, pcm: bytes, rate: int) -> dict:
+        """Hand a clip's PCM to the general audio stream (never the bond).
+
+        The JSONL bridge reads one line at a time, so a long clip is sent as
+        one-second frames; a single oversized line would be truncated and the
+        protocol would lose its place.
+        """
+        chunk = 2 * rate
+        out = {"prosody_rich": 0.0, "general_frames": 0}
+        r: dict = {}
+        for i in range(0, len(pcm), chunk):
+            piece = pcm[i:i + chunk]
+            b64 = base64.b64encode(piece).decode("ascii")
+            r = self.core.call(cmd="audio", pcm=b64, rate=rate, source="general")  # type: ignore[union-attr]
+            audio = r.get("audio") or {}
+            out["prosody_rich"] = float(audio.get("prosody_rich", 0.0) or 0.0)
+            out["general_frames"] = int(audio.get("general_frames", 0) or 0)
+        self.sync_from(r)
+        return out
+
     def feed(self, kind: str, count: int) -> dict:
         docs = pathway.WOMB_DOCS if kind == "womb" else pathway.PATHWAY_DOCS
         if not docs:
@@ -1452,18 +1573,28 @@ class Seed:
                 state["stage"] = int(self.meta.get("stage", 0))
                 # A fresh seed per passage: a fixed one would replay the same
                 # candidate sequence every call and defeat the dedup window.
-                doc = pathway.choose(state, window,
-                                     rng_seed=(int(self.meta.get("seed_value") or 0)
-                                               ^ (self._tick << 16) ^ (i << 8)
-                                               ^ int(now() * 1e6)),
-                                     level_shift=wave["level_shift"],
-                                     library=self.library)
+                guided = pathway.choose(state, window,
+                                        rng_seed=(int(self.meta.get("seed_value") or 0)
+                                                  ^ (self._tick << 16) ^ (i << 8)
+                                                  ^ int(now() * 1e6)),
+                                        level_shift=wave["level_shift"],
+                                        library=self.library)
+                # A pack the companion wrote is read as written, and before
+                # anything the world would offer instead.
+                if guided.get("custom"):
+                    doc = guided
+                else:
+                    # The living world supplies most of what the seed meets, so
+                    # vocabulary keeps widening instead of circling one small
+                    # room. The guided pathway stays as the floor under it.
+                    doc = (self.world.take(state, window)
+                           if self.meta.get("world", True) else None) or guided
                 pathway.remember(window, pathway.fingerprint(doc["text"]))
                 stage = int(self.meta.get("stage", 0))
                 scaf = self.refresh_scaffolding()
                 verdict = pathway.filter_doc(doc["text"], stage, scaf, self.readiness(),
                                              custom=bool(doc.get("custom")))
-                source = doc.get("source", "auto")
+                source = ("world:" + doc["region"]) if doc.get("region") else doc.get("source", "auto")
                 if verdict["verdict"] in ("blocked", "held"):
                     if verdict["verdict"] == "blocked":
                         blocked += 1
@@ -1471,7 +1602,17 @@ class Seed:
                         held += 1
                     self.log_choice(doc["text"], False, source, verdict["hint"] or "held")
                     continue
-                r = self.core.call(cmd="nurture", text=doc["text"])  # type: ignore[union-attr]
+                # The engine decides whether this passage deserves a spike or
+                # only the background stream; a dialogue inside the seed's depth
+                # band leans it toward attention, never forces it.
+                bias = 0.0
+                if doc.get("dialogue"):
+                    bias += 0.06
+                carry = world_room.depth_for(state["params"], state["x_params"],
+                                             state["y_params"], state["xy_params"])
+                if abs(float(doc.get("depth", 0.0)) - carry) < 0.15:
+                    bias += 0.04
+                r = self.core.call(cmd="ingest", text=doc["text"], bias=bias)  # type: ignore[union-attr]
                 fed += 1
                 self.sync_from(r)
                 state.update(params=int(r.get("params", state["params"])),
@@ -1480,14 +1621,24 @@ class Seed:
                              free_energy=float(r.get("free_energy", state["free_energy"])))
                 if i % 10 == 9:
                     state["focus"] = list(self.core.call(cmd="status").get("focus") or [])
+                if r.get("mode") == "focus":
+                    self.meta["world_focus"] = int(self.meta.get("world_focus", 0)) + 1
+                else:
+                    self.meta["world_absorb"] = int(self.meta.get("world_absorb", 0)) + 1
+                self.meta["world_visits"] = int(self.meta.get("world_visits", 0)) + 1
+                if doc.get("region"):
+                    self.meta["world_home"] = doc["region"]
                 reason = verdict["hint"] or (
                     "own judgment" if stage >= 3
                     else "academy readiness" if stage == 2
                     else ("scaffolded" if scaf > 0 else "")
                 )
-                if not r["accepted"]:
+                if r.get("mode") != "focus":
+                    reason = (reason + " / background absorption").strip(" /")
+                elif not r.get("accepted", True):
                     declined += 1
-                self.log_choice(doc["text"], bool(r["accepted"]), source, reason)
+                self.log_choice(doc["text"], bool(r.get("accepted", r.get("mode") == "absorb")),
+                                source, reason)
             self.save()
         return {"fed": fed, "blocked": blocked, "declined": declined, "held": held,
                 "level": pathway.curriculum_level(state["params"], state["x_params"],
@@ -1587,6 +1738,9 @@ class Seed:
             # filtered read at a time, never on the tick path.
             if self._tick % 40 == 20:
                 self._web_step_async(st)
+            # The living world keeps rolling in the background and the seed
+            # hears one prosody contour now and then: both off the tick path.
+            self.world_step(st)
 
     def _cortex_view(self, st: dict) -> dict:
         view = dict(st.get("cortex", {"awake": False}) or {"awake": False})
@@ -1634,6 +1788,13 @@ class Seed:
             "coined_count": int(st.get("coined_count", self.meta.get("coined", 0))),
             "rule_count": int(st.get("rule_count", 0)),
             "episode_count": int(st.get("episode_count", 0)),
+            "absorbed_docs": int(st.get("absorbed_docs", 0)),
+            "absorbed_tokens": int(st.get("absorbed_tokens", 0)),
+            "numbers": int(st.get("numbers", 0)),
+            "general_pitch": float(st.get("general_pitch", 0.0) or 0.0),
+            "general_span": float(st.get("general_span", 0.0) or 0.0),
+            "general_cadence": float(st.get("general_cadence", 0.0) or 0.0),
+            "general_frames": int(st.get("general_frames", 0) or 0),
             "mood": st.get("mood", "curious"),
             "mood_id": int(st.get("mood_id", 0)),
             "harmony": float(st.get("harmony", 0.5)),
@@ -1665,6 +1826,7 @@ class Seed:
             "running": bool(AUTO_GROW and not self.meta.get("paused", False)),
             "pathway": pathway.corpus_stats(),
             "web": self.web_view(),
+            "world": self.world_view(st),
             "horizon": {
                 "cortex": MILESTONE_CORTEX,
                 "speech": MILESTONE_SPEECH,
@@ -2045,7 +2207,7 @@ class Handler(BaseHTTPRequestHandler):
             r"rambudget|upbringing|library|contemplate|web|"
             r"bond|invention|invent|organs/forge|organs/run|organs/trust|"
             r"sensors|audio|vision|vision_practice|voice|practice|bond_voice|speech|"
-            r"speech_frame|speech_stop)",
+            r"speech_frame|speech_stop|world|world_online)",
             path,
         )
         if not m:
@@ -2074,6 +2236,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         if action == "greet":
             self._json(200, seed.greet())
+            return
+        if action == "world":
+            self._json(200, seed.world_visit(body.get("region")))
+            return
+        if action == "world_online":
+            view = seed.world_online(body.get("online"))
+            BUS.emit(sid, "world", view)
+            self._json(200, {"ok": True, "world": view})
             return
         if action == "config":
             x = body.get("x_params")

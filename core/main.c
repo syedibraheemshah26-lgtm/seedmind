@@ -227,7 +227,10 @@ static void put_state_fields(sm_buf *sb, const sm_brain *b) {
                   "\"rule_count\":%u,\"episode_count\":%u,\"sleep_cycles\":%llu,"
                   "\"wake_cycles\":%llu,\"free_energy\":%.4f,\"harmony\":%.4f,"
                   "\"curiosity\":%.3f,\"energy\":%.3f,\"mood\":\"%s\",\"mood_id\":%u,"
-                  "\"ticks\":%llu,\"n_neurons\":%u,\"n_synapses\":%u,\"branches\":%u,"
+                  "\"ticks\":%llu,\"absorbed_docs\":%u,\"absorbed_tokens\":%u,\"numbers\":%u,"
+                  "\"general_pitch\":%.1f,\"general_span\":%.2f,\"general_cadence\":%.2f,"
+                  "\"general_frames\":%u,"
+                  "\"n_neurons\":%u,\"n_synapses\":%u,\"branches\":%u,"
                   "\"value_stability\":%.3f,\"sleep_pressure\":%.3f,\"dream\":",
                   b->meta.stage, stage_name((int)b->meta.stage), (unsigned long long)b->meta.params,
                   (unsigned long long)b->meta.x_params, (unsigned long long)sm_y_params(b),
@@ -236,7 +239,11 @@ static void put_state_fields(sm_buf *sb, const sm_brain *b) {
                   (unsigned long long)b->meta.sleep_cycles, (unsigned long long)b->meta.wake_cycles,
                   (double)b->meta.free_energy, (double)b->meta.harmony, (double)b->meta.curiosity,
                   (double)b->meta.energy, sm_mood_name((int)b->meta.mood_id), b->meta.mood_id,
-                  (unsigned long long)b->meta.ticks, b->meta.n_neurons, b->meta.n_synapses,
+                  (unsigned long long)b->meta.ticks, b->meta.absorbed_docs,
+                  b->meta.absorbed_tokens, b->syntax.numbers,
+                  (double)b->audio.general_pitch, (double)b->audio.general_span,
+                  (double)b->audio.general_cadence, b->audio.general_frames,
+                  b->meta.n_neurons, b->meta.n_synapses,
                   b->meta.branch_count, (double)b->meta.value_stability,
                   (double)b->meta.sleep_pressure);
     json_escape(sb, b->meta.dream);
@@ -502,6 +509,71 @@ static void cmd_toy(sm_buf *sb, sm_brain *b) {
     sm_buf_puts(sb, "}");
 }
 
+/* One passage from the living world. The seed decides for itself whether it
+ * deserves full attention (a spike, an episode, a reply) or only the quiet
+ * background stream. `bias` lets the world lean the decision - a dialogue or
+ * a passage inside its depth band nudges toward focus - but never overrules
+ * novelty and curiosity. */
+static void cmd_ingest(sm_buf *sb, sm_brain *b, const char *line) {
+    char text[8192];
+    sm_result r;
+    double v;
+    float bias = 0.0f, novelty, drive;
+    int nlex = 0, nph = 0, n;
+    if (!json_get_str(line, "text", text, sizeof(text)) || !text[0]) {
+        sm_buf_puts(sb, "{\"ok\":false,\"error\":\"text required\"}");
+        return;
+    }
+    if (json_get_num(line, "bias", &v)) {
+        bias = (float)v;
+        if (bias < -0.30f) bias = -0.30f;
+        if (bias > 0.30f) bias = 0.30f;
+    }
+    novelty = sm_novelty(b, text);
+    drive = 0.55f * novelty + 0.30f * b->meta.curiosity +
+            0.15f * (1.0f - b->meta.free_energy) + bias;
+    if (drive >= 0.62f) {
+        sm_perceive(b, text, &r);
+        sm_buf_puts(sb, "{\"ok\":true,\"mode\":\"focus\",");
+        sm_buf_printf(sb, "\"novelty\":%.3f,\"drive\":%.3f,", (double)novelty, (double)drive);
+        put_result_fields(sb, &r);
+        sm_buf_puts(sb, ",\"reply\":");
+        json_escape(sb, r.reply);
+        sm_buf_printf(sb, ",\"lex_count\":%u,\"coined_count\":%u,\"rule_count\":%u,"
+                          "\"stage_name\":\"%s\"}",
+                      b->meta.lex_count, b->meta.coined_count, b->meta.rule_count,
+                      stage_name((int)b->meta.stage));
+        return;
+    }
+    n = sm_absorb(b, text, &nlex, &nph);
+    sm_buf_printf(sb, "{\"ok\":true,\"mode\":\"absorb\",\"novelty\":%.3f,\"drive\":%.3f,"
+                      "\"absorbed\":%d,\"new_lex\":%d,\"new_phrases\":%d,"
+                      "\"lex_count\":%u,\"coined_count\":%u,\"rule_count\":%u,"
+                      "\"params\":%llu,\"free_energy\":%.4f,\"harmony\":%.4f,"
+                      "\"curiosity\":%.3f,\"energy\":%.3f,\"stage_name\":\"%s\"}",
+                  (double)novelty, (double)drive, n, nlex, nph, b->meta.lex_count,
+                  b->meta.coined_count, b->meta.rule_count, (unsigned long long)b->meta.params,
+                  (double)b->meta.free_energy, (double)b->meta.harmony,
+                  (double)b->meta.curiosity, (double)b->meta.energy,
+                  stage_name((int)b->meta.stage));
+}
+
+/* Background intake: the same text, at an energy too low to spike. */
+static void cmd_absorb(sm_buf *sb, sm_brain *b, const char *line) {
+    char text[8192];
+    int nlex = 0, nph = 0, n;
+    if (!json_get_str(line, "text", text, sizeof(text)) || !text[0]) {
+        sm_buf_puts(sb, "{\"ok\":false,\"error\":\"text required\"}");
+        return;
+    }
+    n = sm_absorb(b, text, &nlex, &nph);
+    sm_buf_printf(sb, "{\"ok\":true,\"absorbed\":%d,\"new_lex\":%d,\"new_phrases\":%d,"
+                      "\"lex_count\":%u,\"phrase_count\":%u,\"absorbed_docs\":%u,"
+                      "\"absorbed_tokens\":%u}",
+                  n, nlex, nph, b->meta.lex_count, b->phrase_count, b->meta.absorbed_docs,
+                  b->meta.absorbed_tokens);
+}
+
 static void cmd_lexicon(sm_buf *sb, sm_brain *b, int limit) {
     int i, first = 1;
     sm_buf_puts(sb, "{\"ok\":true,\"lexicon\":[");
@@ -511,14 +583,19 @@ static void cmd_lexicon(sm_buf *sb, sm_brain *b, int limit) {
          * newline the JSONL bridge waits for, and the client would hang. */
         if (sb->len + 512 >= sb->cap) break;
         if (!first) sm_buf_puts(sb, ",");
+        sm_point origin;
+        memset(&origin, 0, sizeof(origin));
         sm_buf_printf(sb, "{\"id\":%u,\"glyph\":", b->lex[i].id);
         json_escape(sb, b->lex[i].glyph);
         sm_buf_puts(sb, ",\"gloss\":");
         json_escape(sb, b->lex[i].gloss);
         sm_buf_printf(sb, ",\"coined\":%u,\"uses\":%u,\"depth\":%u,\"valence\":%.2f,"
+                          "\"r\":%.4f,\"num\":%.4f,"
                           "\"role\":\"%s\",\"role_conf\":%u}",
                       (unsigned)b->lex[i].coined, b->lex[i].uses, (unsigned)b->lex[i].depth,
                       (double)b->lex[i].valence,
+                      (double)sm_dist(&b->lex[i].pos, &origin),
+                      (double)(sm_is_number(b->lex[i].gloss) ? strtod(b->lex[i].gloss, NULL) : -1.0),
                       role_name(sm_lex_role(b, (uint32_t)i)),
                       (unsigned)b->syntax.lex[i].conf);
         first = 0;
@@ -691,11 +768,17 @@ static void put_senses(sm_buf *sb, const sm_brain *b) {
                       "\"bond_print\":%llu,\"bond_frames\":%u,\"general_frames\":%u,"
                       "\"practice_cycles\":%u,\"practice_syllables\":%u,"
                       "\"self_pitch\":%.1f,\"self_span\":%.1f,\"self_warmth\":%.3f,"
+                      "\"general_pitch\":%.1f,\"general_span\":%.4f,"
+                      "\"general_cadence\":%.4f,\"general_pause\":%.4f,"
+                      "\"general_warmth\":%.4f,\"prosody_rich\":%.4f,"
                       "\"bond_recent\":%u,\"source\":\"%s\",\"bond_profile\":[",
                   (unsigned long long)a->voiceprint, a->learned, a->bond_locked,
                   (unsigned long long)a->bond_print, a->bond_frames, a->general_frames,
                   a->practice_cycles, a->practice_syllables, (double)a->self_pitch,
-                  (double)a->self_span, (double)a->self_warmth,
+                  (double)a->self_span, (double)a->self_warmth, (double)a->general_pitch,
+                  (double)a->general_span, (double)a->general_cadence,
+                  (double)a->general_pause, (double)a->general_warmth,
+                  (double)a->prosody_rich,
                   (unsigned)(a->bond_heard_frame && a->frames - a->bond_heard_frame <= 8),
                   audio_source_name(a));
     for (int i = 0; i < SM_AUDIO_BANDS; i++)
@@ -1000,6 +1083,10 @@ static int serve(sm_brain *b) {
             cmd_setparams(&sb, b, v > 0 ? (uint64_t)v : b->meta.params);
         } else if (!strcmp(cmd, "proprio")) {
             cmd_proprio(&sb, b, line);
+        } else if (!strcmp(cmd, "ingest")) {
+            cmd_ingest(&sb, b, line);
+        } else if (!strcmp(cmd, "absorb")) {
+            cmd_absorb(&sb, b, line);
         } else if (!strcmp(cmd, "audio")) {
             cmd_audio(&sb, b, line);
         } else if (!strcmp(cmd, "practice")) {

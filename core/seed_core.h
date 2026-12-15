@@ -177,6 +177,7 @@ typedef struct {
     uint32_t recent_id[64];
     uint8_t recent_count[64];
     uint32_t recent_n;
+    uint32_t numbers;             /* numeric tokens read: they live on one axis */
 } sm_syntax;
 
 typedef struct {
@@ -278,6 +279,8 @@ typedef struct {
     uint32_t n_active;
     uint32_t last_ticks;
     uint32_t last_spikes;
+    uint32_t absorbed_docs;       /* passages taken in below the focus threshold */
+    uint32_t absorbed_tokens;
     uint32_t amnesia_cycles;
     uint32_t lex_recycled;
     uint32_t rules_recycled;
@@ -367,6 +370,15 @@ typedef struct {
     float general_band[SM_AUDIO_BANDS];
     float general_norm;
     uint32_t general_frames;
+    /* Prosody learned from human speech in the general stream: pitch centre
+     * and range, cadence and breath pauses. The tract borrows the shape of
+     * them; the companion's own voiceprint stays untouched. */
+    float general_pitch;
+    float general_span;
+    float general_cadence;
+    float general_pause;
+    float general_warmth;
+    float prosody_rich;           /* 0..1 how much contour has been learned */
     /* Autonomous phonetic self-practice and the voice it refines. */
     uint32_t practice_cycles;
     uint32_t practice_syllables;
@@ -624,6 +636,8 @@ int sm_tokenize(const char *text, char out[][32], int max);
 int sm_anchor_value(const char *word);
 void sm_values_setup(sm_brain *b);
 int sm_lex_intern(sm_brain *b, const char *word);
+/* Numeric concepts: digits only, at most one decimal point. */
+int sm_is_number(const char *word);
 int sm_lex_coin(sm_brain *b, const char *gloss, uint32_t parent, const uint32_t *members, int nmem);
 void sm_utf8_sanitize(char *s);
 int sm_mentalese_encode(sm_brain *b, const char *text, int *ids, int max_ids);
@@ -647,6 +661,12 @@ int sm_superpose(sm_brain *b, const int *ids, const int *neg, int n);
 int sm_liquid_run(sm_brain *b, float *free_energy_out);
 int sm_judge(sm_brain *b, float fe, float harmony);
 int sm_perceive(sm_brain *b, const char *text, sm_result *out);
+/* Subconscious absorption: the same reading, at an energy too low to spike.
+ * Grammar, lexicon and phrase statistics grow; no episode, no free-energy
+ * surge, no reply. Used for the broad background of everyday language. */
+int sm_absorb(sm_brain *b, const char *text, int *new_lex, int *new_phrases);
+/* The share of a passage the seed has not met before. */
+float sm_novelty(const sm_brain *b, const char *text);
 void sm_greet(sm_brain *b, sm_result *out);
 void sm_contemplate(sm_brain *b, sm_result *out);
 void sm_sleep(sm_brain *b, sm_result *out);
