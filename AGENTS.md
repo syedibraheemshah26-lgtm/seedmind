@@ -7,7 +7,8 @@ Python-stdlib server, and a vanilla-JS dashboard on 127.0.0.1:8430.
 
 ```bash
 make                 # -O3 -Wall -Wextra -std=c11, no external deps
-make test            # every suite: smoke, cognition, cortex, sensors, portability
+make test            # every suite: smoke, cognition, cortex, sensors, world,
+                     # world-env, parent, syntax, voice, sleep, ui, persistence
 make selftest        # C-level womb -> coinage -> graduation check
 make bench           # speed + peak RSS
 bash install.sh      # builds, installs the global `seedmind` launcher
@@ -307,8 +308,13 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   `Seed.step()` by hand). `auto_step()` is only the flag check around `step()`,
   so a test can drive a tick even with `SEEDMIND_AUTOGROW=0`.
 * `pathway.scaffolding_level(params, X, Y, XY)` decays continuously across
-  child + academy (1.0 at X, 0.5 at Y, 0.0 at XY). Never reintroduce the old
-  step ladder.
+  child + academy (1.0 at X, 0.5 at Y, 0.0 at XY) and is then scaled by
+  `SANITY_CEILING` (0.12). Never reintroduce the old step ladder.
+* The external gate is a sanity check, not a censor. `pathway.sanitize()`
+  refuses only what is not language (empty, control bytes, one token repeated);
+  `filter_doc()` adds a value *hint* to risky material and lets the seed weigh
+  it. A gate that decides what an experience is worth starves the mind it is
+  meant to protect - judgment is the seed's, measured as free energy.
 * `pathway.readiness(params, Y, XY, free_energy)` gates the academy: it caps
   the complexity `filter_doc()` will admit (`held`, not `blocked`) and caps the
   level `choose()` may reach. A human handing over a corpus (`feed()` with a
@@ -425,8 +431,9 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
 * Frames are `SM_VOICE_FRAME_SAMPLES` (640 = 40 ms). Articulator state,
   resonator memories (`y1/y2`), glottal phase and the plan cursor must persist
   across frames; resetting any of them per frame reintroduces the chunk-boundary
-  clicks the tract exists to remove. `make test` asserts boundary deltas match
-  interior deltas.
+  clicks the tract exists to remove. `make test` judges each frame boundary
+  against the waveform beside it (the tract's breath noise is as loud as any
+  seam), not against the global median, which drifts run to run.
 * `SM_PH[]` in `seed_audio.c` is the single source of articulation. Its order
   must match the `PH_*` enum; a new sound is a new row plus a new enum entry, and
   `sm_ph_name()` (used by the UI and tests) reads it. Vowel rows carry both a
