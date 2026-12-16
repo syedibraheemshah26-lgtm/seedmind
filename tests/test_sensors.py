@@ -680,18 +680,22 @@ def main() -> int:
         check("a fluent seed speaks the same thought faster", len(grown_frames) < len(coo_frames),
               f"{len(coo_frames)} -> {len(grown_frames)} frames")
 
-        def deltas(samples):
-            return [abs(samples[i] - samples[i - 1]) for i in range(1, len(samples))]
-
         grown = [v for chunk in grown_frames for v in
                  struct.unpack("<%dh" % (len(base64.b64decode(chunk["pcm"])) // 2),
                                base64.b64decode(chunk["pcm"]))]
-        edges = [abs(grown[i] - grown[i - 1]) for i in range(640, len(grown), 640)]
-        inner = [abs(grown[i] - grown[i - 1]) for i in range(1, len(grown)) if i % 640]
-        edge_med = sorted(edges)[len(edges) // 2]
-        inner_med = sorted(inner)[len(inner) // 2]
-        check("frames join without a seam (state persists across 40 ms boundaries)",
-              edge_med <= inner_med * 1.6 + 40, f"edge {edge_med} vs interior {inner_med}")
+
+        def local_med(i, w=32):
+            # The breath noise of the tract is as loud as any seam would be, so
+            # a boundary is judged against the waveform right beside it.
+            near = sorted(abs(grown[j] - grown[j - 1])
+                          for j in range(max(1, i - w), min(len(grown), i + w + 1)) if j != i)
+            return near[len(near) // 2] or 1
+
+        seams = list(range(640, len(grown), 640))
+        ratios = [abs(grown[i] - grown[i - 1]) / local_med(i) for i in seams]
+        ratio_med = sorted(ratios)[len(ratios) // 2]
+        check("frames join without a seam (a boundary is no rougher than the wave beside it)",
+              ratio_med <= 2.0, f"median seam ratio {ratio_med:.2f} over {len(seams)} seams")
 
         # self-listening is what matures the motor map
         before = float(client.req("POST", f"/api/seeds/{coo_id}/speech",

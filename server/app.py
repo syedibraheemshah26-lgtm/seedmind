@@ -31,11 +31,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fsutil  # noqa: E402
 import invention  # noqa: E402
 import organs  # noqa: E402
+import parent as parent_mod  # noqa: E402
 import pathway  # noqa: E402
 import sensors  # noqa: E402
 import world_prose  # noqa: E402
 import world_room  # noqa: E402
 import world_sim  # noqa: E402
+
+PARENT = parent_mod.Parent(pool=world_room.llm_pool())
 
 ROOT = Path(__file__).resolve().parent.parent
 WEB = ROOT / "web"
@@ -477,7 +480,7 @@ def seed_meta_defaults(sid: str, name: str = "Seed") -> dict:
         "z_params": DEFAULT_Z,
         "stage": 0,
         "params": 1_000_000,
-        "scaffolding": 1.0,
+        "scaffolding": pathway.SANITY_CEILING,
         "coined": 0,
         "lex_count": 1,
         "choices": [],
@@ -527,9 +530,9 @@ def normalize_meta(meta: dict, sid: str) -> tuple[dict, bool]:
         meta["stage"] = 0
         changed = True
     try:
-        meta["scaffolding"] = max(0.0, min(1.0, float(meta.get("scaffolding", 1.0))))
+        meta["scaffolding"] = max(0.0, min(1.0, float(meta.get("scaffolding", pathway.SANITY_CEILING))))
     except (TypeError, ValueError):
-        meta["scaffolding"] = 1.0
+        meta["scaffolding"] = pathway.SANITY_CEILING
         changed = True
     for key in ("choices", "milestones", "creations", "inventions"):
         if not isinstance(meta.get(key), list):
@@ -721,6 +724,7 @@ class Seed:
         self._sleep_tries = 0        # how often that night has been retried
         self._stranger_announced = False
         self._web_busy = False
+        self._parent_lock = threading.Lock()
         self.organs = organs.Organs(self.dir)
         self.web = organs.WEB
         self.world = world_room.WORLD
@@ -1935,6 +1939,7 @@ class Seed:
             r["reply"] = spoken_reply(r.get("reply", ""))
             self.sync_from(r)
             self._bond_after_chat(bool(r["accepted"]))
+            self._remember_talk(text, r.get("reply", ""), "visitor")
             self.log_choice(text, bool(r["accepted"]), "conversation", r.get("thought", ""))
             if not r["accepted"]:
                 BUS.emit(self.id, "choice", {"topic": text[:80], "accepted": False,
@@ -2338,6 +2343,68 @@ class Seed:
                     "source": accepted_source, "url": accepted_url,
                     "web": self.web_view()}
 
+    def _remember_talk(self, you: str, seed: str, who: str = "parent") -> None:
+        """Keep the last few exchanges for the parent's snapshot."""
+        rows = self.meta.setdefault("talk", [])
+        rows.append({"t": now(), "you": str(you or "")[:240],
+                     "seed": str(seed or "")[:240], "who": who})
+        del rows[:-8]
+
+    def parent_turn(self, force: bool = False, st: dict | None = None) -> dict | None:
+        """One turn from the caregiver, if one is connected and the seed is awake.
+
+        The reply is an experience like any other: it is ingested as a passage
+        spoken to the seed, judged by the seed's own free energy, and answered
+        in the seed's own voice. No prompt of the parent's ever reaches the
+        engine's mouth."""
+        st = st or self.status()
+        if not force and not PARENT.due(st, self.meta):
+            return None
+        # One turn at a time per seed, and never while the seed's own lock is
+        # held: a slow socket is the parent's problem, not the child's.
+        if not self._parent_lock.acquire(blocking=False):
+            return None
+        try:
+            turn = PARENT.turn(st, self.meta)
+        finally:
+            self._parent_lock.release()
+        if not turn:
+            return None
+        text = str(turn.get("text", ""))
+        with self.lock:
+            ok, why = pathway.sanitize(text)
+            if not ok:
+                self.meta["parent_last"] = {"t": now(), "text": text, "error": why}
+                return None
+            r = self.core.call(cmd="ingest", text=text, bias=0.18, salience=1.0)  # type: ignore[union-attr]
+            self.sync_from(r)
+            reply = spoken_reply(str(r.get("reply", "") or ""))
+            self._remember_talk(text, reply, "parent")
+            self.log_choice(text, bool(r.get("accepted")), "parent",
+                            "own judgment" if r.get("accepted") else "declined")
+            event = {"t": now(), "text": text, "reply": reply,
+                     "model": turn.get("model", ""),
+                     "snapshot_tokens": turn.get("snapshot_tokens", 0)}
+            self.meta["parent_last"] = event
+            self.save()
+            BUS.emit(self.id, "parent", event)
+            return event
+
+    def _parent_step_async(self, st: dict | None = None) -> None:
+        """Ask the caregiver off the tick path: a slow socket must not stall growth."""
+        if not PARENT.enabled() or self._parent_lock.locked():
+            return
+        if not PARENT.due(st or {}, self.meta):
+            return
+
+        def run() -> None:
+            try:
+                self.parent_turn(force=True, st=st)
+            except Exception as exc:  # a parent that fails is a quiet evening
+                self.meta["parent_error"] = f"{type(exc).__name__}: {exc}"[:160]
+
+        threading.Thread(target=run, daemon=True, name=f"parent-{self.id}").start()
+
     def _web_step_async(self, st: dict | None = None) -> None:
         """Study off the tick path: a slow fetch must never stall development."""
         if self._web_busy or self.web_mode() == "offline":
@@ -2384,6 +2451,9 @@ class Seed:
             state["y_params"], state["xy_params"],
             self.meta.get("intention_theme"), int(self.meta.get("stage", 0)))
         view["llm"] = world_room.llm_pool().stats()
+        view["parent"] = {**PARENT.brief(),
+                          "pool": world_room.llm_pool().stats(),
+                          "last": self.meta.get("parent_last") or PARENT.last}
         view["streams"] = list(world_prose.STREAMS)
         view["latest"] = self.world.latest_by_stream()
         view["sim"] = self.sim_view(st)
@@ -2990,6 +3060,10 @@ class Seed:
             # filtered read at a time, never on the tick path.
             if self._tick % 40 == 20:
                 self._web_step_async(st)
+            # The caregiver speaks on its own clock, off the tick path, and
+            # only while the seed is awake: a sleeping child is not tutored.
+            if self._tick % 2 == 0:
+                self._parent_step_async(st)
             # The living world keeps rolling in the background and the seed
             # hears one prosody contour now and then: both off the tick path.
             self.world_step(st)
@@ -3031,7 +3105,7 @@ class Seed:
             "xy_params": xy,
             "progress": progress,
             "x_progress": max(0.0, min(1.0, params / float(x))),
-            "scaffolding": float(self.meta.get("scaffolding", 1.0)),
+            "scaffolding": float(self.meta.get("scaffolding", pathway.SANITY_CEILING)),
             "readiness": round(self.readiness(), 3),
             "upbringing": self.upbringing(),
             "grit_bias": float(self.meta.get("grit_bias", 0.0)),
@@ -3570,6 +3644,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._json(200, seed.world_region(m.group(2), int(query.get("limit", ["24"])[0])))
             return
+        if path == "/api/world/parent":
+            self._json(200, {"ok": True, **PARENT.view(),
+                             "pool": world_room.llm_pool().stats()})
+            return
         if path == "/api/world/llm":
             self._json(200, {"ok": True, **world_room.llm_pool().pool()})
             return
@@ -3724,6 +3802,13 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, {"ok": True, "seed": snap})
 
     def _api_post(self, path: str, body: dict) -> None:
+        if path.startswith("/api/world/parent"):
+            action = path.rsplit("/", 1)[-1]
+            if action == "parent":
+                action = "prompt"
+            result = PARENT.apply(action, body)
+            self._json(200 if result.get("ok") else 400, result)
+            return
         if path.startswith("/api/world/llm"):
             pool = world_room.llm_pool()
             action = path.rsplit("/", 1)[-1]
@@ -3743,7 +3828,7 @@ class Handler(BaseHTTPRequestHandler):
             r"bond|invention|invent|organs/forge|organs/run|organs/trust|"
             r"sensors|audio|vision|vision_practice|voice|practice|bond_voice|speech|"
             r"speech_frame|speech_stop|world|world_online|world_sim|"
-            r"desk_mode|ram_ceiling|select)",
+            r"desk_mode|ram_ceiling|select|parent)",
             path,
         )
         if not m:
@@ -3753,6 +3838,14 @@ class Handler(BaseHTTPRequestHandler):
         seed = MANAGER.get(sid)
         if not seed:
             self._json(404, {"error": "no such seed"})
+            return
+        if action == "parent":
+            event = seed.parent_turn(force=True)
+            if not event:
+                self._json(200, {"ok": False, "reason": "no caregiver is connected",
+                                 "parent": PARENT.view()})
+                return
+            self._json(200, {"ok": True, **event})
             return
         if action == "select":
             # Opening a seed is living with it: the shelf reopens this one

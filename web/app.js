@@ -326,6 +326,10 @@
       }
     } else if (kind === "desk" || kind === "device") {
       refreshState();
+    } else if (kind === "parent" && data) {
+      pushParent(data);
+      if (S.snap && S.snap.world) S.snap.world.parent = { ...(S.snap.world.parent || {}), last: data };
+      renderParent(S.snap && S.snap.world ? S.snap.world.parent : null);
     } else if (kind === "creation") {
       if (S.snap) S.snap.creations = (S.snap.creations || []).concat([data]).slice(-12);
       renderGallery();
@@ -643,6 +647,7 @@
     btn.disabled = !(w.regions || []).some((r) => r.unlocked);
     renderRoom(w);
     renderPool(w.llm);
+    renderParent(w.parent);
     renderSim(w.sim);
   }
 
@@ -982,6 +987,83 @@
     } catch (e) {
       toast("could not change the pool: " + e.message);
     }
+  }
+
+  /* ------------------------------------------------------- the caregiver
+   * The prompt is the *model's* instructions, never the seed's. The seed has
+   * no system prompt at all; it answers from what it has lived. */
+  let parentLoaded = false;
+
+  function renderParent(p) {
+    const box = $("#parent-prompt");
+    if (!box || !p) return;
+    if (!parentLoaded) {
+      parentLoaded = true;
+      // The prompt is fetched once, not on every state poll.
+      api("/api/world/parent").then((r) => {
+        if (r && typeof r.prompt === "string") box.value = r.prompt;
+      }).catch(() => {});
+    }
+    const on = $("#parent-enabled");
+    if (on) on.checked = !!p.enabled;
+    const status = $("#parent-status");
+    if (status) {
+      const pool = p.pool || {};
+      const last = p.last || {};
+      const bits = [];
+      bits.push(p.custom ? "custom prompt" : "General Upbringing (default)");
+      bits.push(`${p.turns || 0} turn${p.turns === 1 ? "" : "s"}`);
+      bits.push(pool.healthy ? `${pool.healthy} endpoint${pool.healthy === 1 ? "" : "s"} live`
+        : "no endpoint answering — offline room keeps the seed company");
+      if (last.text) bits.push(`last: “${String(last.text).slice(0, 90)}”`);
+      if (last.snapshot_tokens) bits.push(`${last.snapshot_tokens} snapshot tokens`);
+      status.textContent = bits.join(" · ");
+    }
+  }
+
+  async function parentAction(action, body) {
+    const note = $("#parent-note");
+    try {
+      const r = await post(`/api/world/parent/${action}`, body || {});
+      parentLoaded = false;
+      if (note) note.textContent = "saved";
+      refreshState().catch(() => {});
+      return r;
+    } catch (e) {
+      if (note) note.textContent = e.message;
+      return null;
+    }
+  }
+
+  function wireParent() {
+    const save = $("#parent-save");
+    if (save) save.onclick = async () => {
+      await parentAction("prompt", { prompt: $("#parent-prompt").value });
+    };
+    const reset = $("#parent-reset");
+    if (reset) reset.onclick = async () => {
+      const r = await parentAction("reset", {});
+      if (r && r.prompt) { $("#parent-prompt").value = r.prompt; parentLoaded = true; }
+    };
+    const on = $("#parent-enabled");
+    if (on) on.onchange = () => parentAction("enable", { enabled: on.checked });
+    const speak = $("#parent-speak");
+    if (speak) speak.onclick = async () => {
+      const note = $("#parent-note");
+      if (note) note.textContent = "asking the caregiver…";
+      try {
+        const r = await post(`/api/seeds/${S.id}/parent`, {});
+        if (note) note.textContent = r.ok ? "spoken" : (r.reason || "no caregiver connected");
+        if (r.ok) pushParent(r);
+      } catch (e) {
+        if (note) note.textContent = e.message;
+      }
+    };
+  }
+
+  function pushParent(ev) {
+    if (!ev || !ev.text) return;
+    pushCaregiverMessage(ev.text, ev.reply || "", ev.model || "");
   }
 
   /* ------------------------------------------------------ region explorer */
@@ -2466,6 +2548,15 @@
     renderChat();
   }
 
+  /* The caregiver is a third voice in the room: what it said, and what the
+   * seed answered. The seed's answer is its own - the parent's prompt never
+   * reaches the engine. */
+  function pushCaregiverMessage(text, reply, model) {
+    S.chat.push({ role: "parent", text, meta: { model }, t: Date.now() });
+    if (reply) S.chat.push({ role: "seed", text: reply, meta: null, t: Date.now() });
+    renderChat();
+  }
+
   /* The log grows by appending, never by rebuilding: wiping innerHTML on every
    * tick reset the scroll position and yanked the reader back to the bottom.
    * Appending also keeps the DOM cheap on low-end devices. */
@@ -2477,7 +2568,8 @@
   function chatMessageNode(m) {
     const div = document.createElement("div");
     div.className = "msg " + m.role + (m.meta && m.meta.accepted === 0 ? " declined" : "");
-    const who = m.role === "seed" ? (S.snap ? S.snap.name : "seed") : "you";
+    const who = m.role === "seed" ? (S.snap ? S.snap.name : "seed")
+      : m.role === "parent" ? "caregiver" : "you";
     div.innerHTML = `<div class="who">${esc(who)}</div><div class="text">${esc(m.text)}</div>`;
     if (m.meta && m.meta.invention && m.meta.invention.file) {
       const a = document.createElement("a");
@@ -2735,6 +2827,8 @@
     }
     $("#llm-provider").onchange = syncLlmFields;
     syncLlmFields();
+
+    wireParent();
 
     $("#llm-add-btn").onclick = () => {
       const provider = $("#llm-provider").value;

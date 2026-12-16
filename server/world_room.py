@@ -38,6 +38,7 @@ import wave
 from pathlib import Path
 
 import fsutil
+import pathway
 
 import world_prose
 
@@ -101,6 +102,9 @@ REGIONS = (
 
 REGION_BY_ID = {r["id"]: r for r in REGIONS}
 
+SANITY_CEILING = pathway.SANITY_CEILING
+DIRECT_SHARE = world_prose.DIRECT_SHARE
+
 
 def _unlock_params(region: dict, x: int, y: int, xy: int) -> int:
     key = region["unlock"]
@@ -122,25 +126,29 @@ def next_unlock(params: int, x: int, y: int, xy: int) -> dict | None:
 
 
 def screening(params: int, x: int, y: int, xy: int) -> float:
-    """How much the world still screens what the seed meets: 1.0 -> 0.0.
+    """How much the world still screens what the seed meets: <= 0.15 -> 0.0.
 
-    The nursery is fully sheltered. The backyard relaxes slowly, the open
-    world faster, and at graduation there is no external filter at all - the
-    seed's own judgment is the only one left.
+    The gate is a sanity check, not a censor, so the curve is capped at
+    `pathway.SANITY_CEILING`: even in the womb it refuses only what is not
+    language. At graduation even that is gone and the seed's own judgment is
+    the only one left. The nursery is sheltered by what it is *offered* - warm,
+    direct, concrete talk - not by a filter that starves it.
     """
     params = max(1, int(params))
     x = max(1, int(x))
     y = max(x + 1, int(y))
     xy = max(y + 1, int(xy))
     if params < x:
-        return 1.0
-    if params < y:
+        curve = 1.0
+    elif params < y:
         t = math.log(params / x) / math.log(y / x)
-        return max(0.35, 1.0 - 0.65 * t)
-    if params < xy:
+        curve = max(0.35, 1.0 - 0.65 * t)
+    elif params < xy:
         t = math.log(params / y) / math.log(xy / y)
-        return max(0.0, 0.35 * (1.0 - t))
-    return 0.0
+        curve = max(0.0, 0.35 * (1.0 - t))
+    else:
+        curve = 0.0
+    return SANITY_CEILING * curve
 
 
 def _depth_estimate(text: str) -> float:
@@ -245,12 +253,12 @@ _STREAM_BRIEF = {
 
 def _llm_prompt(ctx: dict, stream: str, region: dict) -> str:
     return (
-        f"You are writing the background life of {region['name']}. "
-        f"The scene: {ctx.get('stage_description', region.get('blurb', ''))}. "
+        f"You are the caregiver in {region['name']}, speaking to a young mind that is "
+        f"learning to talk. The scene: {ctx.get('stage_description', region.get('blurb', ''))}. "
         f"{_STREAM_BRIEF.get(stream, _STREAM_BRIEF['chatter'])} "
-        "Write three or four plain sentences of natural speech or narration, warm and concrete, "
-        "at the level of a person talking to a child who is learning. "
-        "Use specific objects, numbers and names. Do not explain the moral. "
+        "Speak directly to the child in the second person: name one concrete thing you "
+        "can both see, say what happens when it is touched or moved, then ask one short "
+        "question and wait. Three sentences, warm and plain, no moral at the end. "
         "Do not mention a program, a model, or being an assistant."
     )
 
@@ -281,16 +289,21 @@ def synthesize(region_id: str, rng: random.Random, ctx: dict | None = None,
             if len(text) >= 80 and _WORLD_DEDUPE.fresh(text):
                 doc = {"title": region["name"], "text": text, "kind": stream,
                        "stream": stream, "dialogue": '"' in text, "room": region_id,
-                       "direct": False, "band": world_prose.inquiry_band(params),
+                       "direct": False, "to_seed": True, "band": world_prose.inquiry_band(params),
                        "source": "llm", "model": got[1]}
     if doc is None:
         for attempt in range(12):
-            cand = world_prose.compose_stream(region_id, stream, ctx, rng)
-            if _WORLD_DEDUPE.fresh(cand["text"]) or attempt == 11:
+            # The last two tries insist on the room's direct voice: the seed
+            # should not miss being spoken to because the deduper was busy.
+            cand = world_prose.compose_stream(region_id, stream, ctx, rng,
+                                              force_direct=attempt >= 10)
+            if ((_WORLD_DEDUPE.fresh(cand["text"]) and pathway.SENTENCES.fresh(cand["text"]))
+                    or attempt == 11):
                 doc = cand
                 break
         doc["source"] = "weaver"
     _WORLD_DEDUPE.remember(doc["text"])
+    pathway.SENTENCES.remember(doc["text"])
     lo, hi = region["depth"]
     depth = round(rng.uniform(lo, hi), 3)
     return {**doc, "region": region_id, "depth": depth,
@@ -303,6 +316,8 @@ def world_status(params: int = 0, x: int = 50_000_000_000, y: int = 1_000_000_00
     pool = llm_pool()
     return {
         "dedupe_window": len(_WORLD_DEDUPE),
+        "sentence_window": len(pathway.SENTENCES),
+        "to_seed_share": DIRECT_SHARE,
         "llm": pool.stats() if pool else {"endpoints": 0, "enabled": 0, "healthy": 0},
         "llm_enabled": _llm_enabled(),
         "rooms": {r["id"]: world_prose.room_context(r["id"], params, x, y, xy)
@@ -700,10 +715,16 @@ class WorldRoom:
             depth = _depth_estimate(text)
             if not (lo - 0.15 <= depth <= hi + 0.15):
                 continue
+            # Authored passages are third person. A caregiver does not read
+            # them at the seed; she sits down, says them to it, and asks for
+            # an answer, so the passage arrives as interaction.
+            to_seed = pathway.is_direct(text)
+            if not to_seed:
+                text = world_prose.frame_for_seed(text, random.Random(_fp(text)))
             out.append({"title": text.split(".")[0][:70], "text": _cap(text),
-                        "kind": "passage", "dialogue": False, "region": region_id,
+                        "kind": "passage", "dialogue": True, "region": region_id,
                         "depth": round(depth, 3), "source": "corpus", "url": "",
-                        "complexity": depth, "fp": _fp(_cap(text))})
+                        "to_seed": True, "complexity": depth, "fp": _fp(_cap(text))})
         self._corpus_cursor[region_id] = cursor
         return out
 

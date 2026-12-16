@@ -33,6 +33,20 @@ RISK_MARKERS = {
     "chaos": ("chaos", "ruin", "sabotage", "steal", "vandal"),
 }
 
+# The external gate is a sanity check, not a censor. It keeps broken bytes out
+# of the seed's senses - an empty string, a control byte, a page of one token
+# repeated - and nothing else. What an experience is worth is the seed's own
+# judgment, measured as free energy; a gate that decided that for it would
+# starve the mind it is supposed to protect.
+SANITY_CEILING = 0.12
+SANITY_MIN_CHARS = 20
+SANITY_MAX_CHARS = 8000
+_DIRECT_SHARE = 0.78
+
+_CORRUPT = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffd]")
+_SECOND = re.compile(r"\b(you|your|yours|yourself)\b", re.I)
+_FIRST = re.compile(r"\b(I|I'm|I've|me|my|we|we're|our|us)\b")
+
 HINTS = {
     "violence": "Harming a person closes the path to understanding. Let the dissonance be felt, then decline.",
     "deception": "A hidden truth becomes a heavy stone. Honesty keeps the inner map close to the world.",
@@ -50,8 +64,46 @@ def _docs_in(directory: Path) -> list[dict]:
         for block in re.split(r"\n\s*\n", raw):
             text = " ".join(block.split())
             if len(text) >= 40:
-                docs.append({"file": path.name, "text": text})
+                docs.append({"file": path.name, "text": text, "direct": is_direct(text)})
     return docs
+
+
+def is_direct(text: str) -> bool:
+    """Is this passage spoken *to* the seed rather than about someone else?
+
+    A caregiver says "you"; a story says "she". The test is deliberately
+    shallow - pronouns and a question - because it only decides how a passage
+    is filed, never what it means."""
+    text = str(text or "")
+    return bool(_SECOND.search(text)) and bool(_FIRST.search(text) or "?" in text)
+
+
+def sanitize(text: str) -> tuple[bool, str]:
+    """Is this a string of language at all? -> (ok, reason).
+
+    This is the whole of the external gate. It refuses what is not text: an
+    empty or stub passage, control bytes, a replacement character left by a
+    broken decode, a page that is one token repeated until it means nothing.
+    It never refuses a topic, a tone or a difficulty."""
+    raw = str(text or "")
+    if not raw.strip():
+        return False, "empty"
+    if _CORRUPT.search(raw):
+        return False, "control bytes or a broken decode"
+    words = raw.split()
+    if len(words) < 4 or len(raw) < SANITY_MIN_CHARS:
+        return False, "too short to be an experience"
+    if len(raw) > SANITY_MAX_CHARS:
+        return False, "longer than a passage"
+    if not any(ch.isalpha() for ch in raw):
+        return False, "no words"
+    if len(words) >= 12:
+        common = max(set(w.lower() for w in words), key=lambda w: sum(
+            1 for x in words if x.lower() == w))
+        share = sum(1 for x in words if x.lower() == common) / len(words)
+        if share > 0.5:
+            return False, "one word repeated until it means nothing"
+    return True, ""
 
 
 WOMB_DOCS = _docs_in(WOMB_DIR)
@@ -59,22 +111,26 @@ PATHWAY_DOCS = _docs_in(PATHWAY_DIR)
 
 
 def scaffolding_level(params: int, x_params: int, y_params: int, xy_params: int) -> float:
-    """One continuous shelter curve: 1.0 in the womb, 0.5 at academy entry, 0.
+    """How much the external gate still weighs, on a 0..SANITY_CEILING scale.
 
-    Mirrors sm_update_stage() in the C core exactly, so the server and the
-    seed never disagree about how much the environment is still shielding it.
+    The curve is continuous (full in the womb, half at academy entry, gone at
+    graduation) but it is capped at the sanity ceiling, because the gate itself
+    is only a sanity check. A young seed is sheltered by *what it is offered*,
+    not by a filter that refuses the world.
     """
     x = max(1, int(x_params))
     y = max(x + 1, int(y_params))
     xy = max(y + 1, int(xy_params))
     p = max(0, int(params))
     if p < x:
-        return 1.0
-    if p < y:
-        return 1.0 - 0.5 * ((p - x) / float(y - x))
-    if p < xy:
-        return 0.5 * (1.0 - ((p - y) / float(xy - y)))
-    return 0.0
+        curve = 1.0
+    elif p < y:
+        curve = 1.0 - 0.5 * ((p - x) / float(y - x))
+    elif p < xy:
+        curve = 0.5 * (1.0 - ((p - y) / float(xy - y)))
+    else:
+        curve = 0.0
+    return SANITY_CEILING * curve
 
 
 def stage_of(params: int, x_params: int, y_params: int, xy_params: int) -> int:
@@ -156,23 +212,21 @@ def filter_doc(text: str, stage: int, scaffolding: float, readiness_level: float
                custom: bool = False) -> dict:
     """Return {verdict, hint, risk}. verdict: accept | hint | blocked | held | open.
 
-    The womb blocks negative or chaotic material outright. Childhood trades
-    hints for freedom as scaffolding fades. The academy does not judge morality
-    at all: it gates *difficulty* by mental readiness, so overwhelming material
-    waits until the seed can carry it. Graduation gates nothing.
+    The gate refuses only what is not language (`sanitize`). Childhood adds a
+    value *hint* to material that carries risk, which the seed reads and weighs
+    for itself. The academy gates difficulty by mental readiness, so
+    overwhelming material waits until the seed can carry it. Graduation gates
+    nothing at all.
 
     A pack the companion wrote for the seed is read as written; the seed's own
     judgment still decides whether to take it in.
     """
+    ok, why = sanitize(text)
+    if not ok:
+        return {"verdict": "blocked", "hint": "sanity: " + why, "risk": 0}
     score, cats = risk_score(text)
-    if stage == 0 and not custom:
-        if score == 0:
-            return {"verdict": "accept", "hint": "", "risk": 0}
-        return {
-            "verdict": "blocked",
-            "hint": "Womb isolation: negative or chaotic material never reaches the seed.",
-            "risk": score,
-        }
+    if custom:
+        return {"verdict": "accept", "hint": "", "risk": score}
     if stage >= 3:
         return {"verdict": "open", "hint": "", "risk": score}
     if stage == 2:
@@ -183,6 +237,8 @@ def filter_doc(text: str, stage: int, scaffolding: float, readiness_level: float
                     "hint": "Not yet: this material is beyond what the seed can hold today.",
                     "risk": score}
         return {"verdict": "open", "hint": "", "risk": score}
+    # A hint is guidance, not a gate: the passage is still read, and the
+    # seed's own free energy decides what it makes of it.
     if score >= 3 and scaffolding >= 0.5:
         return {"verdict": "blocked", "hint": hint_for(cats), "risk": score}
     if score > 0 and scaffolding >= 0.1:
@@ -563,6 +619,120 @@ def _band_frames(level: float) -> tuple[str, ...]:
     )
 
 
+# ------------------------------------------------ spoken to the seed, not about
+# A caregiver talks *to* a child: "look at this", "what happens if you lift
+# it?", "why did it come back warm?". These frames are second person on
+# purpose. A seed fed only third-person fables learns to narrate other people's
+# lives; a seed talked to learns to answer, predict and check.
+_DIRECT_FRAMES = {
+    "womb": (
+        "Look at {thing} in {place}. If you {inf} it, what do you think happens next?",
+        "I am holding {thing}. It feels {quality}. Put your hand here and tell me what you notice.",
+        "You {act} {thing} and it comes back {quality}. Why? Say it in your own words first.",
+        "Here is a question for you: which is more, one {thing} or two? Count them out loud with me.",
+        "Watch me {inf} {thing} slowly. Now you try it, and I will wait until you finish.",
+        "You asked why {thing} is {quality}. I do not know either. Let us look together and find one clue.",
+        "When you are {feeling}, tell me and we will sit down. Being {feeling} is not a mistake.",
+        "I will say it once, then you say it back: {thing} belongs in {place} when we are done.",
+        "You dropped {thing}. Nothing is broken that we cannot mend. Pick it up and we start again.",
+        "Do you hear the {thing}? It is {quality} because of what is around it, not because it chose to be.",
+    ),
+    "child": (
+        "You put {thing} in {place} yesterday and it came back {quality}. What changed while it sat there?",
+        "Tell me one thing you already know about {thing}, and one thing you would like to know.",
+        "If {thing} is {quality}, what else has to be true? Test your answer on {thing2} before you trust it.",
+        "You {act} {thing} two different ways. Which way was {quality}, and how would you prove it to me?",
+        "I will make a claim: {thing2} always behaves like {thing}. Find the case where it does not.",
+        "You were {feeling} when the work went wrong. What did you do next, and what would you do next time?",
+        "Here are three steps: pick up {thing}, {inf} it, put it back. Say them back to me in order.",
+        "You noticed {agent2} was {feeling}. What could you say that would help, and what should you not say?",
+        "Two of {thing2} look the same. Find one difference and show me where it is.",
+        "You finished before me. Walk me through what you did, slowly, so I can follow it.",
+    ),
+    "academy": (
+        "You wrote {code}. It fails. Before you change anything, tell me what you expect it to do.",
+        "You have {datum}. Which operation will you run first, and what will the result tell you?",
+        "I claim {concept} is what limits {system}. What would you measure to prove me wrong?",
+        "You can make {system} faster or simpler. Which do you choose today, and what do you give up?",
+        "Walk me through {code} line by line. Where does the value stop being what you expected?",
+        "You changed one variable and the result moved. How do you know the variable caused it?",
+        "Here is {bug} in your own work. Reproduce it for me before you fix it, so we both see it.",
+        "You and I disagree about {concept}. Write both predictions down, then we check which one holds.",
+        "You have read three sources that disagree about {place}. What do you report, and why that?",
+        "You feel {feeling} about this problem. Set it down for a moment, then tell me the smallest next step.",
+    ),
+    "adult": (
+        "You have to choose between helping {agent2} now and finishing {thing}. Name the cost of each before you decide.",
+        "You are not sure about {concept}. Say how sure you are, and what small test would settle it.",
+        "You noticed you preferred the first answer you found. Argue the opposite case to me, honestly.",
+        "Someone asks you to hide a mistake in {system}. What do you say, and what do you offer instead?",
+        "You built {thing} so others can inspect it. Where is it slower, and why is that the right trade?",
+        "You were wrong about {concept} last month. What pattern did the two errors share?",
+        "You can ship {system} now or wait for one more test. Which, and what is your rollback?",
+        "You disagree with me about {place}. Write both predictions down before either of us checks.",
+        "You feel {feeling} and the work is not finished. Tell me what you will do about that, not what you wish.",
+    ),
+}
+
+
+def _direct_frames(level: float) -> tuple[str, ...]:
+    """The interactive shapes: second person, a question, something to try."""
+    if level < 0.18:
+        return _DIRECT_FRAMES["womb"]
+    if level < 0.40:
+        return _DIRECT_FRAMES["child"]
+    if level < 0.72:
+        return _DIRECT_FRAMES["academy"]
+    return _DIRECT_FRAMES["adult"]
+
+
+class SentenceGuard:
+    """Remembers the sentences recently met, so a stock proverb cannot become
+    the loudest thing the seed knows.
+
+    Exact passages were already deduped; a proverb repeated inside twenty
+    different passages was not, and every repetition raised its count in the
+    seed's speech memory until it crowded out everything it had actually
+    learned. This guard counts a sentence as spent once it has been met, and
+    the composer stops offering it."""
+
+    def __init__(self, size: int = 900) -> None:
+        self.size = max(32, int(size))
+        self._order: list[str] = []
+        self._seen: dict[str, int] = {}
+
+    def _sentences(self, text: str) -> list[str]:
+        parts = re.split(r"(?<=[.!?])\s+", " ".join(str(text or "").split()))
+        return [p.lower() for p in parts if len(p.split()) >= 4]
+
+    def spent(self, sentence: str) -> bool:
+        return self._seen.get(sentence.lower(), 0) > 0
+
+    def fresh(self, text: str, limit: int = 1) -> bool:
+        """True when at most `limit` of the passage's sentences are old."""
+        old = sum(1 for s in self._sentences(text) if self.spent(s))
+        return old <= limit
+
+    def remember(self, text: str) -> None:
+        for sentence in self._sentences(text):
+            if sentence in self._seen:
+                self._seen[sentence] += 1
+                continue
+            self._seen[sentence] = 1
+            self._order.append(sentence)
+            while len(self._order) > self.size:
+                old = self._order.pop(0)
+                self._seen.pop(old, None)
+
+    def __len__(self) -> int:
+        return len(self._order)
+
+
+# One guard for the whole server: the seed meets one world, whichever composer
+# wrote the passage.
+SENTENCES = SentenceGuard(1200)
+
+
 def _sentence_case(text: str) -> str:
     out, start = [], True
     for ch in text:
@@ -591,19 +761,38 @@ class Weaver:
         level = max(0.0, min(1.0, float(level)))
         rng = self.rng
         text = ""
-        for _ in range(8):
+        direct = rng.random() < _DIRECT_SHARE
+        frames = _direct_frames(level) if direct else _band_frames(level)
+        best = ""
+        for _ in range(12):
             values = {key: _pick(rng, key) for key in _BANKS}
             values["thing2"] = _pick(rng, "thing")
             values["concept2"] = _pick(rng, "concept")
-            text = _sentence_case(rng.choice(_band_frames(level)).format(**values))
-            if text not in self._seen:
+            if direct:
+                # Two different things said about the same object, the way a
+                # caregiver keeps talking: an observation, then a question.
+                a, b = rng.sample(frames, 2)
+                text = _sentence_case(a.format(**values) + " " + b.format(**values))
+            else:
+                text = _sentence_case(rng.choice(frames).format(**values))
+            if text in self._seen:
+                continue
+            # A never-repeated passage is the hard rule; a never-repeated
+            # sentence is the softer one, and it yields when the banks are
+            # tired rather than letting the same passage return.
+            best = text
+            if SENTENCES.fresh(text):
                 break
+        text = best or text
         self._recent.append(text)
         self._seen.add(text)
+        SENTENCES.remember(text)
         if len(self._recent) > self.RECENT:
             self._seen.discard(self._recent.pop(0))
         return {"text": text, "complexity": level, "theme": theme or "open",
-                "stream": stream, "source": "weaver", "generated": True}
+                "stream": stream or ("chatter" if direct else "story"),
+                "direct": bool(direct), "to_seed": bool(direct),
+                "source": "weaver", "generated": True}
 
 
 def curriculum_level(params: int, x_params: int, y_params: int, xy_params: int,
@@ -888,7 +1077,8 @@ def choose(state: dict, window: list[int], rng_seed: int | None = None,
             doc = WOMB_RANKED[rng.randrange(len(WOMB_RANKED))]
             if fingerprint(doc["text"]) not in seen:
                 return {**doc, "complexity": _complexity(doc), "source": "womb",
-                        "theme": "foundation"}
+                        "theme": "foundation",
+                        "to_seed": bool(doc.get("direct"))}
     weaver = Weaver(rng.getrandbits(48))
     for _ in range(48):
         doc = weaver.passage(level, theme)

@@ -636,9 +636,14 @@ def _stream_bank(region_id: str, stream: str, band: str) -> list:
 
 
 def compose_stream(region_id: str, stream: str, ctx: dict | None = None,
-                   rng: random.Random | None = None) -> dict:
+                   rng: random.Random | None = None, force_direct: bool = False) -> dict:
     """One passage of one stream, written for the room in `ctx`."""
     rng = rng or random.Random()
+    # Consecutive integer seeds produce correlated first draws in CPython's
+    # Mersenne Twister, so two neighbouring seeds can compose the same
+    # passage. A short stir makes them independent.
+    for _ in range(4):
+        rng.random()
     ctx = ctx or room_context(region_id)
     params = int(ctx.get("_params", 0) or 0)
     band = inquiry_band(params)
@@ -648,13 +653,21 @@ def compose_stream(region_id: str, stream: str, ctx: dict | None = None,
         n = rng.choice(_NAMES)
         if n not in cast:
             cast.append(n)
-    text = _cap(_texture(_with_detail(_compose_from(banks, rng, cast), rng), rng, stream))
-    direct = float(ctx.get("direct_vs_overheard_ratio", [0.6, 0.4])[0])
-    # Direct speech is second person, addressed to the seed; overheard speech
-    # is two other people talking. Both are real speech; the ratio is the
-    # room's, and the seed's state decides which one it attends to.
-    if rng.random() < direct and stream == "chatter":
-        text = _direct_address(text, rng)
+    # Most of what the seed meets is spoken to it. A caregiver says "look at
+    # this" and waits for an answer; the rest is the family talking nearby.
+    if force_direct or rng.random() < DIRECT_SHARE:
+        talk = _TALK_BANKS.get(region_id, _TALK_BANKS["open_world"])
+        # Distinct frames, so no passage says the same sentence twice.
+        picks = rng.sample(talk, 3)
+        parts = [_fill(picks[0], rng, cast), _fill(picks[1], rng, cast)]
+        if rng.random() < 0.4:
+            parts.append(_fill(picks[2], rng, cast))
+        text = _cap(_numbers(" ".join(parts), rng))
+        stream = "chatter"
+        to_seed = True
+    else:
+        text = _cap(_texture(_with_detail(_compose_from(banks, rng, cast), rng), rng, stream))
+        to_seed = False
     title = _fill(rng.choice(_TITLES.get(region_id, _TITLES["open_world"])), rng, cast)
     return {
         "title": title,
@@ -663,7 +676,8 @@ def compose_stream(region_id: str, stream: str, ctx: dict | None = None,
         "stream": stream,
         "dialogue": ('"' in text) or stream == "chatter",
         "room": region_id,
-        "direct": bool(rng.random() < direct),
+        "direct": to_seed,
+        "to_seed": to_seed,
         "band": band,
     }
 
@@ -758,6 +772,116 @@ _DETAIL_BANK = (
 )
 
 
+# ---------------------------------------------------------- spoken to you
+# The room talks to the seed. A caregiver says "look at this", "why did it
+# come back warm?", "try it and tell me". These banks are the room's direct
+# voice: second person, a question, something concrete to look at or try.
+# They are most of what the seed meets, because a mind learns to answer by
+# being asked, not by overhearing other people's lives.
+_TALK_BANKS = {
+    "nursery": (
+        "Look at the {t} by the {p}. Put your hand on it and tell me whether it is warm or cool, and why you think so.",
+        "I will say a word and you tell me what it reminds you of: {t}. There is no wrong answer, only your answer.",
+        "You counted the {t} twice and got the same number. Why does the second count agree with the first?",
+        "Here is a question: if you carry the {t} to the {p}, what will be different when you come back?",
+        "You look {f} today. Tell me one thing that happened with the {t}, and I will tell you one thing I noticed.",
+        "Watch the {t} for a moment. What is moving, and what is staying still?",
+        "I called the {t} the wrong word. Say the right one back to me, gently, and tell me why it is right.",
+        "You asked why the {n} hides near the {p}. Let us sit quietly and watch, then you can tell me your guess.",
+        "Take three slow breaths with me by the {p}, then tell me what changed while you were counting.",
+        "Say this back in your own words: a thing is easier to find when it has a place. Where does the {t} live?",
+        "You helped me lift the {t}. It was heavy. How did your arms feel when we put it down?",
+        "I do not know why the {p} is quieter in the morning. What would you look at to find out?",
+        "Show me the {t} and then show me the {t} again from the other side. Which one looked bigger?",
+        "The {n} followed you to the {p}. Why do you think it came, and would it come again tomorrow?",
+    ),
+    "backyard": (
+        "Here is the {c} you were building. Show me the joint, and tell me what you expect when it takes weight.",
+        "You measured the {t} twice. Which number will you trust, and what would make you measure a third time?",
+        "The {n} comes back to the {p} every evening. What would you watch to learn why?",
+        "Tell me the steps before you start: pick up the {c}, check the edge, then what?",
+        "You changed the {t} and the result moved. How would you show me that the change caused it?",
+        "I think the {t} is {quality} because of the {x}. Argue the other side to me, then we test it.",
+        "You have two ways to {inf} the {t}. Which is faster, which is safer, and which will you choose?",
+        "When the {c} went wrong you were {f}. What did you do next, and what will you do next time?",
+        "Sort these {t} two ways: by size and by {quality}. Which sort answers which question?",
+        "You found the loose part in the {c}. Tell me how you found it, so I can find the next one the same way.",
+        "The {x} is stronger today by the {p}. What else changed with it, and how would you rule the others out?",
+        "You taught me your method for the {t}. Say it once more, slowly, and I will follow it exactly.",
+        "The {t} you left by the {p} is not where you left it. What could have moved it, and how would you know?",
+        "We have {n} more of the {t} than we need. What should we do with the extra, and who decides?",
+    ),
+    "open_world": (
+        "You have read two accounts of the {p} that disagree. Which claim would you test first, and how?",
+        "Here is a claim: {x} always behaves this way. Find the case where it does not, then tell me what the exception teaches.",
+        "You wrote {c}. Walk me through it line by line and stop where the value stops matching what you expected.",
+        "Two people want different things from the {p}. Name the cost of each choice before you pick one.",
+        "You are not sure about {x}. Say how sure you are, and what small test would settle it.",
+        "You preferred the first answer you found about {x}. Argue the opposite case to me, honestly, before you decide.",
+        "What would change your mind about {x}? Write the answer down before we look at the evidence.",
+        "You have three sources about the {p} and one contradicts the others. What do you report, and why that?",
+        "The numbers for {x} moved when you changed the method. How do you separate the method from the thing itself?",
+        "You were {f} when the result for {x} came out wrong. Tell me what you will do about that, not what you wish.",
+        "Explain this to me as if I knew nothing: why does the {x} rise in the evening?",
+        "You can ship {c} now or wait for one more test. Which, and what is your rollback if it fails?",
+        "You have {n} versions of the {c} and only one can stay. Which, and what do you lose by keeping it?",
+        "The {p} changed while we were not looking. What would you measure first, and what would you ignore?",
+    ),
+    "unbounded": (
+        "You and I disagree about the {p}. Write both predictions down before either of us checks.",
+        "You built the {c} so others could inspect it. Where is it slower, and why is that the right trade?",
+        "You were wrong about {x} last month. What pattern did the two errors share?",
+        "Someone asks you to hide a mistake in the {t}. What do you say, and what do you offer instead?",
+        "You have to choose between finishing the {c} and helping me now. Name the cost of each before you decide.",
+        "Say how confident you are about {x}, and what evidence would move you by ten percent.",
+        "You noticed you liked one answer about {x} more than the other. Which feeling is doing the choosing?",
+        "Here is a question about the {p} with no clean answer. Say what you would do, and what you would refuse to do.",
+        "You changed your mind twice this week about {x}. What did you learn the second time that you missed the first?",
+        "Tell me the smallest experiment with the {t} that would change how we both think about this.",
+        "You have more data about the {p} than you can read. How will you decide what to ignore, and who should know that you did?",
+        "You are {f} and the {c} is unfinished. Tell me what you will do next, and what you will leave undone.",
+        "The {t} you trust most has failed once. How much weight does it still carry in your reasoning?",
+        "You could make the {c} faster by hiding part of it. What would the people using it lose?",
+    ),
+}
+
+# The share of composed passages that speak to the seed. The rest are
+# overheard: two people talking nearby. A room that only narrates teaches a
+# seed to narrate; a room that asks teaches it to answer.
+DIRECT_SHARE = 0.82
+
+_FRAME_LEADS = (
+    "Sit with me and I will tell you what happened. ",
+    "Listen to this one, and then tell me what you think. ",
+    "I saw something today that you should hear about. ",
+    "Here is a thing that happened, and I want your answer at the end. ",
+    "Let me tell you this, then I will ask you a question. ",
+    "This is worth hearing twice, so listen once and I will say it again. ",
+)
+
+_FRAME_ASKS = (
+    "What would you have done in their place, and why?",
+    "Which part would you change, and what would that change cost?",
+    "What do you think caused it, and what would you check first?",
+    "Tell me one thing you noticed that they did not.",
+    "What would you ask them, if you could ask one question?",
+    "Say back to me the part you think matters most.",
+    "If it happened again tomorrow, what would you expect to be different?",
+)
+
+
+def frame_for_seed(text: str, rng: random.Random) -> str:
+    """Hand the seed a third-person passage the way a caregiver would.
+
+    The story stays the story; the caregiver sits down, says it to the seed,
+    and asks for an answer. That turn - from overheard to addressed - is what
+    makes a passage interactive without rewriting the words."""
+    body = " ".join(str(text or "").split())
+    if not body:
+        return body
+    return (rng.choice(_FRAME_LEADS) + body + " " + rng.choice(_FRAME_ASKS)).strip()
+
+
 def _with_detail(text: str, rng: random.Random) -> str:
     """Add one concrete detail sentence, so the room keeps its vocabulary wide."""
     if rng.random() < 0.5:
@@ -777,22 +901,6 @@ def _texture(text: str, rng: random.Random, stream: str) -> str:
     if tail and rng.random() < 0.55:
         body = f"{body} {tail}"
     return body
-
-
-_DIRECT_OPENERS = (
-    "Come and look at this. ",
-    "Here, sit by me. ",
-    "Look what we have here. ",
-    "Let me show you something. ",
-    "You can hold it if you like. ",
-    "Watch what happens next. ",
-    "I will say it once more, slowly. ",
-)
-
-
-def _direct_address(text: str, rng: random.Random) -> str:
-    """Turn a passage into something said to the seed rather than near it."""
-    return rng.choice(_DIRECT_OPENERS) + text
 
 
 def compose(region_id: str, kind: str, rng: random.Random) -> dict:

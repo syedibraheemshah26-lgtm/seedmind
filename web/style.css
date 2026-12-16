@@ -501,6 +501,8 @@ input[type="range"]:focus-visible { outline: 1px solid var(--accent); outline-of
 }
 .msg.user { align-self: flex-end; background: #101922; border-color: #24384d; }
 .msg.seed { align-self: flex-start; border-left: 2px solid var(--accent); }
+.msg.parent { align-self: flex-start; border-left: 2px solid #6b7cff; background: #141a2a; }
+.msg.parent .who { color: #8f9dff; }
 .msg.declined { border-left: 2px solid var(--bad); }
 .msg .who {
   font-family: var(--font-mono); font-size: 9px; letter-spacing: .12em;
@@ -1321,3 +1323,19 @@ body.seed-asleep #radar {
   font-size: 10px; letter-spacing: .10em; text-transform: uppercase; color: var(--muted);
 }
 #tree-note { min-width: 0; overflow-wrap: anywhere; }
+
+/* The caregiver's prompt editor: a plain text box, because a prompt is prose
+   the user owns, not a form field the app owns. */
+.parent-prompt {
+  width: 100%;
+  min-height: 120px;
+  margin: 8px 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line, #2a2f3a);
+  background: var(--panel-2, #12161d);
+  color: var(--text, #e6e9ef);
+  font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+  resize: vertical;
+}
+.parent-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }

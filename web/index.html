@@ -542,6 +542,21 @@
           </div>
           <p id="llm-hint" class="muted small"></p>
           <p id="llm-note" class="muted small"></p>
+
+          <div class="panel-head sub">
+            <h4>AI parent &amp; caregiver</h4>
+            <span class="muted small">the model speaks to the seed, never the other way round</span>
+          </div>
+          <label class="toggle"><input type="checkbox" id="parent-enabled"> Let the caregiver speak to this seed</label>
+          <p id="parent-status" class="muted small"></p>
+          <textarea id="parent-prompt" class="parent-prompt" rows="9" spellcheck="false"
+                    aria-label="Parent system prompt"></textarea>
+          <div class="parent-actions">
+            <button id="parent-save" class="btn small" type="button">Save prompt</button>
+            <button id="parent-reset" class="btn ghost small" type="button">Reset to Default</button>
+            <button id="parent-speak" class="btn ghost small" type="button">Speak now</button>
+            <span id="parent-note" class="muted small"></span>
+          </div>
         </div>
       </div>
     </section>

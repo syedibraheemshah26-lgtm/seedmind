@@ -137,10 +137,14 @@ def main() -> int:
     check("stage 1 between X and Y", pathway.stage_of(200 * 10**9, X, Y, XY) == 1)
     check("stage 2 between Y and XY", pathway.stage_of(3 * 10**12, X, Y, XY) == 2)
     check("stage 3 at XY", pathway.stage_of(5 * 10**12, X, Y, XY) == 3)
-    check("scaffolding is 100% in the womb",
-          pathway.scaffolding_level(10**9, X, Y, XY) == 1.0)
-    check("scaffolding is 50% at academy entry",
-          abs(pathway.scaffolding_level(Y, X, Y, XY) - 0.5) < 1e-6)
+    # The gate is a sanity check, so the whole curve lives under 15%. It is
+    # still continuous: full shelter in the womb, half at academy entry, gone
+    # at graduation.
+    check("the gate is under 15% even in the womb",
+          pathway.scaffolding_level(10**9, X, Y, XY) < 0.15,
+          f"{pathway.scaffolding_level(10**9, X, Y, XY):.3f}")
+    check("scaffolding is half of the ceiling at academy entry",
+          abs(pathway.scaffolding_level(Y, X, Y, XY) - pathway.SANITY_CEILING / 2) < 1e-6)
     check("scaffolding is 0 at graduation",
           pathway.scaffolding_level(XY, X, Y, XY) == 0.0)
     ramp = [pathway.scaffolding_level(int(X * (XY / X) ** (i / 40.0)), X, Y, XY)
@@ -157,7 +161,8 @@ def main() -> int:
     check("the academy holds material it cannot carry yet",
           held["verdict"] in ("held", "open") and open_["verdict"] == "open", held["verdict"])
     check("graduation gates nothing",
-          pathway.filter_doc("a violent war destroys everything", 3, 0.0)["verdict"] == "open")
+          pathway.filter_doc("A violent war destroys everything the village built.",
+                             3, 0.0)["verdict"] == "open")
     calm = pathway.upbringing(10**9, X, Y, XY, 0.05, 0.0)
     tense = pathway.upbringing(10**9, X, Y, XY, 0.9, 0.0)
     check("complacency injects constructive adversity", calm["state"] == "adversity",
@@ -244,7 +249,8 @@ def main() -> int:
 
         _, st = client.req("GET", f"/api/seeds/{sid}/state")
         check("starts in the womb", st.get("stage") == 0, st.get("stage_name"))
-        check("scaffolding at 100%", abs(st.get("scaffolding", 0) - 1.0) < 1e-6)
+        check("the gate is a sanity check, under 15%",
+              0 < st.get("scaffolding", 1) < 0.15, f"{st.get('scaffolding')}")
         check("seed brain is ~1M params", 900_000 <= st.get("params", 0) <= 1_200_000,
               str(st.get("params")))
         check("five value basins present", len(st.get("values", [])) == 5)

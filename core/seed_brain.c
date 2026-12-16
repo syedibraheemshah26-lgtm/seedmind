@@ -2158,6 +2158,8 @@ static void sm_capitalize(char *s) {
     if (s[i] >= 'a' && s[i] <= 'z') s[i] = (char)(s[i] - 'a' + 'A');
 }
 
+static int sm_is_glue(const sm_brain *b, const char *word);
+
 static void sm_punct(sm_brain *b, sm_buf *sb, size_t start, int question) {
     char mark[4] = ".";
     if (question) snprintf(mark, sizeof(mark), "?");
@@ -2173,13 +2175,31 @@ static void sm_punct(sm_brain *b, sm_buf *sb, size_t start, int question) {
         while (s0 > start && sb->buf[s0 - 1] != ' ') s0--;
         for (q = start; q < end; q++)
             if (sb->buf[q] == ' ') words++;
-        if (end == s0 || end - s0 >= sizeof(tok) || words <= 2) break;
+        if (end == s0 || end - s0 >= sizeof(tok) || words <= 1) break;
         memcpy(tok, sb->buf + s0, end - s0);
         tok[end - s0] = '\0';
-        if (!sm_stopword(tok) || s0 <= start) break;
+        if ((!sm_stopword(tok) && !sm_is_glue(b, tok)) || s0 <= start) break;
         sb->len = s0;
         while (sb->len > start && sb->buf[sb->len - 1] == ' ') sb->len--;
         sb->buf[sb->len] = '\0';
+    }
+    /* What is left of a sentence must not be a function word on its own:
+     * "matter to." and "why that?" are thoughts that stopped mid-step. A
+     * statement with nothing but glue in it is not said at all. */
+    if (!question && sb->len > start) {
+        char tok[64];
+        size_t end = sb->len, s0;
+        while (end > start && sb->buf[end - 1] == ' ') end--;
+        s0 = end;
+        while (s0 > start && sb->buf[s0 - 1] != ' ') s0--;
+        if (end > s0 && end - s0 < sizeof(tok)) {
+            memcpy(tok, sb->buf + s0, end - s0);
+            tok[end - s0] = '\0';
+            if (sm_stopword(tok)) {
+                sb->len = start;
+                sb->buf[start] = '\0';
+            }
+        }
     }
     if (sb->len > start) {
         sm_capitalize(sb->buf + start);
@@ -3130,15 +3150,58 @@ static int sm_marks_so_far(const sm_buf *sb) {
     return n;
 }
 
-/* Close a clause only if it is worth a full stop. A one-word fragment is
- * rolled back rather than punctuated: better silence than "Recovers." */
-static int sm_clause_done(sm_brain *b, sm_buf *sb, size_t seg, int minw, int question) {
+/* Count the words in [seg, sb->len). */
+static int sm_words_in(const sm_buf *sb, size_t seg) {
     size_t i;
-    int n = 0;
+    int n = 1;
     if (sb->len <= seg) return 0;
     for (i = seg; i < sb->len; i++)
         if (sb->buf[i] == ' ') n++;
-    n++;
+    return n;
+}
+
+/* Is this the seed's own word for glue? The role was induced from where the
+ * word sits in what it has read; nothing here knows English. */
+static int sm_is_glue(const sm_brain *b, const char *word) {
+    char low[SM_GLOSS_CAP];
+    size_t i, n = strlen(word);
+    int id;
+    if (n == 0 || n >= sizeof(low)) return 0;
+    for (i = 0; i < n; i++) {
+        char c = word[i];
+        low[i] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+    }
+    low[n] = '\0';
+    id = sm_gloss_id(b, low);
+    return id > 0 && b->syntax.lex[id].role == SM_ROLE_HUB;
+}
+
+/* A clause may not close on glue. "The light comes in." and "and never let
+ * that." are the tells of a splicer, not of a mind: the word before the full
+ * stop has to carry something. The seed's own induced roles decide which
+ * words are glue, so this is not a table of English pasted into the engine. */
+static void sm_trim_glue(const sm_brain *b, sm_buf *sb, size_t seg) {
+    while (sm_words_in(sb, seg) > 0) {
+        size_t start = sb->len, n;
+        char word[SM_GLOSS_CAP];
+        while (start > seg && sb->buf[start - 1] != ' ') start--;
+        n = sb->len - start;
+        if (n == 0 || n >= sizeof(word)) return;
+        memcpy(word, sb->buf + start, n);
+        word[n] = '\0';
+        if (!sm_is_glue(b, word)) return;
+        sb->len = start > seg ? start - 1 : seg;
+        sb->buf[sb->len] = '\0';
+    }
+}
+
+/* Close a clause only if it is worth a full stop. A one-word fragment is
+ * rolled back rather than punctuated: better silence than "Recovers." */
+static int sm_clause_done(sm_brain *b, sm_buf *sb, size_t seg, int minw, int question) {
+    int n = 0;
+    if (sb->len <= seg) return 0;
+    sm_trim_glue(b, sb, seg);
+    n = sm_words_in(sb, seg);
     if (n < minw) {
         sb->len = seg;
         sb->buf[seg] = '\0';
@@ -3258,7 +3321,7 @@ static void sm_say_thought(sm_brain *b, const uint32_t *cand, int nc, int age, i
     int nused = 0, adult = age >= SM_AGE_ADULT, i;
     uint32_t last = 0, s = 0, conn = 0;
     size_t seg;
-    int maxw = adult ? 9 : 7;
+    int maxw = adult ? 10 : 7;
 
     sm_utter_reset(b);
     sm_recent_snapshot(b);
@@ -3323,6 +3386,12 @@ static void sm_say_thought(sm_brain *b, const uint32_t *cand, int nc, int age, i
             if (sm_say_clause(b, &topic, gate, (uint32_t)mc, adult ? 7 : 5, 0, sb, used, &nused,
                               &last) > 0)
                 sm_clause_done(b, sb, seg, 3, 0);
+            if (sb->len == seg) {
+                /* The walk around the mood came back empty; the mood itself
+                 * is still the answer, so it is named plainly. */
+                sm_emit_word(b, (uint32_t)mc, 0, sb);
+                sm_punct(b, sb, seg, 0);
+            }
         }
     }
 

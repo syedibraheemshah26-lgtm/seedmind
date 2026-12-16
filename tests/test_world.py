@@ -134,8 +134,12 @@ def main() -> int:
           "open_world" in world_room.unlocked_ids(y + 1, x, y, xy))
     check("graduation opens everything",
           len(world_room.unlocked_ids(xy, x, y, xy)) == 4)
-    check("screening starts at full strength",
-          abs(world_room.screening(1_000_000, x, y, xy) - 1.0) < 1e-6)
+    # The gate is a sanity check, not a censor: even in the womb it refuses
+    # only what is not language, and the curve never exceeds the ceiling.
+    check("screening starts at the sanity ceiling, not at a censor",
+          abs(world_room.screening(1_000_000, x, y, xy) - world_room.SANITY_CEILING) < 1e-6
+          and world_room.SANITY_CEILING < 0.15,
+          f"{world_room.screening(1_000_000, x, y, xy):.3f}")
     check("screening fades to nothing by graduation",
           world_room.screening(xy, x, y, xy) < 0.02,
           f"{world_room.screening(xy, x, y, xy):.3f}")
