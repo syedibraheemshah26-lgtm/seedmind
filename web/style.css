@@ -1233,3 +1233,12 @@ body.seed-asleep #radar {
   .streams { grid-template-columns: 1fr; }
   .stream { min-height: 0; }
 }
+
+.anchors { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 3px; }
+.anchors li { display: grid; grid-template-columns: 12px 1fr 42px 46px 34px; gap: 7px;
+  align-items: center; font-size: 10.5px; font-family: ui-monospace, monospace; color: var(--muted); }
+.anchors .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
+.anchors .nm { color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.anchors .depth { color: var(--accent); }
+.anchors .heard { text-align: right; }
+.anchors li.hot .dot { box-shadow: 0 0 0 3px rgba(90, 209, 200, .18); }

@@ -547,6 +547,10 @@ static void audio_analyse(sm_brain *b, const int16_t *pcm, int n, int rate, int 
         }
         b->meta.curiosity += 0.004f;
         if (b->meta.curiosity > 1.0f) b->meta.curiosity = 1.0f;
+        /* Hearing the companion is what deepens the bond wedge: the more of
+         * them there is in the frame, the more the faculty grows. */
+        sm_anchor_strain(b, ANCHOR_BOND, 0.03f + 0.05f * a->match);
+        sm_anchor_strain(b, ANCHOR_SENSORY, 0.02f);
         sm_grow_params(b, 128 + b->meta.params / 500000);
         return;
     }
@@ -791,7 +795,12 @@ int sm_audio_practice(sm_brain *b, int16_t *out, int max_samples, int *rate) {
          * articulation; a voice that misses by a lot is spoken more carefully
          * and with a narrower pitch swing until it finds itself again. */
         cb->motor = 0.05f * (cb->err_ema - cb->err);
-        if (cb->err < cb->err_ema) cb->fixes++;
+        if (cb->err < cb->err_ema) {
+            cb->fixes++;
+            /* A correction that landed is cerebellar error reduction, which is
+             * what the agency wedge is made of. */
+            sm_anchor_strain(b, ANCHOR_AGENCY, 0.03f + 0.05f * (1.0f - cb->err));
+        }
         b->tract.artic += 0.004f * (1.0f - cb->err);
         if (b->tract.artic > 1.0f) b->tract.artic = 1.0f;
         if (cb->err > 0.55f) {
@@ -814,6 +823,10 @@ int sm_audio_practice(sm_brain *b, int16_t *out, int max_samples, int *rate) {
 
     /* A stable self-pattern becomes one Mentalese symbol, not a stream of them. */
     if (a->practice_cycles % 3 == 0 && a->coins < 64) coin_acoustic(b, "self practice");
+    /* Vocal practice is what deepens expression: the closer the tract gets to
+     * the sound it meant, the more the wedge grows. */
+    sm_anchor_strain(b, ANCHOR_EXPRESSION, 0.04f + 0.05f * (1.0f - b->cerebellum.err));
+    sm_anchor_integrate(b);
     return o;
 }
 

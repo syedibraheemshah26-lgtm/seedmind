@@ -333,6 +333,28 @@ static void put_state_fields(sm_buf *sb, const sm_brain *b) {
                       (double)b->values[v].strength);
     }
     sm_buf_puts(sb, "]");
+    /* The seven resonant wedges, read-only: what each one hears at, how deep
+     * it has grown, how far it reaches and how clearly it hears. */
+    sm_buf_printf(sb, ",\"anchors\":{\"identity_drift\":%.4f,\"last_omega\":%.3f,"
+                      "\"last_resonance\":%.3f,\"last_capture\":%d,"
+                      "\"resonance_events\":%u,\"captures\":%u,\"uncaptured\":%u,"
+                      "\"list\":[",
+                  (double)b->field.identity_drift, (double)b->field.last_omega,
+                  (double)b->field.last_resonance, (int)b->field.last_capture,
+                  b->field.resonance_events, b->field.captures, b->field.uncaptured);
+    for (int a = 0; a < ANCHOR_COUNT; a++) {
+        const sm_faculty_anchor *fa = &b->field.anchors[a];
+        sm_buf_printf(sb,
+                      "%s{\"name\":\"%s\",\"omega\":%.3f,\"hz\":%.2f,"
+                      "\"depth\":%.4f,\"pull\":%.3f,\"radius\":%.4f,"
+                      "\"clarity\":%.4f,\"strain\":%.3f,\"captured\":%u,"
+                      "\"uses\":%u,\"phase\":%.3f}",
+                      a ? "," : "", sm_anchor_name(a), (double)fa->omega_base,
+                      (double)fa->omega_base, (double)fa->depth, (double)fa->pull,
+                      (double)fa->radius, (double)fa->clarity, (double)fa->strain,
+                      fa->captured, fa->uses, (double)fa->phase);
+    }
+    sm_buf_puts(sb, "]}");
 }
 
 static void put_result_fields(sm_buf *sb, const sm_result *r) {
@@ -665,6 +687,10 @@ static void cmd_ingest(sm_buf *sb, sm_brain *b, const char *line) {
         if (bias > 0.30f) bias = 0.30f;
     }
     novelty = sm_novelty(b, text);
+    /* The world tells the engine how strongly the seed chose this passage; a
+     * directly addressed one is the strongest foreground there is. */
+    if (json_get_num(line, "salience", &v)) sm_anchor_set_salience(b, (float)v);
+    else sm_anchor_set_salience(b, 0.5f);
     drive = 0.55f * novelty + 0.30f * b->meta.curiosity +
             0.15f * (1.0f - b->meta.free_energy) + bias;
     /* Attention is punctuated, not continuous. Once a passage stops being
@@ -715,6 +741,40 @@ static void cmd_absorb(sm_buf *sb, sm_brain *b, const char *line) {
                       "\"absorbed_tokens\":%u}",
                   n, nlex, nph, b->meta.lex_count, b->phrase_count, b->meta.absorbed_docs,
                   b->meta.absorbed_tokens);
+}
+
+/* The resonant field in full: every wedge's own orbit in the ball, so the
+ * geometry can be inspected without a rendering of the whole brain. */
+static void cmd_anchors(sm_buf *sb, sm_brain *b) {
+    int a, d;
+    sm_buf_printf(sb, "{\"ok\":true,\"identity_drift\":%.4f,\"last_omega\":%.3f,"
+                      "\"last_resonance\":%.3f,\"last_capture\":%d,"
+                      "\"resonance_events\":%u,\"captures\":%u,\"uncaptured\":%u,"
+                      "\"identity\":[",
+                  (double)b->field.identity_drift, (double)b->field.last_omega,
+                  (double)b->field.last_resonance, (int)b->field.last_capture,
+                  b->field.resonance_events, b->field.captures, b->field.uncaptured);
+    for (d = 0; d < SM_DIM; d++)
+        sm_buf_printf(sb, "%s%.4f", d ? "," : "", (double)b->field.identity.p[d]);
+    sm_buf_puts(sb, "],\"replay\":[");
+    for (a = 0; a < b->field.replay_count && a < 4; a++)
+        sm_buf_printf(sb, "%s{\"salience\":%.3f,\"anchor\":\"%s\"}", a ? "," : "",
+                      (double)b->field.replay_salience[a] / 255.0,
+                      sm_anchor_name(b->field.replay_anchor[a]));
+    sm_buf_puts(sb, "],\"list\":[");
+    for (a = 0; a < ANCHOR_COUNT; a++) {
+        const sm_faculty_anchor *fa = &b->field.anchors[a];
+        sm_buf_printf(sb, "%s{\"name\":\"%s\",\"omega\":%.3f,\"depth\":%.4f,"
+                          "\"pull\":%.3f,\"radius\":%.4f,\"clarity\":%.4f,"
+                          "\"strain\":%.3f,\"captured\":%u,\"uses\":%u,\"pos\":[",
+                      a ? "," : "", sm_anchor_name(a), (double)fa->omega_base,
+                      (double)fa->depth, (double)fa->pull, (double)fa->radius,
+                      (double)fa->clarity, (double)fa->strain, fa->captured, fa->uses);
+        for (d = 0; d < SM_DIM; d++)
+            sm_buf_printf(sb, "%s%.4f", d ? "," : "", (double)fa->pos.p[d]);
+        sm_buf_puts(sb, "]}");
+    }
+    sm_buf_puts(sb, "]}");
 }
 
 static void cmd_lexicon(sm_buf *sb, sm_brain *b, int limit) {
@@ -1340,6 +1400,8 @@ static int serve(sm_brain *b) {
             cmd_body(&sb, b);
         } else if (!strcmp(cmd, "toy")) {
             cmd_toy(&sb, b);
+        } else if (!strcmp(cmd, "anchors")) {
+            cmd_anchors(&sb, b);
         } else if (!strcmp(cmd, "lexicon")) {
             double lim = 60;
             json_get_num(line, "limit", &lim);

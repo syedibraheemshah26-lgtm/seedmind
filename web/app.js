@@ -491,6 +491,7 @@
     }
 
     renderCognition(s);
+    renderAnchors(s);
     setBar("#bar-fe", s.free_energy); $("#m-fe").textContent = Number(s.free_energy).toFixed(2);
     setBar("#bar-harm", s.harmony); $("#m-harm").textContent = Number(s.harmony).toFixed(2);
     setBar("#bar-cur", s.curiosity); $("#m-cur").textContent = Number(s.curiosity).toFixed(2);
@@ -1981,6 +1982,43 @@
     }, 120);
   }
 
+  /* -------------------------------------------------------------- anchors */
+  /* The seven resonant wedges as the engine reports them: what each one hears
+   * at, how deep it has grown, how far it reaches, how clearly it hears and
+   * how many glyphs it has taken. Nothing is inferred here. */
+  function renderAnchors(s) {
+    const ul = $("#anchors");
+    if (!ul) return;
+    const a = s?.anchors || {};
+    const list = a.list || [];
+    if (!changed("anchors", [list.map((x) => [x.name, x.depth, x.clarity, x.captured]),
+                             a.last_capture])) return;
+    ul.innerHTML = "";
+    for (let i = 0; i < list.length; i++) {
+      const x = list[i];
+      const li = document.createElement("li");
+      li.className = Number(a.last_capture) === i ? "hot" : "";
+      const hue = 190 - 150 * clamp((Number(x.omega) - 0.15) / 2.05, 0, 1);
+      li.innerHTML = `<span class="dot" style="background:hsl(${hue.toFixed(0)},70%,58%);
+          opacity:${(0.35 + 0.65 * clamp(Number(x.clarity) || 0, 0, 1)).toFixed(2)}"></span>
+        <span class="nm">${esc(x.name)}</span>
+        <span class="depth">${Number(x.depth || 0).toFixed(2)}</span>
+        <span>${Number(x.radius || 0).toFixed(2)}r</span>
+        <span class="heard">${x.captured || 0}×</span>`;
+      li.title = `ω ${Number(x.omega).toFixed(2)} Hz · depth ${Number(x.depth).toFixed(3)}`
+        + ` · radius ${Number(x.radius).toFixed(3)} · clarity ${Number(x.clarity).toFixed(2)}`;
+      ul.appendChild(li);
+    }
+    const note = $("#anchor-note");
+    if (note) {
+      const n = Number(a.resonance_events || 0);
+      note.textContent = n
+        ? `${n} waves resolved · ${a.captures || 0} captured by a wedge · `
+          + `${a.uncaptured || 0} passed through none`
+        : "Seven resonant wedges, each on its own orbit.";
+    }
+  }
+
   /* ---------------------------------------------------------------- radar */
   function drawRadar() {
     const c = $("#radar");
@@ -2035,6 +2073,30 @@
       ctx.fill();
       ctx.strokeStyle = "rgba(90,209,200,.85)";
       ctx.stroke();
+    }
+    // The seven faculty anchors: their own orbit, their own depth, their own
+    // frequency. A wedge that just took a wave glows.
+    const anchors = (s?.anchors?.list || []);
+    const lastCap = Number(s?.anchors?.last_capture ?? -1);
+    for (let i = 0; i < anchors.length; i++) {
+      const a = anchors[i];
+      const ang = -Math.PI / 2 + ((Number(a.omega) - 0.15) / 2.05) * Math.PI * 2;
+      const rr = R * clamp(Number(a.radius) || 0, 0, 0.98);
+      const x = cx + Math.cos(ang) * rr, y = cy + Math.sin(ang) * rr;
+      const depth = clamp(Number(a.depth) || 0, 0, 1);
+      const clarity = clamp(Number(a.clarity) || 0, 0, 1);
+      ctx.beginPath();
+      ctx.arc(x, y, 2.2 + 3.4 * depth, 0, Math.PI * 2);
+      ctx.fillStyle = `hsla(${(190 - 150 * clamp((Number(a.omega) - 0.15) / 2.05, 0, 1)).toFixed(0)},
+        70%, 58%, ${(0.30 + 0.55 * clarity).toFixed(2)})`;
+      ctx.fill();
+      if (i === lastCap) {
+        ctx.beginPath();
+        ctx.arc(x, y, 6 + 4 * depth, 0, Math.PI * 2);
+        ctx.strokeStyle = "rgba(255,196,107,.75)";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
     }
     // orbiting invented glyphs
     const count = Math.min(s?.coined_count || 0, 14);

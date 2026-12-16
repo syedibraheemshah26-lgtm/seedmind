@@ -198,6 +198,7 @@ void sm_brain_setup(sm_brain *b, uint64_t seed) {
     snprintf(b->meta.dream, sizeof(b->meta.dream), "quiet warmth, no words yet");
 
     sm_values_setup(b);
+    sm_anchor_field_init(b);
 
     unk = &b->lex[0];
     memset(unk, 0, sizeof(*unk));
@@ -223,6 +224,188 @@ void sm_brain_setup(sm_brain *b, uint64_t seed) {
 static sm_branch *g_branches;
 /* Defined with the elastic workspace below; the sweep needs it first. */
 static uint32_t threads_for(const sm_brain *b);
+
+/* -------------------------------------------------- resonant anchor field */
+/* Externally defined with the geometry (seed_mentalese.c), so the numbers
+ * that place a wedge and the numbers that tune it live together. */
+extern const float sm_anchor_omega_base[ANCHOR_COUNT];
+extern const float sm_anchor_orbit[ANCHOR_COUNT];
+extern const float sm_anchor_radius0[ANCHOR_COUNT];
+
+static void anchor_recompute(sm_faculty_anchor *a, int which) {
+    float r;
+    if (a->depth < 0.0f) a->depth = 0.0f;
+    if (a->depth > 1.0f) a->depth = 1.0f;
+    /* A deeper wedge reaches further: the capture radius is the orbit's own
+     * size plus what practice has added to it. */
+    r = sm_anchor_radius0[which] + 0.34f * a->depth;
+    if (r > 0.72f) r = 0.72f;
+    a->radius = r;
+    a->pull = 0.25f + 0.70f * a->depth;
+}
+
+void sm_anchor_strain(sm_brain *b, int which, float amount) {
+    sm_faculty_anchor *a;
+    if (which < 0 || which >= ANCHOR_COUNT) return;
+    if (!(amount > 0.0f)) return;
+    if (amount > 1.0f) amount = 1.0f;
+    a = &b->field.anchors[which];
+    a->strain += amount;
+    if (a->strain > 1.0f) a->strain = 1.0f;
+    /* Use-dependent: strain compounds the depth of a wedge that is actually
+     * being used, and the deeper it already is the less a single use adds. */
+    a->depth += amount * 0.45f * (1.0f - a->depth);
+    a->uses++;
+    anchor_recompute(a, which);
+}
+
+void sm_anchor_relax(sm_brain *b) {
+    int i;
+    for (i = 0; i < ANCHOR_COUNT; i++) {
+        sm_faculty_anchor *a = &b->field.anchors[i];
+        a->strain *= 0.45f;
+        /* Homeostasis: a wedge that has not been used gives back a little of
+         * its depth overnight. Very little - a faculty is not forgotten. */
+        if (a->strain < 0.02f) a->depth *= 0.9985f;
+        anchor_recompute(a, i);
+    }
+}
+
+void sm_anchor_integrate(sm_brain *b) {
+    sm_faculty_anchor *g = &b->field.anchors[ANCHOR_INTEGRATION];
+    float mean = 0.0f, target, maturity;
+    uint64_t y = sm_y_params(b), xy = b->meta.xy_params, p = b->meta.params;
+    int i;
+    for (i = 0; i < ANCHOR_INTEGRATION; i++) mean += b->field.anchors[i].depth;
+    mean /= (float)ANCHOR_INTEGRATION;
+    /* Integration is not practised directly: it is the harmony of the six
+     * below it. A seed whose faculties grow evenly and calmly finds them
+     * weaving together; one whose faculties are lopsided does not. */
+    target = 0.55f * mean + 0.45f * (b->meta.harmony > 1.0f ? 1.0f : b->meta.harmony);
+    maturity = (p <= y) ? 0.0f
+             : (p >= xy) ? 1.0f
+             : (float)((double)(p - y) / (double)(xy - y));
+    g->depth += (0.035f + 0.13f * maturity) * (target - g->depth);
+    anchor_recompute(g, ANCHOR_INTEGRATION);
+}
+
+void sm_anchor_set_salience(sm_brain *b, float salience) {
+    if (salience < 0.0f) salience = 0.0f;
+    if (salience > 1.0f) salience = 1.0f;
+    b->field.pending_salience = salience;
+}
+
+/* The wave the seed is holding, in complex form: each dimension carries the
+ * concepts' phases, turned a little by the pattern's own coordinate there.
+ * The turn is what gives the wave a frequency rather than a single tone. */
+static void anchor_incoming_wave(const sm_brain *b, const int *ids, int n, sm_cphase *wave) {
+    float re = 0.0f, im = 0.0f, th;
+    int d, i;
+    for (i = 0; i < n; i++) {
+        int id = ids[i];
+        float a;
+        if (id < 0 || id >= (int)b->meta.lex_count) continue;
+        a = b->lex[id].amp;
+        re += a * cosf(b->lex[id].phase);
+        im += a * sinf(b->lex[id].phase);
+    }
+    th = atan2f(im, re);
+    /* The pattern's own coordinate turns the phase in each dimension. A
+     * concept whose coordinates run smoothly gives a slow wave; one whose
+     * coordinates jump about gives a fast, conflicted one. */
+    for (d = 0; d < SM_DIM; d++) {
+        float ang = th + 22.0f * b->pattern[d];
+        wave[d].re = cosf(ang);
+        wave[d].im = sinf(ang);
+    }
+}
+
+/* The winding of the wave: how far its phase has turned from the first
+ * dimension to the last, wrapped to the shorter way round. A calm, coherent
+ * pattern winds slowly (grounding); a wide, conflicting one winds fast. */
+float sm_anchor_wave_omega(const sm_cphase *wave) {
+    const float pi = 3.14159265f;
+    float total = 0.0f;
+    int d;
+    /* Total phase travel across the dimensions, wrapped pair by pair. This is
+     * the wave's frequency: it does not care where the phase ends up, only how
+     * much it moved getting there. */
+    for (d = 0; d + 1 < SM_DIM; d++) {
+        float a0 = atan2f(wave[d].im, wave[d].re);
+        float a1 = atan2f(wave[d + 1].im, wave[d + 1].re);
+        float dd = a1 - a0;
+        while (dd > pi) dd -= 2.0f * pi;
+        while (dd < -pi) dd += 2.0f * pi;
+        total += fabsf(dd);
+    }
+    {
+        float re = 0.0f, im = 0.0f, coh, var, omega;
+        for (d = 0; d < SM_DIM; d++) {
+            re += wave[d].re;
+            im += wave[d].im;
+        }
+        /* Coherence is how much the dimensions agree; travel is how fast the
+         * phase turns. One clean tone sits at the grounding band, a wave whose
+         * dimensions disagree sits high, where synthesis lives. */
+        coh = sqrtf(re * re + im * im) / (float)SM_DIM;
+        var = total / (pi * (float)(SM_DIM - 1));
+        if (var > 1.0f) var = 1.0f;
+        omega = 0.15f + 2.05f * (0.78f * (1.0f - coh) + 0.22f * var);
+        if (omega < 0.15f) omega = 0.15f;
+        if (omega > 2.4f) omega = 2.4f;
+        return omega;
+    }
+}
+
+/* Couple an incoming wave to the one faculty it resonates with. Frequency
+ * decides first (a wave outside an anchor's band cannot take it), proximity
+ * second (it must land inside the capture radius). One wedge or none: a wave
+ * that straddles two faculties is not split between them, which is what keeps
+ * the central identity unclouded. */
+int sm_anchor_couple(sm_brain *b, const sm_point *pattern, float omega) {
+    float best = -1.0f, second = -1.0f;
+    int i, bi = -1, d;
+    for (i = 0; i < ANCHOR_COUNT; i++) {
+        sm_faculty_anchor *a = &b->field.anchors[i];
+        float freq = expf(-fabsf(omega - a->omega_base) / 0.55f);
+        float geo = expf(-sm_dist(pattern, &a->pos) / (a->radius + 0.05f));
+        float r = 0.60f * freq + 0.40f * geo;
+        if (r > best) {
+            second = best;
+            best = r;
+            bi = i;
+        } else if (r > second) {
+            second = r;
+        }
+    }
+    b->field.resonance_events++;
+    b->field.last_omega = omega;
+    b->field.last_resonance = best;
+    if (bi < 0 || best < 0.34f) {
+        b->field.uncaptured++;
+        b->field.last_capture = -1;
+        return -1;
+    }
+    {
+        sm_faculty_anchor *a = &b->field.anchors[bi];
+        float clash = (second > 0.0f && second > 0.80f * best) ? 0.55f : 1.0f;
+        a->captured++;
+        a->phase += 0.35f * a->omega_base;
+        if (a->phase > 6.2831853f) a->phase -= 6.2831853f;
+        /* Clarity is how cleanly the wedge hears: a wave that lands inside it
+         * and does not also light up a rival keeps it clear. */
+        a->clarity = 0.94f * a->clarity + 0.06f * (best * clash);
+        if (a->clarity > 1.0f) a->clarity = 1.0f;
+        /* The pattern leans toward the faculty that took it, never into it:
+         * a few percent, so the root stays where it is. */
+        for (d = 0; d < SM_DIM; d++)
+            b->pattern[d] += 0.03f * best * (a->pos.p[d] - b->pattern[d]);
+        sm_project((sm_point *)(void *)b->pattern);
+        b->field.captures++;
+        b->field.last_capture = bi;
+    }
+    return bi;
+}
 
 int sm_superpose(sm_brain *b, const int *ids, const int *neg, int n) {
     int d, i, k, best = 0, n_branches;
@@ -251,6 +434,19 @@ int sm_superpose(sm_brain *b, const int *ids, const int *neg, int n) {
     if (wsum > 1e-6f)
         for (d = 0; d < SM_DIM; d++) b->pattern[d] /= wsum;
     memcpy(pat.p, b->pattern, sizeof(pat.p));
+
+    /* Couple the wave to the one faculty whose band it falls in. The anchor
+     * it takes leans the pattern a few percent toward that wedge, so a thought
+     * that belongs to insight is held in insight rather than smeared over
+     * every faculty at once. */
+    {
+        sm_cphase wave[SM_DIM];
+        float omega;
+        anchor_incoming_wave(b, ids, n, wave);
+        omega = sm_anchor_wave_omega(wave);
+        sm_anchor_couple(b, &pat, omega);
+        memcpy(pat.p, b->pattern, sizeof(pat.p));
+    }
 
     distinct = (float)n_seen;
 
@@ -319,6 +515,16 @@ int sm_superpose(sm_brain *b, const int *ids, const int *neg, int n) {
         /* Each branch attends through one value lens, cycling the 5 values. */
         focus_h = expf(-sm_dist(&pat, &b->values[k % SM_VALUES].basin));
         br->harmony = 0.70f * valence_h + 0.30f * (0.5f * focus_h + 0.5f * b->values[k % SM_VALUES].resonance);
+        /* A branch whose own sweep matches the faculty that took the wave is
+         * constructively interfered with: it costs less free energy, so the
+         * collapse lands in the faculty this thought actually belongs to. */
+        if (b->field.last_capture >= 0) {
+            const sm_faculty_anchor *an = &b->field.anchors[b->field.last_capture];
+            float branch_omega = 2.4f * (float)(k + 1) / 16.0f;
+            float coup = expf(-fabsf(branch_omega - an->omega_base) / 0.42f) * an->pull;
+            br->harmony += 0.12f * coup * an->clarity;
+            if (br->harmony > 1.0f) br->harmony = 1.0f;
+        }
         complexity = 0.008f * distinct + 0.004f * (float)k;
         amp_norm = mag / (mag + 2.0f);
         br->free_energy = 0.45f * (1.0f - br->harmony) + 0.30f * (1.0f - br->coherence) +
@@ -580,6 +786,7 @@ static void sm_update_values(sm_brain *b, int accepted, float harmony) {
         if (v->strength > 2.5f) v->strength = 2.5f;
     }
     b->meta.value_stability = 0.6f * b->meta.value_stability + 0.4f * harmony;
+    sm_anchor_identity_refresh(b);
 }
 
 /* ------------------------------------------------------------ causal rules */
@@ -663,6 +870,17 @@ static void sm_episode_record(sm_brain *b, const int *ids, int n, float fe, floa
     e->surprise = fe;
     e->valence = harmony;
     for (i = 0; i < n && i < 4; i++) e->lex[i] = (uint32_t)ids[i];
+    /* What the seed chose to attend to is worth more at night than what merely
+     * passed in front of it. The salience is the foreground score the world
+     * gave this passage; the anchor is the faculty the wave went to. */
+    {
+        float sal = b->field.pending_salience;
+        if (sal < 0.0f) sal = 0.0f;
+        if (sal > 1.0f) sal = 1.0f;
+        b->episode_salience[slot] = (uint8_t)(sal * 255.0f);
+    }
+    b->episode_anchor[slot] = (uint8_t)(b->field.last_capture >= 0 ? b->field.last_capture : 0);
+    b->field.pending_salience = 0.5f;
     b->meta.episode_count++;
 }
 
@@ -2949,6 +3167,7 @@ int sm_perceive(sm_brain *b, const char *text, sm_result *out) {
     int nw, n, i, accepted, intent;
     int novel = 0;
     float fe, harmony;
+    float fe_prev = b->meta.free_energy;
     uint32_t before_lex = b->meta.lex_count;
     uint64_t before_params = b->meta.params;
 
@@ -3015,6 +3234,31 @@ int sm_perceive(sm_brain *b, const char *text, sm_result *out) {
         if (ids[i] > 0) b->focus[b->n_focus++] = (uint32_t)ids[i];
 
     sm_reply(b, ids, n, accepted, fe, harmony, intent, text, out->reply, sizeof(out->reply));
+
+    /* Use-dependent depth. Perception itself deepens sensory; a thought whose
+     * free energy fell sharply was an insight and deepens that wedge; a reply
+     * that came out in more than one clause is speech practice. Nothing here
+     * is a topic rule - it is the same passage deepening whichever faculty it
+     * actually exercised. */
+    sm_anchor_strain(b, ANCHOR_SENSORY, 0.02f + 0.03f * (float)novel / (float)(n > 0 ? n : 1));
+    {
+        float drop = fe_prev - b->meta.free_energy;
+        if (drop > 0.08f) {
+            float amount = drop * 2.0f;
+            if (amount > 0.5f) amount = 0.5f;
+            sm_anchor_strain(b, ANCHOR_INSIGHT, amount);
+        }
+    }
+    {
+        int clauses = 1, k;
+        for (k = 0; out->reply[k]; k++)
+            if (out->reply[k] == '.' || out->reply[k] == '?' || out->reply[k] == ';')
+                clauses++;
+        if (clauses > 1)
+            sm_anchor_strain(b, ANCHOR_EXPRESSION,
+                             0.03f + 0.01f * (float)(clauses > 6 ? 6 : clauses - 1));
+    }
+    sm_anchor_integrate(b);
 
     out->accepted = accepted;
     out->declined = accepted ? 0 : 1;
@@ -3112,6 +3356,8 @@ int sm_absorb(sm_brain *b, const char *text, int *new_lex, int *new_phrases) {
     if (b->meta.sleep_pressure > 1.0f) b->meta.sleep_pressure = 1.0f;
     if (new_lex) *new_lex = (int)(b->meta.lex_count - before_lex);
     if (new_phrases) *new_phrases = (int)(b->phrase_count - before_ph);
+    /* Nothing was attended to, so nothing carries a claim into the night. */
+    b->field.pending_salience = 0.5f;
     return n;
 }
 
@@ -3152,7 +3398,14 @@ void sm_cerebellum_note_organ(sm_brain *b, int ok, float err) {
     if (err < 0.0f) err = 0.0f;
     if (err > 1.0f) err = 1.0f;
     if (!ok && err < 0.30f) err = 0.30f; /* a failure is at least a surprise */
-    cb->organ_err = cb->organs ? 0.70f * cb->organ_err + 0.30f * err : err;
+    {
+        float before = cb->organ_err;
+        cb->organ_err = cb->organs ? 0.70f * cb->organ_err + 0.30f * err : err;
+        /* Agency grows where the forward model actually gets better, and a
+         * sandbox organ that worked is practice in its own right. */
+        if (ok || cb->organ_err < before - 0.01f)
+            sm_anchor_strain(b, ANCHOR_AGENCY, ok ? 0.10f : 0.06f);
+    }
     cb->organs++;
 }
 
@@ -3421,6 +3674,11 @@ int sm_wm_run(sm_brain *b) {
     b->wm_steps += n;
 
     /* A chain that settled and settled well is a habit worth keeping. */
+    if (n >= 3 && b->wm_delta < -0.01f) {
+        float amount = -b->wm_delta;
+        if (amount > 0.25f) amount = 0.25f;
+        sm_anchor_strain(b, ANCHOR_INSIGHT, amount);
+    }
     if (n >= 3 && b->wm_delta < -0.01f && b->cortex &&
         sm_cortex_awake((sm_cortex *)b->cortex))
         sm_cortex_skill_observe((sm_cortex *)b->cortex, b->wm_chain, (int)n, b->wm_delta);
@@ -3681,20 +3939,78 @@ void sm_greet(sm_brain *b, sm_result *out) {
 /* One replay/prune pass: the day's episodes are played back into the pattern
  * and the weakest links fade. Cheap, bounded, and it is what makes a night
  * feel like work rather than a reset. */
-static void sleep_replay_pass(sm_brain *b, float decay) {
-    uint32_t i, k, replayed = 0;
-    for (i = 0; i < SM_MAX_EPISODES && replayed < 4; i++) {
+/* Replay what the seed chose to attend to before what merely happened to it.
+ * Each candidate's weight is its foreground salience (the score the world gave
+ * the passage when the seed picked it) times how surprising it was. The four
+ * heaviest are replayed, and the faculty that took each one deepens a little
+ * further - a night's consolidation is guided by the day's own attention, not
+ * by any topic the code prefers. */
+static void sleep_replay_pass(sm_brain *b, float decay, int deepen) {
+    uint32_t i, k, n_pick = 0, replayed = 0;
+    uint32_t pick[4];
+    float pick_w[4];
+    for (i = 0; i < SM_MAX_EPISODES; i++) {
         sm_episode *e = &b->episodes[i];
+        float w;
+        uint32_t j;
         if (!e->hash || !e->consolidated) continue;
+        w = (0.25f + 0.75f * (float)b->episode_salience[i] / 255.0f) *
+            (0.50f + 0.50f * e->surprise);
+        if (n_pick < 4) {
+            pick[n_pick] = i;
+            pick_w[n_pick] = w;
+            n_pick++;
+        } else {
+            uint32_t worst = 0;
+            for (j = 1; j < 4; j++)
+                if (pick_w[j] < pick_w[worst]) worst = j;
+            if (w > pick_w[worst]) {
+                pick[worst] = i;
+                pick_w[worst] = w;
+            }
+        }
+    }
+    /* Heaviest first: the night works through the day's most attended moments
+     * before anything else. */
+    for (k = 0; k < n_pick; k++) {
+        uint32_t m = k, j;
+        for (j = k + 1; j < n_pick; j++)
+            if (pick_w[j] > pick_w[m]) m = j;
+        if (m != k) {
+            uint32_t ti = pick[k];
+            float tw = pick_w[k];
+            pick[k] = pick[m];
+            pick_w[k] = pick_w[m];
+            pick[m] = ti;
+            pick_w[m] = tw;
+        }
+    }
+    if (deepen) {
+        b->field.replay_count = (uint8_t)(n_pick > 4 ? 4 : n_pick);
+        for (k = 0; k < n_pick && k < 4; k++) {
+            b->field.replay_salience[k] = b->episode_salience[pick[k]];
+            b->field.replay_anchor[k] = b->episode_anchor[pick[k]];
+        }
+    }
+    for (k = 0; k < n_pick; k++) {
+        sm_episode *e = &b->episodes[pick[k]];
+        float sal = (float)b->episode_salience[pick[k]] / 255.0f;
+        float blend = 0.05f + 0.09f * sal;
+        int j;
         replayed++;
-        for (k = 0; k < 4; k++) {
-            uint32_t id = e->lex[k];
+        for (j = 0; j < 4; j++) {
+            uint32_t id = e->lex[j];
             int d;
             if (id <= 0 || id >= b->meta.lex_count) continue;
             for (d = 0; d < SM_DIM; d++)
-                b->pattern[d] = 0.94f * b->pattern[d] + 0.06f * b->lex[id].pos.p[d];
+                b->pattern[d] = (1.0f - blend) * b->pattern[d] +
+                                blend * b->lex[id].pos.p[d];
         }
+        if (deepen)
+            sm_anchor_strain(b, (int)b->episode_anchor[pick[k]],
+                             0.03f + 0.05f * sal);
     }
+    (void)replayed;
     for (i = 0; i < b->meta.n_synapses; i++) {
         b->syn[i].w *= decay;
         if (b->syn[i].w < 0.02f) b->syn[i].w = 0.02f;
@@ -3872,6 +4188,9 @@ void sm_sleep(sm_brain *b, sm_result *out) {
         e->consolidated = 1;
         surprise_sum += e->surprise;
         surprise_n++;
+        /* Replaying a surprising memory is where rules come from: the more it
+         * surprised the seed, the more the insight wedge grows. */
+        sm_anchor_strain(b, ANCHOR_INSIGHT, 0.05f + 0.15f * (e->surprise - 0.42f));
         if (b->meta.n_neurons + 16 <= SM_MAX_NEURONS) {
             uint32_t base = b->meta.n_neurons;
             uint32_t k;
@@ -3894,7 +4213,7 @@ void sm_sleep(sm_brain *b, sm_result *out) {
      * adult night fade the same weight by the same amount: depth buys sharper
      * concepts, never a washed-out memory. */
     per_pass = powf(SM_NIGHT_DECAY, 1.0f / (float)passes);
-    for (j = 0; j < (uint32_t)first; j++) sleep_replay_pass(b, per_pass);
+    for (j = 0; j < (uint32_t)first; j++) sleep_replay_pass(b, per_pass, j == 0);
 
     /* 3b. The quiet gap. Between the two blocks the seed does nothing but
      * reflect: no input, no words, only the liquid state turning over and the
@@ -3926,6 +4245,15 @@ void sm_sleep(sm_brain *b, sm_result *out) {
     }
 
     if (b->cortex && sm_cortex_awake((sm_cortex *)b->cortex)) sm_cortex_sleep((sm_cortex *)b->cortex);
+
+    /* 5b. The night's own work on the faculty field: rest deepens grounding in
+     * proportion to how calm the night was, unused wedges relax very gently,
+     * and the integration wedge is re-read from the six below it. */
+    sm_anchor_strain(b, ANCHOR_GROUNDING,
+                     0.10f + 0.20f * (1.0f - (b->meta.free_energy > 1.0f
+                                              ? 1.0f : b->meta.free_energy)));
+    sm_anchor_relax(b);
+    sm_anchor_integrate(b);
 
     b->meta.mood = 0.5f * b->meta.mood + 0.5f * 0.65f;
     b->meta.temp = 0.12f;

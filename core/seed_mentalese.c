@@ -215,6 +215,89 @@ void sm_values_setup(sm_brain *b) {
     b->dissonance = dissonance;
 }
 
+/* ------------------------------------------------- resonant faculty anchors */
+/* Each faculty owns a disjoint 4-D block of the ball, so no two wedges share a
+ * direction and none of them sits near the centre. The radii differ as well:
+ * the ball is read outward-in, and a faculty that has grown deep moves further
+ * out along its own axis rather than into another's. */
+const float sm_anchor_omega_base[ANCHOR_COUNT] = {0.15f, 0.35f, 0.75f, 0.55f,
+                                                  1.10f, 1.65f, 2.20f};
+const float sm_anchor_orbit[ANCHOR_COUNT] = {0.30f, 0.38f, 0.46f,
+                                             0.42f, 0.54f, 0.62f, 0.70f};
+const float sm_anchor_radius0[ANCHOR_COUNT] = {0.20f, 0.22f, 0.24f,
+                                               0.22f, 0.26f, 0.28f, 0.30f};
+
+const char *sm_anchor_name(int which) {
+    static const char *const names[ANCHOR_COUNT] = {
+        "grounding", "sensory", "agency", "bond", "expression", "insight", "integration"};
+    if (which < 0 || which >= ANCHOR_COUNT) return "none";
+    return names[which];
+}
+
+int sm_anchor_index(const char *name) {
+    int i;
+    if (!name) return -1;
+    for (i = 0; i < ANCHOR_COUNT; i++)
+        if (!strcmp(name, sm_anchor_name(i))) return i;
+    return -1;
+}
+
+void sm_anchor_identity_refresh(sm_brain *b) {
+    sm_point c;
+    float n;
+    int k, d;
+    sm_point_zero(&c);
+    for (k = 0; k < SM_VALUES; k++)
+        for (d = 0; d < SM_DIM; d++) c.p[d] += b->values[k].basin.p[d] / (float)SM_VALUES;
+    n = sm_norm(&c);
+    /* The root is a centroid, not a wedge: it is held close to the origin so
+     * that no faculty can drag the seed's sense of itself off centre. */
+    if (n > 1e-6f)
+        for (d = 0; d < SM_DIM; d++) c.p[d] *= 0.10f / n;
+    else
+        sm_point_zero(&c);
+    if (sm_norm(&b->field.identity) > 1e-6f) {
+        /* The root moves, but only by two percent a step: a seed is changed by
+         * what it lives through without becoming a different seed. */
+        for (d = 0; d < SM_DIM; d++)
+            b->field.identity.p[d] = 0.98f * b->field.identity.p[d] + 0.02f * c.p[d];
+    } else {
+        b->field.identity = c;
+    }
+    b->field.identity_drift = sm_norm(&b->field.identity);
+}
+
+void sm_anchor_field_init(sm_brain *b) {
+    int i, k;
+    memset(&b->field, 0, sizeof(b->field));
+    b->field.last_capture = -1;
+    b->field.pending_salience = 0.5f;
+    for (i = 0; i < ANCHOR_COUNT; i++) {
+        sm_faculty_anchor *a = &b->field.anchors[i];
+        sm_point_zero(&a->pos);
+        for (k = 0; k < 4; k++) {
+            float ang = 6.2831853f * (float)k / 4.0f + 0.7f * (float)i;
+            a->pos.p[i * 4 + k] = cosf(ang) * sm_anchor_orbit[i] * 0.70710678f;
+        }
+        /* The 4-D circle above already carries the orbit's radius; the small
+         * sine component gives each wedge its own tilt so the seven are not
+         * mirror images of one another. */
+        for (k = 0; k < 4; k++) {
+            float ang = 6.2831853f * (float)k / 4.0f + 0.7f * (float)i;
+            a->pos.p[i * 4 + k] += sinf(ang) * 0.06f;
+        }
+        sm_project(&a->pos);
+        a->omega_base = sm_anchor_omega_base[i];
+        a->phase = 0.9f * (float)i;
+        a->depth = 0.05f;
+        a->pull = 0.30f + 0.05f * (float)i;
+        a->radius = sm_anchor_radius0[i];
+        a->clarity = 1.0f;
+        a->strain = 0.0f;
+    }
+    sm_anchor_identity_refresh(b);
+}
+
 static void sm_harm_anchor(const sm_brain *b, uint64_t h, sm_point *out) {
     uint64_t st = h | 1ull;
     int i;

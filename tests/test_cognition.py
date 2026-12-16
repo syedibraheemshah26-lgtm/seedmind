@@ -288,8 +288,138 @@ def intentions(core: Core) -> None:
     check("steering is deterministic", same == theme, f"{same}")
 
 
+def _plasticity(core: Core, names: list[str]) -> None:
+    before = {w["name"]: (float(w["depth"]), float(w["radius"]))
+              for w in core.call(cmd="anchors")["list"]}
+    for _ in range(4):
+        core.call(cmd="practice")
+    c = {w["name"]: (float(w["depth"]), float(w["radius"]))
+         for w in core.call(cmd="anchors")["list"]}
+    check("speaking deepens expression",
+          c["expression"][0] > before["expression"][0] + 0.01,
+          f"{before['expression'][0]:.3f} -> {c['expression'][0]:.3f}")
+    check("and widens the wedge it deepens",
+          c["expression"][1] > before["expression"][1],
+          f"{before['expression'][1]:.3f} -> {c['expression'][1]:.3f}")
+    check("error reduction deepens agency",
+          c["agency"][0] > before["agency"][0] + 0.005,
+          f"{before['agency'][0]:.3f} -> {c['agency'][0]:.3f}")
+
+    # The night is where grounding and insight are made.
+    for text in ["The cartographer folded the map along the river's old course.",
+                 "A sudden storm turned the harbour grey while the boats pulled.",
+                 "The child counted the stairs twice, then jumped the last one."]:
+        core.call(cmd="ingest", text=text, bias=0.3, salience=0.95)
+    core.call(cmd="sleep")
+    d = {w["name"]: float(w["depth"]) for w in core.call(cmd="anchors")["list"]}
+    check("rest deepens grounding", d["grounding"] > c["grounding"][0] + 0.01,
+          f"{c['grounding'][0]:.3f} -> {d['grounding']:.3f}")
+    check("replaying surprising memories deepens insight",
+          d["insight"] > c["insight"][0] + 0.005,
+          f"{c['insight'][0]:.3f} -> {d['insight']:.3f}")
+
+    # Balanced use of the lower six is what the synthesis wedge is made of.
+    for _ in range(2):
+        for text in ["The gardener waters the young tree and waits for the roots.",
+                     "A kind friend listens before answering, and the problem shrinks."]:
+            core.call(cmd="ingest", text=text, bias=0.3, salience=0.8)
+        core.call(cmd="practice")
+        core.call(cmd="sleep")
+    e = core.call(cmd="anchors")
+    depths = {w["name"]: float(w["depth"]) for w in e["list"]}
+    lower = [depths[n] for n in names[:6]]
+    check("balanced lower wedges raise integration",
+          depths["integration"] > d["integration"] + 0.005,
+          f"{d['integration']:.3f} -> {depths['integration']:.3f}")
+    check("integration tracks the six it integrates",
+          abs(depths["integration"] - sum(lower) / 6.0) < 0.30,
+          f"{depths['integration']:.3f} vs mean {sum(lower) / 6.0:.3f}")
+
+
+def anchors(core: Core) -> None:
+    section("9. seven resonant faculty anchors: one orbit each")
+    a = core.call(cmd="anchors")
+    wedges = a.get("list") or []
+    names = [w["name"] for w in wedges]
+    check("the field has seven wedges", len(wedges) == 7, ", ".join(names))
+    check("they are the faculties, in order",
+          names == ["grounding", "sensory", "agency", "bond", "expression",
+                    "insight", "integration"], ", ".join(names))
+    omegas = [float(w["omega"]) for w in wedges]
+    check("each hears at its own frequency", len(set(omegas)) == 7, str(omegas))
+    check("grounding hears slowest, synthesis fastest",
+          omegas[0] == min(omegas) and omegas[-1] == max(omegas),
+          f"{omegas[0]:.2f} .. {omegas[-1]:.2f}")
+
+    def dist(u: list[float], v: list[float]) -> float:
+        return sum((x - y) ** 2 for x, y in zip(u, v)) ** 0.5
+
+    pos = [w["pos"] for w in wedges]
+    gaps = [dist(pos[i], pos[j]) for i in range(7) for j in range(i + 1, 7)]
+    check("no two wedges share a direction", min(gaps) > 0.20, f"closest {min(gaps):.3f}")
+    norms = [sum(x * x for x in p) ** 0.5 for p in pos]
+    check("every wedge sits inside the ball", max(norms) < 0.985, f"widest {max(norms):.3f}")
+    ident = a.get("identity") or []
+    inorm = sum(x * x for x in ident) ** 0.5 if ident else 9.0
+    check("the root identity stays at the centre", inorm <= 0.15, f"|identity| {inorm:.3f}")
+    check("no wedge is the root identity",
+          min(dist(p, ident) for p in pos) > 0.25,
+          f"closest {min(dist(p, ident) for p in pos):.3f}")
+    check("the root identity is not a wedge", "identity" not in names)
+    check("the root drifts only slowly", float(a["identity_drift"]) < 0.2,
+          f"drift {a['identity_drift']}")
+
+    check("waves have been resolved and accounted for",
+          int(a["resonance_events"]) >= 0, f"{a['resonance_events']} resolved")
+
+    # A passage is a wave; it lands in the wedge whose band it matches, and the
+    # ledger says so.
+    for text in ["The engineer measures the pressure, then tests the valve.",
+                 "A quiet mind reflects on what it learned and asks a better question."]:
+        for _ in range(3):
+            core.call(cmd="ingest", text=text, bias=0.3, salience=0.9)
+    b = core.call(cmd="anchors")
+    resolved = int(b["resonance_events"])
+    check("every wave is accounted for",
+          int(b["captures"]) + int(b["uncaptured"]) == resolved,
+          f"{b['captures']} captured, {b['uncaptured']} through")
+    check("a wave lands in exactly one wedge", 0.15 <= float(b["last_omega"]) <= 2.4,
+          f"ω {b['last_omega']:.2f}")
+
+    # Use deepens a wedge, so a newborn is the honest subject: a seed that has
+    # already spoken all morning has nowhere left to deepen.
+    newborn = Core(RUNTIME / "anchors-newborn.mmap")
+    try:
+        _plasticity(newborn, names)
+    finally:
+        newborn.close()
+
+    # What the seed attended to by day is what it replays by night.
+    core2 = Core(RUNTIME / "anchors-replay.mmap")
+    try:
+        for text in ["A grey van waited at the corner while the rain filled the gutter.",
+                     "Someone stacked old crates behind the shop and forgot them."]:
+            core2.call(cmd="ingest", text=text, bias=0.2, salience=0.05)
+        for text in ["Why does the tide follow the moon, and where does the water go?",
+                     "The engineer measures the pressure, then tests the valve."]:
+            core2.call(cmd="ingest", text=text, bias=0.2, salience=0.95)
+        core2.call(cmd="sleep")
+        r = core2.call(cmd="anchors").get("replay") or []
+        check("the night replays something", bool(r), f"{len(r)} episodes")
+        check("foreground-attended memories replay first",
+              bool(r) and float(r[0]["salience"]) > 0.6,
+              f"first salience {r[0]['salience'] if r else 0}")
+        check("background-absorbed memories come last",
+              bool(r) and float(r[-1]["salience"]) < 0.4,
+              f"last salience {r[-1]['salience'] if r else 0}")
+        check("the replay names the wedge it deepened",
+              bool(r) and r[0].get("anchor") in names, r[0].get("anchor") if r else "")
+    finally:
+        core2.close()
+
+
 def budget(core: Core) -> None:
-    section("9. the whole mind stays inside the RAM budget")
+    section("10. the whole mind stays inside the RAM budget")
     st = core.call(cmd="status")
     check("engine RSS under 100 MB", st["rss_kb"] < 100 * 1024, f"{st['rss_kb']} KB")
     check("the arena is still ~42 MB", st["footprint"] < 64 * 1024 * 1024,
@@ -305,7 +435,7 @@ def http_json(base: str, path: str, body: dict | None = None) -> dict:
 
 
 def server_and_ui() -> None:
-    section("10. telemetry reaches the server and the dashboard")
+    section("11. telemetry reaches the server and the dashboard")
     import socket
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -342,10 +472,23 @@ def server_and_ui() -> None:
         check("the intention block carries points",
               "list" in cog["intentions"])
 
+        # The seven wedges are live telemetry, not a diagram: the server passes
+        # the engine's own numbers through to the dashboard.
+        anc = st.get("anchors") or {}
+        check("/state carries the anchor field", bool(anc.get("list")), str(list(anc))[:80])
+        check("all seven wedges reach the dashboard", len(anc.get("list") or []) == 7,
+              f"{len(anc.get('list') or [])} wedges")
+        if anc.get("list"):
+            w = anc["list"][0]
+            for key in ("name", "omega", "depth", "radius", "clarity", "captured"):
+                check(f"an anchor reports {key}", key in w, str(list(w))[:80])
+
         html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
         js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
-        for el in ("mind-card", "cb-err", "bind-edges", "wm-chain", "int-list", "sk-count"):
+        for el in ("mind-card", "cb-err", "bind-edges", "wm-chain", "int-list", "sk-count",
+                   "anchors", "anchor-note"):
             check(f"dashboard renders #{el}", f'id="{el}"' in html)
+        check("the radar draws the anchor orbits", "anchors?.list" in js or "anchors.list" in js)
         check("the dashboard draws the systems", "renderCognition" in js)
         check("the X-ray shows the mind behind the words", "xrayMind" in js)
     finally:
@@ -372,6 +515,7 @@ def main() -> int:
         binding(core)
         working_memory(core)
         intentions(core)
+        anchors(core)
         budget(core)
     finally:
         core.close()

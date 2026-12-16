@@ -1913,10 +1913,27 @@ class Seed:
                     "mode": r.get("mode"), "reply": r.get("reply", ""),
                     "world": self.world_view(st)}
 
+    def _salience(self, doc: dict, source: str) -> float:
+        """How strongly the seed chose this passage, 0..1.
+
+        A passage the seed picked out of the world carries the foreground score
+        that won it; a passage the companion handed over is the strongest
+        foreground there is; anything else arrived with no claim on attention.
+        """
+        if source == "feed" or doc.get("direct"):
+            return 1.0
+        focus = doc.get("focus") or {}
+        try:
+            score = float(focus.get("score"))
+        except (TypeError, ValueError):
+            return 0.5
+        return max(0.05, min(1.0, (score - 0.35) / 0.45))
+
     def _ingest(self, doc: dict, source: str, bias: float = 0.0) -> dict:
         """Read one passage; the engine decides focus vs background."""
         text = doc["text"]
-        r = self.core.call(cmd="ingest", text=text, bias=bias)  # type: ignore[union-attr]
+        r = self.core.call(cmd="ingest", text=text, bias=bias,
+                           salience=self._salience(doc, source))  # type: ignore[union-attr]
         self.sync_from(r)
         if r.get("mode") == "focus":
             self.meta["world_focus"] = int(self.meta.get("world_focus", 0)) + 1
@@ -2084,7 +2101,8 @@ class Seed:
                              {"active": True, "free_energy": round(state["free_energy"], 3),
                               "after": fed, "predicted": True})
                     break
-                r = self.core.call(cmd="ingest", text=doc["text"], bias=bias)  # type: ignore[union-attr]
+                r = self.core.call(cmd="ingest", text=doc["text"], bias=bias,
+                                   salience=self._salience(doc, source))  # type: ignore[union-attr]
                 fed += 1
                 # One write per batch, not per passage: at 20x a tick reads a
                 # few hundred passages, and fsyncing meta each time cost more
@@ -2404,6 +2422,7 @@ class Seed:
             "branches": int(st.get("branches", 0)),
             "value_stability": float(st.get("value_stability", 0.5)),
             "values": st.get("values", []),
+            "anchors": st.get("anchors", {}),
             "rss_kb": int(st.get("rss_kb", 0) or 0),
             "choices": self.meta.get("choices", [])[-40:],
             "milestones": self.meta.get("milestones", [])[-12:],

@@ -102,6 +102,36 @@ strengthens the pathways; destructive input produces dissonance and is declined
 by the seed's own matured judgment. There is no system-prompt chain enforcing
 behaviour.
 
+### The resonant faculty field
+
+Seven faculty anchors give the ball a working geometry instead of one undifferentiated
+centre. Each wedge owns a disjoint block of the 32-D ball and a natural frequency:
+
+| Wedge | ω (Hz) | Grows from |
+|---|---|---|
+| grounding | 0.15 | rest, and calm nights |
+| sensory | 0.35 | perception of text, sound and sight |
+| agency | 0.75 | cerebellar error reduction in its own speech |
+| bond | 0.55 | hearing the companion's voice |
+| expression | 1.10 | speaking in more than one clause, vocal practice |
+| insight | 1.65 | surprising memories replayed, settled working-memory chains |
+| integration | 2.20 | the balanced depth of the six below it |
+
+Every thought becomes a phase wave; its frequency is read from the phase travel and
+coherence of its dimensions. The wave is captured by at most one wedge — the one whose
+band it falls in — and a branch whose sweep matches that wedge is constructively
+interfered with, so superposition collapses toward the faculty the thought belongs to.
+Depth grows with use and widens the wedge's radius. Unused wedges relax a little each
+night, and integration is re-read from the six below it.
+
+The **root identity is never a wedge**: it stays near the centre of the ball, drifting
+only slowly, and no faculty may own it. That is what keeps a seed recognisably itself
+while its faculties deepen around it.
+
+`cmd="anchors"` returns the field in full — position in the ball, frequency, depth,
+radius, clarity, captures — and `/state.anchors` carries the compact view that the
+dashboard draws as seven orbits on the mind radar.
+
 ### 8–10. Rules, growth, consolidation
 
 Co-occurring concept pairs become causal micro-rules (`support`, `strength`).

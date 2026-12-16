@@ -7,7 +7,7 @@ Python-stdlib server, and a vanilla-JS dashboard on 127.0.0.1:8430.
 
 ```bash
 make                 # -O3 -Wall -Wextra -std=c11, no external deps
-make test            # smoke (142) + cortex (75) + sensors (169) checks
+make test            # every suite: smoke, cognition, cortex, sensors, portability
 make selftest        # C-level womb -> coinage -> graduation check
 make bench           # speed + peak RSS
 bash install.sh      # builds, installs the global `seedmind` launcher
@@ -169,6 +169,35 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
 * `sm_state_word()` prefers generic descriptors ("good") when harmony is high,
   so a feeling question also emits the mood concept (`wonder`, `quiet`, ...).
   The syntax test depends on it; do not remove that clause.
+
+## The resonant faculty field (seven anchors)
+
+* `core/seed_core.h` holds `sm_faculty_anchor` and `sm_anchor_field` inside
+  `sm_brain`. Seven wedges, in enum order: grounding, sensory, agency, bond,
+  expression, insight, integration (`sm_anchor_name`).
+* Each wedge owns a **disjoint block** of the 32-D ball (it fills one 4-D block
+  with non-zero values and zeroes the rest), so no two share a direction. Radii
+  climb with the band (0.20 -> 0.30). Every wedge sits well away from the centre.
+* **The root identity is never a wedge.** `field.identity` stays near the centre
+  (norm 0.1), drifts only at 2% per use, and `sm_anchor_couple` never lets a
+  capture replace it. Integration is a wedge; identity is not.
+* Frequency comes from the wave itself (`sm_anchor_wave_omega`): phase travel
+  across the dimensions plus dimension coherence. Typical prose lands in the
+  0.5-1.1 band, so most captures go to agency/bond/expression; the outer wedges
+  are reached by patterns with more internal disagreement.
+* A wave is captured by **at most one** wedge (best resonance over the capture
+  threshold). `sm_superpose` then biases the branch whose sweep matches that
+  wedge, so the collapse lands in the faculty the thought belongs to.
+* Plasticity is use-dependent and lives where the use happens: perception
+  (sensory), clause count (expression), cerebellar error reduction (agency),
+  bond voice (bond), rest (grounding), replayed surprise and settled WM chains
+  (insight). `sm_anchor_integrate` re-reads integration from the six below it.
+  Do not add topic rules - every hook must be a measurement of what happened.
+* Foreground salience flows `world_room.foreground() -> app._salience() ->
+  cmd="ingest" salience= -> field.pending_salience -> episode_salience[]`, and
+  sleep replays the heaviest `(0.25 + 0.75*salience) * (0.5 + 0.5*surprise)`
+  first. `cmd="anchors"` reports the field in full; `/state.anchors` carries the
+  compact view the radar draws.
 
 ## The syntactic planner (fluent and adult)
 

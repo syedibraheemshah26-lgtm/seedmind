@@ -630,6 +630,56 @@ typedef struct {
     double born;       /* clock, seconds */
 } sm_intention;
 
+/* ---- resonant faculty anchors -------------------------------------------
+ * Seven wedges in the same 32-D ball, each tuned to one band of frequencies.
+ * The root (the value basins' centroid) stays at the centre and is never a
+ * wedge: a wave is captured by at most one faculty, and what it learns lands
+ * in that faculty's orbit instead of smearing across all of them. Nothing here
+ * is a rule or a switch - an anchor is a place in the geometry that deepens
+ * when the seed actually uses that faculty. */
+enum {
+    ANCHOR_GROUNDING = 0,  /* homeostasis, rest, sleep stability */
+    ANCHOR_SENSORY = 1,    /* perception, affect, curiosity flow */
+    ANCHOR_AGENCY = 2,     /* procedural skill, cerebellar error reduction */
+    ANCHOR_BOND = 3,       /* the companion, empathy, trust */
+    ANCHOR_EXPRESSION = 4, /* induced grammar, clarity, articulation */
+    ANCHOR_INSIGHT = 5,    /* deduction, recall, causal rules */
+    ANCHOR_INTEGRATION = 6,/* cross-cluster synthesis, the unified self */
+    ANCHOR_COUNT = 7
+};
+
+typedef struct {
+    sm_point pos;       /* its own orbit in the ball, distinct from every other */
+    float omega_base;   /* the frequency this faculty resonates at, Hz-ish */
+    float phase;        /* the wave's own phase, A * e^(i theta) */
+    float depth;        /* wedge depth: how far this faculty has grown in, 0..1 */
+    float pull;         /* how strongly it draws an incoming wave, 0..1 */
+    float radius;       /* hyperbolic capture radius */
+    float clarity;      /* 1 - local dissonance: how cleanly it hears, 0..1 */
+    float strain;       /* use since the last night; relaxes in sleep */
+    uint32_t captured;  /* glyphs this faculty has taken in */
+    uint32_t uses;      /* times it has been strained */
+} sm_faculty_anchor;
+
+typedef struct {
+    sm_faculty_anchor anchors[ANCHOR_COUNT];
+    sm_point identity;      /* the root: the values' centroid, kept central */
+    float identity_drift;   /* how far the root sits from the centre */
+    float last_omega;       /* frequency of the last wave that arrived */
+    float last_resonance;   /* how well it matched its anchor */
+    int32_t last_capture;   /* which anchor took it, -1 if none */
+    float pending_salience; /* foreground salience of the passage being read */
+    uint32_t resonance_events;
+    uint32_t captures;
+    uint32_t uncaptured;
+    /* What the last night chose to replay, in order of weight: the salience
+     * each replayed episode had earned during the day, and the faculty it
+     * deepened. This is the day's own attention, read back at night. */
+    uint8_t replay_salience[4];
+    uint8_t replay_anchor[4];
+    uint8_t replay_count;
+} sm_anchor_field;
+
 typedef struct {
     sm_meta meta;
     sm_lexeme lex[SM_MAX_LEXICON];
@@ -723,6 +773,14 @@ typedef struct {
     uint32_t intention_open;
     uint32_t intention_resolved;
     uint32_t intention_shared;
+    /* Appended: a brain written by an older build keeps every earlier offset,
+     * and the arena is extended in place with zero-filled pages. */
+    sm_anchor_field field;
+    /* Per-episode: how much foreground attention the passage earned, and
+     * which faculty took it in. Sleep replays what the seed chose to attend
+     * to before it replays what merely passed by. */
+    uint8_t episode_salience[SM_MAX_EPISODES];
+    uint8_t episode_anchor[SM_MAX_EPISODES];
 } sm_brain;
 
 /* ---- tiny bounded string builder ---------------------------------------- */
@@ -799,6 +857,18 @@ void sm_lex_index_sync(sm_brain *b);
 int sm_tokenize(const char *text, char out[][32], int max);
 int sm_anchor_value(const char *word);
 void sm_values_setup(sm_brain *b);
+
+/* ---- resonant faculty anchors ---- */
+const char *sm_anchor_name(int which);
+void sm_anchor_field_init(sm_brain *b);
+void sm_anchor_identity_refresh(sm_brain *b);
+void sm_anchor_strain(sm_brain *b, int which, float amount);
+void sm_anchor_relax(sm_brain *b);
+void sm_anchor_integrate(sm_brain *b);
+void sm_anchor_set_salience(sm_brain *b, float salience);
+float sm_anchor_wave_omega(const sm_cphase *wave);
+int sm_anchor_couple(sm_brain *b, const sm_point *pattern, float omega);
+int sm_anchor_index(const char *name);
 int sm_lex_intern(sm_brain *b, const char *word);
 /* Numeric concepts: digits only, at most one decimal point. */
 int sm_is_number(const char *word);
