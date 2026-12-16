@@ -25,7 +25,7 @@ import webbrowser
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fsutil  # noqa: E402
@@ -247,6 +247,178 @@ class Core:
             pass
 
 
+# --------------------------------------------------------------- portability
+def _zip_member_ok(name: str) -> bool:
+    """No traversal, no absolute members, no backslash tricks."""
+    if not name or name.startswith("/") or "\\" in name:
+        return False
+    if re.match(r"^[A-Za-z]:", name):
+        return False
+    parts = [p for p in name.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        return False
+    return True
+
+
+def _archive_rel_ok(rel: str) -> bool:
+    if rel in ARCHIVE_ROOT_FILES or rel == "cortex.mmap":
+        return True
+    head = rel.split("/", 1)[0]
+    return head in ARCHIVE_DIRS and "/" in rel
+
+
+def _archive_root(names: list[str]) -> str:
+    """The single folder the exporter wrapped the seed in, or ''."""
+    metas = [n for n in names if n.rsplit("/", 1)[-1] == "seed_meta.json"]
+    if not metas:
+        raise ValueError("seed_meta.json missing from the archive")
+    meta_name = min(metas, key=len)
+    return meta_name.rsplit("/", 1)[0] + "/" if "/" in meta_name else ""
+
+
+def relocate_seed_paths(meta: dict, dest: Path) -> None:
+    """Rewrite the paths that only meant something on the exporting device.
+
+    A cortex parked in a Termux home, a state path, a creation root: each one
+    now resolves to the imported seed's own folder when the archive carried the
+    file, and is cleared when it did not, so the new host attaches immediately.
+    """
+    dest = Path(dest)
+    cortex_here = (dest / "cortex.mmap").is_file()
+
+    def fix(key: str, value: str) -> str:
+        if not isinstance(value, str) or not value.strip() or not DEVICE_ABS.match(value):
+            return value
+        base = Path(value.replace("\\", "/")).name
+        if key in ("cortex_dir", "dir"):
+            return str(dest)
+        if key == "cortex_path":
+            return str(dest / "cortex.mmap") if cortex_here else ""
+        if base and (dest / base).is_file():
+            return str(dest / base)
+        if base.endswith((".mmap", ".lex", ".json")) or base.startswith("seedmind-"):
+            return ""
+        return value
+
+    def walk(node) -> None:
+        if isinstance(node, dict):
+            for k, v in list(node.items()):
+                if isinstance(v, str) and (k in PATH_KEYS
+                                           or k.endswith(("_path", "_dir", "_file", "_root"))):
+                    node[k] = fix(k, v)
+                elif isinstance(v, (dict, list)):
+                    walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                if isinstance(v, (dict, list)):
+                    walk(v)
+
+    walk(meta)
+
+
+def import_archive(source) -> "Seed":
+    """Rebuild a seed from a portable archive on this device.
+
+    `source` is the zip bytes or an open binary file: a large upload is
+    streamed to a temp file so the server's own RAM stays flat.
+    """
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(source) if isinstance(source, (bytes, bytearray))
+                             else source)
+    except zipfile.BadZipFile as exc:
+        raise ValueError("not a zip archive") from exc
+    with zf:
+        bad = zf.testzip()
+        if bad:
+            raise ValueError(f"corrupt archive member: {bad}")
+        infos = [i for i in zf.infolist() if not i.is_dir()]
+        names = [i.filename for i in infos]
+        if not names:
+            raise ValueError("empty archive")
+        unpacked = sum(int(i.file_size) for i in infos)
+        if unpacked > IMPORT_MAX_BYTES:
+            raise ValueError("archive expands past the import size limit")
+        for n in names:
+            if not _zip_member_ok(n):
+                raise ValueError(f"unsafe path in archive: {n}")
+        root = _archive_root(names)
+        rels: dict[str, str] = {}
+        for n in names:
+            rel = n[len(root):] if root and n.startswith(root) else ("" if root else n)
+            if rel:
+                rels[rel] = n
+        if "seed_meta.json" not in rels:
+            raise ValueError("seed_meta.json missing from the archive")
+        if "brain.mmap" not in rels:
+            raise ValueError("brain.mmap missing from the archive")
+        try:
+            meta = json.loads(zf.read(rels["seed_meta.json"]).decode("utf-8"))
+        except Exception as exc:
+            raise ValueError("seed_meta.json is not readable JSON") from exc
+        if not isinstance(meta, dict):
+            raise ValueError("seed_meta.json is not an object")
+
+        old_id = str(meta.get("id") or "")
+        reuse = bool(re.fullmatch(r"[0-9a-f]{6,32}", old_id)) and not (SEEDS_DIR / old_id).exists()
+        sid = old_id if reuse else uuid.uuid4().hex[:10]
+        dest = SEEDS_DIR / sid
+        dest.mkdir(parents=True, exist_ok=True)
+        base = dest.resolve()
+        carried = False
+        try:
+            for rel, member in rels.items():
+                if not _archive_rel_ok(rel):
+                    continue
+                target = (dest / rel).resolve()
+                if base not in target.parents:
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(member) as src, open(target, "wb") as out:
+                    shutil.copyfileobj(src, out, 1024 * 1024)
+                if rel == "cortex.mmap":
+                    carried = True
+        except Exception:
+            # A half-written seed is worse than none: never register it.
+            shutil.rmtree(dest, ignore_errors=True)
+            raise
+
+    relocate_seed_paths(meta, dest)
+    if carried:
+        meta["cortex_path"] = str(dest / "cortex.mmap")
+    meta["id"] = sid
+    meta["imported"] = {"at": now(), "from": old_id or None, "device_paths_rewritten": True}
+    if not str(meta.get("name") or "").strip():
+        meta["name"] = "Seed"
+    fsutil.atomic_write_json(dest / "seed_meta.json", meta)
+
+    seed = Seed(sid, meta)
+    seed.save()
+    seed.start()
+    with MANAGER.lock:
+        MANAGER.seeds[sid] = seed
+    log(f"imported seed {sid} '{meta.get('name')}'" + ("" if reuse else f" (was {old_id or '?'})"))
+    return seed
+
+
+def _multipart_file(body: bytes, ctype: str) -> bytes | None:
+    """The first uploaded file out of a multipart/form-data body."""
+    m = re.search(r'boundary="?([^";]+)"?', ctype)
+    if not m:
+        return None
+    boundary = b"--" + m.group(1).strip().encode("utf-8", "replace")
+    for part in body.split(boundary):
+        if b"\r\n\r\n" not in part:
+            continue
+        head, _, data = part.partition(b"\r\n\r\n")
+        if b"filename=" not in head:
+            continue
+        if data.endswith(b"\r\n"):
+            data = data[:-2]
+        if data:
+            return data
+    return None
+
+
 # -------------------------------------------------------------------- seed
 def migrate_defaults(meta: dict) -> bool:
     """Lift an old seed onto the four-stage arc.
@@ -287,6 +459,28 @@ def migrate_defaults(meta: dict) -> bool:
 
 
 _COUNT_UNITS = {"k": 10**3, "m": 10**6, "b": 10**9, "t": 10**12, "q": 10**15}
+
+
+def human_params(n: int) -> str:
+    """60_100_000_000 -> "60.1B", for filenames and banners."""
+    n = max(0, int(n))
+    for cut, suffix in ((10**15, "Q"), (10**12, "T"), (10**9, "B"), (10**6, "M"),
+                        (10**3, "K")):
+        if n >= cut:
+            v = n / cut
+            return f"{v:.1f}{suffix}" if v < 100 else f"{v:.0f}{suffix}"
+    return str(n)
+
+
+# What travels in a portable seed archive, and what a seed owns on disk.
+ARCHIVE_ROOT_FILES = ("brain.mmap", "mentalese.lex", "bond_state.json", "seed_meta.json")
+ARCHIVE_DIRS = ("creations", "library", "organs")
+# An import is streamed to disk, so this bounds the archive, not the RAM.
+IMPORT_MAX_BYTES = int(os.environ.get("SEEDMIND_IMPORT_MAX", str(4 * 1024**3)))
+# A path written on another device: POSIX absolute, a Windows drive, or ~.
+DEVICE_ABS = re.compile(r"^(?:/|~[\\/]|[A-Za-z]:[\\/])")
+PATH_KEYS = ("cortex_path", "cortex_dir", "state_path", "brain_path", "cortex_file",
+             "dir", "root", "data_dir")
 
 
 def parse_count(value, default: int = 0) -> int:
@@ -1786,13 +1980,58 @@ class Seed:
             return None
         return path.read_text(encoding="utf-8")
 
-    def export_zip(self) -> bytes:
+    def archive_name(self) -> str:
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "-", str(self.meta.get("name", "seed"))).strip("-._")
+        return f"{slug or 'seed'}-{human_params(int(self.meta.get('params', 0)))}"
+
+    def export_archive(self) -> tuple[str, bytes]:
+        """A consistent, portable snapshot of everything the seed has lived.
+
+        The engine memory-maps brain.mmap and cortex.mmap, so copying them
+        while it lives is a race against a write. Holding the seed lock stops
+        every other path into the core, and quitting it leaves both files
+        final; the seed is started again before the response goes out.
+        """
+        with self.lock:
+            self.start()
+            self.write_lexicon()   # refresh the human mirror before packing
+            self.save_bond()
+            self.save()
+            self.stop()
+            try:
+                data = self._pack_archive()
+            finally:
+                self.start()
+                self.sync_proprio()
+                self.save()
+        return self.archive_name(), data
+
+    def _pack_archive(self) -> bytes:
+        root = self.archive_name()
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-            for path in sorted(self.dir.rglob("*")):
-                if path.is_file():
-                    zf.write(path, path.relative_to(self.dir.parent))
+            for name in ARCHIVE_ROOT_FILES:
+                src = self.dir / name
+                if src.is_file():
+                    zf.write(src, f"{root}/{name}")
+            cortex = self.cortex_file
+            if cortex.is_file():
+                # one canonical name, wherever the user parked the cortex
+                zf.write(cortex, f"{root}/cortex.mmap")
+            for sub in ARCHIVE_DIRS:
+                base = self.dir / sub
+                if not base.is_dir():
+                    continue
+                for path in sorted(base.rglob("*")):
+                    if not path.is_file() or path.name.startswith("."):
+                        continue
+                    if path.suffix in (".tmp", ".part"):
+                        continue
+                    zf.write(path, f"{root}/{sub}/{path.relative_to(base).as_posix()}")
         return buf.getvalue()
+
+    def export_zip(self) -> bytes:
+        return self.export_archive()[1]
 
     # -- autonomous development -------------------------------------------
     def auto_step(self) -> None:
@@ -2203,6 +2442,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
         try:
+            if path == "/api/seeds/import":
+                self._api_import()
+                return
             self._api_post(path, self._body())
         except CoreError as exc:
             self._json(503, {"error": str(exc)})
@@ -2333,14 +2575,71 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"creations": seed.meta.get("creations", [])})
             return
         if action == "export":
-            data = seed.export_zip()
+            name, data = seed.export_archive()
+            ascii_name = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-") or "seed"
             self._send(200, data, "application/zip", {
-                "Content-Disposition": f'attachment; filename="seedmind-{seed.id}.zip"'})
+                "Content-Disposition":
+                    f'attachment; filename="{ascii_name}.zip"; '
+                    f"filename*=UTF-8''{quote(name)}.zip",
+                "Cache-Control": "no-store"})
             return
         if action == "events":
             self._sse(sid)
             return
         self._json(404, {"error": "not found"})
+
+    def _api_import(self) -> None:
+        """Take a portable seed archive as raw zip bytes or a form upload."""
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0:
+            self._json(400, {"error": "empty body: send the .zip archive"})
+            return
+        if length > IMPORT_MAX_BYTES:
+            self._json(413, {"error": f"archive larger than {IMPORT_MAX_BYTES} bytes"})
+            return
+        ctype = (self.headers.get("Content-Type") or "").lower()
+        raw_zip = ctype.startswith(("application/zip", "application/x-zip-compressed",
+                                    "application/octet-stream", "binary/octet-stream", ""))
+        if not raw_zip and not ctype.startswith("multipart/form-data"):
+            self._json(415, {"error": f"unsupported content type: {ctype or 'none'}"})
+            return
+        tmp: Path | None = None
+        try:
+            if raw_zip:
+                # Streamed, never held whole: a phone uploads a 60 MB seed and
+                # the server's footprint stays where it was.
+                fd, name = tempfile.mkstemp(prefix="seedmind-import-", suffix=".zip")
+                tmp = Path(name)
+                with os.fdopen(fd, "wb") as out:
+                    left = length
+                    while left > 0:
+                        chunk = self.rfile.read(min(1 << 20, left))
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        left -= len(chunk)
+                source: object = tmp.open("rb")
+            else:
+                raw = self.rfile.read(length)
+                blob = _multipart_file(raw, ctype)
+                if blob is None:
+                    self._json(400, {"error": "no file part in the form upload"})
+                    return
+                source = blob
+            try:
+                seed = import_archive(source)
+            except ValueError as exc:
+                self._json(400, {"error": str(exc)})
+                return
+            finally:
+                if hasattr(source, "close"):
+                    source.close()  # type: ignore[union-attr]
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
+        snap = seed.snapshot()
+        BUS.emit(seed.id, "seeds", {"imported": seed.id})
+        self._json(200, {"ok": True, "seed": snap})
 
     def _api_post(self, path: str, body: dict) -> None:
         if path == "/api/seeds":

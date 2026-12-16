@@ -119,6 +119,66 @@
     toastTimer = setTimeout(() => el.classList.remove("show"), 3200);
   }
 
+  /* ------------------------------------------------------------ portability */
+  function exportSeed() {
+    if (!S.id) return;
+    const a = document.createElement("a");
+    a.href = `/api/seeds/${S.id}/export`;
+    a.rel = "noopener";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    toast("Packing this seed — brain, cortex, lexicon, bond, creations…");
+  }
+
+  function bondLine(bond) {
+    const b = bond || {};
+    const warmth = Math.round((b.warmth ?? 0) * 100);
+    const trust = Math.round((b.trust ?? 0) * 100);
+    const call = (b.callsign || "").trim();
+    return `${call ? call + " · " : ""}bond ${warmth}% warm, ${trust}% trust`;
+  }
+
+  let bannerTimer = null;
+  function showImportBanner(seed) {
+    const el = $("#import-banner");
+    if (!el) return;
+    el.innerHTML = `
+      <div class="ib-title">Restored <b>${esc(seed.name || "seed")}</b></div>
+      <div class="ib-sub">${fmtHorizon(seed.params || 0)} params · ${esc(bondLine(seed.bond))}
+        · ${seed.cortex?.awake ? "cortex attached" : "cortex still asleep"}</div>`;
+    el.classList.remove("hidden");
+    clearTimeout(bannerTimer);
+    bannerTimer = setTimeout(() => el.classList.add("hidden"), 9000);
+  }
+
+  async function importSeed(file) {
+    if (!file) return;
+    const btn = $("#import-seed");
+    btn.disabled = true;
+    btn.textContent = "⬆ Importing…";
+    try {
+      const res = await fetch("/api/seeds/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/zip" },
+        body: file,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || res.statusText);
+      const seed = data.seed || {};
+      await loadSeeds();
+      await selectSeed(seed.id, false);
+      showImportBanner(seed);
+      toast(`Imported ${seed.name || "seed"} — it is awake on this device.`);
+    } catch (e) {
+      toast("import failed: " + e.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "⬆ Import .zip";
+      $("#import-file").value = "";
+    }
+  }
+
   async function api(path, opts = {}) {
     const res = await fetch(path, {
       headers: { "Content-Type": "application/json" },
@@ -1965,6 +2025,10 @@
       } catch (e) { toast("create failed: " + e.message); }
     };
 
+    $("#export-seed").onclick = exportSeed;
+    $("#import-seed").onclick = () => $("#import-file").click();
+    $("#import-file").onchange = (e) => importSeed(e.target.files && e.target.files[0]);
+
     $$("#tabs button").forEach((b) => { b.onclick = () => switchView(b.dataset.view); });
 
     $("#chat-form").onsubmit = (e) => {
@@ -2282,7 +2346,7 @@
           await loadSeeds();
           await refreshState();
         } else if (act === "export") {
-          window.location = `/api/seeds/${S.id}/export`;
+          exportSeed();
         } else if (act === "sleep") {
           $("#sleep-btn").click();
         } else if (act === "delete") {

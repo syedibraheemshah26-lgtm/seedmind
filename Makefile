@@ -44,6 +44,7 @@ test: $(BIN)
 	$(PYTHON) tests/test_sleep_biphasic.py
 	$(PYTHON) tests/test_ui.py
 	$(PYTHON) tests/test_cognition.py
+	$(PYTHON) tests/test_portability.py
 
 selftest: $(BIN)
 	./$(BIN) --selftest

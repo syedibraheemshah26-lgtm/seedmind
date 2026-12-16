@@ -78,6 +78,22 @@ body { overflow: hidden; }
 .seed-item .name { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .seed-item .meta { font-size: 10px; color: var(--muted); }
 
+/* ------------------------------------------------------- portability */
+.seed-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 6px; }
+.seed-actions .btn { font-size: 11px; padding: 6px 4px; white-space: nowrap; }
+.import-banner {
+  margin-top: 6px;
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  background: #0d1a1e;
+  padding: 8px 10px;
+  font-size: 11px;
+  line-height: 1.4;
+}
+.import-banner.hidden { display: none; }
+.import-banner .ib-title { font-size: 12px; }
+.import-banner .ib-sub { color: var(--muted); font-size: 10px; margin-top: 2px; }
+
 .sidebar-foot { border-top: 1px solid var(--line); padding-top: 10px; display: grid; gap: 4px; }
 .mini-row { display: flex; justify-content: space-between; font-size: 10px; color: var(--muted); }
 .mini-row span:last-child { color: var(--text); }
@@ -372,6 +388,7 @@ iframe {
   .seed-list { flex-direction: row; overflow-x: auto; }
   .seed-item { min-width: 140px; }
   #new-seed { width: auto; white-space: nowrap; }
+  .seed-actions { grid-template-columns: auto auto; margin-top: 0; }
   .growth-grid, .body-grid { grid-template-columns: 1fr; }
   .span2 { grid-column: span 1; }
   .meters { grid-template-columns: 1fr; }

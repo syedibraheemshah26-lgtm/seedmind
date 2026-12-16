@@ -18,6 +18,12 @@
     </div>
 
     <button id="new-seed" class="btn primary wide">+ New Seed</button>
+    <div class="seed-actions">
+      <button id="export-seed" class="btn wide" title="Download this seed as a portable .zip">⬇ Export .zip</button>
+      <button id="import-seed" class="btn wide" title="Restore a seed from a .zip on this device">⬆ Import .zip</button>
+      <input id="import-file" type="file" accept=".zip,application/zip" hidden>
+    </div>
+    <div id="import-banner" class="import-banner hidden" role="status" aria-live="polite"></div>
     <ul id="seed-list" class="seed-list"></ul>
 
     <div class="sidebar-foot">

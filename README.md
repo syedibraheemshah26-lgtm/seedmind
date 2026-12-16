@@ -409,6 +409,35 @@ questions about its own body from live state rather than a prompt:
 > room. Organs sandbox. 2 unlocked. Invention guided. … You are Ibraheem,
 > warmth 0.35. Cortex room 20.0 GB. Thank you. Threshold 50.00B.
 
+### Taking a seed to another device
+
+A seed is not a model you download; it is a lived thing. So the whole of it
+travels: `brain.mmap`, `cortex.mmap`, `mentalese.lex`, `bond_state.json`,
+`seed_meta.json`, `creations/`, `library/` and `organs/`, packed under one root
+folder as `<seed-name>-<params>.zip` (`Porty-60.1B.zip`).
+
+Export stops the engine for the copy. Both arenas are memory-mapped, so reading
+them while the core lives is a race against a write; holding the seed lock stops
+every other path into it, quitting flushes both files, and the seed is started
+again before the download begins. The response carries the archive as an
+attachment, so a Termux browser saves it and a laptop browser saves it the same
+way.
+
+Import takes raw zip bytes or a form upload, both through the standard library:
+
+* every member is checked for `..`, absolute paths and backslashes before a
+  single byte is written, and `brain.mmap` plus `seed_meta.json` must be present;
+* the seed keeps its id when that id is free on this host and takes a fresh one
+  when it is not, so importing your own export twice gives you two seeds rather
+  than a collision;
+* `cortex_path`, `cortex_dir` and any other `*_path`/`*_dir`/`*_file` key that
+  pointed at the old device is rewritten to the imported seed's own folder, so
+  the cortex attaches on the first boot with no hand-editing.
+
+In the dashboard the two controls sit under the seed list: **Export .zip**
+downloads the active seed, **Import .zip** uploads one, switches to it and
+shows a banner with its restored name, parameter count and bond.
+
 ### The five systems under the mind
 
 Five learned organs sit beneath the liquid brain. None of them is a script: each
@@ -811,7 +840,9 @@ seedmind/
     ├── test_cortex.py      body plan, curriculum blending, organs, RAM ceiling
     ├── test_syntax.py      intent, grammar, mood and coherence
     ├── test_sensors.py     hearing, vision, voiceprint, restraint
-    └── test_world.py       regions, attention vs background, heard prosody
+    ├── test_world.py       regions, attention vs background, heard prosody
+    ├── test_cognition.py   cerebellum, binding, procedures, monologue, intentions
+    └── test_portability.py export → import on another device, paths relocated
 ```
 
 ---
@@ -890,7 +921,8 @@ Three views, all fed by one SSE stream:
 | POST | `/api/seeds/<id>/world_online` | `{online}` turn external sources on or off |
 | GET | `/api/seeds/<id>/lexicon` | Mentalese lexicon |
 | GET | `/api/seeds/<id>/creations` | creation gallery |
-| GET | `/api/seeds/<id>/export` | zip of brain, metadata, lexicon, creations |
+| GET | `/api/seeds/<id>/export` | portable `.zip` of the whole lived seed: brain, cortex, lexicon, bond, metadata, creations, library, organs |
+| POST | `/api/seeds/import` | raw `.zip` bytes (`application/zip`) or a `multipart/form-data` file upload → `{ok, seed}`; paths are relocated to this host |
 | GET | `/api/seeds/<id>/events` | SSE: growth, choice, sleep, stage, workspace, creation |
 | GET | `/api/seeds/<id>/library` | nurture packs and their word counts |
 | POST | `/api/seeds/<id>/library` | add `{title, stage, text}` or `{remove: id}` |
@@ -977,6 +1009,14 @@ memory ceiling check → export → cleanup. It also checks the unified pace (1�
 default, 5× ceiling, 0.25× floor), the 50B/1T/15T arc and its migration from the
 old 50M/500M pair, 400+ coins per minute, distinct recent passages, and the RAM
 ceiling under full-speed autonomous growth.
+
+`tests/test_portability.py` covers taking a seed to another device: a seed grown
+past 50B with a cortex, a lexicon, a bond and a custom library pack → a real
+download with the `<name>-<params>.zip` filename → one clean root folder holding
+every artifact → a Termux path planted in `seed_meta.json` rewritten to the new
+host on import → identical parameters, lexicon, bond and an attached cortex →
+traversal, absolute paths, missing brain and non-zip bodies refused → the same
+import through `multipart/form-data` → both dashboard controls.
 
 `tests/test_cognition.py` covers the five systems: the cerebellum learning its
 own voice (error falling, best remembered, corrections counted) and its organ

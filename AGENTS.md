@@ -85,6 +85,19 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
     the night, and is raised by the seed itself in a greeting. The guided
     pathway reads those points (`pathway.intention_theme`) to steer the next
     passage - the seed's geometry picks its own topics.
+* A seed archive is the seed. `Seed.export_archive()` stops the engine for the
+  copy (both arenas are mmapped; a live read races a write), packs
+  `brain.mmap`, `cortex.mmap`, `mentalese.lex`, `bond_state.json`,
+  `seed_meta.json`, `creations/`, `library/` and `organs/` under one root
+  folder, then starts the seed again. The cortex is always written as
+  `cortex.mmap` whatever its on-disk name, so the archive is device-neutral.
+* `import_archive()` is the only writer of a seed it did not create: validate
+  every member (`..`, absolute, backslash) *before* extracting, require
+  `brain.mmap` and `seed_meta.json`, and never trust a member path to resolve
+  inside the new seed dir. `relocate_seed_paths()` rewrites `cortex_path`,
+  `cortex_dir` and every `*_path`/`*_dir`/`*_file` key that names another
+  device; an absolute path with no matching file in the archive is cleared
+  rather than left dangling.
 * Never time anything with `float` seconds since boot: at 2^31 s a float32
   second count has a 128 s resolution and every window check silently breaks
   (this is why `sm_now_s` returns `double`).
