@@ -14,11 +14,13 @@
 #include <unistd.h>
 
 #define CX_MAGIC 0x534d4358u /* "SMCX" */
-#define CX_VERSION 2u
+#define CX_VERSION 3u
 #define CX_HEADER_BYTES 4096u
 #define CX_CLUSTER_OFF CX_HEADER_BYTES
 #define CX_CLUSTER_BYTES (SM_CX_CLUSTERS * sizeof(sm_cx_cluster))
-#define CX_NODE_OFF ((CX_CLUSTER_OFF + CX_CLUSTER_BYTES + 4095u) & ~4095u)
+#define CX_SKILL_OFF ((CX_CLUSTER_OFF + CX_CLUSTER_BYTES + 7u) & ~(size_t)7u)
+#define CX_SKILL_BYTES (SM_SKILL_SLOTS * sizeof(sm_skill_seq))
+#define CX_NODE_OFF ((CX_SKILL_OFF + CX_SKILL_BYTES + 4095u) & ~(size_t)4095u)
 
 typedef struct {
     uint64_t hash;
@@ -66,6 +68,7 @@ struct sm_cortex {
     uint64_t max_bytes;
     sm_cx_header *h;
     sm_cx_cluster *clusters;
+    sm_skill_seq *skills;
     sm_cx_node *nodes;
     uint64_t node_cap;
     char path[512];
@@ -157,6 +160,7 @@ static uint64_t cx_mix(uint64_t h) {
 static void cx_bind(sm_cortex *cx) {
     cx->h = (sm_cx_header *)cx->base;
     cx->clusters = (sm_cx_cluster *)((char *)cx->base + CX_CLUSTER_OFF);
+    cx->skills = (sm_skill_seq *)((char *)cx->base + CX_SKILL_OFF);
     cx->nodes = (sm_cx_node *)((char *)cx->base + CX_NODE_OFF);
     cx->node_cap =
         cx->cap_bytes > CX_NODE_OFF ? (cx->cap_bytes - CX_NODE_OFF) / sizeof(sm_cx_node) : 0;
@@ -217,6 +221,7 @@ static int cx_grow(sm_cortex *cx, uint64_t want) {
 static void cx_init(sm_cortex *cx, uint64_t seed) {
     memset(cx->h, 0, CX_HEADER_BYTES);
     memset(cx->clusters, 0, CX_CLUSTER_BYTES);
+    memset(cx->skills, 0, CX_SKILL_BYTES);
     cx->h->magic = CX_MAGIC;
     cx->h->version = CX_VERSION;
     cx->h->seed = seed;
@@ -540,4 +545,121 @@ void sm_cortex_stats(const sm_cortex *cx, char *out, size_t cap) {
              (unsigned long long)cx->cap_bytes, (unsigned long long)cx->max_bytes,
              (unsigned long long)cx->cap_bytes, (unsigned long long)cx->h->learned,
              (unsigned long long)cx->h->pruned, (unsigned long long)cx->h->sleeps, cx->path);
+}
+
+/* ------------------------------------------------------------ basal ganglia
+ * The procedural store. A skill is only written when walking it actually
+ * lowered free energy, and a skill that keeps working is reinforced in place
+ * instead of being re-learned, which is what makes a habit a habit. */
+
+static uint64_t skill_key(const uint32_t *steps, int n) {
+    uint64_t h = 1469598103934665603ull;
+    int i;
+    for (i = 0; i < n && i < SM_SKILL_STEPS; i++) {
+        h ^= (uint64_t)steps[i] + 0x9e3779b97f4a7c15ull;
+        h *= 1099511628211ull;
+        h ^= h >> 29;
+    }
+    return h;
+}
+
+int sm_cortex_skill_observe(sm_cortex *cx, const uint32_t *steps, int n, float delta_fe) {
+    int i, slot = -1, weakest = 0;
+    float weakest_reinf = 1e9f;
+    uint64_t key;
+    if (!cx || !cx->h || !cx->h->awake || !steps) return 0;
+    if (n < 3 || n > SM_SKILL_STEPS) return 0;
+    if (delta_fe >= -0.01f) return 0; /* it did not reduce free energy */
+    key = skill_key(steps, n);
+    for (i = 0; i < SM_SKILL_SLOTS; i++) {
+        sm_skill_seq *sk = &cx->skills[i];
+        if (sk->alive && sk->hash == key) {
+            sk->reinf += -delta_fe;
+            if (-delta_fe > sk->best) sk->best = -delta_fe;
+            if (sk->uses < 60000) sk->uses++;
+            return 1;
+        }
+        if (!sk->alive) {
+            if (slot < 0) slot = i;
+            continue;
+        }
+        if (sk->reinf < weakest_reinf) {
+            weakest_reinf = sk->reinf;
+            weakest = i;
+        }
+    }
+    /* Full: a new habit may still displace the weakest one, but only if it
+     * taught more in one walk than the stored one has taught in all of its. */
+    if (slot < 0) {
+        if (-delta_fe <= weakest_reinf) return 0;
+        slot = weakest;
+    }
+    {
+        sm_skill_seq *sk = &cx->skills[slot];
+        memset(sk, 0, sizeof(*sk));
+        sk->alive = 1;
+        sk->n = (uint8_t)n;
+        sk->uses = 1;
+        sk->reinf = -delta_fe;
+        sk->best = -delta_fe;
+        sk->hash = key;
+        for (i = 0; i < n; i++) sk->step[i] = steps[i];
+    }
+    cx->h->learned++;
+    return 1;
+}
+
+int sm_cortex_skill_best(sm_cortex *cx, uint32_t seed, uint32_t *out, int max) {
+    int i, best = -1, k, n = 0;
+    float best_score = 0.0f;
+    if (!cx || !cx->h || !cx->h->awake) return 0;
+    for (i = 0; i < SM_SKILL_SLOTS; i++) {
+        const sm_skill_seq *sk = &cx->skills[i];
+        float score;
+        if (!sk->alive || sk->n < 2) continue;
+        for (k = 0; k < (int)sk->n; k++)
+            if (sk->step[k] == seed) break;
+        if (k >= (int)sk->n) continue;
+        score = sk->reinf / (1.0f + (float)k);
+        if (best < 0 || score > best_score) {
+            best = i;
+            best_score = score;
+        }
+    }
+    if (best < 0) return 0;
+    for (k = 0; k < (int)cx->skills[best].n && n < max; k++)
+        if (out) out[n++] = cx->skills[best].step[k];
+    return n;
+}
+
+int sm_cortex_skill_count(const sm_cortex *cx) {
+    int i, n = 0;
+    if (!cx || !cx->h) return 0;
+    for (i = 0; i < SM_SKILL_SLOTS; i++)
+        if (cx->skills[i].alive) n++;
+    return n;
+}
+
+void sm_cortex_skill_stats(const sm_cortex *cx, char *out, size_t cap) {
+    int i, n = 0, best = -1;
+    float reinf = 0.0f, best_reinf = 0.0f;
+    if (!cx || !cx->h || !out) {
+        if (out && cap) snprintf(out, cap, "{\"skills\":0,\"reinf\":0}");
+        return;
+    }
+    for (i = 0; i < SM_SKILL_SLOTS; i++) {
+        const sm_skill_seq *sk = &cx->skills[i];
+        if (!sk->alive) continue;
+        n++;
+        reinf += sk->reinf;
+        if (sk->reinf > best_reinf) {
+            best_reinf = sk->reinf;
+            best = i;
+        }
+    }
+    snprintf(out, cap,
+             "{\"skills\":%d,\"reinf\":%.3f,\"best\":%.3f,\"steps\":%d,\"uses\":%u}",
+             n, (double)(n ? reinf / (float)n : 0.0), (double)best_reinf,
+             best >= 0 ? (int)cx->skills[best].n : 0,
+             best >= 0 ? (unsigned)cx->skills[best].uses : 0u);
 }

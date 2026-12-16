@@ -43,6 +43,7 @@ test: $(BIN)
 	$(PYTHON) tests/test_voice.py
 	$(PYTHON) tests/test_sleep_biphasic.py
 	$(PYTHON) tests/test_ui.py
+	$(PYTHON) tests/test_cognition.py
 
 selftest: $(BIN)
 	./$(BIN) --selftest

@@ -504,6 +504,9 @@ static void audio_analyse(sm_brain *b, const int16_t *pcm, int n, int rate, int 
         a->spikes++;
         classify_prosody(a);
         id = coin_acoustic(b, a->prosody);
+        /* The glyph that just fired is offered to the binding table: if a word
+         * arrives within the window, the two become one experience. */
+        if (id) sm_bind_note(b, SM_BIND_AUDIO, a->timbre, a->glyph, NULL);
         b->meta.curiosity += 0.004f;
         if (b->meta.curiosity > 1.0f) b->meta.curiosity = 1.0f;
         sm_grow_params(b, 128 + b->meta.params / 500000);
@@ -518,6 +521,50 @@ static void vowel_formants(uint64_t h, float *f1, float *f2, float *f3);
 static float practice_rand(uint64_t *r) {
     *r = *r * 6364136223846793005ull + 1442695040888963407ull;
     return (float)((*r >> 33) & 0xFFFFFFu) / 16777215.0f;
+}
+
+/* ------------------------------------------------ cerebellar forward model
+ * Before it speaks, the seed predicts its own acoustics; after it renders, it
+ * decodes the same PCM it just made and compares. The prediction is learned,
+ * so the error is a real convergence curve, not a constant. */
+
+/* Strongest spectral peak inside a band of the rendered frame. */
+static float band_peak(const int16_t *pcm, int n, float lo, float hi, int steps) {
+    float best = 0.0f, best_hz = 0.0f;
+    int i, k;
+    float mean = 0.0f;
+    float win[SM_PITCH_WIN];
+    if (n <= 0) return 0.0f;
+    if (n > SM_PITCH_WIN) n = SM_PITCH_WIN;
+    for (i = 0; i < n; i++) mean += (float)pcm[i];
+    mean /= (float)n;
+    for (i = 0; i < n; i++)
+        win[i] = ((float)pcm[i] - mean) / 32768.0f *
+                 (0.5f - 0.5f * cosf(6.2831853f * (float)i / (float)(n - 1)));
+    for (k = 0; k < steps; k++) {
+        float hz = lo * powf(hi / lo, (float)k / (float)(steps - 1));
+        float p = goertzel(win, n, hz, SM_VOICE_RATE);
+        if (p > best) {
+            best = p;
+            best_hz = hz;
+        }
+    }
+    return best_hz;
+}
+
+/* The forward model. `pred` is what the cerebellum expected, `meas` what the
+ * ear actually got. The error is the mean relative miss over the three
+ * channels it models: the two formant ratios and the voicing envelope. */
+static float cerebellum_error(const float *pred, const float *meas) {
+    float e = 0.0f;
+    int i;
+    for (i = 0; i < 3; i++) {
+        float d = fabsf(pred[i] - meas[i]);
+        float scale = fabsf(meas[i]) > 0.05f ? fabsf(meas[i]) : 0.05f;
+        e += d / scale;
+    }
+    e /= 3.0f;
+    return e > 1.0f ? 1.0f : e;
 }
 
 /* The womb is quiet, so the seed babbles to itself: it synthesises vowel
@@ -579,6 +626,65 @@ int sm_audio_practice(sm_brain *b, int16_t *out, int max_samples, int *rate) {
         for (i = 0; i < gap && o < max_samples; i++) out[o++] = 0;
     }
     if (o <= 0) return 0;
+
+    /* Forward model, before the ear: what this utterance should sound like. */
+    {
+        sm_cerebellum *cb = &b->cerebellum;
+        float pred[3], meas[3];
+        float f0m, f1m, f2m, rms = 0.0f;
+        int i;
+        if (cb->preds == 0) {
+            /* A newborn predicts like a newborn: a high, narrow, quiet voice. */
+            cb->pred_f1 = 2.0f;
+            cb->pred_f2 = 1.9f;
+            cb->pred_env = 0.10f;
+            cb->best_err = 1.0f;
+        }
+        pred[0] = cb->pred_f1;
+        pred[1] = cb->pred_f2;
+        pred[2] = cb->pred_env;
+
+        for (i = 0; i < o; i++) {
+            float v = (float)out[i] / 32768.0f;
+            rms += v * v;
+        }
+        rms = sqrtf(rms / (float)o);
+        {
+            float fbuf[SM_PITCH_WIN];
+            int pn = o < SM_PITCH_WIN ? o : SM_PITCH_WIN;
+            for (i = 0; i < pn; i++) fbuf[i] = (float)out[i] / 32768.0f;
+            f0m = pitch_of(fbuf, pn, SM_VOICE_RATE);
+        }
+        f1m = band_peak(out, o, 250.0f, 1200.0f, 24);
+        f2m = band_peak(out, o, 1200.0f, 3200.0f, 20);
+        if (f0m < 60.0f) f0m = 60.0f;
+        meas[0] = f1m > 0.0f ? f1m / f0m : pred[0];
+        meas[1] = f1m > 0.0f ? (f2m > 0.0f ? f2m / f1m : pred[1]) : pred[1];
+        meas[2] = rms;
+
+        cb->err = cerebellum_error(pred, meas);
+        cb->err_ema = cb->preds ? 0.72f * cb->err_ema + 0.28f * cb->err : cb->err;
+        if (cb->err < cb->best_err) cb->best_err = cb->err;
+        cb->preds++;
+
+        /* Learn the forward model: next time it expects what it just heard. */
+        cb->pred_f1 += 0.30f * (meas[0] - cb->pred_f1);
+        cb->pred_f2 += 0.30f * (meas[1] - cb->pred_f2);
+        cb->pred_env += 0.30f * (meas[2] - cb->pred_env);
+
+        /* Motor correction: an error that shrinks earns a little more
+         * articulation; a voice that misses by a lot is spoken more carefully
+         * and with a narrower pitch swing until it finds itself again. */
+        cb->motor = 0.05f * (cb->err_ema - cb->err);
+        if (cb->err < cb->err_ema) cb->fixes++;
+        b->tract.artic += 0.004f * (1.0f - cb->err);
+        if (b->tract.artic > 1.0f) b->tract.artic = 1.0f;
+        if (cb->err > 0.55f) {
+            a->self_span *= 0.985f;
+        } else if (cb->err < 0.25f) {
+            a->self_span *= 1.004f;
+        }
+    }
 
     sm_audio_ingest_src(b, out, o, SM_VOICE_RATE, SM_SRC_GENERAL);
     a->practice_cycles++;

@@ -683,3 +683,14 @@ body.seed-asleep #radar {
 @media (max-width: 720px) {
   .region-cols { grid-template-columns: 1fr; }
 }
+
+/* ---- mind systems: the five learned organs, read live ------------------ */
+.mind-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; }
+.mind-cell { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; background: rgba(255,255,255,.02); }
+.mind-cell .small-head { margin-top: 0; }
+.mind-line { display: flex; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--muted); padding: 2px 0; }
+.mind-line b { color: var(--text); font-variant-numeric: tabular-nums; }
+.mind-list { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.mind-list li { font-size: 11px; line-height: 1.35; color: var(--text); overflow-wrap: anywhere; }
+.mind-list li small { color: var(--muted); display: block; font-size: 10px; }
+.mind-list li b { color: var(--accent-2); font-weight: 600; margin-right: 4px; }

@@ -397,6 +397,123 @@ static void put_perception(sm_buf *sb, const sm_brain *b) {
     sm_buf_puts(sb, "]}");
 }
 
+/* The five systems, as the dashboard reads them. */
+static void put_cognition(sm_buf *sb, sm_brain *b) {
+    const sm_cerebellum *cb = &b->cerebellum;
+    uint32_t i, shown = 0;
+    char skills[192];
+    sm_buf_printf(sb,
+                  "\"cerebellum\":{\"err\":%.4f,\"err_ema\":%.4f,\"best_err\":%.4f,"
+                  "\"motor\":%.4f,\"organ_err\":%.4f,\"preds\":%u,\"fixes\":%u,"
+                  "\"organs\":%u,\"pred_f1\":%.3f,\"pred_f2\":%.3f,\"pred_env\":%.4f}",
+                  (double)cb->err, (double)cb->err_ema, (double)cb->best_err, (double)cb->motor,
+                  (double)cb->organ_err, cb->preds, cb->fixes, cb->organs, (double)cb->pred_f1,
+                  (double)cb->pred_f2, (double)cb->pred_env);
+
+    sm_buf_puts(sb, ",\"binding\":{\"edges\":");
+    {
+        uint32_t vis = 0, aud = 0, strong = 0;
+        for (i = 0; i < b->bind_count; i++) {
+            if (!b->bind[i].alive) continue;
+            if (b->bind[i].kind == SM_BIND_VISION) vis++;
+            else aud++;
+            if (b->bind[i].strength >= SM_BIND_STRONG_F) strong++;
+        }
+        sm_buf_printf(sb, "%u,\"strong\":%u,\"pruned\":%u,\"by_kind\":[", b->bind_count,
+                      strong, b->bind_pruned);
+        sm_buf_printf(sb, "%u,%u]", vis, aud);
+    }
+    /* The strongest edges first: the dashboard asks what has fused, not what
+     * happened to be written down first. */
+    sm_buf_puts(sb, ",\"top\":[");
+    {
+        uint32_t used[4] = {0, 0, 0, 0};
+        while (shown < 4) {
+            const sm_bind_edge *e = NULL;
+            uint32_t j, k, pick = 0;
+            float best = -1.0f;
+            for (j = 0; j < b->bind_count; j++) {
+                const sm_bind_edge *c = &b->bind[j];
+                int skip = 0;
+                if (!c->alive || c->word >= b->meta.lex_count) continue;
+                for (k = 0; k < shown; k++)
+                    if (used[k] == j) skip = 1;
+                if (skip || c->strength <= best) continue;
+                best = c->strength;
+                pick = j;
+            }
+            if (best < 0.0f) break;
+            used[shown] = pick;
+            e = &b->bind[pick];
+            if (shown) sm_buf_puts(sb, ",");
+            sm_buf_printf(sb, "{\"kind\":\"%s\",\"strength\":%.3f,\"hits\":%u,\"word\":",
+                          e->kind == SM_BIND_VISION ? "vision" : "audio", (double)e->strength,
+                          (unsigned)e->hits);
+            json_escape(sb, b->lex[e->word].gloss);
+            sm_buf_puts(sb, ",\"glyph\":");
+            json_escape(sb, b->lex[e->word].glyph);
+            sm_buf_puts(sb, ",\"tag\":");
+            json_escape(sb, e->tag);
+            sm_buf_puts(sb, "}");
+            shown++;
+        }
+    }
+    sm_buf_puts(sb, "]}");
+
+    sm_buf_printf(sb,
+                  ",\"working_memory\":{\"depth\":%u,\"capacity\":%u,\"steps\":%u,"
+                  "\"delta\":%.4f,\"fe\":%.4f,\"chain\":[",
+                  b->wm_len, b->wm_cap, b->wm_steps, (double)b->wm_delta, (double)b->wm_fe);
+    for (i = 0; i < b->wm_len && i < SM_WM_SLOTS; i++) {
+        const sm_wm_slot *w = &b->wm[i];
+        if (i) sm_buf_puts(sb, ",");
+        sm_buf_printf(sb, "{\"id\":%u,\"salience\":%.3f,\"fe\":%.3f,\"delta\":%.4f,"
+                          "\"glyph\":", w->id, (double)w->salience, (double)w->fe,
+                      (double)w->delta);
+        json_escape(sb, w->id < b->meta.lex_count ? b->lex[w->id].glyph : "?");
+        sm_buf_puts(sb, ",\"gloss\":");
+        json_escape(sb, w->id < b->meta.lex_count ? b->lex[w->id].gloss : "");
+        sm_buf_puts(sb, "}");
+    }
+    sm_buf_puts(sb, "]}");
+
+    sm_buf_printf(sb,
+                  ",\"intentions\":{\"total\":%u,\"open\":%u,\"resolved\":%u,"
+                  "\"shared\":%u,\"list\":[",
+                  b->intention_count, b->intention_open, b->intention_resolved,
+                  b->intention_shared);
+    shown = 0;
+    for (i = 0; i < SM_INTENTIONS && shown < 6; i++) {
+        const sm_intention *it = &b->intentions[i];
+        if (!it->alive || it->target >= b->meta.lex_count) continue;
+        if (shown) sm_buf_puts(sb, ",");
+        sm_buf_printf(sb, "{\"glyph\":");
+        json_escape(sb, b->lex[it->target].glyph);
+        sm_buf_puts(sb, ",\"gloss\":");
+        json_escape(sb, b->lex[it->target].gloss);
+        sm_buf_printf(sb,
+                      ",\"resolved\":%d,\"shared\":%d,\"age_sleeps\":%u,"
+                      "\"origin_fe\":%.3f,\"best_fe\":%.3f,\"point\":[",
+                      it->resolved ? 1 : 0, it->shared ? 1 : 0, it->age_sleeps,
+                      (double)it->origin_fe, (double)it->best_fe);
+        {
+            int d;
+            for (d = 0; d < SM_DIM; d++)
+                sm_buf_printf(sb, "%s%.4f", d ? "," : "", (double)b->lex[it->target].pos.p[d]);
+        }
+        sm_buf_puts(sb, "]}");
+        shown++;
+    }
+    sm_buf_puts(sb, "]}");
+
+    if (b->cortex && sm_cortex_awake((sm_cortex *)b->cortex))
+        sm_cortex_skill_stats((sm_cortex *)b->cortex, skills, sizeof(skills));
+    else
+        snprintf(skills, sizeof(skills), "{\"skills\":0,\"reinf\":0,\"best\":0,"
+                                         "\"steps\":0,\"uses\":0}");
+    sm_buf_printf(sb, ",\"skills\":%s", skills);
+}
+
 static void cmd_status(sm_buf *sb, sm_brain *b) {
     int i;
     sm_buf_puts(sb, "{\"ok\":true,");
@@ -409,6 +526,8 @@ static void cmd_status(sm_buf *sb, sm_brain *b) {
                   SM_MAX_LEXICON, b->meta.lex_recycled, b->meta.rules_recycled, SM_MAX_RULES);
     sm_buf_puts(sb, ",");
     put_perception(sb, b);
+    sm_buf_puts(sb, ",");
+    put_cognition(sb, b);
     sm_buf_printf(sb, ",\"rss_kb\":%ld,\"footprint\":%zu}", rss_kb("VmRSS:"),
                   sm_brain_footprint(b));
 }
@@ -617,6 +736,20 @@ static void cmd_lexicon(sm_buf *sb, sm_brain *b, int limit) {
     }
     sm_buf_printf(sb, "],\"lex_count\":%u,\"coined_count\":%u}", b->meta.lex_count,
                   b->meta.coined_count);
+}
+
+/* An action was carried out and its result came back: a sandboxed organ, a
+ * mini-app, an invention. The cerebellum learns from the miss, not the label. */
+static void cmd_outcome(sm_buf *sb, sm_brain *b, const char *line) {
+    double ok = 1, err = 0;
+    json_get_num(line, "ok", &ok);
+    json_get_num(line, "err", &err);
+    sm_cerebellum_note_organ(b, ok > 0.5, (float)err);
+    sm_buf_printf(sb, "{\"ok\":true,\"organ_err\":%.4f,\"organs\":%u,\"err\":%.4f,"
+                      "\"preds\":%u,\"err_ema\":%.4f}",
+                  (double)b->cerebellum.organ_err, b->cerebellum.organs,
+                  (double)sm_cerebellum_err(b), b->cerebellum.preds,
+                  (double)b->cerebellum.err_ema);
 }
 
 static void cmd_judge(sm_buf *sb, sm_brain *b, const char *text) {
@@ -1133,6 +1266,8 @@ static int serve(sm_brain *b) {
             cmd_greet(&sb, b);
         } else if (!strcmp(cmd, "config")) {
             cmd_config(&sb, b, line);
+        } else if (!strcmp(cmd, "outcome")) {
+            cmd_outcome(&sb, b, line);
         } else if (!strcmp(cmd, "judge")) {
             if (!json_get_str(line, "text", text, sizeof(text))) text[0] = '\0';
             cmd_judge(&sb, b, text);

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import random
 import re
 import time
@@ -673,6 +674,83 @@ def remember(window: list[int], fp: int) -> list[int]:
     return window
 
 
+# ---- the seed's own geometry -------------------------------------------
+# These mirror sm_hash64 / sm_rand01 / sm_point_from_hash / sm_dist in the
+# engine exactly, so a point the pathway computes is the same point the seed
+# holds. Steering is therefore by the seed's geometry, not by a topic list.
+_MASK64 = (1 << 64) - 1
+_SM_DIM = 32
+
+
+def _hash64(text: str) -> int:
+    h = 1469598103934665603
+    for b in text.encode("utf-8"):
+        h ^= b
+        h = (h * 1099511628211) & _MASK64
+    h ^= h >> 33
+    h = (h * 0xFF51AFD7ED558CCD) & _MASK64
+    h ^= h >> 33
+    return h
+
+
+def _rand01(state: int) -> tuple[float, int]:
+    x = state & _MASK64
+    x ^= (x << 13) & _MASK64
+    x ^= x >> 7
+    x ^= (x << 17) & _MASK64
+    return ((x >> 11) & 0xFFFFFF) / 16777215.0, x
+
+
+def _point_from_hash(h: int) -> list[float]:
+    st = h | 1
+    raw = []
+    for _ in range(_SM_DIM):
+        r, st = _rand01(st)
+        raw.append(r * 2.0 - 1.0)
+    norm = math.sqrt(sum(v * v for v in raw)) or 1e-6
+    radius = 0.30 + 0.55 * ((h >> 11) & 0xFFFF) / 65535.0
+    p = [v / norm * radius for v in raw]
+    n = math.sqrt(sum(v * v for v in p))
+    limit = 0.985
+    if n > limit:
+        p = [v * (limit / n) for v in p]
+    return p
+
+
+def _poincare(a: list[float], b: list[float]) -> float:
+    diff = sum((x - y) ** 2 for x, y in zip(a, b))
+    na = min(0.999, sum(x * x for x in a))
+    nb = min(0.999, sum(y * y for y in b))
+    denom = max(1e-6, (1.0 - na) * (1.0 - nb))
+    arg = max(1.0, 1.0 + 2.0 * diff / denom)
+    return math.log(arg + math.sqrt(arg * arg - 1.0))
+
+
+def intention_theme(state: dict, rng: random.Random) -> str | None:
+    """The theme whose concept sits nearest a question the seed is holding.
+
+    Only an unresolved question counts, only once the seed is old enough to
+    carry one (academy and beyond), and the answer is a theme word the seed
+    itself would have to travel toward - never a stored preference.
+    """
+    if int(state.get("params", 0)) < 1_000_000_000_000:
+        return None
+    intents = [it for it in (state.get("intentions") or []) if it.get("point")]
+    if not intents:
+        return None
+    best, best_d = None, 1e9
+    for theme in THEMES:
+        tp = _point_from_hash(_hash64(theme))
+        for it in intents:
+            try:
+                d = _poincare([float(v) for v in it["point"]], tp)
+            except (TypeError, ValueError):
+                continue
+            if d < best_d:
+                best_d, best = d, theme
+    return best
+
+
 def _theme_from_glyphs(focus, rng: random.Random) -> str:
     """The seed's own live glyphs pick the theme - never a stored preference."""
     ids = [int(g) for g in (focus or []) if str(g).lstrip("-").isdigit()]
@@ -713,6 +791,11 @@ def choose(state: dict, window: list[int], rng_seed: int | None = None,
         level = min(level, 0.55 + 0.45 * readiness(params, y, xy, fe))
     level = max(0.0, min(1.0, level))
     theme = _theme_from_glyphs(state.get("focus"), rng)
+    # A question it is carrying pulls the next experience toward its own
+    # neighbourhood, by hyperbolic distance, half of the time.
+    asked = intention_theme(state, rng)
+    if asked and rng.random() < 0.5:
+        theme = asked
 
     # Material the companion wrote for this seed comes first: it is the most
     # personal experience available, so it is offered before anything authored

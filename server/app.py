@@ -1277,9 +1277,13 @@ class Seed:
                 sp, lv, lambda code: self.organs.sandbox_run(code, self.judge, sp["concept"])
             )
             if not art.get("ok"):
+                # The cerebellum learns from the miss: an action that did not
+                # land makes the next one more carefully weighed.
+                self.core.call(cmd="outcome", ok=0, err=0.35)  # type: ignore[union-attr]
                 self.log_choice(sp["concept"], False, "invention",
                                 art.get("reason", "sandbox tests failed"))
                 return {"ok": False, "spark": sp["glyph"], **art}
+            self.core.call(cmd="outcome", ok=1, err=0.0)  # type: ignore[union-attr]
             stamp = int(now() * 1000)
             name = f"{stamp}-invention.html"
             (self.dir / "creations" / name).write_text(art["html"], encoding="utf-8")
@@ -1663,6 +1667,12 @@ class Seed:
                 "curiosity": float(st.get("curiosity", 0.5)),
                 "free_energy": float(st.get("free_energy", 0.2)),
                 "focus": list(st.get("focus") or []),
+                # The questions it is carrying, with where each one lives in
+                # the ball, so the pathway can steer by its own geometry.
+                "intentions": [
+                    it for it in ((st.get("intentions") or {}).get("list") or [])
+                    if not it.get("resolved")
+                ],
             }
             for i in range(count):
                 # The upbringing wave sets how far this passage reaches and the
@@ -1951,6 +1961,15 @@ class Seed:
             "amnesia_cycles": int(st.get("amnesia_cycles", 0)),
             "cortex": self._cortex_view(st),
             "cortex_awake": bool(st.get("cortex_awake", 0)),
+            # The five systems the engine runs on top of the liquid mind. They
+            # are reported exactly as the engine measured them.
+            "cognition": {
+                "cerebellum": st.get("cerebellum", {}),
+                "binding": st.get("binding", {}),
+                "working_memory": st.get("working_memory", {}),
+                "intentions": st.get("intentions", {}),
+                "skills": st.get("skills", {}),
+            },
             "proprio": st.get("proprio", {}),
             "senses": st.get("senses", {}),
             "perception": st.get("perception", {}),

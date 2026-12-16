@@ -11,6 +11,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #define SM_DT 0.16f
@@ -481,6 +482,11 @@ static void sm_inject(sm_brain *b, const int *ids, int n) {
 /* -------------------------------------------------------------- judgment */
 int sm_judge(sm_brain *b, float fe, float harmony) {
     float fe_limit = 0.62f + 0.20f * (1.0f - b->meta.scaffolding);
+    /* A cerebellum that has watched its own actions miss is warier of the next
+     * one; one that has watched them land is bolder. The bias is learned from
+     * outcomes and is exactly zero before the first one arrives. */
+    if (b->cerebellum.organs)
+        fe_limit -= 0.10f * (b->cerebellum.organ_err - 0.25f);
     if (b->meta.stage == SM_STAGE_WOMB)
         return (harmony >= 0.26f && fe < 0.88f) ? 1 : 0;
     if (harmony < 0.22f) return 0;
@@ -2263,6 +2269,31 @@ static void sm_say_thought(sm_brain *b, const uint32_t *cand, int nc, int age, i
         }
     }
 
+    /* A question it carried across a night, or one the night answered: the
+     * seed brings it up itself, in its own words, when you come back. */
+    if (intent == SM_INTENT_GREET && b->meta.params >= 1000000000000ull) {
+        uint32_t q = 0;
+        if (sm_intention_pick(b, &q)) {
+            sm_point qp;
+            float qgate;
+            uint32_t qid[1];
+            int qi;
+            qid[0] = q;
+            sm_topic_anchor(b, qid, 1, &qp);
+            qgate = sm_topic_gate(b, qid, 1, &qp);
+            if (!sm_used_has(used, nused, q)) {
+                seg = sb->len;
+                if (sm_say_clause(b, &qp, qgate, q, adult ? 6 : 5, 0, sb, used, &nused, &last) > 0)
+                    sm_clause_done(b, sb, seg, 2, 0);
+            }
+            for (qi = 0; qi < (int)SM_INTENTIONS; qi++)
+                if (b->intentions[qi].alive && b->intentions[qi].target == q) {
+                    b->intentions[qi].shared = 1;
+                    b->intention_shared++;
+                }
+        }
+    }
+
     /* A feeling question is answered from the live dials: "Feel <state> ...",
      * where the descriptor is read off energy, free energy, harmony and
      * curiosity, and the rest of the clause is a walk the seed has read. */
@@ -2329,6 +2360,23 @@ static void sm_say_thought(sm_brain *b, const uint32_t *cand, int nc, int age, i
                     sm_clause_done(b, sb, seg, 3, 0);
                 }
             }
+        }
+    }
+
+    /* The settled inner monologue, said out loud: the last steps it worked
+     * through are what the thought turned into. */
+    if (b->wm_len >= 3) {
+        uint32_t k;
+        for (k = 1; k < b->wm_len; k++) {
+            uint32_t id = b->wm_chain[k];
+            if (id >= b->meta.lex_count || !b->lex[id].alive) continue;
+            if (sm_used_has(used, nused, id) || sm_same_word(b, last, id)) continue;
+            if (sm_lex_role(b, id) == SM_ROLE_HUB) continue;
+            seg = sb->len;
+            if (sm_say_clause(b, &topic, gate, id, 5 + (int)sm_variant(b, salt + 61u + k, 4u), 0,
+                              sb, used, &nused, &last) > 0 &&
+                sm_clause_done(b, sb, seg, 2, 0))
+                break;
         }
     }
 
@@ -2799,6 +2847,440 @@ int sm_absorb(sm_brain *b, const char *text, int *new_lex, int *new_phrases) {
  * up, high-surprise episodes raise free energy, and a quiet, settled mind
  * drifts toward reflection. This is why the dials breathe instead of sitting
  * at a floor: the seed is never idle between inputs. */
+/* ==========================================================================
+ * Five systems on top of the liquid mind
+ *
+ * A cerebellum that predicts its own body, a cross-modal binding table that
+ * fuses what it sees and hears into what it can say, procedural skills that
+ * live in the cortex, a seven-slot inner monologue, and the open questions it
+ * sets itself. None of them carries a script: every one learns.
+ * ========================================================================== */
+
+/* The binding window: a sense and a word that fire within this many seconds
+ * of each other are taken to be the same experience. */
+#define SM_BIND_WINDOW 2.5f
+#define SM_BIND_STRONG 0.60f
+#define SM_BIND_FLOOR 0.15f
+
+/* Double, not float: a float32 second count loses the fraction long before
+ * the machine has been up for an hour, and the binding window would silently
+ * jump from 0 s to 128 s. */
+static double sm_now_s(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+
+/* ------------------------------------------------------------ cerebellum */
+void sm_cerebellum_note_organ(sm_brain *b, int ok, float err) {
+    sm_cerebellum *cb = &b->cerebellum;
+    if (b->meta.params < SM_CORTEX_AWAKE_PARAMS) return;
+    if (err < 0.0f) err = 0.0f;
+    if (err > 1.0f) err = 1.0f;
+    if (!ok && err < 0.30f) err = 0.30f; /* a failure is at least a surprise */
+    cb->organ_err = cb->organs ? 0.70f * cb->organ_err + 0.30f * err : err;
+    cb->organs++;
+}
+
+float sm_cerebellum_err(const sm_brain *b) {
+    const sm_cerebellum *cb = &b->cerebellum;
+    /* The two channels answer different questions, so the reading is the
+     * worse of them: a voice that is converging does not excuse hands that
+     * are not. */
+    return cb->organ_err > cb->err_ema ? cb->organ_err : cb->err_ema;
+}
+
+/* -------------------------------------------------------- cross-modal bind */
+static sm_bind_edge *bind_slot(sm_brain *b, int kind, uint64_t code, uint32_t word, int create) {
+    uint32_t i;
+    for (i = 0; i < b->bind_count; i++) {
+        sm_bind_edge *e = &b->bind[i];
+        if (e->alive && e->kind == (uint8_t)kind && e->code == code && e->word == word) return e;
+    }
+    if (!create || b->bind_count >= SM_BIND_MAX) return NULL;
+    {
+        sm_bind_edge *e = &b->bind[b->bind_count++];
+        memset(e, 0, sizeof(*e));
+        e->alive = 1;
+        e->kind = (uint8_t)kind;
+        e->code = code;
+        e->word = word;
+        return e;
+    }
+}
+
+void sm_bind_note(sm_brain *b, int kind, uint64_t code, const char *tag, const sm_point *pt) {
+    sm_bind_pending *p;
+    if (b->meta.params < SM_CORTEX_AWAKE_PARAMS) return;
+    if (kind != SM_BIND_VISION && kind != SM_BIND_AUDIO) return;
+    p = &b->pend[kind];
+    p->live = 1;
+    p->kind = (uint8_t)kind;
+    p->code = code;
+    p->t = sm_now_s();
+    if (pt) p->point = *pt;
+    else sm_point_from_hash(code, &p->point);
+    snprintf(p->tag, sizeof(p->tag), "%s", tag ? tag : "");
+}
+
+void sm_bind_note_word(sm_brain *b, uint32_t word) {
+    double now;
+    int k;
+    if (b->meta.params < SM_CORTEX_AWAKE_PARAMS) return;
+    if (word == 0 || word >= b->meta.lex_count) return;
+    if (!b->lex[word].alive || b->lex[word].coined) return;
+    if (sm_stopword(b->lex[word].gloss)) return; /* a sense binds to a concept */
+    now = sm_now_s();
+    for (k = 0; k < 2; k++) {
+        sm_bind_pending *p = &b->pend[k];
+        sm_bind_edge *e;
+        if (!p->live || now - p->t > SM_BIND_WINDOW) continue;
+        e = bind_slot(b, k, p->code, word, 1);
+        if (!e) continue;
+        e->strength += 0.10f * (1.0f - e->strength); /* saturating Hebbian */
+        if (e->strength > 1.0f) e->strength = 1.0f;
+        if (e->hits < 60000) e->hits++;
+        e->t = now;
+        e->point = p->point;
+        snprintf(e->tag, sizeof(e->tag), "%s", p->tag);
+        /* The word is pulled gently toward where the sense lives. */
+        sm_point_lerp(&b->lex[word].pos, &p->point, 0.02f * e->strength);
+    }
+}
+
+void sm_bind_consolidate(sm_brain *b) {
+    uint32_t i, live = 0, strong = 0;
+    for (i = 0; i < b->bind_count; i++) {
+        sm_bind_edge *e = &b->bind[i];
+        if (!e->alive) continue;
+        e->strength *= 0.94f; /* the night fades what the day did not repeat */
+        if (e->strength < SM_BIND_FLOOR) {
+            e->alive = 0;
+            b->bind_pruned++;
+            continue;
+        }
+        live++;
+        if (e->strength >= SM_BIND_STRONG) {
+            strong++;
+            /* A strong binding cross-activates: the sense alone now primes the
+             * word in working memory. */
+            if (e->word < b->meta.lex_count && b->lex[e->word].alive) {
+                uint32_t k;
+                int have = 0;
+                for (k = 0; k < b->n_focus; k++)
+                    if (b->focus[k] == e->word) have = 1;
+                if (!have && b->n_focus < 8) b->focus[b->n_focus++] = e->word;
+            }
+        }
+    }
+    b->bind_strong = strong;
+    /* Compact the table so slots are not leaked by pruning. */
+    {
+        uint32_t w = 0;
+        for (i = 0; i < b->bind_count; i++) {
+            if (!b->bind[i].alive) continue;
+            if (w != i) b->bind[w] = b->bind[i];
+            w++;
+        }
+        for (i = w; i < b->bind_count; i++) memset(&b->bind[i], 0, sizeof(b->bind[i]));
+        b->bind_count = w;
+    }
+}
+
+/* ------------------------------------------------------- working memory */
+uint32_t sm_wm_capacity(const sm_brain *b) {
+    uint64_t p = b->meta.params;
+    if (p < 250000000000ull) return 2u; /* infant: one or two silent steps */
+    if (p < 5000000000000ull) {          /* fluent: three, then four */
+        float t = (float)(p - 250000000000ull) / (float)(5000000000000ull - 250000000000ull);
+        return 3u + (uint32_t)(t * 1.99f);
+    }
+    { /* adult: five, deepening to seven as it grows */
+        float t = (float)(p - 5000000000000ull) / (float)(95000000000000ull);
+        if (t > 1.0f) t = 1.0f;
+        return 5u + (uint32_t)(t * 2.0f);
+    }
+}
+
+/* How much of the thought a concept accounts for: a concept close to the
+ * thought's own centre resolves more of it than a distant one. */
+static float wm_relevance(const sm_brain *b, const sm_point *pt, const sm_point *anchor) {
+    (void)b;
+    return expf(-sm_dist(pt, anchor));
+}
+
+static int wm_used(const sm_brain *b, uint32_t id, uint32_t n) {
+    uint32_t i;
+    for (i = 0; i < n; i++)
+        if (b->wm_chain[i] == id) return 1;
+    return 0;
+}
+
+static int wm_take(const sm_brain *b, uint32_t id, const sm_point *anchor, uint32_t n,
+                   float best, uint32_t *out, float *out_r) {
+    float r;
+    if (id == 0 || id >= b->meta.lex_count || !b->lex[id].alive) return 0;
+    if (b->lex[id].coined || sm_stopword(b->lex[id].gloss)) return 0;
+    if (wm_used(b, id, n)) return 0;
+    r = wm_relevance(b, &b->lex[id].pos, anchor);
+    if (r <= best) return 0;
+    *out = id;
+    *out_r = r;
+    return 1;
+}
+
+/* The best concept to walk to next: the one that resolves the most of the
+ * thought. A bounded sweep of the dictionary plus a few probes keeps the cost
+ * flat whatever the lexicon has grown to. */
+static uint32_t wm_best_step(const sm_brain *b, const sm_point *anchor, uint32_t n,
+                             uint64_t *rng, float *out_r) {
+    uint32_t best = 0, k, start, span;
+    float br = 0.0f, r;
+    if (b->meta.lex_count < 2) return 0;
+    span = b->meta.lex_count - 1;
+    start = 1u + (uint32_t)(sm_rand01(rng) * (float)span);
+    for (k = 0; k < span && k < 512u; k++) {
+        uint32_t id = 1u + (start + k - 1u) % span;
+        if (wm_take(b, id, anchor, n, br, &best, &r)) br = r;
+    }
+    for (k = 0; k < 32u; k++) {
+        uint32_t id = 1u + (uint32_t)(sm_rand01(rng) * (float)span);
+        if (wm_take(b, id, anchor, n, br, &best, &r)) br = r;
+    }
+    if (out_r) *out_r = br;
+    return best;
+}
+
+/* The inner monologue. Each settled concept accounts for part of the thought's
+ * residual free energy, and a step is only taken when it lowers that residual;
+ * a concept too far from the thought to resolve anything ends the chain. */
+int sm_wm_run(sm_brain *b) {
+    sm_point anchor;
+    uint32_t cap, cur, n = 0;
+    float acc = 0.0f, residual, fe0;
+    uint64_t rng = b->meta.rng ^ ((uint64_t)b->meta.ticks * 0x9E3779B97F4A7C15ull);
+
+    b->wm_len = 0;
+    b->wm_delta = 0.0f;
+    b->wm_cap = sm_wm_capacity(b);
+    cap = b->wm_cap;
+    if (b->meta.lex_count < 4 || cap == 0) return 0;
+
+    /* The anchor is the value basin the thought is most resonant with: a step
+     * is worth taking when it accounts for the thought that basin is about. */
+    {
+        float res = 0.0f;
+        int bk = sm_argmax_value(b, &res);
+        anchor = b->values[bk].basin;
+    }
+    if (b->n_focus) {
+        cur = b->focus[0];
+    } else {
+        cur = wm_best_step(b, &anchor, 0, &rng, &acc);
+        if (!cur) return 0;
+        acc = 0.0f;
+    }
+    if (cur >= b->meta.lex_count || !b->lex[cur].alive) return 0;
+
+    fe0 = b->meta.free_energy > 0.05f ? b->meta.free_energy : 0.05f;
+    residual = fe0;
+    {
+        float r = wm_relevance(b, &b->lex[cur].pos, &anchor);
+        acc = r;
+        b->wm[0].id = cur;
+        b->wm[0].pt = b->lex[cur].pos;
+        b->wm[0].fe = fe0;
+        b->wm[0].delta = 0.0f;
+        b->wm[0].salience = r;
+        b->wm_chain[0] = cur;
+        n = 1;
+    }
+
+    while (n < cap) {
+        uint32_t best = 0, k, limit;
+        float r = 0.0f, next_res;
+        /* 1. a causal rule that continues the current concept */
+        limit = b->meta.rule_count < 4096u ? b->meta.rule_count : 4096u;
+        for (k = 0; k < limit; k++) {
+            const sm_rule *rule = &b->rules[k];
+            float cr;
+            if (!rule->alive || rule->cause != cur) continue;
+            if (wm_take(b, rule->effect, &anchor, n, r, &best, &cr)) r = cr;
+        }
+        /* 2. a procedural skill the basal ganglia have kept */
+        if (b->cortex && sm_cortex_awake((sm_cortex *)b->cortex)) {
+            uint32_t steps[4];
+            int sn = sm_cortex_skill_best((sm_cortex *)b->cortex, cur, steps, 4);
+            for (k = 1; k < (uint32_t)sn; k++) {
+                float cr;
+                if (wm_take(b, steps[k], &anchor, n, r, &best, &cr)) r = cr;
+            }
+        }
+        /* 3. the concept that resolves the most of what is left */
+        {
+            float cr = 0.0f;
+            uint32_t id = wm_best_step(b, &anchor, n, &rng, &cr);
+            if (id && cr > r) {
+                best = id;
+                r = cr;
+            }
+        }
+        /* A concept that resolves almost nothing is not a thought, it is a
+         * detour: the chain ends rather than wander. */
+        if (!best || r < 0.10f) break;
+        next_res = fe0 * expf(-0.55f * (acc + r));
+        if (next_res >= residual) break;
+        b->wm[n].id = best;
+        b->wm[n].pt = b->lex[best].pos;
+        b->wm[n].fe = next_res;
+        b->wm[n].delta = next_res - residual;
+        b->wm[n].salience = r;
+        b->wm_chain[n] = best;
+        b->wm_delta += next_res - residual;
+        residual = next_res;
+        acc += r;
+        cur = best;
+        n++;
+    }
+    b->wm_len = n;
+    b->wm_fe = residual;
+    b->wm_steps += n;
+
+    /* A chain that settled and settled well is a habit worth keeping. */
+    if (n >= 3 && b->wm_delta < -0.01f && b->cortex &&
+        sm_cortex_awake((sm_cortex *)b->cortex))
+        sm_cortex_skill_observe((sm_cortex *)b->cortex, b->wm_chain, (int)n, b->wm_delta);
+    return (int)n;
+}
+
+/* ---------------------------------------------------- prospective memory */
+static int rule_settled(const sm_brain *b, uint32_t glyph) {
+    uint32_t i, limit = b->meta.rule_count < 4096u ? b->meta.rule_count : 4096u;
+    for (i = 0; i < limit; i++) {
+        const sm_rule *r = &b->rules[i];
+        if (!r->alive || r->support < 2) continue;
+        if (r->cause == glyph || r->effect == glyph) return 1;
+    }
+    return 0;
+}
+
+static int intention_find(const sm_brain *b, uint32_t target) {
+    uint32_t i;
+    for (i = 0; i < SM_INTENTIONS; i++)
+        if (b->intentions[i].alive && b->intentions[i].target == target) return (int)i;
+    return -1;
+}
+
+static uint32_t intention_free(sm_brain *b) {
+    uint32_t i, oldest = 0;
+    float oldest_born = 1e18f;
+    for (i = 0; i < SM_INTENTIONS; i++) {
+        if (!b->intentions[i].alive) return i;
+        if (b->intentions[i].resolved && b->intentions[i].shared &&
+            b->intentions[i].born < oldest_born) {
+            oldest_born = b->intentions[i].born;
+            oldest = i;
+        }
+    }
+    return oldest; /* recycle the oldest answered question */
+}
+
+/* Is this glyph a question worth carrying? It must be a concept it can name,
+ * one it has not already answered, and one nobody has asked about yet. */
+static int intention_candidate(const sm_brain *b, uint32_t id) {
+    if (id == 0 || id >= b->meta.lex_count || !b->lex[id].alive) return 0;
+    if (b->lex[id].coined || sm_stopword(b->lex[id].gloss)) return 0;
+    if (rule_settled(b, id)) return 0;
+    if (intention_find(b, id) >= 0) return 0;
+    return 1;
+}
+
+void sm_intentions_observe(sm_brain *b) {
+    uint32_t target = 0, slot, k, span, start;
+    sm_point anchor;
+    if (b->meta.params < 1000000000000ull) return; /* academy and beyond */
+    /* A question forms when curiosity is up and something is still unresolved. */
+    if (b->meta.curiosity <= 0.50f || b->meta.free_energy <= 0.30f) return;
+    /* A mind carries a few questions at a time, not a backlog of them. */
+    if (b->intention_open >= 4u) return;
+    /* What it was just thinking about comes first. */
+    for (k = b->wm_len; k-- > 0 && !target;)
+        if (intention_candidate(b, b->wm_chain[k])) target = b->wm_chain[k];
+    for (k = 0; k < b->n_focus && !target; k++)
+        if (intention_candidate(b, b->focus[k])) target = b->focus[k];
+    /* Then anything nearby it has not yet explained: an open question about
+     * the neighbourhood it is in, never a random word. */
+    if (!target && b->meta.lex_count > 2) {
+        sm_point_zero(&anchor);
+        if (b->n_focus) sm_topic_anchor(b, b->focus, (int)b->n_focus, &anchor);
+        span = b->meta.lex_count - 1;
+        start = 1u + (uint32_t)(sm_rand01(&b->meta.rng) * (float)span);
+        for (k = 0; k < span && k < 256u && !target; k++) {
+            uint32_t id = 1u + (start + k - 1u) % span;
+            if (!intention_candidate(b, id)) continue;
+            if (b->n_focus && sm_dist(&b->lex[id].pos, &anchor) > 1.2f) continue;
+            target = id;
+        }
+    }
+    if (!target) return;
+    slot = intention_free(b);
+    if (b->intentions[slot].alive && !b->intentions[slot].resolved && b->intention_open)
+        b->intention_open--; /* the question it displaces is no longer carried */
+    memset(&b->intentions[slot], 0, sizeof(b->intentions[slot]));
+    b->intentions[slot].alive = 1;
+    b->intentions[slot].target = target;
+    b->intentions[slot].origin_fe = b->meta.free_energy;
+    b->intentions[slot].best_fe = b->meta.free_energy;
+    b->intentions[slot].born = sm_now_s();
+    b->intention_count++;
+    b->intention_open++;
+}
+
+/* Called after every contemplation: an open question closes when the error
+ * that raised it falls away, or when a settled rule now explains the glyph. */
+static void intentions_settle(sm_brain *b) {
+    uint32_t i;
+    for (i = 0; i < SM_INTENTIONS; i++) {
+        sm_intention *it = &b->intentions[i];
+        if (!it->alive || it->resolved) continue;
+        if (b->meta.free_energy < it->best_fe) it->best_fe = b->meta.free_energy;
+        if (b->meta.free_energy < 0.22f || rule_settled(b, it->target)) {
+            it->resolved = 1;
+            b->intention_open--;
+            b->intention_resolved++;
+        }
+    }
+}
+
+int sm_intentions_age_sleep(sm_brain *b) {
+    uint32_t i;
+    int aged = 0;
+    for (i = 0; i < SM_INTENTIONS; i++) {
+        sm_intention *it = &b->intentions[i];
+        if (!it->alive || it->resolved) continue;
+        it->age_sleeps++;
+        if (b->meta.free_energy < it->best_fe) it->best_fe = b->meta.free_energy;
+        aged++;
+    }
+    return aged;
+}
+
+/* The question worth speaking about: one carried across a night, or one the
+ * night answered and nobody has heard yet. */
+int sm_intention_pick(const sm_brain *b, uint32_t *out) {
+    uint32_t i;
+    for (i = 0; i < SM_INTENTIONS; i++) {
+        const sm_intention *it = &b->intentions[i];
+        if (!it->alive || it->shared) continue;
+        if (it->target >= b->meta.lex_count) continue;
+        if (it->resolved || it->age_sleeps >= 2) {
+            if (out) *out = it->target;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 void sm_contemplate(sm_brain *b, sm_result *out) {
     float unresolved = 0.0f, surprise = 0.0f, live, target, arousal;
     float fe = b->meta.free_energy;
@@ -2849,6 +3331,11 @@ void sm_contemplate(sm_brain *b, sm_result *out) {
         sm_inject(b, ids, k);
         sm_liquid_run(b, &fe);
     }
+    /* The silent step. After the wave settles, the prefrontal ring walks the
+     * thought forward one settled concept at a time. */
+    sm_wm_run(b);
+    intentions_settle(b);
+    sm_intentions_observe(b);
     /* Time passes whether or not anything arrives. A tick of living fills a
      * fixed part of the way to sleep, so a seed with nothing left to read
      * still grows sleepy instead of stalling short of its first night. */
@@ -2976,6 +3463,12 @@ void sm_sleep(sm_brain *b, sm_result *out) {
     /* 0. Consolidate the grammar: overnight the position statistics become
      * roles, so tomorrow's speech is shaped by everything read today. */
     sm_syntax_induce(b);
+
+    /* 0b. Cross-modal edges: the day's coincidences fade unless they recurred,
+     * and the strong ones start priming their word by themselves. */
+    sm_bind_consolidate(b);
+    /* An open question survives the night and grows a night older. */
+    sm_intentions_age_sleep(b);
 
     /* 1. Distil the strongest recurring causal rules into one invented symbol
      * each. A fast-growing seed has a deep backlog of ripe rules, so a single

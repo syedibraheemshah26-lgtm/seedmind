@@ -59,6 +59,35 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
 * Values are hyperbolic attractor basins. Judgment is free energy, not prompt
   rules. Harmful input must produce low harmony / high free energy and be
   declined by the seed itself.
+* Five learned systems sit on top of the liquid mind, and none of them may be
+  scripted:
+  * **Cerebellum** (`sm_cerebellum_*`) is a forward model of its own voice
+    (`pred_f1`/`pred_f2`/`pred_env`, learned from each practice utterance) and
+    of the result of its own actions (`sm_cerebellum_note_organ`, fed by the
+    `outcome` IPC command). Its organ error biases `sm_judge`, so a seed that
+    keeps missing acts more carefully - that bias is *earned*, never written.
+    The organ channel opens at 50B, the voice channel with the cortex.
+  * **Cross-modal binding** (`b->bind`, `sm_bind_note`/`sm_bind_note_word`):
+    a sense firing within `SM_BIND_WINDOW` (2.5 s) of a word fuses them with
+    saturating Hebbian growth; sleep fades what did not recur (`*0.94`) and
+    prunes below `SM_BIND_FLOOR`. Edges at `SM_BIND_STRONG_F` (0.60) prime
+    their word in focus on their own. Function words never bind.
+  * **Procedural skills** (`sm_cortex_skill_*`): a working-memory chain that
+    settled well is stored as a procedure keyed by its first step and
+    reinforced by how much free energy it removes. The basal ganglia select
+    procedures by gain (`sm_cortex_skill_best`); the night prunes the losers.
+  * **Inner monologue** (`sm_wm_run`): 7 slots, but the usable span is the
+    seed's own (`sm_wm_capacity`, 2 at birth → 7 at 95T). Each step must lower
+    the thought's residual free energy; a concept that resolves nothing ends
+    the chain. The chain is what the Mentalese X-ray shows.
+  * **Prospective memory** (`b->intentions`): an unresolved concept it is
+    curious about becomes a question with its own place in the ball, survives
+    the night, and is raised by the seed itself in a greeting. The guided
+    pathway reads those points (`pathway.intention_theme`) to steer the next
+    passage - the seed's geometry picks its own topics.
+* Never time anything with `float` seconds since boot: at 2^31 s a float32
+  second count has a 128 s resolution and every window check silently breaks
+  (this is why `sm_now_s` returns `double`).
 * Speech is synthesised, never templated. `sm_speech_age()` derives
   infant/toddler/child/fluent/adult from absolute parameter counts
   (`SM_SPEECH_CHILD_PARAMS` 250B, `SM_SPEECH_ADULT_PARAMS` 5T). Never scale

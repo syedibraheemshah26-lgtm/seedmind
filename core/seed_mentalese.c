@@ -695,8 +695,13 @@ int sm_mentalese_encode(sm_brain *b, const char *text, int *ids, int max_ids) {
     int nw = sm_tokenize(text, words, 128);
     int i, n = 0;
     sm_lex_index_sync(b);
-    for (i = 0; i < nw && n < max_ids; i++)
-        ids[n++] = sm_lex_intern(b, words[i]);
+    for (i = 0; i < nw && n < max_ids; i++) {
+        ids[n] = sm_lex_intern(b, words[i]);
+        /* The word has just been compiled; anything that fired within the
+         * binding window becomes part of what this word means. */
+        if (ids[n] > 0) sm_bind_note_word(b, (uint32_t)ids[n]);
+        n++;
+    }
     if (n == 0 && max_ids > 0) ids[n++] = 0;
     return n;
 }

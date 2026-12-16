@@ -252,6 +252,10 @@ void sm_see(sm_brain *b, const sm_frame *f) {
             if (b->lex[i].alive && !strcmp(b->lex[i].glyph, s->glyph)) { glyph_id = i; break; }
     }
     if (glyph_id > 0 && novelty > 0.15f) learn_world(b, s, glyph_id, contours, f->form);
+    /* What it is looking at, offered to the binding table every frame - a
+     * sense that keeps recurring beside the same word is what fuses them. */
+    if (s->glyph[0] && (f->source != SM_SEEN_PRACTICE || glyph_id > 0))
+        sm_bind_note(b, SM_BIND_VISION, s->pattern, s->glyph, NULL);
 }
 
 /* One imagination cycle: draw a shape into a 4x3 region grid, look at it, and

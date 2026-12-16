@@ -285,6 +285,60 @@
     if (S.view === "body") renderGallery();
   }
 
+  /* ------------------------------------------------------------ cognition
+   * The five systems underneath the liquid mind, read straight from the
+   * engine. Every number here was measured, none is a placeholder. */
+  function renderCognition(s) {
+    const c = s.cognition || {};
+    const cb = c.cerebellum || {};
+    const set = (sel, v) => { const el = $(sel); if (el) el.textContent = v; };
+    set("#cb-err", cb.preds ? Number(cb.err_ema).toFixed(3) : "learning…");
+    set("#cb-best", cb.preds ? Number(cb.best_err).toFixed(3) : "—");
+    set("#cb-organ", cb.organs ? Number(cb.organ_err).toFixed(3) : "no actions yet");
+    set("#cb-fixes", `${cb.fixes || 0} / ${cb.preds || 0}`);
+
+    const b = c.binding || {};
+    set("#bind-edges", b.edges || 0);
+    set("#bind-strong", b.strong || 0);
+    const top = $("#bind-top");
+    if (top) {
+      const rows = (b.top || []).map((e) =>
+        `<li><span class="glyph">${esc(e.glyph || "·")}</span> ${esc(e.word || "")}
+         <small>${esc(e.kind)} · ${Number(e.strength).toFixed(2)}${e.tag ? " · " + esc(e.tag) : ""}</small></li>`);
+      top.innerHTML = rows.join("") ||
+        `<li class="muted small">No fused senses yet — it binds what it sees and hears to what it can say, from 50B.</li>`;
+    }
+
+    const wm = c.working_memory || {};
+    set("#wm-depth", `${wm.depth || 0} / ${wm.capacity || 0}`);
+    set("#wm-delta", wm.depth ? (wm.delta > 0 ? "+" : "") + Number(wm.delta).toFixed(3) : "—");
+    const chain = $("#wm-chain");
+    if (chain) {
+      const rows = (wm.chain || []).map((w, i) =>
+        `<li><b>${i}</b> <span class="glyph">${esc(w.glyph || "?")}</span> ${esc(w.gloss || "")}
+         <small>F ${Number(w.fe).toFixed(2)}${i ? " · Δ " + Number(w.delta).toFixed(3) : ""}</small></li>`);
+      chain.innerHTML = rows.join("") ||
+        `<li class="muted small">Silent until it has concepts to walk through.</li>`;
+    }
+
+    const it = c.intentions || {};
+    set("#int-open", it.open || 0);
+    set("#int-resolved", it.resolved || 0);
+    const ilist = $("#int-list");
+    if (ilist) {
+      const rows = (it.list || []).map((q) =>
+        `<li><span class="glyph">${esc(q.glyph || "?")}</span> ${esc(q.gloss || "")}
+         <small>${q.resolved ? "answered" : "open"} · ${q.age_sleeps || 0} nights · FE ${Number(q.origin_fe).toFixed(2)}→${Number(q.best_fe).toFixed(2)}</small></li>`);
+      ilist.innerHTML = rows.join("") ||
+        `<li class="muted small">No open questions yet — it starts carrying them in the academy (1T).</li>`;
+    }
+
+    const sk = c.skills || {};
+    set("#sk-count", sk.skills || 0);
+    set("#sk-reinf", sk.skills ? Number(sk.reinf).toFixed(3) : "—");
+    set("#sk-steps", sk.steps ? `${sk.steps} steps · ${sk.uses} uses` : "—");
+  }
+
   /* --------------------------------------------------------------- growth */
   function renderGrowth() {
     const s = S.snap;
@@ -356,6 +410,7 @@
           + (g.coherence ? ` · last reply held topic at ${Math.round(g.coherence * 100)}%` : "");
     }
 
+    renderCognition(s);
     setBar("#bar-fe", s.free_energy); $("#m-fe").textContent = Number(s.free_energy).toFixed(2);
     setBar("#bar-harm", s.harmony); $("#m-harm").textContent = Number(s.harmony).toFixed(2);
     setBar("#bar-cur", s.curiosity); $("#m-cur").textContent = Number(s.curiosity).toFixed(2);
@@ -1820,8 +1875,30 @@
         <span>spikes <b>${meta.spikes}</b></span>
         <span>nearest basin <b>${esc(meta.basin || "—")}</b>${meta.basin_resonance != null ? " " + Number(meta.basin_resonance).toFixed(2) : ""}</span>
         <span>stage <b>${esc(meta.stage_name || meta.stage)}</b></span>
-      </div>`;
+      </div>${xrayMind()}`;
     return wrap;
+  }
+
+  /* What the engine was holding while it spoke: the inner monologue it walked
+   * and the senses it fused into the words. */
+  function xrayMind() {
+    const c = (S.snap && S.snap.cognition) || {};
+    const wm = c.working_memory || {};
+    const b = c.binding || {};
+    const chain = (wm.chain || []).map((w) =>
+      `<span class="glyph">${esc(w.glyph || "?")} <small>${esc(w.gloss || "")}</small></span>`).join("");
+    const fused = (b.top || []).map((e) =>
+      `<span class="glyph">${esc(e.glyph || "·")} <small>${esc(e.word || "")} · ${esc(e.kind)}</small></span>`).join("");
+    if (!chain && !fused) return "";
+    return `<h4>Behind the words</h4>
+      <div class="glyphs">${chain || '<span class="muted small">no chain settled</span>'}</div>
+      <div class="metrics">
+        <span>monologue depth <b>${wm.depth || 0}/${wm.capacity || 0}</b></span>
+        <span>Δ free energy <b>${wm.depth ? Number(wm.delta).toFixed(3) : "—"}</b></span>
+        <span>fused senses <b>${b.edges || 0}</b></span>
+        <span>strong bindings <b>${b.strong || 0}</b></span>
+      </div>
+      ${fused ? `<div class="glyphs">${fused}</div>` : ""}`;
   }
 
   async function sendChat(text) {

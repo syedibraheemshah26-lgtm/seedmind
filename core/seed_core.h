@@ -30,6 +30,10 @@ enum { SM_VALUE_CURIOSITY = 0, SM_VALUE_HONESTY, SM_VALUE_EMPATHY, SM_VALUE_CREA
 #define SM_MAX_EPISODES 16384
 #define SM_MAX_RULES 65536
 #define SM_MAX_PHRASES 65536
+#define SM_BIND_MAX 192u
+#define SM_BIND_STRONG_F 0.60f  /* an edge this strong primes its word alone */         /* cross-modal binding edges */
+#define SM_WM_SLOTS 7u           /* working-memory ring: the inner monologue */
+#define SM_INTENTIONS 16u        /* prospective curiosity intentions */
 #define SM_PHRASE_INDEX 131072u  /* power of two, 2x the table: ~50% load */
 #define SM_PAIR_INDEX 262144u    /* two pair keys per phrase, same load */
 #define SM_LEX_INDEX 262144u     /* lexicon hash, ~2.6x the table */
@@ -41,7 +45,7 @@ enum { SM_VALUE_CURIOSITY = 0, SM_VALUE_HONESTY, SM_VALUE_EMPATHY, SM_VALUE_CREA
 #define SM_ARENA_MAX (64u * 1024u * 1024u)
 
 #define SM_MAGIC 0x53454544u /* "SEED" */
-#define SM_VERSION 17u
+#define SM_VERSION 18u
 
 /* Four stages: protected womb, early childhood, the self-directed academy,
  * and graduation. Thresholds are x (womb exit), y (academy entry) and xy
@@ -538,6 +542,76 @@ typedef struct {
     uint8_t active, phonating, question;
 } sm_tract;
 
+/* ---- cerebellum: a forward model of its own body ------------------------
+ * The seed predicts what an action will sound like, does it, hears the result
+ * and corrects. Nothing here is a lookup table: the prediction is learned from
+ * the last render, so the error falls as the model finds its own voice. */
+typedef struct {
+    float pred_f1;    /* learned F1/F0 ratio of its own babble */
+    float pred_f2;    /* learned F2/F1 ratio */
+    float pred_env;   /* learned voicing envelope (RMS) */
+    float err;        /* this cycle's forward-model error, 0..1 */
+    float err_ema;    /* smoothed error, the telemetry reading */
+    float best_err;   /* lowest error it has reached */
+    float motor;      /* articulatory correction applied this cycle */
+    float organ_err;  /* sandbox organ / invention outcome error, 0..1 */
+    uint32_t preds;   /* predictions made */
+    uint32_t fixes;   /* corrections that lowered the error */
+    uint32_t organs;  /* organ outcomes fed back */
+} sm_cerebellum;
+
+/* ---- cross-modal binding ------------------------------------------------
+ * A sense and a word that fire together are filed as one edge. The edge keeps
+ * where the sense lives in the 32-D ball so the word can be pulled toward it,
+ * and so sleep can cross-activate the word from the sense alone. */
+enum { SM_BIND_VISION = 0, SM_BIND_AUDIO = 1 };
+
+typedef struct {
+    uint8_t alive;
+    uint8_t kind;      /* SM_BIND_* */
+    uint16_t hits;
+    uint32_t word;     /* Mentalese lexeme the sense is bound to */
+    uint64_t code;     /* the sensory glyph's own hash */
+    float strength;    /* Hebbian weight, 0..1 */
+    double t;          /* clock of the last co-fire, seconds */
+    sm_point point;    /* where the sense sits in the ball */
+    char tag[SM_GLYPH_CAP];
+} sm_bind_edge;
+
+typedef struct {
+    uint8_t live;
+    uint8_t kind;
+    uint64_t code;
+    double t;          /* when the sense fired, seconds */
+    sm_point point;
+    char tag[SM_GLYPH_CAP];
+} sm_bind_pending;
+
+/* ---- prefrontal working memory -----------------------------------------
+ * One slot per silent step of inner monologue. A step is kept only when it
+ * lowers the estimated free energy of the thought. */
+typedef struct {
+    uint32_t id;       /* Mentalese glyph */
+    float salience;
+    float fe;          /* estimated free energy after the step */
+    float delta;       /* change the step made */
+    sm_point pt;
+} sm_wm_slot;
+
+/* ---- prospective memory -------------------------------------------------
+ * An open question the seed set itself: a glyph cluster it is curious about
+ * whose prediction error is unresolved and which has no settled rule yet. */
+typedef struct {
+    uint8_t alive;
+    uint8_t resolved;
+    uint8_t shared;    /* already woven into a greeting or reply */
+    uint32_t target;   /* the glyph the question is about */
+    uint32_t age_sleeps; /* nights it has survived */
+    float origin_fe;
+    float best_fe;
+    double born;       /* clock, seconds */
+} sm_intention;
+
 typedef struct {
     sm_meta meta;
     sm_lexeme lex[SM_MAX_LEXICON];
@@ -599,6 +673,25 @@ typedef struct {
     uint32_t lex_index[SM_LEX_INDEX];
     uint32_t lex_index_n;
     uint32_t lex_index_rec;
+    /* Five systems that run on top of the liquid mind. Appended, zero = fresh. */
+    sm_cerebellum cerebellum;
+    sm_bind_edge bind[SM_BIND_MAX];
+    sm_bind_pending pend[2];   /* [0] vision, [1] audio: the last glyph to fire */
+    uint32_t bind_count;
+    uint32_t bind_strong;      /* edges at or above the cross-activation floor */
+    uint32_t bind_pruned;
+    sm_wm_slot wm[SM_WM_SLOTS];
+    uint32_t wm_chain[SM_WM_SLOTS];
+    uint32_t wm_len;           /* settled steps this thought */
+    uint32_t wm_cap;           /* steps the growing brain can hold */
+    uint32_t wm_steps;         /* steps taken since birth */
+    float wm_delta;            /* total free-energy change of the chain */
+    float wm_fe;
+    sm_intention intentions[SM_INTENTIONS];
+    uint32_t intention_count;
+    uint32_t intention_open;
+    uint32_t intention_resolved;
+    uint32_t intention_shared;
 } sm_brain;
 
 /* ---- tiny bounded string builder ---------------------------------------- */
@@ -725,6 +818,25 @@ int sm_toy_html(sm_brain *b, char *out, size_t cap);
 void sm_refresh_mood(sm_brain *b);
 int sm_judge_text(sm_brain *b, const char *text, float *fe, float *harmony);
 void sm_proprio_apply(sm_brain *b, const sm_proprio *in);
+/* ---- cerebellum, binding, inner monologue, prospective memory ----------- */
+/* One practice cycle's forward-model correction, applied to the voice. */
+void sm_cerebellum_note_organ(sm_brain *b, int ok, float err);
+float sm_cerebellum_err(const sm_brain *b);
+/* A sensory glyph fired. The seed keeps it until a word arrives. */
+void sm_bind_note(sm_brain *b, int kind, uint64_t code, const char *tag, const sm_point *pt);
+/* A Mentalese word was just compiled. Bind it to anything that fired inside
+ * the 2.5 s window, gated on cortex awakening. */
+void sm_bind_note_word(sm_brain *b, uint32_t word);
+/* Sleep: fade the edges that never recurred, prime the strong ones. */
+void sm_bind_consolidate(sm_brain *b);
+/* The inner monologue: walk settled steps and keep the ones that lower free
+ * energy. Returns the number of steps kept. */
+int sm_wm_run(sm_brain *b);
+uint32_t sm_wm_capacity(const sm_brain *b);
+/* Prospective memory: record, resolve and surface open questions. */
+void sm_intentions_observe(sm_brain *b);
+int sm_intentions_age_sleep(sm_brain *b);
+int sm_intention_pick(const sm_brain *b, uint32_t *out);
 void sm_bond_apply(sm_brain *b, const char *name, float warmth, float trust, int sessions,
                    int returning);
 void sm_proprio_consume(sm_brain *b);

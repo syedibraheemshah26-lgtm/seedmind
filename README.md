@@ -409,6 +409,45 @@ questions about its own body from live state rather than a prompt:
 > room. Organs sandbox. 2 unlocked. Invention guided. … You are Ibraheem,
 > warmth 0.35. Cortex room 20.0 GB. Thank you. Threshold 50.00B.
 
+### The five systems under the mind
+
+Five learned organs sit beneath the liquid brain. None of them is a script: each
+measures itself and changes with experience. They are reported live in
+`/state.cognition` and drawn in the dashboard's **Mind systems** panel.
+
+**Cerebellum** — a forward model of its own voice. Every practice utterance
+records the motor command it issued and the sound that came back; a least-squares
+pair of gains (`pred_f1`, `pred_f2`, plus the room term `pred_env`) learns the
+mapping, and the residual is the prediction error. The same organ models the
+outcome of its own actions: the server sends `{"cmd":"outcome","ok":1}` after a
+sandboxed invention lands and `ok:0` when it does not, so a seed that keeps
+missing acts more carefully. That bias lives in `sm_judge` and is earned, never
+written down. The organ channel opens with the cortex at 50B.
+
+**Cross-modal binding** — a sense and a word that co-occur within 2.5 s fuse
+into one edge, with saturating Hebbian growth. The night fades what did not
+recur and prunes the weakest; an edge past 0.60 primes its word in focus on its
+own. This is how a glyph it invented for a shape ends up meaning the word you
+said while it was looking.
+
+**Basal ganglia** — procedures. A working-memory chain that settled well is
+stored as a skill keyed by its first step, reinforced by how much free energy it
+removed, and selected later by gain. The night prunes the losers, as sleep does.
+
+**Inner monologue** — the working-memory chain. Seven slots exist; the usable
+span is the seed's own (2 at birth, 3 by 300B, 5 by 5T, 7 near 95T). Each step
+must lower the thought's residual free energy, and a concept that resolves
+nothing ends the chain rather than letting it wander. It is what the Mentalese
+X-ray shows behind a reply.
+
+**Prospective memory** — the questions it sets itself. A concept it is curious
+about and has not explained becomes an intention carrying its own point in the
+ball. It survives the night, grows a night older, and is raised by the seed
+itself when you come back. The guided pathway reads those points
+(`pathway.intention_theme`) and steers the next passage toward the question's
+neighbourhood - the seed's own geometry picks what it reads next, not a topic
+list.
+
 ### Sensory organs
 
 The seed hears and sees directly when hardware is present, and never pretends
@@ -938,6 +977,18 @@ memory ceiling check → export → cleanup. It also checks the unified pace (1�
 default, 5× ceiling, 0.25× floor), the 50B/1T/15T arc and its migration from the
 old 50M/500M pair, 400+ coins per minute, distinct recent passages, and the RAM
 ceiling under full-speed autonomous growth.
+
+`tests/test_cognition.py` covers the five systems: the cerebellum learning its
+own voice (error falling, best remembered, corrections counted) and its organ
+outcomes (a miss raising the error, clean outcomes bringing it down, nothing
+counted before the cortex wakes) → cross-modal binding created only after 50B,
+tagged, never on function words, strengthened by recurrence, faded and pruned by
+sleep with the strong ones surviving and priming focus → the monologue deepening
+2 → 3 → 5 → 6 with the brain and every chain lowering free energy → procedures
+stored, reinforced and not duplicated → questions formed from unresolved
+material, surviving the night, raised in a greeting, and steering the pathway
+by hyperbolic distance → RSS under 100 MB → `/state.cognition` and the dashboard
+panel.
 
 `tests/test_cortex.py` covers the developmental body plan:
 

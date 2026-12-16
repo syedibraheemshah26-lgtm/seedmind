@@ -366,6 +366,43 @@
           </label>
         </div>
 
+        <div class="panel" id="mind-card">
+          <div class="panel-head"><h3>Mind systems</h3><span class="muted">live telemetry</span></div>
+          <div class="mind-grid">
+            <div class="mind-cell">
+              <h4 class="small-head">Cerebellum · forward model</h4>
+              <div class="mind-line"><span>prediction error</span><b id="cb-err">—</b></div>
+              <div class="mind-line"><span>best reached</span><b id="cb-best">—</b></div>
+              <div class="mind-line"><span>organ error</span><b id="cb-organ">—</b></div>
+              <div class="mind-line"><span>corrections</span><b id="cb-fixes">—</b></div>
+            </div>
+            <div class="mind-cell">
+              <h4 class="small-head">Cross-modal binding</h4>
+              <div class="mind-line"><span>edges</span><b id="bind-edges">—</b></div>
+              <div class="mind-line"><span>strong</span><b id="bind-strong">—</b></div>
+              <ul id="bind-top" class="mind-list"></ul>
+            </div>
+            <div class="mind-cell">
+              <h4 class="small-head">Inner monologue · working memory</h4>
+              <div class="mind-line"><span>chain depth</span><b id="wm-depth">—</b></div>
+              <div class="mind-line"><span>Δ free energy</span><b id="wm-delta">—</b></div>
+              <ul id="wm-chain" class="mind-list"></ul>
+            </div>
+            <div class="mind-cell">
+              <h4 class="small-head">Prospective memory</h4>
+              <div class="mind-line"><span>open questions</span><b id="int-open">—</b></div>
+              <div class="mind-line"><span>answered</span><b id="int-resolved">—</b></div>
+              <ul id="int-list" class="mind-list"></ul>
+            </div>
+            <div class="mind-cell">
+              <h4 class="small-head">Basal ganglia · skills</h4>
+              <div class="mind-line"><span>procedures</span><b id="sk-count">—</b></div>
+              <div class="mind-line"><span>mean gain</span><b id="sk-reinf">—</b></div>
+              <div class="mind-line"><span>best chain</span><b id="sk-steps">—</b></div>
+            </div>
+          </div>
+        </div>
+
         <div class="panel">
           <div class="panel-head"><h3>Mentalese lexicon</h3><span class="muted">self-invented</span></div>
           <ul id="lexicon" class="lexicon"></ul>
