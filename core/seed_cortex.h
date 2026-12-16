@@ -12,6 +12,10 @@
 #include "seed_core.h"
 
 #define SM_CX_CLUSTERS 8192
+/* The deep stratum. Superseded beliefs are set down here, not deleted: they
+ * keep their coordinates, their stage, and what they cost, and any of them can
+ * come back up when a later thought lands near it or a deep dig finds it. */
+#define SM_CX_DORMANT 2048
 #define SM_CX_MIN_BYTES (10u * 1024u * 1024u)
 #define SM_CX_MIN_BUDGET (256ull * 1024ull * 1024ull)
 
@@ -44,6 +48,11 @@ void sm_cortex_skill_stats(const sm_cortex *cx, char *out, size_t cap);
 
 /* Advise the kernel that the mapped clusters are about to be read: the pages
  * become resident now instead of faulting in one at a time during a lookup. */
+/* Record how a dormant memory felt when it last surfaced, and that it did. */
+int sm_cortex_dormant_touch(sm_cortex *cx, int slot, float valence);
+/* Distance from a point to the nearest dormant memory, -1 when there is none. */
+float sm_cortex_dormant_distance(const sm_cortex *cx, const sm_point *p);
+
 uint64_t sm_cortex_pin(sm_cortex *cx, uint64_t bytes);
 
 #endif /* SEED_CORTEX_H */

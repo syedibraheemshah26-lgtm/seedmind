@@ -35,6 +35,7 @@ import pathway  # noqa: E402
 import sensors  # noqa: E402
 import world_prose  # noqa: E402
 import world_room  # noqa: E402
+import world_sim  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 WEB = ROOT / "web"
@@ -68,6 +69,9 @@ AUTO_GROW = os.environ.get("SEEDMIND_AUTOGROW", "1") == "1"
 BATCH = int(os.environ.get("SEEDMIND_BATCH", "10"))
 # One heard human contour every this many seconds of living, off the tick path.
 CONTOUR_EVERY = float(os.environ.get("SEEDMIND_CONTOUR_EVERY", "10"))
+# How often the seed perceives and acts in its room, in seconds. It is a
+# lived interval, not a frame rate: a body turns its head a few times a minute.
+SIM_EVERY = float(os.environ.get("SEEDMIND_SIM_EVERY", "1.6"))
 # Growth pace: the developer loop wakes this often and feeds BATCH * pace
 # passages per wake. 1x is the default and the fast path.
 GROW_TICK_SECONDS = float(os.environ.get("SEEDMIND_TICK", "0.5"))
@@ -584,6 +588,9 @@ class Seed:
         self.organs = organs.Organs(self.dir)
         self.web = organs.WEB
         self.world = world_room.WORLD
+        self.sim = world_sim.World(self.id)
+        self._last_sim = 0.0
+        self._sim_seen = {"actions": 0, "moves": 0, "spoken": 0}
         self._last_contour = 0.0
         self.meta.setdefault("cortex_max", DEFAULT_CORTEX_MAX)
         self.meta.setdefault("cortex_path", "")
@@ -671,6 +678,14 @@ class Seed:
             if self.core:
                 self.core.close()
                 self.core = None
+
+    def close(self) -> None:
+        """Release the engine and the world's own clock."""
+        self.stop()
+        try:
+            self.sim.stop()
+        except Exception:
+            pass
 
     def pace_gain(self, pace: float) -> float:
         """How much faster than 1x the seed lives.
@@ -1824,6 +1839,7 @@ class Seed:
         view["llm"] = world_room.llm_pool().stats()
         view["streams"] = list(world_prose.STREAMS)
         view["latest"] = self.world.latest_by_stream()
+        view["sim"] = self.sim_view(st)
         view["focus_arbitration"] = self.world.last_focus
         return view
 
@@ -1945,6 +1961,76 @@ class Seed:
                         "conscious focus" if r.get("mode") == "focus" else "background absorption")
         return r
 
+    # -- the physical world ------------------------------------------------
+    def sim_step(self, st: dict | None = None, force: bool = False) -> dict:
+        """One lived moment in the world, off the feeding path.
+
+        The seed is shown what its eyes would receive, hears the room and its
+        people, decides what to do with its own agency, and then feels the
+        consequences of what it chose. The world never tells it what to do.
+        """
+        if not self.sim:
+            return {}
+        if not force and now() - self._last_sim < SIM_EVERY:
+            return {}
+        self._last_sim = now()
+        if not self.core or not self.core.alive() or self.meta.get("paused"):
+            return {}
+        stage = int(self.meta.get("stage", 0))
+        self.sim.stage = stage
+        frame = self.sim.vision()
+        # A household face is a known face. Without this the seed reads the
+        # people it lives beside as intruders and grows wary of its own room.
+        known = 1 if frame.get("known") else 0
+        self.core.call(cmd="vision", motion=frame["motion"], presence=frame["presence"],
+                       salience=frame["salience"], source="camera", trust=known,
+                       face=frame.get("face", 0),
+                       cell=frame["cell"], edge=frame["edge"])
+        # The room tone is a steady state, not news: re-hearing the same hum
+        # every step would keep the liquid state stirred for no information.
+        # The ear samples the room now and then and listens to a person when
+        # one is actually speaking.
+        self._sim_hear = (getattr(self, "_sim_hear", 0) + 1)
+        if self._sim_hear % 5 == 1:
+            heard = self.sim.hear()
+            r = self.core.call(cmd="audio", pcm=heard["pcm"], rate=world_sim.SAMPLE_RATE,
+                               source="general")
+            self.sync_from(r)
+            voice = heard.get("voice")
+            if voice and self._sim_hear % 2 == 1:
+                r = self.core.call(cmd="audio", pcm=voice["pcm"],
+                                   rate=world_sim.SAMPLE_RATE, source="general")
+                self.sync_from(r)
+        nobj, nexits = self.sim.available()
+        choice = self.core.call(cmd="world_action", objects=nobj, exits=nexits)
+        action = str(choice.get("action", "rest"))
+        target = choice.get("target", -1)
+        try:
+            conf = float(choice.get("confidence", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            conf = 0.0
+        out = self.sim.apply(action, int(target if target is not None else -1), conf)
+        if out.get("felt"):
+            felt = dict(out["felt"])
+            r = self.core.call(cmd="touch", **felt)
+            self.sync_from(r)
+            self.sim.last_touch = {k: v for k, v in felt.items() if k != "kind"}
+        if out.get("speech"):
+            # Overheard speech is background, not a lesson: it goes in below
+            # the focus threshold unless the seed itself leans toward it.
+            r = self.core.call(cmd="ingest", text=str(out["speech"])[:600],
+                               bias=-0.15, salience=0.35)
+            self.sync_from(r)
+        self._sim_seen = dict(self.sim.view(stage).get("counts", {}))
+        return out
+
+    def sim_view(self, st: dict | None = None) -> dict:
+        stage = int(self.meta.get("stage", 0))
+        self.sim.stage = stage
+        view = self.sim.view(stage)
+        view["seen"] = dict(self._sim_seen)
+        return view
+
     def world_step(self, st: dict) -> None:
         """Keep the world rolling and let the seed hear one contour, off-tick."""
         state = self.world_state(st)
@@ -1953,6 +2039,11 @@ class Seed:
         if now() - self._last_contour >= CONTOUR_EVERY and heard < 4000:
             self._last_contour = now()
             self.world.listen_async(self._feed_general_audio)
+        # The room the seed is standing in, on its own clock.
+        try:
+            self.sim_step(st)
+        except Exception:
+            pass
 
     def _feed_general_audio(self, pcm: bytes, rate: int) -> dict:
         """Hand a clip's PCM to the general audio stream (never the bond).
@@ -2423,6 +2514,9 @@ class Seed:
             "value_stability": float(st.get("value_stability", 0.5)),
             "values": st.get("values", []),
             "anchors": st.get("anchors", {}),
+            "tree": st.get("tree", {}),
+            "soma": st.get("soma", {}),
+            "archive": st.get("archive", {}),
             "rss_kb": int(st.get("rss_kb", 0) or 0),
             "choices": self.meta.get("choices", [])[-40:],
             "milestones": self.meta.get("milestones", [])[-12:],
@@ -2779,6 +2873,14 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"ok": True, "packs": seed.library.entries(),
                              "stats": seed.library.stats()})
             return
+        m = re.fullmatch(r"/api/seeds/([0-9a-f]+)/world/sim", path)
+        if m:
+            seed = MANAGER.get(m.group(1))
+            if not seed:
+                self._json(404, {"error": "no such seed"})
+                return
+            self._json(200, {"ok": True, "sim": seed.sim_view()})
+            return
         m = re.fullmatch(r"/api/seeds/([0-9a-f]+)/world/regions/([a-z_]+)", path)
         if m:
             seed = MANAGER.get(m.group(1))
@@ -2934,7 +3036,7 @@ class Handler(BaseHTTPRequestHandler):
             r"rambudget|preset|upbringing|library|contemplate|web|"
             r"bond|invention|invent|organs/forge|organs/run|organs/trust|"
             r"sensors|audio|vision|vision_practice|voice|practice|bond_voice|speech|"
-            r"speech_frame|speech_stop|world|world_online)",
+            r"speech_frame|speech_stop|world|world_online|world_sim)",
             path,
         )
         if not m:
@@ -2968,6 +3070,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if action == "world":
             self._json(200, seed.world_visit(body.get("region")))
+            return
+        if action == "world_sim":
+            lived = seed.sim_step(force=True)
+            view = seed.sim_view()
+            BUS.emit(sid, "world", {"sim": view})
+            self._json(200, {"ok": True, "lived": lived, "sim": view})
             return
         if action == "world_online":
             view = seed.world_online(body.get("online"))

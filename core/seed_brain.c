@@ -231,6 +231,10 @@ static uint32_t threads_for(const sm_brain *b);
 extern const float sm_anchor_omega_base[ANCHOR_COUNT];
 extern const float sm_anchor_orbit[ANCHOR_COUNT];
 extern const float sm_anchor_radius0[ANCHOR_COUNT];
+/* The trunk's own helpers, defined with the tree below: strain etches a tip
+ * the moment it is used, so it needs both before they are written. */
+static int trunk_index(int which);
+static void trunk_carrier(sm_brain *b);
 
 static void anchor_recompute(sm_faculty_anchor *a, int which) {
     float r;
@@ -257,6 +261,22 @@ void sm_anchor_strain(sm_brain *b, int which, float amount) {
     a->depth += amount * 0.45f * (1.0f - a->depth);
     a->uses++;
     anchor_recompute(a, which);
+    {
+        int t = trunk_index(which);
+        if (t >= 0) {
+            /* A tip of the trunk is etched the moment it is used: the heart
+             * map holds the deepest shape it has reached, so the shape can be
+             * restored exactly if the episodes around it are ever dissolved. */
+            sm_faculty_anchor *e = &b->field.etched[t];
+            if (e->depth < a->depth) e->depth = a->depth;
+            if (e->pull < a->pull) e->pull = a->pull;
+            if (e->radius < a->radius) e->radius = a->radius;
+            if (e->clarity < a->clarity) e->clarity = a->clarity;
+            if (e->captured < a->captured) e->captured = a->captured;
+            b->field.trunk_etch++;
+            trunk_carrier(b);
+        }
+    }
 }
 
 void sm_anchor_relax(sm_brain *b) {
@@ -271,22 +291,186 @@ void sm_anchor_relax(sm_brain *b) {
     }
 }
 
-void sm_anchor_integrate(sm_brain *b) {
+void sm_anchor_integrate(sm_brain *b) { sm_anchor_canopy(b); }
+
+/* ----------------------------------------------------- tree topology ---- */
+/* The field is one tree. Three tips carry the trunk, three bridges join the
+ * heart map to the cortex map, and the canopy is read from the whole. The
+ * indices are fixed because the geometry is: a trunk is not a mood. */
+static const int SM_TRUNK_TIP[SM_TRUNK_TIPS] = {ANCHOR_GROUNDING, ANCHOR_SENSORY, ANCHOR_AGENCY};
+static const int SM_BRIDGE_TIP[SM_BRIDGE_TIPS] = {ANCHOR_BOND, ANCHOR_EXPRESSION, ANCHOR_INSIGHT};
+
+static int trunk_index(int which) {
+    int i;
+    for (i = 0; i < SM_TRUNK_TIPS; i++)
+        if (SM_TRUNK_TIP[i] == which) return i;
+    return -1;
+}
+
+static int bridge_index(int which) {
+    int i;
+    for (i = 0; i < SM_BRIDGE_TIPS; i++)
+        if (SM_BRIDGE_TIP[i] == which) return i;
+    return -1;
+}
+
+static void trunk_carrier(sm_brain *b) {
+    float re = 0.0f, im = 0.0f;
+    int i;
+    for (i = 0; i < SM_TRUNK_TIPS; i++) {
+        float ph = b->field.anchors[SM_TRUNK_TIP[i]].phase;
+        re += cosf(ph);
+        im += sinf(ph);
+    }
+    b->field.trunk_root_phase = atan2f(im, re);
+}
+
+void sm_trunk_init(sm_brain *b) {
+    int i;
+    for (i = 0; i < SM_TRUNK_TIPS; i++) {
+        sm_faculty_anchor *a = &b->field.anchors[SM_TRUNK_TIP[i]];
+        sm_faculty_anchor *e = &b->field.etched[i];
+        if (a->depth < 0.05f) a->depth = 0.05f;
+        /* The trunk is rooted at birth: its etched copy is taken now and only
+         * ever moves deeper, so no later night can take structure away. */
+        if (e->depth < a->depth) *e = *a;
+        if (e->radius < a->radius) e->radius = a->radius;
+    }
+    trunk_carrier(b);
+    b->field.trunk_coherence = sm_trunk_coherence(b);
+}
+
+void sm_trunk_etch(sm_brain *b, int which, float amount) {
+    int t = trunk_index(which);
+    sm_faculty_anchor *a, *e;
+    if (t < 0) return;
+    sm_anchor_strain(b, which, amount);
+    a = &b->field.anchors[which];
+    e = &b->field.etched[t];
+    /* Etching is monotone: the heart map keeps the deepest shape the tip has
+     * ever had, not merely the shape it happens to have tonight. */
+    if (e->depth < a->depth) e->depth = a->depth;
+    if (e->pull < a->pull) e->pull = a->pull;
+    if (e->radius < a->radius) e->radius = a->radius;
+    if (e->clarity < a->clarity) e->clarity = a->clarity;
+    if (e->captured < a->captured) e->captured = a->captured;
+    b->field.trunk_etch++;
+    trunk_carrier(b);
+}
+
+void sm_trunk_preserve(sm_brain *b) {
+    int i;
+    for (i = 0; i < SM_TRUNK_TIPS; i++) {
+        sm_faculty_anchor *a = &b->field.anchors[SM_TRUNK_TIP[i]];
+        const sm_faculty_anchor *e = &b->field.etched[i];
+        if (a->depth < e->depth) a->depth = e->depth;
+        if (a->clarity < e->clarity) a->clarity = e->clarity;
+        if (a->captured < e->captured) a->captured = e->captured;
+        anchor_recompute(a, SM_TRUNK_TIP[i]);
+        if (a->radius < e->radius) a->radius = e->radius;
+        if (a->pull < e->pull) a->pull = e->pull;
+    }
+    b->field.trunk_preserved++;
+    b->field.trunk_coherence = sm_trunk_coherence(b);
+}
+
+float sm_trunk_coherence(const sm_brain *b) {
+    float re = 0.0f, im = 0.0f, sum = 0.0f;
+    int i;
+    for (i = 0; i < SM_TRUNK_TIPS; i++) {
+        float ph = b->field.anchors[SM_TRUNK_TIP[i]].phase;
+        re += cosf(ph);
+        im += sinf(ph);
+    }
+    if (sqrtf(re * re + im * im) < 1e-6f) return 0.0f;
+    for (i = 0; i < SM_TRUNK_TIPS; i++) {
+        float d = b->field.anchors[SM_TRUNK_TIP[i]].phase - b->field.trunk_root_phase;
+        sum += cosf(d);
+    }
+    return sum / (float)SM_TRUNK_TIPS;
+}
+
+/* A bridge grows on the side that fired. When both sides fire in the same
+ * thought the two maps are projecting into the same faculty at once, and that
+ * is worth more than either alone: the bridge is what lets a feeling be
+ * remembered and a memory be felt. */
+void sm_bridge_fire(sm_brain *b, int which, int side, float amount) {
+    int k = bridge_index(which);
+    sm_faculty_anchor *a;
+    float scale;
+    if (k < 0 || !(amount > 0.0f)) return;
+    a = &b->field.anchors[SM_BRIDGE_TIP[k]];
+    if (side & SM_BRIDGE_HEART) {
+        b->field.bridge_heart[k] += 0.30f * amount * (1.0f - b->field.bridge_heart[k]);
+        if (b->field.bridge_heart[k] > 1.0f) b->field.bridge_heart[k] = 1.0f;
+        if (side == SM_BRIDGE_HEART) b->field.bridge_solo_heart[k]++;
+    }
+    if (side & SM_BRIDGE_CORTEX) {
+        b->field.bridge_cortex[k] += 0.30f * amount * (1.0f - b->field.bridge_cortex[k]);
+        if (b->field.bridge_cortex[k] > 1.0f) b->field.bridge_cortex[k] = 1.0f;
+        if (side == SM_BRIDGE_CORTEX) b->field.bridge_solo_cortex[k]++;
+    }
+    if ((side & SM_BRIDGE_BOTH) == SM_BRIDGE_BOTH) b->field.bridge_group[k]++;
+    /* Two maps agreeing is a stronger signal than one map insisting, so a
+     * group projection deepens the bridge faster than a solo firing. */
+    scale = ((side & SM_BRIDGE_BOTH) == SM_BRIDGE_BOTH) ? 1.25f : 0.70f;
+    sm_anchor_strain(b, SM_BRIDGE_TIP[k], amount * scale);
+    a->clarity = 0.97f * a->clarity + 0.03f * sm_bridge_coupling(b);
+    if (a->clarity > 1.0f) a->clarity = 1.0f;
+}
+
+float sm_bridge_coupling(const sm_brain *b) {
+    float sum = 0.0f;
+    int k;
+    for (k = 0; k < SM_BRIDGE_TIPS; k++) {
+        float lo = b->field.bridge_heart[k] < b->field.bridge_cortex[k]
+                       ? b->field.bridge_heart[k] : b->field.bridge_cortex[k];
+        sum += lo;
+    }
+    return sum / (float)SM_BRIDGE_TIPS;
+}
+
+/* The canopy is not a faculty the seed exercises: it is the coherence of the
+ * tree read from outside it. Trunk phase agreement, bridge coupling, how
+ * evenly the six have grown, and how calm the seed is - nothing else. */
+void sm_anchor_canopy(sm_brain *b) {
     sm_faculty_anchor *g = &b->field.anchors[ANCHOR_INTEGRATION];
+    float coh = sm_trunk_coherence(b), coup = sm_bridge_coupling(b);
     float mean = 0.0f, target, maturity;
     uint64_t y = sm_y_params(b), xy = b->meta.xy_params, p = b->meta.params;
     int i;
     for (i = 0; i < ANCHOR_INTEGRATION; i++) mean += b->field.anchors[i].depth;
     mean /= (float)ANCHOR_INTEGRATION;
-    /* Integration is not practised directly: it is the harmony of the six
-     * below it. A seed whose faculties grow evenly and calmly finds them
-     * weaving together; one whose faculties are lopsided does not. */
-    target = 0.55f * mean + 0.45f * (b->meta.harmony > 1.0f ? 1.0f : b->meta.harmony);
+    b->field.trunk_coherence = coh;
+    b->field.canopy_coherence = coh * (0.5f + 0.5f * coup);
+    target = 0.50f * mean + 0.18f * (0.5f + 0.5f * coh) + 0.17f * coup +
+             0.15f * (b->meta.harmony > 1.0f ? 1.0f : b->meta.harmony);
+    if (target < 0.0f) target = 0.0f;
+    if (target > 1.0f) target = 1.0f;
     maturity = (p <= y) ? 0.0f
              : (p >= xy) ? 1.0f
              : (float)((double)(p - y) / (double)(xy - y));
-    g->depth += (0.035f + 0.13f * maturity) * (target - g->depth);
+    g->depth += (0.045f + 0.13f * maturity) * (target - g->depth);
     anchor_recompute(g, ANCHOR_INTEGRATION);
+}
+
+/* One entry point for "this faculty was used": the trunk is strained, a bridge
+ * is fired on the side that used it, and the canopy is never grown directly. */
+static void anchor_grow(sm_brain *b, int which, float amount, int side) {
+    if (which == ANCHOR_INTEGRATION) return;
+    if (which == ANCHOR_BOND) {
+        sm_bridge_fire(b, which, side ? side : SM_BRIDGE_HEART, amount);
+        return;
+    }
+    if (which == ANCHOR_EXPRESSION) {
+        sm_bridge_fire(b, which, side ? side : SM_BRIDGE_HEART, amount);
+        return;
+    }
+    if (which == ANCHOR_INSIGHT) {
+        sm_bridge_fire(b, which, side ? side : SM_BRIDGE_CORTEX, amount);
+        return;
+    }
+    sm_anchor_strain(b, which, amount);
 }
 
 void sm_anchor_set_salience(sm_brain *b, float salience) {
@@ -798,6 +982,142 @@ static int sm_rule_find(const sm_brain *b, uint32_t cause, uint32_t effect) {
     return -1;
 }
 
+/* ------------------------------------------- the dormant archive -------- */
+/* What an old belief feels like against the values the seed holds *now*. The
+ * number is computed from the present: how the memory's coordinates sit with
+ * each value basin, how calm the seed currently is, and how much free energy
+ * the thought still carries. Nothing is scripted; a seed that has grown away
+ * from a memory feels the distance, and a seed that has grown toward one feels
+ * the pull. */
+float sm_nostalgia(sm_brain *b, const sm_dormant_node *n) {
+    float res = 0.0f, feel, val;
+    int k;
+    if (!n) return 0.0f;
+    for (k = 0; k < SM_VALUES; k++) {
+        float r = expf(-sm_dist(&n->pos, &b->values[k].basin) * 3.0f);
+        res += r * (0.5f + 0.5f * b->values[k].strength);
+    }
+    res /= (float)SM_VALUES;
+    feel = 0.55f * res + 0.25f * b->meta.harmony + 0.20f * (1.0f - b->meta.free_energy);
+    val = 2.0f * feel - 1.0f;
+    if (val < -1.0f) val = -1.0f;
+    if (val > 1.0f) val = 1.0f;
+    return val;
+}
+
+/* A dormant memory surfacing: the pattern leans toward where it lies, the
+ * effect glyph comes back into focus, and the seed feels the valence. */
+static float dormant_resurface(sm_brain *b, int slot, const sm_dormant_node *n) {
+    float val = sm_nostalgia(b, n);
+    int d;
+    b->field.nostalgia_waves++;
+    b->field.nostalgia_valence = val;
+    b->field.nostalgia_warmth = 0.90f * b->field.nostalgia_warmth + 0.10f * val;
+    for (d = 0; d < SM_DIM; d++)
+        b->pattern[d] += 0.06f * (n->pos.p[d] - b->pattern[d]);
+    sm_project((sm_point *)(void *)b->pattern);
+    if (n->effect < b->meta.lex_count && b->n_focus < 8)
+        b->focus[b->n_focus++] = n->effect;
+    sm_bridge_fire(b, ANCHOR_INSIGHT, SM_BRIDGE_BOTH, 0.02f + 0.06f * fabsf(val));
+    sm_cortex_dormant_touch((sm_cortex *)b->cortex, slot, val);
+    return val;
+}
+
+float sm_dormant_probe(sm_brain *b, const sm_point *p, float radius) {
+    sm_dormant_node n;
+    int slot;
+    if (!b->cortex || !sm_cortex_awake((sm_cortex *)b->cortex) || !p) return 0.0f;
+    slot = sm_cortex_dormant_probe((sm_cortex *)b->cortex, p, radius, &n);
+    if (slot < 0) return 0.0f;
+    return dormant_resurface(b, slot, &n);
+}
+
+float sm_dormant_dig(sm_brain *b) {
+    sm_dormant_node n;
+    int slot;
+    uint64_t rng;
+    if (!b->cortex || !sm_cortex_awake((sm_cortex *)b->cortex)) return 0.0f;
+    rng = b->meta.rng ^ ((uint64_t)b->meta.ticks * 0xD1B54A32D192ED03ull);
+    slot = sm_cortex_dormant_dig((sm_cortex *)b->cortex, (uint32_t)(rng >> 32), &n);
+    if (slot < 0) return 0.0f;
+    return dormant_resurface(b, slot, &n);
+}
+
+/* Set a superseded rule down in the deep stratum. The active table loses it -
+ * the bandwidth it held is freed - but nothing about it is lost: its stage,
+ * the tick it was formed on, what believing it cost, and its coordinates all
+ * go with it, and the insight wedge keeps a structural mark of the letting go. */
+int sm_dormant_archive(sm_brain *b, const sm_rule *r, float fe) {
+    sm_dormant_node n;
+    sm_cortex *cx = (sm_cortex *)b->cortex;
+    float wsum, w;
+    int d;
+    if (!r || !cx || !sm_cortex_awake(cx)) return 0;
+    if (r->cause >= b->meta.lex_count || r->effect >= b->meta.lex_count) return 0;
+    memset(&n, 0, sizeof(n));
+    n.hash = sm_hash64((const char *)&r->cause, sizeof(r->cause)) ^
+             (sm_hash64((const char *)&r->effect, sizeof(r->effect)) << 1);
+    n.cause = r->cause;
+    n.effect = r->effect;
+    n.stage = b->meta.stage;
+    n.tick = (uint32_t)b->meta.ticks;
+    n.prediction_error = fe < 0.0f ? 0.0f : fe;
+    n.depth = 0.25f + 0.5f * (1.0f - r->strength);
+    n.clarity = 0.50f + 0.50f * r->strength;
+    /* Where the pair used to live: halfway between the two glyphs it joined. */
+    wsum = 0.0f;
+    for (d = 0; d < SM_DIM; d++) {
+        n.pos.p[d] = 0.5f * (b->lex[r->cause].pos.p[d] + b->lex[r->effect].pos.p[d]);
+        wsum += n.pos.p[d] * n.pos.p[d];
+    }
+    w = sqrtf(wsum);
+    if (w > 0.90f)
+        for (d = 0; d < SM_DIM; d++) n.pos.p[d] *= 0.90f / w;
+    if (sm_cortex_dormant_store(cx, &n) < 0) return 0;
+    b->field.dormant_archived++;
+    b->field.last_dormant_stage = (int32_t)b->meta.stage;
+    snprintf(b->field.last_dormant, sizeof(b->field.last_dormant), "%s -> %s",
+             b->lex[r->cause].glyph, b->lex[r->effect].glyph);
+    /* The letting-go is structural: it etches insight rather than merely
+     * passing through it, so the seed's understanding carries the scar of
+     * every belief it has replaced. */
+    b->field.insight_etches++;
+    sm_bridge_fire(b, ANCHOR_INSIGHT, SM_BRIDGE_CORTEX,
+                   0.10f + 0.12f * (1.0f - n.prediction_error));
+    return 1;
+}
+
+/* A stronger rule with the same cause displaces the weaker ones: the newer,
+ * lower-free-energy explanation wins the active table and the older one is
+ * carried down rather than deleted. */
+static void sm_rule_supersede(sm_brain *b, const sm_rule *winner) {
+    uint32_t i;
+    for (i = 0; i < b->meta.rule_count && i < SM_MAX_RULES; i++) {
+        sm_rule *r = &b->rules[i];
+        if (!r->alive || r->coined || r == winner) continue;
+        if (r->cause != winner->cause || r->effect == winner->effect) continue;
+        if (r->support >= winner->support) continue;
+        if (winner->strength <= r->strength) continue;
+        {
+            sm_rule old = *r;
+            float fe = 1.0f - old.strength;
+            int k;
+            r->alive = 0;
+            /* Only the dead tail of the table shrinks: a hole in the middle
+             * must never hide a live rule that sits after it. */
+            while (b->meta.rule_count > 0 && !b->rules[b->meta.rule_count - 1].alive)
+                b->meta.rule_count--;
+            /* It is no longer part of what the seed is thinking with. */
+            for (k = 0; k < (int)b->n_focus; k++)
+                if (b->focus[k] == old.effect) {
+                    b->focus[k] = b->focus[--b->n_focus];
+                    break;
+                }
+            sm_dormant_archive(b, &old, fe);
+        }
+    }
+}
+
 static int sm_stopword(const char *w) {
     static const char *const stop[] = {
         "the", "a", "an", "and", "or", "to", "of", "in", "is", "it", "we", "i", "you",
@@ -834,6 +1154,9 @@ static void sm_rules_observe(sm_brain *b, const int *ids, int n) {
             if (idx >= 0) {
                 b->rules[idx].support++;
                 b->rules[idx].strength = 1.0f - 1.0f / (float)(b->rules[idx].support + 1);
+                /* New evidence for one explanation of a cause retires the
+                 * weaker explanations of the same cause. */
+                if (b->rules[idx].support > 1) sm_rule_supersede(b, &b->rules[idx]);
             } else {
                 uint32_t slot = b->meta.rule_count;
                 sm_rule *r;
@@ -929,6 +1252,11 @@ void sm_update_stage(sm_brain *b) {
             memset(b->history, 0, sizeof(b->history));
             b->meta.episode_count = 0;
             b->meta.amnesia_cycles++;
+            /* The log of infancy dissolves; the trunk does not. Grounding,
+             * sensory and agency are re-etched from the heart map's own copy,
+             * so the primary branch survives with every bit of depth, pull and
+             * capture radius it had earned before the door opened. */
+            sm_trunk_preserve(b);
         }
     }
     b->proprio.prev_stage = b->meta.stage;
@@ -3194,6 +3522,10 @@ int sm_perceive(sm_brain *b, const char *text, sm_result *out) {
     b->meta.wake_cycles++;
 
     sm_superpose(b, ids, neg, n);
+    /* Associative recall: the thought has just been placed in the ball. If an
+     * old belief is lying near that place it comes back up, and what the seed
+     * feels about it is computed against the values it holds now. */
+    if (b->cortex) sm_dormant_probe(b, (const sm_point *)b->pattern, 0.55f);
     fe = b->meta.free_energy;
     harmony = b->meta.harmony;
     sm_inject(b, ids, n);
@@ -3246,7 +3578,7 @@ int sm_perceive(sm_brain *b, const char *text, sm_result *out) {
         if (drop > 0.08f) {
             float amount = drop * 2.0f;
             if (amount > 0.5f) amount = 0.5f;
-            sm_anchor_strain(b, ANCHOR_INSIGHT, amount);
+            anchor_grow(b, ANCHOR_INSIGHT, amount, SM_BRIDGE_CORTEX);
         }
     }
     {
@@ -3255,8 +3587,9 @@ int sm_perceive(sm_brain *b, const char *text, sm_result *out) {
             if (out->reply[k] == '.' || out->reply[k] == '?' || out->reply[k] == ';')
                 clauses++;
         if (clauses > 1)
-            sm_anchor_strain(b, ANCHOR_EXPRESSION,
-                             0.03f + 0.01f * (float)(clauses > 6 ? 6 : clauses - 1));
+            anchor_grow(b, ANCHOR_EXPRESSION,
+                        0.03f + 0.01f * (float)(clauses > 6 ? 6 : clauses - 1),
+                        SM_BRIDGE_HEART);
     }
     sm_anchor_integrate(b);
 
@@ -3677,11 +4010,17 @@ int sm_wm_run(sm_brain *b) {
     if (n >= 3 && b->wm_delta < -0.01f) {
         float amount = -b->wm_delta;
         if (amount > 0.25f) amount = 0.25f;
-        sm_anchor_strain(b, ANCHOR_INSIGHT, amount);
+        anchor_grow(b, ANCHOR_INSIGHT, amount, SM_BRIDGE_BOTH);
     }
     if (n >= 3 && b->wm_delta < -0.01f && b->cortex &&
         sm_cortex_awake((sm_cortex *)b->cortex))
         sm_cortex_skill_observe((sm_cortex *)b->cortex, b->wm_chain, (int)n, b->wm_delta);
+    /* A deep dig. A chain that settled has no need of the past, so the reach
+     * into the stratum is likeliest when the thought ran short: the seed,
+     * left with little to go on, goes looking in what it once believed. */
+    if (b->cortex && sm_cortex_awake((sm_cortex *)b->cortex) &&
+        (n < 3 || sm_rand01(&rng) < 0.22f))
+        sm_dormant_dig(b);
     return (int)n;
 }
 
@@ -4007,8 +4346,8 @@ static void sleep_replay_pass(sm_brain *b, float decay, int deepen) {
                                 blend * b->lex[id].pos.p[d];
         }
         if (deepen)
-            sm_anchor_strain(b, (int)b->episode_anchor[pick[k]],
-                             0.03f + 0.05f * sal);
+            anchor_grow(b, (int)b->episode_anchor[pick[k]],
+                        0.03f + 0.05f * sal, SM_BRIDGE_BOTH);
     }
     (void)replayed;
     for (i = 0; i < b->meta.n_synapses; i++) {
@@ -4242,6 +4581,7 @@ void sm_sleep(sm_brain *b, sm_result *out) {
         memset(b->episodes, 0, sizeof(b->episodes));
         b->meta.episode_count = 0;
         b->meta.amnesia_cycles++;
+        sm_trunk_preserve(b);
     }
 
     if (b->cortex && sm_cortex_awake((sm_cortex *)b->cortex)) sm_cortex_sleep((sm_cortex *)b->cortex);
@@ -4489,4 +4829,126 @@ int sm_toy_html(sm_brain *b, char *out, size_t cap) {
     sm_utf8_trim(out);
     sm_utf8_sanitize(out);
     return 0;
+}
+
+/* ------------------------------------------------------- somatosensory ---- */
+/* Touch arrives as physics: resistance, roughness, warmth and the effort the
+ * limb must spend. The cerebellum is the same organ that learned to predict
+ * its own voice, so it predicts the effort before the seed commits, and the
+ * gap between what it expected and what it spent is what teaches the body. */
+void sm_touch(sm_brain *b, float resistance, float roughness, float warmth, float load,
+              int kind, int object, const char *name) {
+    sm_soma *s = &b->soma;
+    float err = 0.0f;
+    if (resistance < 0.0f) resistance = 0.0f;
+    if (resistance > 1.0f) resistance = 1.0f;
+    if (roughness < 0.0f) roughness = 0.0f;
+    if (roughness > 1.0f) roughness = 1.0f;
+    if (warmth < 0.0f) warmth = 0.0f;
+    if (warmth > 1.0f) warmth = 1.0f;
+    if (load < 0.0f) load = 0.0f;
+    if (load > 1.0f) load = 1.0f;
+    if (s->touches)
+        err = fabsf(load - s->effort_pred);
+    s->contact_resistance = s->touches ? 0.65f * s->contact_resistance + 0.35f * resistance
+                                       : resistance;
+    s->texture_roughness = s->touches ? 0.65f * s->texture_roughness + 0.35f * roughness
+                                      : roughness;
+    s->thermal_warmth = s->touches ? 0.65f * s->thermal_warmth + 0.35f * warmth : warmth;
+    s->effort_load = load;
+    s->effort_err = s->touches ? 0.70f * s->effort_err + 0.30f * err : 0.0f;
+    /* The forward model learns the object, not the world: next time the same
+     * kind of thing is touched, the limb already knows what it will cost. */
+    s->effort_pred = s->touches ? 0.65f * s->effort_pred + 0.35f * load : load;
+    s->touches++;
+    s->last_kind = (uint32_t)(kind > 0 ? kind : SM_TOUCH_TOUCH);
+    s->last_object = (uint32_t)(object > 0 ? object : 0);
+    if (name && name[0]) snprintf(s->last_contact, sizeof(s->last_contact), "%.31s", name);
+    b->cerebellum.organ_err = s->effort_err;
+    b->cerebellum.organs++;
+    /* Feeling flows into the sensory tip; a body that misjudged its own
+     * effort deepens the agency tip, which is how a motor skill is learned. */
+    sm_anchor_strain(b, ANCHOR_SENSORY,
+                     0.015f + 0.05f * (0.40f * resistance + 0.30f * roughness +
+                                       0.30f * fabsf(warmth - 0.5f) * 2.0f));
+    sm_anchor_strain(b, ANCHOR_AGENCY, 0.012f + 0.10f * s->effort_err);
+    b->cerebellum.preds++;
+    if (s->effort_err < 0.10f) b->cerebellum.fixes++;
+    sm_anchor_integrate(b);
+}
+
+/* ------------------------------------------------------- world agency ----- */
+const char *sm_world_action_name(int a) {
+    switch (a) {
+    case SM_ACT_MOVE: return "move";
+    case SM_ACT_INSPECT: return "inspect";
+    case SM_ACT_TOUCH: return "touch";
+    case SM_ACT_USE: return "use";
+    case SM_ACT_CONVERSE: return "converse";
+    default: return "rest";
+    }
+}
+
+/* What the seed does next is its own decision. Curiosity, energy, mood and the
+ * depth of the agency wedge set the weights; an unresolved intention leans the
+ * balance; the jitter is there because a mind that always picked the same
+ * thing would not be choosing at all. The world only reports how many things
+ * and exits are within reach - it never says what to do with them. */
+int sm_world_choose_action(sm_brain *b, int n_objects, int n_exits, int *target) {
+    float w[SM_ACT_COUNT];
+    float agency = b->field.anchors[ANCHOR_AGENCY].depth;
+    float bond = b->field.anchors[ANCHOR_BOND].depth;
+    float cur = b->meta.curiosity, en = b->meta.energy, mood = b->meta.mood;
+    uint64_t rng = b->meta.rng ^ ((uint64_t)b->meta.ticks * 0x2545F4914F6CDD1Dull);
+    float total = 0.0f, conf = 0.0f;
+    int i, best = SM_ACT_REST;
+    if (n_objects < 0) n_objects = 0;
+    if (n_exits < 0) n_exits = 0;
+    /* Rest is a drive only when the body is actually low: a third-power
+     * curve keeps a rested seed moving and a spent one lying down. */
+    w[SM_ACT_REST] = 1.8f * (1.0f - en) * (1.0f - en) * (1.0f - en) + 0.02f;
+    w[SM_ACT_MOVE] = (0.20f + 0.95f * cur) * (n_exits ? 1.0f : 0.0f) * (0.35f + 0.65f * agency);
+    w[SM_ACT_INSPECT] = (0.25f + 1.10f * cur) * (n_objects ? 1.0f : 0.0f) * (0.40f + 0.60f * agency);
+    w[SM_ACT_TOUCH] = (0.18f + 0.80f * agency) * (n_objects ? 1.0f : 0.0f) * (0.50f + 0.50f * en);
+    w[SM_ACT_USE] = (0.12f + 1.15f * agency) * (n_objects ? 1.0f : 0.0f) * (0.40f + 0.60f * mood);
+    w[SM_ACT_CONVERSE] = (0.10f + 0.75f * mood) * (0.25f + bond) * (n_objects ? 1.0f : 0.5f);
+    /* An open question the seed set itself is a reason to go and look. */
+    for (i = 0; i < (int)SM_INTENTIONS; i++)
+        if (b->intentions[i].alive && !b->intentions[i].resolved) w[SM_ACT_INSPECT] += 0.45f;
+    for (i = 0; i < SM_ACT_COUNT; i++) {
+        w[i] *= 0.85f + 0.30f * sm_rand01(&rng);
+        if (w[i] < 0.0f) w[i] = 0.0f;
+        total += w[i];
+    }
+    /* A choice, not a lookup. The motives are weighed and one is drawn, so a
+     * curious seed mostly inspects and now and then simply goes for a walk.
+     * The confidence reported is the share of motive the drawn act carried. */
+    if (total > 1e-6f) {
+        float pick = sm_rand01(&rng) * total, acc = 0.0f;
+        for (i = 0; i < SM_ACT_COUNT; i++) {
+            acc += w[i];
+            if (pick <= acc) { best = i; break; }
+        }
+        conf = w[best] / total;
+    }
+    if (target) {
+        if (best == SM_ACT_MOVE)
+            *target = n_exits > 0 ? (int)(sm_rand01(&rng) * (float)n_exits) : -1;
+        else if (best == SM_ACT_REST)
+            *target = -1;
+        else
+            *target = n_objects > 0 ? (int)(sm_rand01(&rng) * (float)n_objects) : -1;
+    }
+    b->soma.last_action = (uint32_t)best;
+    b->soma.last_target = (uint32_t)(target ? *target : -1);
+    /* The draw must move the world's own stream, or every choice made at the
+     * same tick would be the same choice. */
+    b->meta.rng = rng | 1ull;
+    b->soma.action_confidence = conf;
+    b->soma.world_actions++;
+    if (best == SM_ACT_MOVE) b->soma.world_moves++;
+    snprintf(b->soma.action_note, sizeof(b->soma.action_note), "%.20s", sm_world_action_name(best));
+    /* Choosing and acting is what the agency tip is for. */
+    sm_anchor_strain(b, ANCHOR_AGENCY, 0.008f + 0.030f * conf);
+    return best;
 }

@@ -1242,3 +1242,50 @@ body.seed-asleep #radar {
 .anchors .depth { color: var(--accent); }
 .anchors .heard { text-align: right; }
 .anchors li.hot .dot { box-shadow: 0 0 0 3px rgba(90, 209, 200, .18); }
+
+/* ------------------------------------------------- where it is standing */
+.sim-body { display: grid; grid-template-columns: 1.1fr 1fr; gap: 14px; min-width: 0; }
+.sim-map, .sim-senses { min-width: 0; }
+.sim-things { display: flex; flex-direction: column; gap: 3px; }
+.sim-thing {
+  display: grid;
+  grid-template-columns: 1fr repeat(3, auto);
+  gap: 8px;
+  align-items: center;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-card);
+  background: var(--panel-2);
+  font-size: 11px;
+}
+.sim-thing b { font-size: 12px; font-weight: 600; }
+.sim-thing .muted { font-variant-numeric: tabular-nums; }
+.sim-senses { display: flex; flex-direction: column; gap: 8px; }
+.sim-sense { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.sim-sense > label {
+  font-size: 10px; letter-spacing: .10em; text-transform: uppercase; color: var(--muted);
+}
+#sim-eyes {
+  width: 128px; height: 96px; border-radius: 6px;
+  border: 1px solid var(--line); background: #05070b; image-rendering: pixelated;
+}
+.sim-bars { display: flex; flex-direction: column; gap: 3px; }
+.sim-bar { display: grid; grid-template-columns: 62px 1fr 42px; gap: 6px; align-items: center; }
+.sim-bar span { font-size: 10px; color: var(--muted); }
+.sim-bar i { display: block; height: 5px; border-radius: 3px; background: var(--panel-3, #1b2130); overflow: hidden; }
+.sim-bar i b { display: block; height: 100%; background: var(--live); border-radius: 3px; }
+.sim-bar em { font-size: 10px; font-style: normal; color: var(--text); text-align: right; font-variant-numeric: tabular-nums; }
+.sim-act { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 8px; }
+.sim-log { list-style: none; margin: 6px 0 8px; padding: 0; display: flex; flex-direction: column; gap: 2px; max-height: 108px; overflow-y: auto; }
+.sim-log li { font-size: 11px; color: var(--muted); display: flex; gap: 8px; min-width: 0; }
+.sim-log li b { color: var(--text); font-weight: 600; }
+.sim-log li span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 720px) {
+  .sim-body { grid-template-columns: 1fr; }
+}
+.tree-strip { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line); }
+.tree-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.tree-head label {
+  font-size: 10px; letter-spacing: .10em; text-transform: uppercase; color: var(--muted);
+}
+#tree-note { min-width: 0; overflow-wrap: anywhere; }

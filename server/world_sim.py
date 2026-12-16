@@ -1,0 +1,642 @@
+"""A small physical world the seed actually lives in.
+
+The Living World already supplies prose; this supplies a place. Rooms have a
+temperature, a light level and an acoustic signature. Things have mass,
+hardness, roughness, moisture, charge and temperature, and those numbers obey
+real laws: heat flows toward the room, water evaporates faster when it is warm,
+a plant only grows where there is both water and light, a thing wears where it
+is used. Nothing here is drawn. What the seed receives is what a body would
+receive: a coarse luminance grid from its eyes, a harmonic contour from its
+ears, and four physical quantities from its hands.
+
+The seed decides what to do; this module only says what happened.
+"""
+from __future__ import annotations
+
+import base64
+import math
+import random
+import struct
+import threading
+import time
+
+GRID_W = 4
+GRID_H = 3
+CELLS = GRID_W * GRID_H
+SAMPLE_RATE = 16000
+
+# Rooms unlock as the seed grows: a womb has no observatory.
+LOCATIONS = {
+    "home": {
+        "name": "Home",
+        "blurb": "a warm room with a lamp, a rug and a low table",
+        "stage": 0,
+        "hz": 196.0,
+        "light": 0.62,
+        "temp": 21.0,
+        "echo": 0.25,
+        "exits": ("garden", "workshop"),
+    },
+    "garden": {
+        "name": "Garden",
+        "blurb": "soil, a watering can, a young tree and open air",
+        "stage": 0,
+        "hz": 262.0,
+        "light": 0.88,
+        "temp": 16.0,
+        "echo": 0.10,
+        "exits": ("home", "commons"),
+    },
+    "workshop": {
+        "name": "Workshop",
+        "blurb": "a bench, a vice, timber and the smell of oil",
+        "stage": 1,
+        "hz": 147.0,
+        "light": 0.55,
+        "temp": 18.0,
+        "echo": 0.35,
+        "exits": ("home", "library"),
+    },
+    "library": {
+        "name": "Library",
+        "blurb": "shelves, a reading lamp and a very quiet floor",
+        "stage": 1,
+        "hz": 174.0,
+        "light": 0.48,
+        "temp": 20.0,
+        "echo": 0.55,
+        "exits": ("workshop", "commons"),
+    },
+    "commons": {
+        "name": "Commons",
+        "blurb": "a long table, other people, and the sound of work",
+        "stage": 2,
+        "hz": 220.0,
+        "light": 0.70,
+        "temp": 22.0,
+        "echo": 0.40,
+        "exits": ("garden", "library"),
+    },
+    "observatory": {
+        "name": "Observatory",
+        "blurb": "a cold dome, a lens and the whole sky above it",
+        "stage": 2,
+        "hz": 98.0,
+        "light": 0.22,
+        "temp": 8.0,
+        "echo": 0.70,
+        "exits": ("library",),
+    },
+}
+
+# What a thing is made of. These are the numbers touch actually feels.
+KINDS = {
+    "lamp": {"mass": 0.8, "hardness": 0.55, "roughness": 0.25, "temp": 34.0, "moisture": 0.0},
+    "rug": {"mass": 2.4, "hardness": 0.10, "roughness": 0.85, "temp": 20.0, "moisture": 0.05},
+    "table": {"mass": 12.0, "hardness": 0.80, "roughness": 0.45, "temp": 20.0, "moisture": 0.08},
+    "cup": {"mass": 0.25, "hardness": 0.65, "roughness": 0.15, "temp": 24.0, "moisture": 0.30},
+    "soil": {"mass": 6.0, "hardness": 0.15, "roughness": 0.95, "temp": 15.0, "moisture": 0.55},
+    "can": {"mass": 1.6, "hardness": 0.70, "roughness": 0.20, "temp": 16.0, "moisture": 0.90},
+    "tree": {"mass": 22.0, "hardness": 0.85, "roughness": 0.80, "temp": 16.0, "moisture": 0.60},
+    "bench": {"mass": 30.0, "hardness": 0.90, "roughness": 0.55, "temp": 18.0, "moisture": 0.05},
+    "vice": {"mass": 18.0, "hardness": 0.98, "roughness": 0.35, "temp": 18.0, "moisture": 0.0},
+    "timber": {"mass": 4.0, "hardness": 0.75, "roughness": 0.70, "temp": 18.0, "moisture": 0.12},
+    "book": {"mass": 0.6, "hardness": 0.30, "roughness": 0.60, "temp": 20.0, "moisture": 0.04},
+    "lens": {"mass": 3.2, "hardness": 0.92, "roughness": 0.05, "temp": 8.0, "moisture": 0.0},
+    "stone": {"mass": 9.0, "hardness": 0.95, "roughness": 0.85, "temp": 12.0, "moisture": 0.10},
+}
+
+# Things that live in each room, and where they sit in the 4x3 field of view.
+SPAWNS = {
+    "home": (("lamp", 0.18, 0.30), ("rug", 0.50, 0.78), ("table", 0.72, 0.62),
+             ("cup", 0.66, 0.52)),
+    "garden": (("soil", 0.30, 0.80), ("can", 0.16, 0.62), ("tree", 0.72, 0.40),
+               ("stone", 0.55, 0.86)),
+    "workshop": (("bench", 0.50, 0.55), ("vice", 0.34, 0.44), ("timber", 0.66, 0.48)),
+    "library": (("book", 0.40, 0.50), ("book", 0.62, 0.52), ("table", 0.50, 0.70)),
+    "commons": (("table", 0.50, 0.60), ("cup", 0.30, 0.50), ("cup", 0.68, 0.52)),
+    "observatory": (("lens", 0.50, 0.42), ("stone", 0.22, 0.72)),
+}
+
+# Residents. Each has a voice of its own and a trade of its own; what they say
+# is composed from what they are actually doing to the thing in front of them.
+RESIDENTS = {
+    "home": (("Ada", "keeper", 246.0, 0.9),),
+    "garden": (("Bram", "gardener", 174.0, 0.7),),
+    "workshop": (("Chen", "joiner", 138.0, 1.1),),
+    "library": (("Dara", "reader", 208.0, 0.6),),
+    "commons": (("Eli", "steward", 196.0, 1.0), ("Faye", "trader", 262.0, 1.2)),
+    "observatory": (("Gus", "watcher", 110.0, 0.5),),
+}
+
+ACTIONS = ("rest", "move", "inspect", "touch", "use", "converse")
+
+
+def _face_id(name: str) -> int:
+    """A stable id for a face, so the seed can recognise it again tomorrow."""
+    h = 2166136261
+    for ch in name:
+        h = ((h ^ ord(ch)) * 16777619) & 0xFFFFFFFF
+    return h or 1
+
+
+def _clamp(x: float, lo: float = 0.0, hi: float = 1.0) -> float:
+    return lo if x < lo else hi if x > hi else x
+
+
+class Thing:
+    """One physical object. Every field below is a measurement, not a label."""
+
+    def __init__(self, kind: str, x: float, y: float, rng: random.Random):
+        spec = KINDS.get(kind, KINDS["stone"])
+        self.kind = kind
+        self.x = x
+        self.y = y
+        self.mass = float(spec["mass"]) * rng.uniform(0.9, 1.1)
+        self.hardness = float(spec["hardness"])
+        self.roughness = float(spec["roughness"])
+        self.temp = float(spec["temp"])
+        self.moisture = float(spec["moisture"])
+        self.charge = 0.0
+        self.wear = 0.0
+        self.growth = 0.0
+        self.built = 0.0
+        self.uses = 0
+
+    @property
+    def label(self) -> str:
+        return self.kind
+
+    def thermal(self, ambient: float, dt: float) -> None:
+        """Newton cooling. A heavy thing changes temperature slowly."""
+        tau = 40.0 + 12.0 * self.mass
+        self.temp += (ambient - self.temp) * (1.0 - math.exp(-dt / tau))
+
+    def evaporate(self, dt: float) -> None:
+        """Warm air takes water away; a wet thing dries faster when it is warm."""
+        warm = _clamp((self.temp - 5.0) / 35.0)
+        self.moisture = max(0.0, self.moisture - dt * (0.004 + 0.02 * warm))
+
+    def photosynthesise(self, light: float, dt: float) -> None:
+        if self.kind not in ("tree", "soil"):
+            return
+        water = _clamp(self.moisture)
+        self.growth = _clamp(self.growth + dt * 0.010 * water * light)
+
+    def warm_by(self, degrees: float) -> None:
+        self.temp += degrees / (1.0 + 0.12 * self.mass)
+
+    def wet_by(self, amount: float) -> None:
+        self.moisture = _clamp(self.moisture + amount / (1.0 + 0.05 * self.mass))
+
+    def wear_by(self, amount: float) -> None:
+        self.wear = _clamp(self.wear + amount / (1.0 + 0.05 * self.hardness * 10.0))
+
+    def luminance(self, light: float) -> float:
+        albedo = 0.30 + 0.55 * (1.0 - self.hardness)
+        if self.kind == "lamp":
+            return _clamp(0.55 + 0.45 * light)
+        if self.kind == "tree":
+            return _clamp(0.18 + 0.45 * self.growth + 0.15 * light)
+        return _clamp(albedo * (0.35 + 0.65 * light))
+
+    def as_dict(self) -> dict:
+        return {
+            "kind": self.kind,
+            "x": round(self.x, 3),
+            "y": round(self.y, 3),
+            "mass": round(self.mass, 2),
+            "hardness": round(self.hardness, 2),
+            "roughness": round(self.roughness, 2),
+            "temp": round(self.temp, 1),
+            "moisture": round(self.moisture, 3),
+            "wear": round(self.wear, 3),
+            "growth": round(self.growth, 3),
+            "built": round(self.built, 3),
+            "uses": self.uses,
+        }
+
+
+class Resident:
+    def __init__(self, name: str, role: str, hz: float, cadence: float):
+        self.name = name
+        self.role = role
+        # Everyone who lives in these rooms is known to the seed by sight: a
+        # face it grew up beside is not an unrecognised face.
+        self.known = True
+        self.hz = hz
+        self.cadence = cadence
+        self.busy = 0.4
+        self.last_line = ""
+
+    def speak(self, thing: Thing | None, rng: random.Random) -> str:
+        """A line composed from the physical state of the thing in hand.
+
+        The resident reports what they can see and feel - the temperature of
+        the metal, how wet the soil still is, how far the work has got - so
+        the same person says different things as the world changes.
+        """
+        if thing is None:
+            lines = (
+                f"{self.name}: the room is quiet enough to hear the walls.",
+                f"{self.name}: I am between jobs, and glad of it.",
+                f"{self.name}: nothing here needs me for a moment.",
+            )
+            return rng.choice(lines)
+        temp = thing.temp
+        warm = "cold" if temp < 12 else "cool" if temp < 19 else "warm" if temp < 28 else "hot"
+        wet = thing.moisture
+        if wet > 0.65:
+            water = "still soaked"
+        elif wet > 0.3:
+            water = "damp through"
+        elif wet > 0.08:
+            water = "nearly dry"
+        else:
+            water = "bone dry"
+        if thing.kind in ("tree", "soil"):
+            progress = f"the {thing.kind} has come on to {int(round(thing.growth * 100))} parts in a hundred"
+        elif thing.built > 0.02:
+            progress = f"the {thing.kind} is {int(round(thing.built * 100))} parts made"
+        elif thing.wear > 0.02:
+            progress = f"the {thing.kind} is wearing where it is used"
+        else:
+            progress = f"the {thing.kind} is {warm} and {water}"
+        openers = (
+            f"{self.name}: {progress}.",
+            f"{self.name}: feel that - the {thing.kind} is {warm}.",
+            f"{self.name}: {water}, and {warm} to the hand.",
+            f"{self.name}: I would {rng.choice(('rest', 'work', 'wait'))} before I move the {thing.kind}.",
+        )
+        return rng.choice(openers)
+
+
+class World:
+    """One seed's place. Physics runs on its own clock; perception is read."""
+
+    def __init__(self, seed: str = "seed", rng_seed: int | None = None, clock: bool = True):
+        self.seed = seed
+        self.rng = random.Random(rng_seed if rng_seed is not None else hash(seed) & 0xFFFF)
+        self.lock = threading.RLock()
+        self.now = 0.0
+        self.location = "home"
+        self.things: dict[str, list[Thing]] = {}
+        self.residents: dict[str, list[Resident]] = {}
+        for loc, spawns in SPAWNS.items():
+            self.things[loc] = [Thing(k, x, y, self.rng) for (k, x, y) in spawns]
+        for loc, people in RESIDENTS.items():
+            self.residents[loc] = [Resident(*p) for p in people]
+        self.stage = 0
+        self.last_grid: list[float] | None = None
+        self.motion = 0.0
+        self.activity = 0.25
+        self.log: list[dict] = []
+        self.actions = 0
+        self.moves = 0
+        self.touches = 0
+        self.spoken = 0
+        self.last_action = {"action": "rest", "target": None, "confidence": 0.0,
+                            "at": 0.0, "felt": {}, "note": ""}
+        self.last_vision: dict = {}
+        self.last_touch: dict = {}
+        self.last_voice: dict = {}
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._clock = clock
+        if clock:
+            self.start()
+
+    # -- clock ------------------------------------------------------------
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name=f"world-{self.seed}",
+                                        daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=1.0)
+            self._thread = None
+
+    def _run(self) -> None:
+        last = time.time()
+        while not self._stop.is_set():
+            time.sleep(0.5)
+            step = time.time() - last
+            last = time.time()
+            self.advance(min(step, 2.0))
+
+    # -- physics ----------------------------------------------------------
+    def advance(self, dt: float) -> None:
+        """One step of the world's own time. Laws, not events."""
+        with self.lock:
+            self.now += dt
+            for loc, things in self.things.items():
+                room = LOCATIONS[loc]
+                for t in things:
+                    t.thermal(room["temp"], dt)
+                    t.evaporate(dt)
+                    t.photosynthesise(room["light"], dt)
+                    t.charge *= math.exp(-dt / 30.0)
+            for people in self.residents.values():
+                for p in people:
+                    p.busy = _clamp(p.busy + (self.rng.random() - 0.5) * 0.15)
+            self.activity = _clamp(0.85 * self.activity + 0.15 *
+                                   (0.15 + 0.6 * len(self.residents[self.location])))
+
+    def exits(self) -> list[str]:
+        """Only the ways out that this seed's development has opened."""
+        with self.lock:
+            room = LOCATIONS[self.location]
+            return [e for e in room["exits"] if int(LOCATIONS[e]["stage"]) <= int(self.stage)]
+
+    def available(self) -> tuple[int, int]:
+        with self.lock:
+            return len(self.things[self.location]), len(self.exits())
+
+    def unlocked(self, stage: int) -> list[str]:
+        return [k for k, v in LOCATIONS.items() if int(v["stage"]) <= int(stage)]
+
+    def _move(self, index: int) -> str:
+        exits = self.exits()
+        if not exits:
+            return self.location
+        dest = exits[max(0, min(len(exits) - 1, index))]
+        self.location = dest
+        self.moves += 1
+        return dest
+
+    def apply(self, action: str, target: int | None, confidence: float = 0.0) -> dict:
+        """Carry out the seed's choice and return what its body felt.
+
+        The physics decides the consequences; the seed only chose the action.
+        """
+        with self.lock:
+            out: dict = {"action": action, "target": target, "felt": {},
+                         "speech": "", "moved_to": "", "note": ""}
+            things = self.things[self.location]
+            self.actions += 1
+            if action == "move":
+                dest = self._move(int(target or 0))
+                out["moved_to"] = dest
+                out["note"] = f"moved to the {LOCATIONS[dest]['name']}"
+            elif action in ("touch", "inspect", "use") and things:
+                idx = int(target or 0) % len(things)
+                t = things[idx]
+                t.uses += 1
+                if action == "use":
+                    self._use(t, out)
+                elif action == "touch":
+                    t.wear_by(0.02)
+                load = t.mass / (t.mass + 4.0)
+                out["felt"] = {
+                    "object": idx,
+                    "name": t.kind,
+                    "resistance": round(t.hardness, 3),
+                    "roughness": round(t.roughness, 3),
+                    "warmth": round(_clamp((t.temp - 5.0) / 40.0), 3),
+                    "load": round(load, 3),
+                    "kind": {"touch": 1, "inspect": 1, "use": 3}.get(action, 1),
+                }
+                # Handling, looking over and using all put a hand on a thing.
+                self.touches += 1
+                out["note"] = f"{action} {t.kind}"
+            elif action == "converse":
+                people = self.residents[self.location]
+                if people:
+                    p = people[int(target or 0) % len(people)]
+                    thing = things[int(target or 0) % len(things)] if things else None
+                    line = p.speak(thing, self.rng)
+                    p.last_line = line
+                    self.spoken += 1
+                    out["speech"] = line
+                    out["note"] = f"spoke with {p.name}"
+                else:
+                    out["note"] = "listened to the room"
+            else:
+                out["note"] = "rested"
+            self.last_action = {
+                "action": action,
+                "target": target,
+                "confidence": round(float(confidence), 3),
+                "at": round(self.now, 2),
+                "felt": out["felt"],
+                "note": out["note"],
+            }
+            self.log.append(dict(self.last_action))
+            if len(self.log) > 40:
+                del self.log[:-40]
+            return out
+
+    def _use(self, t: Thing, out: dict) -> None:
+        """Use a thing on the thing that makes physical sense of it."""
+        things = self.things[self.location]
+        if t.kind == "can":
+            wet = [o for o in things if o.kind in ("soil", "tree")]
+            for o in wet:
+                o.wet_by(0.45)
+                t.moisture = max(0.0, t.moisture - 0.25)
+            out["note"] = "poured water on the soil" if wet else "poured water on the ground"
+        elif t.kind == "lamp":
+            for o in things:
+                if o is not t:
+                    o.warm_by(1.5)
+            t.temp = min(60.0, t.temp + 1.0)
+            out["note"] = "held the lamp close"
+        elif t.kind == "timber":
+            t.built = _clamp(t.built + 0.12)
+            t.wear_by(0.05)
+            out["note"] = "worked the timber"
+        elif t.kind == "vice":
+            hard = [o for o in things if o is not t and o.hardness > 0.7]
+            for o in hard:
+                o.wear_by(0.02)
+            out["note"] = "clamped the work in the vice"
+        elif t.kind == "book":
+            out["note"] = "opened the book"
+        elif t.kind == "lens":
+            out["note"] = "turned the lens to the sky"
+        else:
+            t.wear_by(0.04)
+            out["note"] = f"used the {t.kind}"
+
+    # -- perception -------------------------------------------------------
+    def light_field(self) -> dict:
+        """What the eye would receive right now, without advancing the eye.
+
+        The dashboard may ask before the seed has looked, and a blank retina
+        is not the truth: the room already has light, objects and edges.
+        """
+        with self.lock:
+            room = LOCATIONS[self.location]
+            light = room["light"] * (0.85 + 0.15 * math.sin(self.now / 40.0))
+            cell = [0.06 * light] * CELLS
+            edge = [0.0] * CELLS
+            for t in self.things[self.location]:
+                lum = t.luminance(light)
+                size = _clamp(0.28 + 0.30 * (1.0 - t.hardness))
+                gx = _clamp(t.x, 0.0, 0.999) * (GRID_W - 1)
+                gy = _clamp(t.y, 0.0, 0.999) * (GRID_H - 1)
+                for gyi in range(GRID_H):
+                    for gxi in range(GRID_W):
+                        d = math.hypot(gxi - gx, gyi - gy)
+                        w = max(0.0, 1.0 - d / (1.4 + size))
+                        if w > 0.0:
+                            i = gyi * GRID_W + gxi
+                            cell[i] = _clamp(cell[i] + lum * w * 0.75)
+            for gyi in range(GRID_H):
+                for gxi in range(GRID_W):
+                    i = gyi * GRID_W + gxi
+                    right = cell[gyi * GRID_W + min(GRID_W - 1, gxi + 1)]
+                    down = cell[min(GRID_H - 1, gyi + 1) * GRID_W + gxi]
+                    edge[i] = _clamp(0.5 * (abs(cell[i] - right) + abs(cell[i] - down)) * 2.0)
+            present = self.residents[self.location]
+            known = next((p for p in present if p.known), None)
+            return {
+                "motion": round(self.motion, 4),
+                "presence": 1.0 if present else 0.35,
+                "known": known.name if known else "",
+                "face": _face_id(known.name) if known else 0,
+                "salience": round(_clamp(0.55 * (sum(edge) / CELLS) + 0.45 * self.motion + 0.1), 4),
+                "cell": [round(c, 4) for c in cell],
+                "edge": [round(e, 4) for e in edge],
+                "light": round(light, 3),
+            }
+
+    def vision(self) -> dict:
+        """One look: the light field, plus what moved since the last look."""
+        with self.lock:
+            frame = self.light_field()
+            if self.last_grid is None:
+                # The first frame is not motion: nothing was there to move.
+                diff = 0.0
+            else:
+                diff = sum(abs(frame["cell"][i] - self.last_grid[i])
+                           for i in range(CELLS)) / CELLS
+            self.motion = _clamp(0.6 * self.motion + 0.4 * (diff * 6.0 + 0.05 * self.activity))
+            self.last_grid = frame["cell"]
+            frame["motion"] = round(self.motion, 4)
+            frame["salience"] = round(_clamp(0.55 * (sum(frame["edge"]) / CELLS)
+                                            + 0.45 * self.motion + 0.1), 4)
+            self.last_vision = frame
+            return frame
+
+    def ambience_pcm(self, seconds: float = 0.18) -> bytes:
+        """The room's own sound: a harmonic stack on the room's frequency."""
+        with self.lock:
+            room = LOCATIONS[self.location]
+            base = room["hz"] * (0.98 + 0.04 * self.activity)
+            echo = room["echo"]
+            n = int(SAMPLE_RATE * seconds)
+            out = bytearray(n * 2)
+            for i in range(n):
+                t = i / SAMPLE_RATE
+                s = (0.55 * math.sin(2 * math.pi * base * t)
+                     + 0.22 * math.sin(2 * math.pi * base * 2.0 * t)
+                     + 0.10 * math.sin(2 * math.pi * base * 3.0 * t)
+                     + 0.06 * echo * math.sin(2 * math.pi * base * 0.5 * t))
+                env = min(1.0, t * 30.0) * math.exp(-t * 3.5)
+                v = int(max(-1.0, min(1.0, s * env * (0.25 + 0.5 * self.activity))) * 26000)
+                struct.pack_into("<h", out, i * 2, v)
+            return bytes(out)
+
+    def voice_pcm(self, hz: float, cadence: float, seconds: float = 0.22) -> bytes:
+        """A resident's voice as a pitch contour, not as a recording."""
+        n = int(SAMPLE_RATE * seconds)
+        out = bytearray(n * 2)
+        phase = 0.0
+        for i in range(n):
+            t = i / SAMPLE_RATE
+            # The contour falls across the phrase and pulses at the cadence.
+            f = hz * (1.06 - 0.12 * (t / max(seconds, 1e-6))) * \
+                (1.0 + 0.03 * math.sin(2 * math.pi * cadence * t))
+            phase += 2 * math.pi * f / SAMPLE_RATE
+            syll = 0.55 + 0.45 * math.sin(2 * math.pi * cadence * t) ** 2
+            env = min(1.0, t * 25.0) * math.exp(-t * 2.2) * syll
+            s = (0.60 * math.sin(phase) + 0.25 * math.sin(2 * phase)
+                 + 0.12 * math.sin(3 * phase) + 0.05 * math.sin(5 * phase))
+            v = int(max(-1.0, min(1.0, s * env * 0.55)) * 26000)
+            struct.pack_into("<h", out, i * 2, v)
+        return bytes(out)
+
+    def hear(self) -> dict:
+        """Ambience plus, when someone is speaking, their own contour."""
+        with self.lock:
+            room = LOCATIONS[self.location]
+            people = self.residents[self.location]
+            clip = self.ambience_pcm()
+            voice = None
+            if people:
+                p = people[0]
+                voice = {
+                    "name": p.name,
+                    "hz": round(p.hz * (1.06 - 0.06 * p.busy), 1),
+                    "cadence": round(p.cadence, 2),
+                    "pcm": base64.b64encode(
+                        self.voice_pcm(p.hz, p.cadence)).decode("ascii"),
+                }
+            heard = {
+                "hz": round(room["hz"] * (0.98 + 0.04 * self.activity), 1),
+                "echo": room["echo"],
+                "activity": round(self.activity, 3),
+                "pcm": base64.b64encode(clip).decode("ascii"),
+                "voice": voice,
+            }
+            self.last_voice = {k: v for k, v in heard.items() if k != "pcm"}
+            return heard
+
+    def touch_of(self, index: int) -> dict:
+        with self.lock:
+            things = self.things[self.location]
+            if not things:
+                return {}
+            t = things[int(index) % len(things)]
+            return {
+                "object": int(index) % len(things),
+                "name": t.kind,
+                "resistance": round(t.hardness, 3),
+                "roughness": round(t.roughness, 3),
+                "warmth": round(_clamp((t.temp - 5.0) / 40.0), 3),
+                "load": round(t.mass / (t.mass + 4.0), 3),
+            }
+
+    # -- telemetry --------------------------------------------------------
+    def view(self, stage: int = 0) -> dict:
+        with self.lock:
+            room = LOCATIONS[self.location]
+            open_rooms = self.unlocked(stage)
+            return {
+                "location": self.location,
+                "name": room["name"],
+                "blurb": room["blurb"],
+                "hz": room["hz"],
+                "light": room["light"],
+                "temp": room["temp"],
+                "echo": room["echo"],
+                "exits": [{"id": e, "name": LOCATIONS[e]["name"]} for e in room["exits"]
+                          if e in open_rooms],
+                "locked_exits": [{"id": e, "name": LOCATIONS[e]["name"],
+                                  "stage": LOCATIONS[e]["stage"]}
+                                 for e in room["exits"] if e not in open_rooms],
+                "locations": [
+                    {"id": k, "name": v["name"], "blurb": v["blurb"], "stage": v["stage"],
+                     "unlocked": k in open_rooms, "current": k == self.location}
+                    for k, v in LOCATIONS.items()
+                ],
+                "things": [t.as_dict() for t in self.things[self.location]],
+                "residents": [{"name": p.name, "role": p.role, "hz": p.hz,
+                               "busy": round(p.busy, 2), "line": p.last_line}
+                              for p in self.residents[self.location]],
+                "activity": round(self.activity, 3),
+                "vision": self.last_vision or self.light_field(),
+                "voice": self.last_voice,
+                "touch": self.last_touch,
+                "action": self.last_action,
+                "log": list(self.log[-12:]),
+                "counts": {"actions": self.actions, "moves": self.moves,
+                           "touches": self.touches, "spoken": self.spoken},
+                "clock": round(self.now, 1),
+            }

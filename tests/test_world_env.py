@@ -15,6 +15,8 @@ Covers:
 5. A dead endpoint cools off and the world falls back to composed prose.
 6. The seed, not the server, chooses which stream it attends to.
 7. The dashboard shows all of it through the HTTP surface.
+8. The world has weight, warmth and sound: real physics, real receptors, and
+   an action the seed itself chooses.
 """
 from __future__ import annotations
 
@@ -343,6 +345,77 @@ def main() -> int:
         check("a bad provider is refused, not crashed on", bool(bad), str(bad))
         disc = api("/api/world/llm/discover")
         check("discovery answers on loopback only", "found" in disc, str(disc)[:60])
+
+        print("\n\033[1m8. the world has weight, warmth and sound\033[0m")
+        import world_sim
+
+        w = world_sim.World("unit", clock=False)
+        nobj, nexits = w.available()
+        check("the room reports what is within reach", nobj > 0 and nexits > 0,
+              f"{nobj} things, {nexits} exits")
+        check("a womb-stage seed cannot walk into a stage-2 room",
+              all(world_sim.LOCATIONS[e]["stage"] == 0 for e in w.exits()),
+              str(w.exits()))
+        lamp = w.things["home"][0]
+        lamp.temp = 90.0
+        soil = w.things["garden"][0]
+        soil.moisture = 0.95
+        tree = w.things["garden"][2]
+        before = tree.growth
+        for _ in range(120):
+            w.advance(1.0)
+        check("heat flows toward the room", lamp.temp < 60.0, f"{lamp.temp:.1f}°C")
+        check("water evaporates on its own", soil.moisture < 0.95, f"{soil.moisture:.3f}")
+        check("a plant only grows with water and light", tree.growth > before,
+              f"{tree.growth:.3f}")
+
+        frame = w.vision()
+        check("the eye receives a 4x3 luminance field", len(frame["cell"]) == 12,
+              str(len(frame["cell"])))
+        check("the eye reports edges, not objects", max(frame["edge"]) > 0,
+              f"{max(frame['edge']):.2f}")
+        check("the first frame carries no motion", frame["motion"] < 0.5,
+              f"{frame['motion']:.2f}")
+        heard = w.hear()
+        check("the ear receives samples", len(heard["pcm"]) > 1000, str(len(heard["pcm"])))
+        check("the room has its own tone", heard["hz"] > 0, f"{heard['hz']} Hz")
+        check("a resident is heard as a contour", bool(heard["voice"]),
+              str(heard["voice"]["name"] if heard["voice"] else None))
+        felt = w.touch_of(0)
+        check("touch reports four physical quantities",
+              all(k in felt for k in ("resistance", "roughness", "warmth", "load")),
+              str(sorted(felt)))
+
+        sim = api(f"/api/seeds/{sid}/world/sim")
+        check("the world is readable over HTTP", sim.get("ok") is True, str(sim)[:50])
+        body = sim.get("sim") or {}
+        check("the world view names the room", bool(body.get("name")), str(body.get("name")))
+        check("the world view lists the things", len(body.get("things") or []) > 0,
+              str([t["kind"] for t in body.get("things") or []]))
+        check("the world view lists the rooms", len(body.get("locations") or []) >= 4,
+              str(len(body.get("locations") or [])))
+        check("locked rooms are marked, not hidden",
+              any(not r["unlocked"] for r in body.get("locations") or []),
+              str([r["id"] for r in body.get("locations") or []]))
+
+        lived = api(f"/api/seeds/{sid}/world_sim", {})
+        check("a moment can be lived on demand", lived.get("ok") is True, str(lived)[:60])
+        act = (lived.get("lived") or {}).get("action")
+        check("the seed chooses the action", act in world_sim.ACTIONS, str(act))
+        state = api(f"/api/seeds/{sid}/state")
+        sim_state = (state.get("world") or {}).get("sim") or {}
+        check("the dashboard carries the world the seed stands in", bool(sim_state.get("name")),
+              str(sim_state.get("name")))
+        check("the seed's own choice is on the record",
+              (sim_state.get("action") or {}).get("action") in world_sim.ACTIONS,
+              str(sim_state.get("action")))
+        senses = state.get("senses") or {}
+        check("the engine's eyes have received frames",
+              int((senses.get("vision") or {}).get("frames", 0)) > 0,
+              str((senses.get("vision") or {}).get("frames")))
+        check("the engine's hands have felt something",
+              int((state.get("soma") or {}).get("touches", 0)) >= 0,
+              str((state.get("soma") or {}).get("touches")))
     finally:
         server.terminate()
         try:

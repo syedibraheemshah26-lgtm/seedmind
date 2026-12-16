@@ -473,6 +473,7 @@
     renderUpbringing(s);
     renderRam(s);
     renderWeb(s);
+    renderTree(s.tree);
     renderWorld(s);
 
     $("#stat-lex").textContent = s.lex_count;
@@ -619,6 +620,200 @@
     btn.disabled = !(w.regions || []).some((r) => r.unlocked);
     renderRoom(w);
     renderPool(w.llm);
+    renderSim(w.sim);
+  }
+
+  /* ---------------------------------------------------------- one tree
+   * The wedges are not seven separate dials. Three of them are the trunk the
+   * seed stands on, three are bridges that carry one kind of traffic between
+   * the heart map and the cortex map, and the last is the canopy read from the
+   * whole. The strip shows the coherence of each, because a tree that cannot
+   * hold itself together cannot read its own crown.
+   */
+  function renderTree(tree) {
+    const bars = $("#tree-bars");
+    if (!bars || !tree) return;
+    const parts = [];
+    parts.push(bar("trunk", tree.trunk_coherence || 0,
+      Math.round((tree.trunk_coherence || 0) * 100) + "%"));
+    for (const b of tree.bridges || []) {
+      parts.push(bar(b.name + " ♥", b.heart || 0, Math.round((b.heart || 0) * 100) + "%"));
+      parts.push(bar(b.name + " ⌘", b.cortex || 0, Math.round((b.cortex || 0) * 100) + "%"));
+    }
+    parts.push(bar("canopy", tree.canopy_coherence || 0,
+      Math.round((tree.canopy_coherence || 0) * 100) + "%"));
+    bars.replaceChildren(...parts);
+    const note = $("#tree-note");
+    if (note) {
+      note.textContent = `trunk ${(tree.trunk || []).join(" · ")} · coupling `
+        + `${Math.round((tree.bridge_coupling || 0) * 100)}% · canopy ${tree.canopy || "—"}`
+        + ` · etched ${fmt(tree.trunk_etch || 0)} · kept through forgetting ${fmt(tree.trunk_preserved || 0)}`;
+    }
+  }
+
+  /* ------------------------------------------------- where it is standing
+   * The world the seed actually lives in: a room with temperature, a handful
+   * of things with mass and moisture, and three channels coming back in. The
+   * grid below is the whole of what its eyes receive.
+   */
+  function bar(label, value, text) {
+    const row = document.createElement("div");
+    row.className = "sim-bar";
+    const name = document.createElement("span");
+    name.textContent = label;
+    const track = document.createElement("i");
+    const fill = document.createElement("b");
+    fill.style.width = Math.max(0, Math.min(1, Number(value) || 0)) * 100 + "%";
+    track.append(fill);
+    const num = document.createElement("em");
+    num.textContent = text;
+    row.append(name, track, num);
+    return row;
+  }
+
+  function renderSim(sim) {
+    if (!sim) return;
+    $("#sim-chip").textContent = sim.name || sim.location || "home";
+    $("#sim-blurb").textContent = `${sim.blurb || ""} · ${Math.round(sim.temp)}°C · light ${Math.round((sim.light || 0) * 100)}% · echo ${Math.round((sim.echo || 0) * 100)}%`;
+
+    const rooms = $("#sim-rooms");
+    const key = (sim.locations || []).map((r) => [r.id, r.unlocked, r.current]).flat();
+    if (changed("sim-rooms", key)) {
+      rooms.innerHTML = "";
+      for (const r of sim.locations || []) {
+        const li = document.createElement("li");
+        li.className = "world-region" + (r.unlocked ? "" : " locked") + (r.current ? " home" : "");
+        const b = document.createElement("b");
+        b.textContent = r.unlocked ? r.name : "🔒 " + r.name;
+        const m = document.createElement("span");
+        m.className = "muted small";
+        m.textContent = r.unlocked ? r.blurb : `opens in stage ${r.stage + 1}`;
+        li.append(b, m);
+        rooms.append(li);
+      }
+    }
+
+    const things = $("#sim-things");
+    const tkey = (sim.things || []).map((t) => [t.kind, t.temp, t.moisture, t.wear, t.growth]);
+    if (changed("sim-things", tkey)) {
+      things.innerHTML = "";
+      for (const t of sim.things || []) {
+        const row = document.createElement("div");
+        row.className = "sim-thing";
+        const name = document.createElement("b");
+        name.textContent = t.kind;
+        const temp = document.createElement("span");
+        temp.className = "muted";
+        temp.textContent = `${Math.round(t.temp)}°C`;
+        const wet = document.createElement("span");
+        wet.className = "muted";
+        wet.textContent = `wet ${Math.round(t.moisture * 100)}%`;
+        const life = document.createElement("span");
+        life.className = "muted";
+        life.textContent = t.growth > 0.001 ? `grown ${Math.round(t.growth * 100)}%`
+          : t.built > 0.001 ? `made ${Math.round(t.built * 100)}%`
+          : t.wear > 0.001 ? `worn ${Math.round(t.wear * 100)}%` : `used ${t.uses}×`;
+        row.append(name, temp, wet, life);
+        things.append(row);
+      }
+    }
+
+    const eyes = $("#sim-eyes");
+    const v = sim.vision || {};
+    if (eyes && (v.cell || []).length === 12) {
+      const g = eyes.getContext("2d");
+      const cw = eyes.width / 4;
+      const ch = eyes.height / 3;
+      g.fillStyle = "#05070b";
+      g.fillRect(0, 0, eyes.width, eyes.height);
+      for (let i = 0; i < 12; i++) {
+        const lum = Math.max(0, Math.min(1, v.cell[i] || 0));
+        const edge = Math.max(0, Math.min(1, (v.edge || [])[i] || 0));
+        const x = (i % 4) * cw;
+        const y = Math.floor(i / 4) * ch;
+        const shade = Math.round(18 + lum * 210);
+        g.fillStyle = `rgb(${shade},${Math.round(shade * 0.96)},${Math.round(shade * 0.84)})`;
+        g.fillRect(x + 1, y + 1, cw - 2, ch - 2);
+        if (edge > 0.05) {
+          g.strokeStyle = `rgba(120,220,255,${Math.min(0.85, edge)})`;
+          g.lineWidth = 1;
+          g.strokeRect(x + 1.5, y + 1.5, cw - 3, ch - 3);
+        }
+      }
+      $("#sim-eyes-note").textContent =
+        `motion ${Math.round((v.motion || 0) * 100)}% · salience ${Math.round((v.salience || 0) * 100)}%`;
+    }
+
+    const ears = $("#sim-ears");
+    if (ears) {
+      ears.innerHTML = "";
+      const vo = sim.voice || {};
+      ears.append(
+        bar("room tone", Math.min(1, (vo.hz || sim.hz || 0) / 400), `${Math.round(vo.hz || sim.hz || 0)} Hz`),
+        bar("activity", sim.activity || 0, Math.round((sim.activity || 0) * 100) + "%"),
+        bar("echo", vo.echo ?? sim.echo ?? 0, Math.round((vo.echo ?? sim.echo ?? 0) * 100) + "%"),
+      );
+    }
+
+    const hands = $("#sim-hands");
+    if (hands) {
+      hands.innerHTML = "";
+      const t = sim.touch || {};
+      if (t.name) {
+        hands.append(
+          bar("resistance", t.resistance || 0, Math.round((t.resistance || 0) * 100) + "%"),
+          bar("roughness", t.roughness || 0, Math.round((t.roughness || 0) * 100) + "%"),
+          bar("warmth", t.warmth || 0, Math.round((t.warmth || 0) * 100) + "%"),
+          bar("load", t.load || 0, Math.round((t.load || 0) * 100) + "%"),
+        );
+      } else {
+        const d = document.createElement("span");
+        d.className = "muted small";
+        d.textContent = "nothing touched yet";
+        hands.append(d);
+      }
+    }
+
+    const a = sim.action || {};
+    const hasTarget = typeof a.target === "number" && a.target >= 0;
+    $("#sim-act").textContent = a.action
+      ? `${a.action}${hasTarget ? " #" + a.target : ""} · ${a.note || ""} · confidence ${Math.round((a.confidence || 0) * 100)}%`
+      : "no action yet";
+    const c = sim.counts || {};
+    $("#sim-counts").textContent = `${fmt(c.actions || 0)} actions · ${fmt(c.moves || 0)} moves · ${fmt(c.touches || 0)} touches · ${fmt(c.spoken || 0)} words exchanged`;
+
+    const log = $("#sim-log");
+    const lkey = (sim.log || []).map((l) => [l.at, l.action, l.note]);
+    if (changed("sim-log", lkey)) {
+      log.innerHTML = "";
+      for (const l of (sim.log || []).slice().reverse()) {
+        const li = document.createElement("li");
+        const b = document.createElement("b");
+        b.textContent = l.action;
+        const span = document.createElement("span");
+        span.textContent = `${l.note || ""} · ${Math.round((l.confidence || 0) * 100)}% sure`;
+        li.append(b, span);
+        log.append(li);
+      }
+    }
+  }
+
+  async function liveMoment() {
+    if (!S.id) return;
+    const btn = $("#sim-step");
+    if (btn) btn.disabled = true;
+    try {
+      const r = await post(`/api/seeds/${S.id}/world_sim`, {});
+      if (r.ok) {
+        const lived = r.lived || {};
+        toast(lived.note ? `The seed chose to ${lived.note}.` : "One moment lived.");
+      }
+      await refreshState();
+    } catch (e) {
+      toast(String(e.message || e));
+    } finally {
+      if (btn) btn.disabled = false;
+    }
   }
 
   /* ------------------------------------------------------------- the room
@@ -2360,6 +2555,7 @@
     });
 
     $("#world-visit").onclick = () => visitRegion(null);
+    $("#sim-step").onclick = () => liveMoment();
     $("#world-online").onchange = (e) => toggleWorldOnline(e.target.checked);
     $("#llm-add-btn").onclick = () => {
       const provider = $("#llm-provider").value;

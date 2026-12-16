@@ -549,7 +549,9 @@ static void audio_analyse(sm_brain *b, const int16_t *pcm, int n, int rate, int 
         if (b->meta.curiosity > 1.0f) b->meta.curiosity = 1.0f;
         /* Hearing the companion is what deepens the bond wedge: the more of
          * them there is in the frame, the more the faculty grows. */
-        sm_anchor_strain(b, ANCHOR_BOND, 0.03f + 0.05f * a->match);
+        /* A voice is felt and remembered at once: the bond bridge fires on
+         * both sides, heart and cortex, in the same instant. */
+        sm_bridge_fire(b, ANCHOR_BOND, SM_BRIDGE_BOTH, 0.03f + 0.05f * a->match);
         sm_anchor_strain(b, ANCHOR_SENSORY, 0.02f);
         sm_grow_params(b, 128 + b->meta.params / 500000);
         return;
@@ -825,7 +827,8 @@ int sm_audio_practice(sm_brain *b, int16_t *out, int max_samples, int *rate) {
     if (a->practice_cycles % 3 == 0 && a->coins < 64) coin_acoustic(b, "self practice");
     /* Vocal practice is what deepens expression: the closer the tract gets to
      * the sound it meant, the more the wedge grows. */
-    sm_anchor_strain(b, ANCHOR_EXPRESSION, 0.04f + 0.05f * (1.0f - b->cerebellum.err));
+    sm_bridge_fire(b, ANCHOR_EXPRESSION, SM_BRIDGE_HEART,
+                   0.04f + 0.05f * (1.0f - b->cerebellum.err));
     sm_anchor_integrate(b);
     return o;
 }

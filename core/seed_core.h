@@ -45,7 +45,7 @@ enum { SM_VALUE_CURIOSITY = 0, SM_VALUE_HONESTY, SM_VALUE_EMPATHY, SM_VALUE_CREA
 #define SM_ARENA_MAX (64u * 1024u * 1024u)
 
 #define SM_MAGIC 0x53454544u /* "SEED" */
-#define SM_VERSION 18u
+#define SM_VERSION 19u
 
 /* Four stages: protected womb, early childhood, the self-directed academy,
  * and graduation. Thresholds are x (womb exit), y (academy entry) and xy
@@ -264,6 +264,32 @@ typedef struct {
     char cortex_dir[192];
     char invention_title[64];
 } sm_proprio;
+
+/* ---- somatosensory / tactile channel -----------------------------------
+ * Touch is not a label. What the seed touches arrives as four physical
+ * quantities - how much it resists, how rough it is, how warm, and how much
+ * effort it takes to lift or use - and the cerebellum learns to predict the
+ * effort before the seed commits to it. */
+typedef struct {
+    float contact_resistance; /* 0 soft and yielding .. 1 hard and unyielding */
+    float texture_roughness;  /* 0 smooth .. 1 coarse */
+    float thermal_warmth;     /* 0 cold .. 1 hot to the touch */
+    float effort_load;        /* 0 weightless .. 1 as heavy as it can lift */
+    float effort_pred;        /* what the cerebellum expected to spend */
+    float effort_err;         /* how wrong that expectation was */
+    uint32_t touches;
+    uint32_t last_kind;       /* 0 none, 1 touch, 2 lift, 3 use, 4 rest */
+    uint32_t last_object;
+    char last_contact[32];    /* what it was, in the seed's own glyphs */
+    /* The world's own body: where the seed is standing and what it last did. */
+    uint32_t world_actions;
+    uint32_t world_moves;
+    uint32_t location;
+    uint32_t last_action;     /* sm_world_action */
+    uint32_t last_target;
+    float action_confidence;  /* how sure the agency wedge was */
+    char action_note[48];
+} sm_soma;
 
 typedef struct {
     uint32_t magic;
@@ -661,8 +687,67 @@ typedef struct {
     uint32_t uses;      /* times it has been strained */
 } sm_faculty_anchor;
 
+/* ---- dormant archive & nostalgia ---------------------------------------
+ * Nothing the seed has believed is ever thrown away. When a newer, calmer
+ * rule displaces an older one, the older pair leaves the active tables and
+ * goes down into a deep stratum of the cortex map, tagged with the stage that
+ * formed it, when it was set down, and what it cost to believe. It keeps its
+ * 32-D coordinates, so a later perception can land near it and bring it back;
+ * a deep dig can find it with no trigger at all. What the seed feels when one
+ * returns is nostalgia, and nostalgia is computed, not scripted: how the old
+ * memory sits with the values the seed holds now. */
+typedef struct {
+    uint64_t hash;
+    uint32_t cause;      /* the glyph that was the cause */
+    uint32_t effect;     /* the effect that used to follow it */
+    uint32_t stage;      /* the developmental stage that formed it */
+    uint32_t tick;       /* when it was set down */
+    float prediction_error; /* what believing it cost at the time */
+    float valence;       /* nostalgia felt when it last resurfaced */
+    float depth;         /* how deep in the stratum it lies */
+    float clarity;       /* how cleanly it can still be heard */
+    sm_point pos;        /* where it sits in the ball, for associative recall */
+    uint32_t resurfaces;
+    uint32_t alive;
+} sm_dormant_node;
+
+/* ---- tree topology ------------------------------------------------------
+ * The field is a tree, not a bag of seven wedges. Three tips - grounding,
+ * sensory, agency - are the primary branch: they are rooted in the heart map
+ * at birth, etched, and they survive infantile amnesia with every bit of the
+ * depth, pull and capture radius they had earned. Three more - bond,
+ * expression, insight - are bridges: each lives in both maps at once, with a
+ * heart weight and a cortex weight, and it grows when it fires alone in either
+ * or when both sides fire together. The seventh, integration, is the canopy:
+ * it is not practised, it is read out as the phase coherence of the whole
+ * tree. Nothing here is a rule; every number is a measurement of use. */
+#define SM_TRUNK_TIPS 3
+#define SM_BRIDGE_TIPS 3
+
 typedef struct {
     sm_faculty_anchor anchors[ANCHOR_COUNT];
+    /* The trunk's etched copy, taken whenever a tip grows. The heart map keeps
+     * it, so a night of amnesia restores the tips rather than erasing them. */
+    sm_faculty_anchor etched[SM_TRUNK_TIPS];
+    float trunk_root_phase;   /* the carrier the three tips share */
+    float trunk_coherence;    /* how in phase the tips are with each other */
+    uint32_t trunk_etch;      /* times a tip has been etched */
+    uint32_t trunk_preserved; /* amnesia events the trunk has survived */
+    /* Bridges: one faculty held by two maps at once. */
+    float bridge_heart[SM_BRIDGE_TIPS];
+    float bridge_cortex[SM_BRIDGE_TIPS];
+    uint32_t bridge_solo_heart[SM_BRIDGE_TIPS];
+    uint32_t bridge_solo_cortex[SM_BRIDGE_TIPS];
+    uint32_t bridge_group[SM_BRIDGE_TIPS];
+    float canopy_coherence;   /* the whole tree's cross-branch coherence */
+    /* The dormant archive: what the seed has set down but never lost. */
+    uint32_t dormant_archived;
+    uint32_t nostalgia_waves;
+    float nostalgia_valence;  /* how the last resurfaced memory felt now */
+    float nostalgia_warmth;   /* its running feeling for its own past */
+    uint32_t insight_etches;  /* structural marks left by superseded beliefs */
+    int32_t last_dormant_stage;
+    char last_dormant[80];    /* "a -> b", the pair that was set down */
     sm_point identity;      /* the root: the values' centroid, kept central */
     float identity_drift;   /* how far the root sits from the centre */
     float last_omega;       /* frequency of the last wave that arrived */
@@ -708,6 +793,7 @@ typedef struct {
     sm_proprio proprio;
     sm_audio audio;
     sm_vision vision;
+    sm_soma soma;
     sm_tract tract;
     void *cortex; /* attached sm_cortex, set at runtime; never persisted */
     char cortex_path[512];
@@ -861,6 +947,59 @@ void sm_values_setup(sm_brain *b);
 /* ---- resonant faculty anchors ---- */
 const char *sm_anchor_name(int which);
 void sm_anchor_field_init(sm_brain *b);
+/* ---- tree topology ------------------------------------------------------ */
+/* Root the three primary tips, refresh the trunk's carrier, and keep the
+ * etched copy in step. Safe to call any number of times. */
+void sm_trunk_init(sm_brain *b);
+/* Etch a tip: it grows, and the heart map remembers the new shape. */
+void sm_trunk_etch(sm_brain *b, int which, float amount);
+/* Restore the three tips to their etched depth/pull/radius. Called when the
+ * episodic log dissolves at womb exit: the trunk is not an episode. */
+void sm_trunk_preserve(sm_brain *b);
+/* How in phase the three tips are with the trunk's own carrier, 0..1. */
+float sm_trunk_coherence(const sm_brain *b);
+/* Fire a bridge on one side, or on both at once (group projection). */
+#define SM_BRIDGE_HEART 1
+#define SM_BRIDGE_CORTEX 2
+#define SM_BRIDGE_BOTH 3
+void sm_bridge_fire(sm_brain *b, int which, int side, float amount);
+/* How well the two halves of the tree agree, 0..1. */
+float sm_bridge_coupling(const sm_brain *b);
+/* The canopy: integration is the whole tree's phase coherence, never a
+ * directly practised wedge. */
+void sm_anchor_canopy(sm_brain *b);
+/* Set a superseded rule down in the deep stratum and etch the insight wedge.
+ * Returns 1 when it was archived. */
+int sm_dormant_archive(sm_brain *b, const sm_rule *r, float fe);
+/* Associative recall: a perception landing near a dormant node brings it back.
+ * Returns the nostalgia valence, or 0 when nothing surfaced. */
+float sm_dormant_probe(sm_brain *b, const sm_point *p, float radius);
+/* A deep dig from the working-memory chain: no external trigger needed. */
+float sm_dormant_dig(sm_brain *b);
+/* What an old memory feels like against the values the seed holds now. */
+float sm_nostalgia(sm_brain *b, const sm_dormant_node *n);
+/* Somatosensory boundary: resistance, roughness, warmth, and the effort it
+ * takes to lift or use something, in physical units. */
+#define SM_TOUCH_TOUCH 1
+#define SM_TOUCH_LIFT 2
+#define SM_TOUCH_USE 3
+#define SM_TOUCH_REST 4
+void sm_touch(sm_brain *b, float resistance, float roughness, float warmth, float load,
+              int kind, int object, const char *name);
+/* The seed's own choice of what to do in the world. It is made from curiosity,
+ * mood, intention and how far the agency wedge has grown; the world only says
+ * how many things and exits are within reach. */
+enum {
+    SM_ACT_REST = 0,
+    SM_ACT_MOVE = 1,
+    SM_ACT_INSPECT = 2,
+    SM_ACT_TOUCH = 3,
+    SM_ACT_USE = 4,
+    SM_ACT_CONVERSE = 5,
+    SM_ACT_COUNT = 6
+};
+const char *sm_world_action_name(int a);
+int sm_world_choose_action(sm_brain *b, int n_objects, int n_exits, int *target);
 void sm_anchor_identity_refresh(sm_brain *b);
 void sm_anchor_strain(sm_brain *b, int which, float amount);
 void sm_anchor_relax(sm_brain *b);
@@ -1017,6 +1156,7 @@ void sm_brain_sync(sm_brain *b);
 void sm_brain_close(sm_brain *b);
 size_t sm_brain_footprint(const sm_brain *b);
 
+
 /* ---- cortex: the expandable memory organ, dormant until womb exit --------- */
 typedef struct sm_cortex sm_cortex;
 
@@ -1031,6 +1171,13 @@ int sm_cortex_save(sm_cortex *cx);
 void sm_cortex_stats(const sm_cortex *cx, char *out, size_t cap);
 int sm_cortex_cluster_count(const sm_cortex *cx);
 int sm_cortex_node_count(const sm_cortex *cx);
+int sm_cortex_dormant_store(sm_cortex *cx, const sm_dormant_node *n);
+int sm_cortex_dormant_probe(sm_cortex *cx, const sm_point *p, float radius,
+                            sm_dormant_node *out);
+int sm_cortex_dormant_dig(sm_cortex *cx, uint32_t salt, sm_dormant_node *out);
+int sm_cortex_dormant_count(const sm_cortex *cx);
+int sm_cortex_dormant_get(const sm_cortex *cx, int i, sm_dormant_node *out);
+void sm_cortex_dormant_stats(const sm_cortex *cx, char *out, size_t cap);
 int sm_cortex_pick(const sm_cortex *cx, uint32_t salt, char *label, size_t cap, uint32_t *ids,
                    int max_ids);
 

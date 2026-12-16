@@ -137,6 +137,13 @@
           <canvas id="radar" width="320" height="240"></canvas>
           <ul id="anchors" class="anchors"></ul>
           <div class="muted small" id="anchor-note">Seven resonant wedges, each on its own orbit.</div>
+          <div class="tree-strip">
+            <div class="tree-head">
+              <label>one tree</label>
+              <span class="muted small" id="tree-note">trunk, bridges, canopy</span>
+            </div>
+            <div class="sim-bars" id="tree-bars"></div>
+          </div>
         </div>
 
         <div class="panel">
@@ -234,6 +241,44 @@
               <span>external sources</span>
             </label>
             <span class="muted small" id="world-prosody">no voices heard yet</span>
+          </div>
+        </div>
+
+        <div class="panel span2" id="sim-card">
+          <div class="panel-head">
+            <h3>Where it is standing</h3>
+            <span id="sim-chip" class="chip">home</span>
+          </div>
+          <p class="muted small" id="sim-blurb">A place with weight, warmth and sound. The seed sees it coarsely, hears it as pitch, and feels it through its hands.</p>
+          <div class="sim-body">
+            <div class="sim-map">
+              <ul id="sim-rooms" class="world-regions"></ul>
+              <div class="sim-things" id="sim-things"></div>
+            </div>
+            <div class="sim-senses">
+              <div class="sim-sense">
+                <label>eyes · 4×3 luminance</label>
+                <canvas id="sim-eyes" width="128" height="96"></canvas>
+                <span class="muted small" id="sim-eyes-note">no frame yet</span>
+              </div>
+              <div class="sim-sense">
+                <label>ears · room tone and voices</label>
+                <div class="sim-bars" id="sim-ears"></div>
+              </div>
+              <div class="sim-sense">
+                <label>hands · what touch reports</label>
+                <div class="sim-bars" id="sim-hands"></div>
+              </div>
+            </div>
+          </div>
+          <div class="sim-act">
+            <span id="sim-act" class="muted small">no action yet</span>
+            <span class="muted small" id="sim-counts"></span>
+          </div>
+          <ul id="sim-log" class="sim-log"></ul>
+          <div class="world-foot">
+            <button id="sim-step" class="btn small">Live one moment</button>
+            <span class="muted small">the seed chooses; the world answers</span>
           </div>
         </div>
 

@@ -219,6 +219,70 @@ static const char *stage_name(int stage) {
 /* -------------------------------------------------------------- responses */
 static void put_senses(sm_buf *sb, const sm_brain *b);
 
+/* The tree, the body and the deep stratum: three read-outs of the same mind.
+ * Everything here is measured, nothing is asserted. */
+static void put_tree(sm_buf *sb, const sm_brain *b) {
+    sm_buf_printf(sb,
+                  "\"tree\":{\"trunk\":[\"%s\",\"%s\",\"%s\"],"
+                  "\"trunk_coherence\":%.4f,\"trunk_root_phase\":%.3f,"
+                  "\"trunk_etch\":%u,\"trunk_preserved\":%u,"
+                  "\"bridges\":[",
+                  sm_anchor_name(ANCHOR_GROUNDING), sm_anchor_name(ANCHOR_SENSORY),
+                  sm_anchor_name(ANCHOR_AGENCY), (double)b->field.trunk_coherence,
+                  (double)b->field.trunk_root_phase, b->field.trunk_etch,
+                  b->field.trunk_preserved);
+    {
+        static const int tips[SM_BRIDGE_TIPS] = {ANCHOR_BOND, ANCHOR_EXPRESSION, ANCHOR_INSIGHT};
+        int k;
+        for (k = 0; k < SM_BRIDGE_TIPS; k++)
+            sm_buf_printf(sb,
+                          "%s{\"name\":\"%s\",\"heart\":%.4f,\"cortex\":%.4f,"
+                          "\"solo_heart\":%u,\"solo_cortex\":%u,\"group\":%u}",
+                          k ? "," : "", sm_anchor_name(tips[k]),
+                          (double)b->field.bridge_heart[k],
+                          (double)b->field.bridge_cortex[k],
+                          b->field.bridge_solo_heart[k], b->field.bridge_solo_cortex[k],
+                          b->field.bridge_group[k]);
+    }
+    sm_buf_printf(sb, "],\"bridge_coupling\":%.4f,\"canopy\":\"%s\","
+                      "\"canopy_coherence\":%.4f,\"canopy_depth\":%.4f}",
+                  (double)sm_bridge_coupling(b), sm_anchor_name(ANCHOR_INTEGRATION),
+                  (double)b->field.canopy_coherence,
+                  (double)b->field.anchors[ANCHOR_INTEGRATION].depth);
+    {
+        const sm_soma *so = &b->soma;
+        sm_buf_printf(sb,
+                      ",\"soma\":{\"resistance\":%.4f,\"roughness\":%.4f,"
+                      "\"warmth\":%.4f,\"load\":%.4f,\"effort_pred\":%.4f,"
+                      "\"effort_err\":%.4f,\"touches\":%u,\"kind\":%u,"
+                      "\"object\":%u,\"actions\":%u,\"moves\":%u,"
+                      "\"last_action\":\"%s\",\"target\":%d,"
+                      "\"confidence\":%.3f,\"contact\":",
+                      (double)so->contact_resistance, (double)so->texture_roughness,
+                      (double)so->thermal_warmth, (double)so->effort_load,
+                      (double)so->effort_pred, (double)so->effort_err, so->touches,
+                      so->last_kind, so->last_object, so->world_actions, so->world_moves,
+                      sm_world_action_name((int)so->last_action), (int)so->last_target,
+                      (double)so->action_confidence);
+        json_escape(sb, so->last_contact);
+        sm_buf_puts(sb, "}");
+    }
+    {
+        char dstats[160];
+        sm_cortex_dormant_stats((const sm_cortex *)b->cortex, dstats, sizeof(dstats));
+        sm_buf_printf(sb,
+                      ",\"archive\":{\"dormant\":%s,\"archived\":%u,"
+                      "\"insight_etches\":%u,\"nostalgia_waves\":%u,"
+                      "\"nostalgia\":%.4f,\"nostalgia_warmth\":%.4f,"
+                      "\"last_stage\":%d,\"last\":",
+                      dstats, b->field.dormant_archived, b->field.insight_etches,
+                      b->field.nostalgia_waves, (double)b->field.nostalgia_valence,
+                      (double)b->field.nostalgia_warmth, (int)b->field.last_dormant_stage);
+        json_escape(sb, b->field.last_dormant);
+        sm_buf_puts(sb, "}");
+    }
+}
+
 static void put_state_fields(sm_buf *sb, const sm_brain *b) {
     sm_buf_printf(sb,
                   "\"stage\":%u,\"stage_name\":\"%s\",\"params\":%llu,\"x_params\":%llu,"
@@ -354,7 +418,8 @@ static void put_state_fields(sm_buf *sb, const sm_brain *b) {
                       (double)fa->radius, (double)fa->clarity, (double)fa->strain,
                       fa->captured, fa->uses, (double)fa->phase);
     }
-    sm_buf_puts(sb, "]}");
+    sm_buf_puts(sb, "]},");
+    put_tree(sb, b);
 }
 
 static void put_result_fields(sm_buf *sb, const sm_result *r) {
@@ -773,6 +838,80 @@ static void cmd_anchors(sm_buf *sb, sm_brain *b) {
         for (d = 0; d < SM_DIM; d++)
             sm_buf_printf(sb, "%s%.4f", d ? "," : "", (double)fa->pos.p[d]);
         sm_buf_puts(sb, "]}");
+    }
+    sm_buf_puts(sb, "],");
+    put_tree(sb, b);
+    sm_buf_puts(sb, "}");
+}
+
+/* The world's body reports a contact: four physical quantities, nothing else. */
+static void cmd_touch(sm_buf *sb, sm_brain *b, const char *line) {
+    double res = 0.5, rough = 0.5, warm = 0.5, load = 0.2, kind = 1, obj = 0;
+    char name[40];
+    json_get_num(line, "resistance", &res);
+    json_get_num(line, "roughness", &rough);
+    json_get_num(line, "warmth", &warm);
+    json_get_num(line, "load", &load);
+    json_get_num(line, "kind", &kind);
+    json_get_num(line, "object", &obj);
+    if (!json_get_str(line, "name", name, sizeof(name))) name[0] = '\0';
+    sm_touch(b, (float)res, (float)rough, (float)warm, (float)load, (int)kind, (int)obj, name);
+    sm_buf_printf(sb, "{\"ok\":true,\"touches\":%u,\"effort_err\":%.4f,",
+                  b->soma.touches, (double)b->soma.effort_err);
+    put_tree(sb, b);
+    sm_buf_puts(sb, "}");
+}
+
+/* What the seed decides to do next, given only what is within reach. */
+static void cmd_world_action(sm_buf *sb, sm_brain *b, const char *line) {
+    double nobj = 0, nexits = 0;
+    int target = -1, act;
+    json_get_num(line, "objects", &nobj);
+    json_get_num(line, "exits", &nexits);
+    act = sm_world_choose_action(b, (int)nobj, (int)nexits, &target);
+    sm_buf_printf(sb, "{\"ok\":true,\"action\":\"%s\",\"action_id\":%d,"
+                      "\"target\":%d,\"confidence\":%.3f,",
+                  sm_world_action_name(act), act, target,
+                  (double)b->soma.action_confidence);
+    put_tree(sb, b);
+    sm_buf_puts(sb, "}");
+}
+
+/* What the seed has set down, and what it felt when any of it came back. */
+static void cmd_archive(sm_buf *sb, sm_brain *b, int limit) {
+    char dstats[160];
+    int i, shown = 0;
+    sm_cortex_dormant_stats((const sm_cortex *)b->cortex, dstats, sizeof(dstats));
+    sm_buf_printf(sb, "{\"ok\":true,\"nearest\":%.4f,\"stats\":%s,\"insight_etches\":%u,"
+                      "\"nostalgia_waves\":%u,\"nostalgia\":%.4f,"
+                      "\"nostalgia_warmth\":%.4f,\"last_stage\":%d,\"last\":",
+                  (double)sm_cortex_dormant_distance((const sm_cortex *)b->cortex,
+                                                    (const sm_point *)b->pattern),
+                  dstats, b->field.insight_etches, b->field.nostalgia_waves,
+                  (double)b->field.nostalgia_valence, (double)b->field.nostalgia_warmth,
+                  (int)b->field.last_dormant_stage);
+    json_escape(sb, b->field.last_dormant);
+    sm_buf_puts(sb, ",\"list\":[");
+    if (limit < 0) limit = 0;
+    if (limit > 64) limit = 64;
+    for (i = 0; i < limit; i++) {
+        sm_dormant_node n;
+        if (sm_cortex_dormant_get((const sm_cortex *)b->cortex, i, &n) < 0) break;
+        if (sb->len + 512 >= sb->cap) break;
+        sm_buf_printf(sb, "%s{\"stage\":%u,\"tick\":%u,\"error\":%.4f,"
+                          "\"valence\":%.4f,\"depth\":%.4f,\"clarity\":%.4f,"
+                          "\"resurfaces\":%u,\"cause\":",
+                      shown ? "," : "", n.stage, n.tick, (double)n.prediction_error,
+                      (double)n.valence, (double)n.depth, (double)n.clarity, n.resurfaces);
+        json_escape(sb, n.cause < b->meta.lex_count ? b->lex[n.cause].glyph : "?");
+        sm_buf_puts(sb, ",\"effect\":");
+        json_escape(sb, n.effect < b->meta.lex_count ? b->lex[n.effect].glyph : "?");
+        sm_buf_puts(sb, ",\"cause_gloss\":");
+        json_escape(sb, n.cause < b->meta.lex_count ? b->lex[n.cause].gloss : "");
+        sm_buf_puts(sb, ",\"effect_gloss\":");
+        json_escape(sb, n.effect < b->meta.lex_count ? b->lex[n.effect].gloss : "");
+        sm_buf_puts(sb, "}");
+        shown++;
     }
     sm_buf_puts(sb, "]}");
 }
@@ -1260,6 +1399,9 @@ static void cmd_vision(sm_buf *sb, sm_brain *b, const char *line) {
             b->vision.stranger_frames = 0;
             b->vision.hold = 0;
             b->proprio.stranger = 0;
+            /* Recognition is felt at once: the seed does not spend the next
+             * few seconds still afraid of a face it has just recognised. */
+            sm_social_update(b);
         }
     }
     b->proprio.vision_spike = (b->vision.salience > 0.35f) ? 1u : 0u;
@@ -1402,6 +1544,14 @@ static int serve(sm_brain *b) {
             cmd_toy(&sb, b);
         } else if (!strcmp(cmd, "anchors")) {
             cmd_anchors(&sb, b);
+        } else if (!strcmp(cmd, "touch")) {
+            cmd_touch(&sb, b, line);
+        } else if (!strcmp(cmd, "world_action")) {
+            cmd_world_action(&sb, b, line);
+        } else if (!strcmp(cmd, "archive")) {
+            double lim = 12;
+            json_get_num(line, "limit", &lim);
+            cmd_archive(&sb, b, (int)lim);
         } else if (!strcmp(cmd, "lexicon")) {
             double lim = 60;
             json_get_num(line, "limit", &lim);

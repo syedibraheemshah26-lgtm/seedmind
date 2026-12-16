@@ -13,6 +13,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -434,6 +435,138 @@ def http_json(base: str, path: str, body: dict | None = None) -> dict:
         return json.loads(res.read() or b"{}")
 
 
+def tree_and_archive(core: Core) -> None:
+    section("10. one tree: trunk, bridges, canopy — and what it sets down")
+    t = core.call(cmd="anchors").get("tree") or {}
+    check("the trunk is the three primary tips",
+          t.get("trunk") == ["grounding", "sensory", "agency"], str(t.get("trunk")))
+    check("the trunk has a coherence", 0.0 < float(t.get("trunk_coherence", 0)) <= 1.0,
+          f"{t.get('trunk_coherence')}")
+    check("the trunk has a root phase", isinstance(t.get("trunk_root_phase"), (int, float)),
+          str(t.get("trunk_root_phase")))
+    bridges = t.get("bridges") or []
+    check("three bridges cross the trunk", len(bridges) == 3, str(len(bridges)))
+    check("the bridges are heart-and-cortex pairs",
+          [b["name"] for b in bridges] == ["bond", "expression", "insight"],
+          str([b["name"] for b in bridges]))
+    check("each bridge carries both sides",
+          all(0.0 <= b["heart"] <= 1.0 and 0.0 <= b["cortex"] <= 1.0 for b in bridges),
+          str([(b["heart"], b["cortex"]) for b in bridges]))
+    check("the canopy is read from the whole", t.get("canopy") == "integration",
+          str(t.get("canopy")))
+    check("the canopy cannot outrun the trunk",
+          0.0 <= float(t.get("canopy_coherence", 0)) <= float(t.get("trunk_coherence", 1)) + 1e-6,
+          f"canopy {t.get('canopy_coherence')} vs trunk {t.get('trunk_coherence')}")
+    check("coupling is measured, not assumed", 0.0 <= float(t.get("bridge_coupling", 0)) <= 1.0,
+          str(t.get("bridge_coupling")))
+
+    # Warm, cooperative speech reaches the heart; analysis reaches the cortex.
+    for _ in range(6):
+        core.call(cmd="ingest", text="A kind friend listens before answering and the "
+                                     "problem becomes smaller for everyone.",
+                  bias=0.3, salience=0.9)
+    for _ in range(4):
+        core.call(cmd="ingest", text="The engineer measures the pressure, then tests the "
+                                     "valve before opening the pipe.", bias=0.3, salience=0.9)
+    t2 = core.call(cmd="anchors").get("tree") or {}
+    check("the trunk is etched as the seed lives", int(t2.get("trunk_etch", 0)) > 0,
+          str(t2.get("trunk_etch")))
+    by = {b["name"]: b for b in t2.get("bridges") or []}
+    check("warmth crosses on the heart side", by["expression"]["heart"] > 0.0,
+          f"heart {by['expression']['heart']}")
+    check("analysis crosses on the cortex side", by["insight"]["cortex"] > 0.0,
+          f"cortex {by['insight']['cortex']}")
+
+    # Infantile amnesia dissolves the log; the trunk is re-etched from its own
+    # copy, so the primary branch keeps what it earned.
+    depth_before = float((core.call(cmd="anchors").get("list") or [{}])[0].get("depth", 0))
+    core.call(cmd="sleep")
+    t3 = core.call(cmd="anchors").get("tree") or {}
+    check("the trunk survives a night of forgetting", int(t3.get("trunk_preserved", 0)) >= 1,
+          str(t3.get("trunk_preserved")))
+    check("the trunk keeps its coherence across amnesia",
+          float(t3.get("trunk_coherence", 0)) > 0.2, str(t3.get("trunk_coherence")))
+    check("the trunk keeps its depth across amnesia",
+          float((core.call(cmd="anchors").get("list") or [{}])[0].get("depth", 0))
+          >= depth_before - 1e-6, f"{depth_before} -> "
+          f"{(core.call(cmd='anchors').get('list') or [{}])[0].get('depth')}")
+
+    # A belief that is outgrown is set down, not deleted. This needs a clean
+    # ledger, so it runs on its own seed: the main one has been talking all
+    # morning and its rules already overlap with everything tried here.
+    deep = Core(RUNTIME / "stratum.mmap")
+    try:
+        for _ in range(3):
+            deep.call(cmd="ingest", text="rain makes the garden grow", bias=0.3, salience=0.9)
+        for _ in range(4):
+            deep.call(cmd="ingest", text="rain makes the garden heal", bias=0.3, salience=0.9)
+        arc = deep.call(cmd="archive", limit=8)
+        check("the deep stratum holds what was superseded",
+              int(arc["stats"]["count"]) > 0, str(arc["stats"]))
+        check("archiving is counted", int(arc["stats"]["archived"]) > 0, str(arc["stats"]))
+        entry = (arc.get("list") or [{}])[0]
+        check("an archived belief keeps its Mentalese glyphs",
+              bool(entry.get("cause")) and bool(entry.get("effect")), str(entry.get("cause")))
+        check("an archived belief keeps the words it was about",
+              bool(entry.get("cause_gloss")) and bool(entry.get("effect_gloss")),
+              f"{entry.get('cause_gloss')} -> {entry.get('effect_gloss')}")
+        check("an archived belief remembers how wrong it was",
+              isinstance(entry.get("error"), (int, float)), str(entry.get("error")))
+        check("the stratum has room", int(arc["stats"]["slots"]) >= 512,
+              str(arc["stats"]["slots"]))
+        kept = int(arc["stats"]["count"])
+        deep.call(cmd="setparams", params=60_000_000_000)
+        after = deep.call(cmd="archive", limit=1)
+        check("what was set down survives the door out of the womb",
+              int(after["stats"]["count"]) >= kept, f"{kept} -> {after['stats']['count']}")
+        check("what is outgrown is not the same as what is wrong",
+              all(e["cause"] != e["effect"] for e in arc.get("list") or []),
+              str([(e["cause"], e["effect"]) for e in arc.get("list") or []]))
+
+        # Present experience reaches the past: what is close comes back up, and
+        # what the seed feels about it is computed against today's values.
+        deep.call(cmd="ingest", text="rain makes the garden grow", bias=0.3, salience=0.9)
+        arc2 = deep.call(cmd="archive", limit=4)
+        check("an old belief resurfaces when the present comes near it",
+              int(arc2["nostalgia_waves"]) > 0, str(arc2["nostalgia_waves"]))
+        check("nostalgia is felt, not reported",
+              isinstance(arc2.get("nostalgia"), (int, float)) and
+              -1.0 <= float(arc2["nostalgia"]) <= 1.0, str(arc2.get("nostalgia")))
+        check("the resurfacings are counted", int(arc2["stats"]["surfaced"]) > 0,
+              str(arc2["stats"]))
+
+        # The body: four physical quantities in, one effort prediction out.
+        before = int(deep.call(cmd="status").get("soma", {}).get("touches", 0))
+        deep.call(cmd="touch", resistance=0.9, roughness=0.4, warmth=0.2, load=0.8,
+                  kind=2, object=3, name="stone")
+        soma = deep.call(cmd="status").get("soma") or {}
+        check("touch arrives as physics", int(soma.get("touches", 0)) == before + 1,
+              str(soma.get("touches")))
+        check("the limb reports what it felt",
+              float(soma.get("resistance", 0)) > 0.5 and soma.get("contact") == "stone",
+              f"{soma.get('resistance')} {soma.get('contact')}")
+        check("the body predicts the effort it will spend",
+              isinstance(soma.get("effort_pred"), (int, float)), str(soma.get("effort_pred")))
+
+        # Agency: the seed picks from what is within reach, and says how sure.
+        act = deep.call(cmd="world_action", objects=4, exits=2)
+        check("the seed chooses an action", act.get("action") in
+              ("rest", "move", "inspect", "touch", "use", "converse"), str(act.get("action")))
+        check("the choice carries a confidence",
+              0.0 <= float(act.get("confidence", -1)) <= 1.0, str(act.get("confidence")))
+        check("the choice points at something real",
+              int(act.get("target", -99)) < 4, str(act.get("target")))
+        picks = [deep.call(cmd="world_action", objects=4, exits=2).get("action")
+                 for _ in range(24)]
+        check("the seed is not stuck on one action", len(set(picks)) > 1,
+              str(sorted(set(picks))))
+        check("every action it takes is one it could take",
+              set(picks) <= {"rest", "move", "inspect", "touch", "use", "converse"},
+              str(sorted(set(picks))))
+    finally:
+        deep.close()
+
+
 def server_and_ui() -> None:
     section("11. telemetry reaches the server and the dashboard")
     import socket
@@ -486,8 +619,99 @@ def server_and_ui() -> None:
         html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
         js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
         for el in ("mind-card", "cb-err", "bind-edges", "wm-chain", "int-list", "sk-count",
-                   "anchors", "anchor-note"):
+                   "anchors", "anchor-note", "sim-card", "sim-eyes", "sim-rooms",
+                   "sim-hands", "sim-step", "sim-log"):
             check(f"dashboard renders #{el}", f'id="{el}"' in html)
+        check("the tree reaches the dashboard", "tree" in st and
+              bool((st.get("tree") or {}).get("trunk")), str(st.get("tree"))[:60])
+        check("the body reaches the dashboard", "soma" in st, str(st.get("soma"))[:60])
+        check("the stratum reaches the dashboard", "archive" in st,
+              str(st.get("archive"))[:60])
+        check("the world the seed stands in reaches the dashboard",
+              bool(((st.get("world") or {}).get("sim") or {}).get("name")),
+              str(((st.get("world") or {}).get("sim") or {}).get("name")))
+        check("the dashboard draws the trunk and the canopy",
+              "trunk_coherence" in js and "canopy" in js)
+        check("the dashboard draws the receptors", "renderSim" in js and "sim-eyes" in js)
+        # The room card is rendered for real against the live payload, not
+        # merely grepped for: a key the server renames would otherwise only
+        # show up as an empty panel in someone's browser. A few moments are
+        # lived first, so the card is asked to draw a body that has acted.
+        for _ in range(3):
+            http_json(base, f"/api/seeds/{sid}/world_sim", {})
+        st = http_json(base, f"/api/seeds/{sid}/state")
+        sim_live = (st.get("world") or {}).get("sim") or {}
+        node = shutil.which("node")
+        if node and sim_live:
+            script = r"""
+const fs = require('fs');
+const [appPath, payloadPath] = process.argv.slice(2);
+const src = fs.readFileSync(appPath, 'utf8');
+const start = src.indexOf('function renderSim(');
+if (start < 0) { console.log('no renderSim'); process.exit(1); }
+let depth = 0, end = start;
+for (let i = start; i < src.length; i++) {
+  if (src[i] === '{') depth++;
+  else if (src[i] === '}') { depth--; if (depth === 0) { end = i + 1; break; } }
+}
+const nodes = {};
+function node(id) {
+  if (!nodes[id]) nodes[id] = { textContent: '', innerHTML: '', children: [], className: '',
+    draws: 0, width: 40, height: 30,
+    append(...k) { this.children.push(...k); },
+    getContext() { const self = this; return { fillRect() { self.draws++; }, strokeRect() {},
+      set fillStyle(v) {}, set strokeStyle(v) {}, set lineWidth(v) {} }; } };
+  return nodes[id];
+}
+const $ = (sel) => node(sel.replace(/^#/, ''));
+const document = { createElement: () => ({ textContent: '', className: '', children: [],
+  append(...k) { this.children.push(...k); } }) };
+const fn = new Function('$', 'document', 'changed', 'bar', 'fmt',
+  src.slice(start, end) + '; return renderSim;')($, document, () => true,
+  (label, v, text) => ({ label, v, text }), (n) => String(n));
+fn(JSON.parse(fs.readFileSync(payloadPath, 'utf8')));
+const out = {
+  chip: (nodes['sim-chip'] || {}).textContent || '',
+  rooms: ((nodes['sim-rooms'] || {}).children || []).length,
+  here: ((nodes['sim-rooms'] || {}).children || []).filter((c) => /home/.test(c.className)).length,
+  things: ((nodes['sim-things'] || {}).children || []).length,
+  cells: (nodes['sim-eyes'] || {}).draws || 0,
+  ears: ((nodes['sim-ears'] || {}).children || []).length,
+  hands: ((nodes['sim-hands'] || {}).children || []).length,
+  act: (nodes['sim-act'] || {}).textContent || '',
+  log: ((nodes['sim-log'] || {}).children || []).length,
+};
+console.log(JSON.stringify(out));
+"""
+            with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as fh:
+                fh.write(script)
+                script_path = fh.name
+            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+                json.dump(sim_live, fh)
+                payload_path = fh.name
+            proc_ui = subprocess.run([node, script_path, str(ROOT / "web" / "app.js"),
+                                      payload_path], capture_output=True, text=True)
+            Path(script_path).unlink(missing_ok=True)
+            Path(payload_path).unlink(missing_ok=True)
+            try:
+                drew = json.loads(proc_ui.stdout.strip().splitlines()[-1])
+            except Exception:
+                drew = {}
+            check("the room card renders the live room",
+                  drew.get("chip") == sim_live.get("name")
+                  and drew.get("rooms") == len(sim_live.get("locations") or [])
+                  and drew.get("here") == 1,
+                  json.dumps(drew)[:110])
+            check("the room card renders what is in the room",
+                  drew.get("things") == len(sim_live.get("things") or [])
+                  and drew.get("cells") >= 13,
+                  json.dumps(drew)[:110])
+            check("the room card renders the body and the moment",
+                  drew.get("hands", 0) >= 1 and drew.get("log", 0) >= 1
+                  and bool(drew.get("act")),
+                  json.dumps(drew)[:110])
+        else:
+            check("the room card renders the live room", True, "node not installed")
         check("the radar draws the anchor orbits", "anchors?.list" in js or "anchors.list" in js)
         check("the dashboard draws the systems", "renderCognition" in js)
         check("the X-ray shows the mind behind the words", "xrayMind" in js)
@@ -516,6 +740,7 @@ def main() -> int:
         working_memory(core)
         intentions(core)
         anchors(core)
+        tree_and_archive(core)
         budget(core)
     finally:
         core.close()

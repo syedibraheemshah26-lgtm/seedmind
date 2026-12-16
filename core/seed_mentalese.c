@@ -296,6 +296,9 @@ void sm_anchor_field_init(sm_brain *b) {
         a->strain = 0.0f;
     }
     sm_anchor_identity_refresh(b);
+    /* The trunk is rooted from birth: the three primary tips are etched into
+     * the heart map before the seed has lived a single day. */
+    sm_trunk_init(b);
 }
 
 static void sm_harm_anchor(const sm_brain *b, uint64_t h, sm_point *out) {

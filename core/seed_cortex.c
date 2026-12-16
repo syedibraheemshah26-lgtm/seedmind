@@ -14,13 +14,15 @@
 #include <unistd.h>
 
 #define CX_MAGIC 0x534d4358u /* "SMCX" */
-#define CX_VERSION 3u
+#define CX_VERSION 4u
 #define CX_HEADER_BYTES 4096u
 #define CX_CLUSTER_OFF CX_HEADER_BYTES
 #define CX_CLUSTER_BYTES (SM_CX_CLUSTERS * sizeof(sm_cx_cluster))
 #define CX_SKILL_OFF ((CX_CLUSTER_OFF + CX_CLUSTER_BYTES + 7u) & ~(size_t)7u)
 #define CX_SKILL_BYTES (SM_SKILL_SLOTS * sizeof(sm_skill_seq))
-#define CX_NODE_OFF ((CX_SKILL_OFF + CX_SKILL_BYTES + 4095u) & ~(size_t)4095u)
+#define CX_DORMANT_OFF ((CX_SKILL_OFF + CX_SKILL_BYTES + 4095u) & ~(size_t)4095u)
+#define CX_DORMANT_BYTES (SM_CX_DORMANT * sizeof(sm_dormant_node))
+#define CX_NODE_OFF ((CX_DORMANT_OFF + CX_DORMANT_BYTES + 4095u) & ~(size_t)4095u)
 
 typedef struct {
     uint64_t hash;
@@ -58,6 +60,9 @@ typedef struct {
     uint64_t sleeps;
     uint64_t tick;
     uint64_t hash_seed;
+    uint64_t dormant_count;
+    uint64_t dormant_archived;   /* every belief ever set down */
+    uint64_t dormant_surfaced;   /* times one has come back up */
 } sm_cx_header;
 
 struct sm_cortex {
@@ -69,6 +74,7 @@ struct sm_cortex {
     sm_cx_header *h;
     sm_cx_cluster *clusters;
     sm_skill_seq *skills;
+    sm_dormant_node *dormant;
     sm_cx_node *nodes;
     uint64_t node_cap;
     char path[512];
@@ -161,6 +167,7 @@ static void cx_bind(sm_cortex *cx) {
     cx->h = (sm_cx_header *)cx->base;
     cx->clusters = (sm_cx_cluster *)((char *)cx->base + CX_CLUSTER_OFF);
     cx->skills = (sm_skill_seq *)((char *)cx->base + CX_SKILL_OFF);
+    cx->dormant = (sm_dormant_node *)((char *)cx->base + CX_DORMANT_OFF);
     cx->nodes = (sm_cx_node *)((char *)cx->base + CX_NODE_OFF);
     cx->node_cap =
         cx->cap_bytes > CX_NODE_OFF ? (cx->cap_bytes - CX_NODE_OFF) / sizeof(sm_cx_node) : 0;
@@ -222,6 +229,7 @@ static void cx_init(sm_cortex *cx, uint64_t seed) {
     memset(cx->h, 0, CX_HEADER_BYTES);
     memset(cx->clusters, 0, CX_CLUSTER_BYTES);
     memset(cx->skills, 0, CX_SKILL_BYTES);
+    memset(cx->dormant, 0, CX_DORMANT_BYTES);
     cx->h->magic = CX_MAGIC;
     cx->h->version = CX_VERSION;
     cx->h->seed = seed;
@@ -662,4 +670,136 @@ void sm_cortex_skill_stats(const sm_cortex *cx, char *out, size_t cap) {
              n, (double)(n ? reinf / (float)n : 0.0), (double)best_reinf,
              best >= 0 ? (int)cx->skills[best].n : 0,
              best >= 0 ? (unsigned)cx->skills[best].uses : 0u);
+}
+
+/* ------------------------------------------------------- the deep stratum
+ * What the seed has stopped believing is not destroyed. Each entry keeps the
+ * pair it joined, the stage that formed it, the tick it was set down on, what
+ * believing it cost, and the coordinates it occupied - so a later thought can
+ * land near it, and a deep dig can find it with no trigger at all. */
+int sm_cortex_dormant_store(sm_cortex *cx, const sm_dormant_node *n) {
+    int i, slot = -1;
+    if (!cx || !cx->dormant || !n) return -1;
+    for (i = 0; i < SM_CX_DORMANT; i++) {
+        sm_dormant_node *d = &cx->dormant[i];
+        if (!d->alive) {
+            if (slot < 0) slot = i;
+            continue;
+        }
+        if (d->cause == n->cause && d->effect == n->effect) {
+            if (d->depth < n->depth) d->depth = n->depth;
+            if (d->clarity < n->clarity) d->clarity = n->clarity;
+            d->prediction_error = 0.5f * (d->prediction_error + n->prediction_error);
+            d->tick = n->tick;
+            return i;
+        }
+    }
+    if (slot < 0) {
+        /* The stratum is finite and never grows: the oldest entry makes room
+         * for the newest, which is what a memory of a finite life does. */
+        slot = (int)(cx->h->dormant_archived % SM_CX_DORMANT);
+    } else {
+        cx->h->dormant_count++;
+    }
+    cx->dormant[slot] = *n;
+    cx->dormant[slot].alive = 1;
+    cx->h->dormant_archived++;
+    return slot;
+}
+
+int sm_cortex_dormant_probe(sm_cortex *cx, const sm_point *p, float radius,
+                            sm_dormant_node *out) {
+    int i, best = -1;
+    float bd = 1e9f;
+    if (!cx || !cx->dormant || !p) return -1;
+    if (!cx->h->dormant_count) return -1;
+    for (i = 0; i < SM_CX_DORMANT; i++) {
+        const sm_dormant_node *d = &cx->dormant[i];
+        float dist;
+        if (!d->alive) continue;
+        /* A deeper memory is easier to reach: it lies closer to the surface
+         * of what the seed can still feel. */
+        dist = sm_dist(p, &d->pos) * (1.0f - 0.30f * d->depth);
+        if (dist < bd) {
+            bd = dist;
+            best = i;
+        }
+    }
+    if (best < 0 || bd > radius) return -1;
+    if (out) *out = cx->dormant[best];
+    cx->h->dormant_surfaced++;
+    return best;
+}
+
+int sm_cortex_dormant_dig(sm_cortex *cx, uint32_t salt, sm_dormant_node *out) {
+    uint32_t live, pick, i, seen = 0;
+    if (!cx || !cx->dormant || !cx->h->dormant_count) return -1;
+    live = (uint32_t)cx->h->dormant_count;
+    pick = salt % live;
+    for (i = 0; i < SM_CX_DORMANT; i++) {
+        if (!cx->dormant[i].alive) continue;
+        if (seen++ == pick) {
+            if (out) *out = cx->dormant[i];
+            cx->h->dormant_surfaced++;
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+/* How far the nearest dormant memory lies from a point. Telemetry, and the
+ * number the recall threshold is read against. */
+float sm_cortex_dormant_distance(const sm_cortex *cx, const sm_point *p) {
+    int i;
+    float bd = 1e9f;
+    if (!cx || !cx->dormant || !p || !cx->h->dormant_count) return -1.0f;
+    for (i = 0; i < SM_CX_DORMANT; i++) {
+        const sm_dormant_node *d = &cx->dormant[i];
+        float dist;
+        if (!d->alive) continue;
+        dist = sm_dist(p, &d->pos) * (1.0f - 0.30f * d->depth);
+        if (dist < bd) bd = dist;
+    }
+    return bd > 1e8f ? -1.0f : bd;
+}
+
+int sm_cortex_dormant_count(const sm_cortex *cx) {
+    if (!cx || !cx->h) return 0;
+    return (int)cx->h->dormant_count;
+}
+
+int sm_cortex_dormant_get(const sm_cortex *cx, int i, sm_dormant_node *out) {
+    int seen = 0, k;
+    if (!cx || !cx->dormant || i < 0) return -1;
+    for (k = 0; k < SM_CX_DORMANT; k++) {
+        if (!cx->dormant[k].alive) continue;
+        if (seen++ == i) {
+            if (out) *out = cx->dormant[k];
+            return k;
+        }
+    }
+    return -1;
+}
+
+int sm_cortex_dormant_touch(sm_cortex *cx, int slot, float valence) {
+    sm_dormant_node *d;
+    if (!cx || !cx->dormant || slot < 0 || slot >= SM_CX_DORMANT) return -1;
+    d = &cx->dormant[slot];
+    if (!d->alive) return -1;
+    d->valence = valence;
+    d->resurfaces++;
+    return 0;
+}
+
+void sm_cortex_dormant_stats(const sm_cortex *cx, char *out, size_t cap) {
+    if (!out || !cap) return;
+    if (!cx || !cx->h) {
+        snprintf(out, cap, "{\"count\":0,\"archived\":0,\"surfaced\":0}");
+        return;
+    }
+    snprintf(out, cap,
+             "{\"count\":%llu,\"archived\":%llu,\"surfaced\":%llu,\"slots\":%d}",
+             (unsigned long long)cx->h->dormant_count,
+             (unsigned long long)cx->h->dormant_archived,
+             (unsigned long long)cx->h->dormant_surfaced, SM_CX_DORMANT);
 }
