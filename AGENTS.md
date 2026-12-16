@@ -646,6 +646,12 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
 * Anything that can hold a long string needs `min-width: 0` (or
   `overflow-wrap: anywhere`) so a 360px phone never scrolls sideways.
 
+## Shipping
+
+* The maintainer wants work pushed straight to `main`: commit on the working
+  branch, then `git push origin HEAD:main` (a fast-forward, never a force).
+  No pull request is needed for this repository.
+
 ## Style
 
 * C11, 4-space indent, 100-col soft limit, no external libraries.
