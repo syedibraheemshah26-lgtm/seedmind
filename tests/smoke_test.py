@@ -610,7 +610,7 @@ def main() -> int:
         check("a 4 GB workspace keeps the pace the user chose",
               abs(float(wide.get("pace", 0)) - 2.0) < 1e-6,
               f"{wide.get('ram_mb')} MB -> pace {wide.get('pace')}")
-        check("a 4 GB workspace unlocks 10x", float(wide.get("pace_ceiling", 0)) == 10.0,
+        check("a 4 GB workspace unlocks 20x", float(wide.get("pace_ceiling", 0)) == 20.0,
               str(wide.get("pace_ceiling")))
         cores = os.cpu_count() or 1
         check("a 4 GB workspace sweeps on more cores",
@@ -640,7 +640,7 @@ def main() -> int:
               f"mean {mean_fe:.3f}, peak {max(fes):.3f}")
         _, swide = client.req("GET", f"/api/seeds/{wid}/state")
         check("the governor band is visible in state",
-              abs(float(swide.get("governor", {}).get("high", 0)) - 0.48) < 1e-6
+              abs(float(swide.get("governor", {}).get("high", 0)) - 0.45) < 1e-6
               and abs(float(swide.get("governor", {}).get("clear", 0)) - 0.35) < 1e-6,
               str(swide.get("governor")))
         check("feeding never outruns the pace the user chose",
@@ -672,11 +672,11 @@ def main() -> int:
         check("widening the workspace keeps the chosen pace",
               unit.set_pace(2) == 2.0 and unit.pace() == 2.0, str(unit.pace()))
         check("a wide workspace raises the ceiling, not the pace",
-              unit.pace_ceiling() == 10.0 and unit.set_pace(10) == 10.0, str(unit.pace()))
+              unit.pace_ceiling() == 20.0 and unit.set_pace(10) == 10.0, str(unit.pace()))
         check("feeding starts at the chosen pace", unit.feeding_pace() == 10.0,
               str(unit.feeding_pace()))
         unit._governor({"free_energy": 0.52})
-        check("free energy above 0.48 throttles feeding to 1x",
+        check("free energy above 0.45 throttles feeding to 1x",
               unit._fe_guard is True and unit.feeding_pace() == 1.0,
               f"guard={unit._fe_guard} feeding={unit.feeding_pace()}")
         unit._governor({"free_energy": 0.40})
@@ -693,6 +693,100 @@ def main() -> int:
               and auto["ram_mb"] >= max(120, int(auto["ceiling_mb"] * 0.5)) - 1,
               f"{auto['ram_mb']} of {auto['ceiling_mb']} MB")
         shutil.rmtree(unit.dir, ignore_errors=True)
+
+        print("\n\033[1m7d. a 20x clock thinks, sleeps and stays calm\033[0m")
+        # The pace ladder is advice, the ceiling is the only hard limit.
+        check("the ratio guide follows the machine it runs on",
+              seedmind_app.recommended_pace(120) == 1.0
+              and seedmind_app.recommended_pace(2048) == 3.0
+              and seedmind_app.recommended_pace(8192) == 10.0
+              and seedmind_app.recommended_pace(16384) == 20.0,
+              str([seedmind_app.recommended_pace(m)
+                   for m in (120, 2048, 8192, 16384)]))
+
+        _, made_t = client.req("POST", "/api/seeds", {"name": "Turbo"})
+        tid = made_t.get("id", "")
+        client.req("POST", f"/api/seeds/{tid}/advance", {"params": 16 * 10**12})
+        _, pre = client.req("POST", f"/api/seeds/{tid}/preset",
+                            {"ram_mb": 8192, "pace": 20})
+        host_mb = int(pre.get("ceiling_mb", 0))
+        check("the workstation preset sets both rails in one call",
+              abs(float(pre.get("preset", {}).get("pace", 0)) - 20.0) < 1e-6
+              and int(pre.get("ram_mb", 0)) == min(8192, host_mb),
+              f"{pre.get('ram_mb')} MB at {pre.get('preset', {}).get('pace')}x")
+        _, st_t = client.req("GET", f"/api/seeds/{tid}/state")
+        w_t = st_t.get("workspace", {})
+        check("8 GB opens the widest superposition",
+              int(w_t.get("super_k", 0)) >= 32, f"k={w_t.get('super_k')}")
+        check("8 GB distils at least 256 symbols a night",
+              int(w_t.get("sleep_coins", 0)) >= 256, f"coins={w_t.get('sleep_coins')}")
+        check("the guide reports the recommended pace for this workspace",
+              float(st_t.get("pace_recommended", 0)) <= float(st_t.get("pace_ceiling", 0)),
+              f"recommended {st_t.get('pace_recommended')} of {st_t.get('pace_ceiling')}")
+        # A little experience first: a seed that has never read anything finds
+        # every passage maximally surprising, and the governor would (rightly)
+        # throttle the wide clock before it could be observed.
+        for _ in range(20):
+            client.req("POST", f"/api/seeds/{tid}/nurture", {"source": "womb", "docs": 20})
+
+        ratios = []
+        fes = []
+        fed_max = 0
+        prev_refl = 0
+        for _ in range(12):
+            # A night is a real interval; wait it out so the tick is a waking
+            # one. The wide clock is what is under test, not the calendar.
+            for _ in range(40):
+                _, st_t = client.req("GET", f"/api/seeds/{tid}/state")
+                if not st_t.get("sleeping"):
+                    break
+                time.sleep(0.25)
+            client.req("POST", f"/api/seeds/{tid}/tick", {})
+            _, st_t = client.req("GET", f"/api/seeds/{tid}/state")
+            fed = int(st_t.get("fed_last_tick", 0))
+            refl = int(st_t.get("reflections", 0)) - prev_refl
+            prev_refl += refl
+            fes.append(float(st_t.get("free_energy", 0.0)))
+            if fed:
+                fed_max = max(fed_max, fed)
+                ratios.append((fed, refl))
+            time.sleep(0.3)
+        check("a 20x tick reads a batch no 1x tick could",
+              fed_max >= 30, f"{fed_max} passages in one tick")
+        # One wave per ten passages, however wide the batch: the think-to-read
+        # ratio must not thin out as the clock speeds up.
+        worst = [(f, r) for f, r in ratios if abs(r - max(1, round(f / 10))) > 2]
+        check("contemplation keeps the 1-in-10 ratio at 20x", not worst,
+              f"{len(ratios)} ticks, worst {worst[:3]}" if worst
+              else f"{len(ratios)} ticks, e.g. {ratios[:3]}")
+        check("free energy stays under the governor ceiling at 20x",
+              max(fes) <= 0.45, f"mean {sum(fes) / len(fes):.3f}, peak {max(fes):.3f}")
+
+        # A night must finish every age-scaled pass before wake feeding.
+        _, night = client.req("POST", f"/api/seeds/{tid}/sleep")
+        passes = int(night.get("passes", 0))
+        check("a night runs its full set of consolidation passes",
+              passes >= 8 and int(night.get("passes_done", -1)) == passes,
+              f"{night.get('passes_done')} of {passes} passes")
+        check("the night's total decay is invariant",
+              abs(float(night.get("night_decay", 0.0)) - 0.9972) < 1e-6,
+              str(night.get("night_decay")))
+        check("the night reports itself complete",
+              night.get("complete") is True, str(night.get("complete")))
+        _, after = client.req("GET", f"/api/seeds/{tid}/state")
+        check("the night leaves the seed calmer than the day left it",
+              float(after.get("free_energy", 1.0)) <= 0.45,
+              f"free energy {after.get('free_energy')}")
+
+        _, talk = client.req("POST", f"/api/seeds/{tid}/chat",
+                             {"text": "Tell me how a careful mind reads a wide page."})
+        check("a 20x mind still speaks in coherent clauses",
+              float(talk.get("coherence", 0.0)) >= 0.5
+              and int(talk.get("repeats", 1)) == 0,
+              f"coherence {talk.get('coherence')}: {talk.get('reply', '')[:48]}")
+        check("the wide clock still fits the phone's RAM floor",
+              int(after.get("rss_kb", 0)) < 100 * 1024, f"{int(after.get('rss_kb', 0))} kB")
+        client.req("DELETE", f"/api/seeds/{tid}")
 
         print("\n\033[1m8. graduation and spontaneous agency\033[0m")
         _, snap = client.req("GET", f"/api/seeds/{sid}/state")

@@ -1005,14 +1005,18 @@ static void cmd_audio(sm_buf *sb, sm_brain *b, const char *line) {
 static void cmd_practice(sm_buf *sb, sm_brain *b, const char *line) {
     static int16_t pcm[16000];
     double v;
-    int max = 12000, rate = 16000, n;
+    int max = 12000, rate = 16000, n = 0, reps = 1, i;
     uint32_t syl_before = b->audio.practice_syllables;
     if (json_get_num(line, "samples", &v) && v >= 2000 && v <= 16000) max = (int)v;
-    n = sm_audio_practice(b, pcm, max, &rate);
+    /* One round of babble per unit of clock, so a 20x seed practises twenty
+       times a tick instead of capping at the one-second buffer. */
+    if (json_get_num(line, "reps", &v) && v >= 1 && v <= 32) reps = (int)v;
+    for (i = 0; i < reps; i++) n = sm_audio_practice(b, pcm, max, &rate);
     sm_buf_puts(sb, "{\"ok\":true,\"practice\":{");
-    sm_buf_printf(sb, "\"samples\":%d,\"syllables\":%d,\"pitch\":%.1f,\"span\":%.1f,"
+    sm_buf_printf(sb, "\"samples\":%d,\"reps\":%d,\"syllables\":%d,\"pitch\":%.1f,\"span\":%.1f,"
                       "\"cycles\":%u,\"general_frames\":%u,\"glyph\":",
-                  n, (int)(b->audio.practice_syllables - syl_before), (double)b->audio.self_pitch,
+                  n, reps, (int)(b->audio.practice_syllables - syl_before),
+                  (double)b->audio.self_pitch,
                   (double)b->audio.self_span, b->audio.practice_cycles, b->audio.general_frames);
     json_escape(sb, b->audio.glyph);
     sm_buf_puts(sb, ",\"bond\":");

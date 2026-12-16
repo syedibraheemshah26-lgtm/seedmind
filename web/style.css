@@ -667,6 +667,61 @@ iframe {
   font-size: 12px;
   min-width: 34px;
 }
+/* ------------------------------------------------- hardware presets
+   Four square keys under the workspace and pace rails. Each one sets both
+   sliders at once; the guide under them says what this machine can carry. */
+.preset-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  margin-top: 10px;
+}
+.preset {
+  font: inherit;
+  font-family: var(--font-sans);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  align-items: flex-start;
+  padding: 7px 8px;
+  min-height: 44px;
+  border-radius: var(--r-ctl);
+  border: 1px solid var(--line);
+  background: var(--sunken);
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+  transition: background .12s linear, border-color .12s linear;
+}
+.preset b {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .01em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+.preset span {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.preset:hover { background: var(--hover); border-color: var(--line-strong); }
+.preset:focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
+.preset.on {
+  border-color: var(--accent);
+  background: #12233a;
+}
+.preset.on b { color: #cfe3fb; }
+.preset.on span { color: var(--accent-2); }
+.preset:disabled { opacity: .4; cursor: default; }
+.preset:disabled:hover { background: var(--sunken); border-color: var(--line); }
+#ratio-hint { margin: 8px 0 2px; font-variant-numeric: tabular-nums; }
+#ram-host { margin: 6px 0 0; }
+
 .bond-row,
 .cap-row,
 .invent-row {
@@ -1113,6 +1168,13 @@ body.seed-asleep #radar {
   .region-passages { max-height: 44dvh; }
   .toast { bottom: calc(var(--bottom-h) + env(safe-area-inset-bottom) + 10px); }
   .reflection { font-size: 14px; }
+}
+
+@media (max-width: 560px) {
+  /* Four presets across a phone are four slivers: two rows of two. */
+  .preset-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .preset { padding: 6px 7px; }
+  .preset b { font-size: 10.5px; white-space: normal; }
 }
 
 @media (max-width: 400px) {

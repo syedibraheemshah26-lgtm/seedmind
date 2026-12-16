@@ -152,17 +152,26 @@ still on until the graduation you typed.
 ### One pace, one curve
 
 The whole arc runs on a single clock. The developer loop wakes every
-`SEEDMIND_TICK` seconds (0.5 s), feeds `SEEDMIND_BATCH × pace` passages, lets
-one contemplation wave ride along, and lets phonetic self-practice ride along on
-the same tick. Nothing is fast-forwarded: a childhood takes as long as a
-childhood.
+`SEEDMIND_TICK` seconds (0.5 s), feeds `SEEDMIND_BATCH × pace` passages, and
+scales every internal loop with that batch: one contemplation wave per ten
+passages read, one round of phonetic practice per unit of pace, imagined shapes
+in proportion, syntax induction every 256 clauses inside the engine, and a
+night that runs all of its age-scaled passes before feeding resumes. Nothing is
+skipped, so the think-to-read ratio is the same at 20× as at 1×.
 
-| Pace | Passages/s | Womb exit (50B) | Academy (1T) | Graduation (15T) |
-|------|-----------|-----------------|--------------|------------------|
-| 0.25× gentle | ~5 | ~66 min | ~252 min | ~800 min |
-| 1× (default) | ~20 | ~16 min | ~63 min | ~200 min |
-| 5× turbo | ~95 | ~1.7 min | ~6.6 min | ~21 min |
-| 10× wide (2 GB+) | ~250 | ~0.7 min | ~2.5 min | ~8 min |
+| Pace | Passages/tick | Womb exit (50B) | Academy (1T) | Graduation (15T) |
+|------|---------------|-----------------|--------------|------------------|
+| 0.25× gentle | ~1 | ~66 min | ~252 min | ~800 min |
+| 1× (default) | 10 | ~16 min | ~63 min | ~200 min |
+| 3× laptop (2 GB) | ~46 | ~5 min | ~20 min | ~64 min |
+| 10× workstation (8 GB) | ~250 | ~0.7 min | ~2.5 min | ~8 min |
+| 20× cluster (16 GB) | ~660 | ~0.3 min | ~1 min | ~3 min |
+
+The interval is a floor on idle time, not a tax on work already done: a 1× tick
+reads ten passages in 40 ms and still rests 460 ms, while a 20× tick that spent
+400 ms reading starts again immediately. Measured on a 4-core container, 20×
+matures about 17× faster than 1× in wall-clock terms (the rest goes to JSONL
+round-trips, one per passage).
 
 The upper academy is the fastest stretch per trillion: measured at 1× it grows
 about 2.2B parameters a second, so the 10T between 5T and graduation takes
@@ -176,20 +185,26 @@ stage-aware, so the womb moves fastest and the academy slowest. Turbo compounds
 if you want a longer childhood or a deeper Academy.
 
 **Width is depth, never pace.** The RAM slider never moves the clock: a 2 GB+
-workspace only *unlocks* the 10× setting, and you still have to ask for it. The
+workspace only *unlocks* the 20× setting, and you still have to ask for it. The
 one exception is honest — shrinking the workspace back under 2 GB brings a pace
-it can no longer carry down with it.
+it can no longer carry down with it. Under the two sliders sit four one-click
+presets — **Termux / Eco** (120 MB · 1×), **Laptop** (2 GB · 3×), **Workstation**
+(8 GB · 10×) and **Cluster Lab** (16 GB · 20×, enabled only when the host really
+has that much free) — plus a live guide that says what this workspace can carry:
+`Optimal for 8.2k MB: up to 10× (ceiling 20× · 64 hypotheses · 4 threads)`.
 
 **Entropy does not scale with the batch.** Two invariants keep a wide tick from
 outrunning the mind:
 
 * one contemplation wave per ten passages actually read, so a 250-passage tick
   thinks 25 times instead of once, and
-* a free-energy governor: if live free energy crosses **0.48** while feeding
-  faster than 1×, the batch stops at that passage and the next ticks run at 1×
-  until a night's consolidation restores it under **0.35**. It throttles
-  *feeding*, never your chosen pace — the dashboard shows both, and the pace
-  resumes on its own once the mind is calm.
+* a free-energy governor: while feeding faster than 1×, a batch stops a margin
+  (**0.05**) short of the **0.45** ceiling, and when the batch ends hot the
+  seed *settles* — up to eight extra contemplation waves, counted apart as
+  `settle_waves` — until free energy is back under the ceiling. The next ticks
+  then run at 1× until a night's consolidation restores it under **0.35**. It
+  throttles *feeding*, never your chosen pace — the dashboard shows both, and
+  the pace resumes on its own once the mind is calm.
 
 ### Sleep is a lived interval
 
@@ -297,7 +312,8 @@ more worker threads, deeper sleeps, and hot pages that stay resident.
 |-----------|----------|---------|-----------------|------------------|
 | 120 MB | 8 | 1 | 24 | ~9,000 |
 | 2 GB | 23 | 4 | 144 | ~30,000 |
-| 8 GB+ | 32 | 16 | 320 | ~50,000 |
+| 8 GB | 64 | 8 | 320 | ~50,000 |
+| 16 GB+ | 64 | 16 | 320 | ~50,000 |
 
 The widened superposition evaluates more parallel hypotheses per step, so
 per-passage cost stays flat while consolidation throughput rises with the

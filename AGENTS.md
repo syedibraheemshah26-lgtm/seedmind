@@ -240,7 +240,7 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   `filter_doc(custom=True)` still applies. Packs are experience, not commands:
   never force-feed them.
 * RAM is a **speed and depth control, never a cap**. `cmd=rambudget` sets
-  `sm_set_ram_budget` -> elastic superposition width (`sm_super_k`, 8..32),
+  `sm_set_ram_budget` -> elastic superposition width (`sm_super_k`, 8..64),
   sleep coin/grow budgets (`sm_sleep_coins`, `sm_sleep_grow`), worker width
   (`sm_ram_threads`) and hot-set pinning (`sm_cortex_pin`, `mlock`/`madvise`).
   Floor 120 MB; the ceiling is the host's free RAM reported by
@@ -248,10 +248,17 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   ~50k at 8 GB.
 * **Width is depth, never pace.** Moving the RAM slider must not move the
   clock: `set_ram()` never touches `meta["pace"]`. A 2 GB+ workspace only
-  *raises the ceiling* (`pace_ceiling()` 5 -> 10) and the user has to ask for
+  *raises the ceiling* (`pace_ceiling()` 5 -> 20) and the user has to ask for
   the faster clock. The one exception is honest: shrinking back under 2 GB
   pulls a pace the workspace can no longer carry down with it
-  (`pace_changed`/`pace_clamped` in the response).
+  (`pace_clamped` in the response).
+* **Presets are the only place both rails move together.** `POST
+  /api/seeds/<id>/preset {"ram_mb": 8192, "pace": 10}` calls `set_preset()`:
+  workspace first, then the pace, so the pace is clamped against the new
+  ceiling. `recommended_pace(mb)` (`PACE_LADDER`: 2 GB -> 3x, 8 GB -> 10x,
+  16 GB -> 20x) is advice for the UI guide, never a clamp; the dashboard shows
+  it as `Optimal for 8.2k MB: up to 10x`. Cluster Lab is disabled unless
+  `GET /api/host` reports 16 GB free.
 * **Cores scale with the workspace.** `ram_threads_for(mb)` = `mb/512` capped
   by `_SC_NPROCESSORS_ONLN` and 16, and it is 1 below 1 GB. The branch sweep
   runs under `#pragma omp parallel for ... if (threads_for(b) > 1 &&
@@ -261,19 +268,39 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   serial so the winner is identical however the sweep was scheduled; branch
   indices are private to the body. `make` probes `-fopenmp` (`OPENMP=auto`)
   and install.sh skips it on Termux.
-* **Entropy stays bounded at any pace.** Two invariants, both tested in 7c of
-  the smoke suite: (1) contemplation runs one wave per `REFLECT_EVERY` (10)
-  passages actually read, so a 250-passage tick thinks 25 times instead of
-  once - the think-to-read ratio never widens with the batch; (2) a free
-  energy governor throttles feeding to 1x while `free_energy > 0.48` and lifts
-  it at `< 0.35` (a night restores ~0.26). The governor cuts the batch the
-  moment it crosses the ceiling, but only while unarmed: once armed it feeds
-  a full 1x batch, so turbo is never *worse* than 1x. It never writes
-  `meta["pace"]` - `feeding_pace()` is the effective rate, `pace()` is the
-  user's. A newborn starts at F=0.5, so turbo begins throttled until the
-  first night settles it.
+* **The clock scales 1:1, never skips a frame.** Everything that used to ride
+  along on a tick now scales with the batch, tested in 7c/7d of the smoke
+  suite: contemplation runs one wave per `REFLECT_EVERY` (10) passages
+  actually read; `practice()` takes `reps = round(pace)` so the engine does
+  one round of babble per unit of clock (`cmd=practice` loops internally -
+  the C side caps `samples` at 16000, so multiplying samples silently
+  saturates); vision practice scales its cycles; `sm_syntax_induce` fires
+  every 256 clauses inside the engine; a night runs all `sm_sleep_passes`
+  (16 in the womb, 8 grown) with the invariant `SM_NIGHT_DECAY` (0.9972) and
+  is retried (max 3 tries) rather than skipped if the engine returns short.
+* **Entropy stays bounded at any pace.** While feeding faster than 1x, a
+  batch stops `FE_GOVERNOR_MARGIN` (0.05) short of `FE_GOVERNOR_HIGH` (0.45)
+  and arms the governor; the guard lifts at `< 0.35` (a night restores ~0.26).
+  The margin exists because free energy only reveals itself *after* a passage:
+  waiting for the crossing always overshoots it by one passage. A single hard
+  passage can still jump 0.15+, so `settle()` runs up to 8 extra contemplation
+  waves (each ~5% off free energy, counted as `settle_waves`, *not*
+  `reflections`) whenever a tick ends armed. Do not fold them into
+  `reflections`: the 1-in-10 think-to-read ratio is what 7d asserts. The
+  governor cuts only while unarmed, so once armed it feeds a full 1x batch and
+  turbo is never *worse* than 1x. It never writes `meta["pace"]` -
+  `feeding_pace()` is the effective rate, `pace()` is the user's. A newborn
+  starts at F=0.5, so turbo begins throttled until the first night settles it;
+  the same is true of a seed forced to 16T with `advance`, which is why 7d
+  nurtures it first.
 * `Core` sends the engine's stderr to a temp file, never a pipe: an undrained
   pipe fills at 64 KB and wedges the engine mid-command.
+* `feed_auto` writes `meta` **once per batch** (`sync_from(..., save=False)` in
+  the loop). Saving per passage cost 374 of the 588 ms a 165-passage batch
+  took - more than the engine itself.
+* `developer_loop` sleeps `max(0, GROW_TICK_SECONDS - elapsed)`: the interval
+  is a floor on idle time, not a tax on work already done. A fixed pre-sleep
+  caps a 20x tick at 1x-plus-a-bit however fast the machine is.
 * `meta["paused"]` stops `auto_step` only. Chat, sleep, nurture and inspection
   must keep working while paused; `/pause` and `/resume` toggle it and emit an
   SSE event.

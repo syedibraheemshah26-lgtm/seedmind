@@ -17,7 +17,7 @@
 
 #define SM_DIM 32
 #define SM_BRANCHES 8      /* default superposition width */
-#define SM_MAX_BRANCHES 32 /* widest the RAM budget may open it */
+#define SM_MAX_BRANCHES 64 /* widest the RAM budget may open it */
 #define SM_VALUES 5
 enum { SM_VALUE_CURIOSITY = 0, SM_VALUE_HONESTY, SM_VALUE_EMPATHY, SM_VALUE_CREATIVITY,
        SM_VALUE_NONHARM };

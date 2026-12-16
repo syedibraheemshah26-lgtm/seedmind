@@ -794,6 +794,7 @@
     $("#ram-coins").textContent = String(w.sleep_coins || 24);
     $("#ram-pinned").textContent = fmt(Math.round((w.pinned_bytes || 0) / (1024 * 1024)));
     const threads = Number(w.threads || 1);
+    renderPresets(s, mb, threads, w);
     const note = $("#ram-note");
     if (note) {
       note.textContent = threads > 1
@@ -803,6 +804,31 @@
         : "More RAM widens the superposition, deepens each sleep and keeps hot pages resident. " +
           "It never caps what the seed can learn.";
     }
+  }
+
+  /* The guide under the rails: what this workspace carries, and which preset
+     (if any) the seed is currently sitting on. */
+  function renderPresets(s, mb, threads, w) {
+    const rec = Number(s?.pace_recommended || recommendedPace(mb));
+    const ceil = Number(s?.pace_ceiling || 5);
+    const hint = $("#ratio-hint");
+    if (hint) {
+      hint.textContent = `Optimal for ${fmt(mb)} MB: up to ${fmtPace(rec)}` +
+        ` (ceiling ${fmtPace(ceil)} · ${w.super_k || 8} hypotheses · ` +
+        `${threads} thread${threads === 1 ? "" : "s"})`;
+    }
+    const pace = Number(s?.pace || 1);
+    document.querySelectorAll("#preset-strip .preset").forEach((btn) => {
+      const ram = Number(btn.dataset.ram);
+      const want = Number(btn.dataset.pace);
+      const fitsHost = ram <= Math.max(ramCeiling, 120);
+      btn.disabled = !fitsHost;
+      btn.title = fitsHost ? `Set ${fmt(ram)} MB and ${fmtPace(want)}`
+        : `Needs ${fmt(ram)} MB of free RAM; this host offers ${fmt(ramCeiling)} MB`;
+      const on = Math.abs(mb - Math.min(ram, ramCeiling)) <= Math.max(2, ram * 0.01)
+        && Math.abs(pace - want) < 0.05;
+      btn.classList.toggle("on", on && fitsHost);
+    });
   }
 
   function renderWeb(s) {
@@ -858,10 +884,12 @@
       const host = await api("/api/host");
       if (host && host.ram_ceiling_mb) {
         ramCeiling = host.ram_ceiling_mb;
-        $("#ram-note").textContent =
-          `Host offers ${fmt(host.ram_ceiling_mb)} MB free of ${fmt(host.ram_total_mb)} MB. ` +
-          "More RAM widens the superposition, deepens each sleep and keeps hot pages resident. " +
-          "It never caps what the seed can learn.";
+        const line = $("#ram-host");
+        if (line) {
+          line.textContent =
+            `Host offers ${fmt(host.ram_ceiling_mb)} MB free of ${fmt(host.ram_total_mb)} MB.`;
+        }
+        if (S.snap) renderRam(S.snap);
       }
     } catch (e) { /* host info is optional */ }
   }
@@ -1723,20 +1751,30 @@
   }
 
   const PACE_LO = Math.log(0.25);
-  /* A 2 GB+ workspace unlocks 10x. The ceiling comes from the server, so the
+  const PACE_CEIL = 20;
+  /* A 2 GB+ workspace unlocks 20x. The ceiling comes from the server, so the
      slider never offers a pace the engine's workspace cannot carry. */
   function paceHi() {
     const ceil = Number(S.snap?.pace_ceiling || 5);
-    return Math.log(clamp(ceil, 5, 10));
+    return Math.log(clamp(ceil, 5, PACE_CEIL));
   }
   function sliderToPace(v) {
     const t = clamp(Number(v) / 100, 0, 1);
     return Math.round(Math.exp(PACE_LO + t * (paceHi() - PACE_LO)) * 100) / 100;
   }
   function paceToSlider(p) {
-    const t = (Math.log(clamp(Number(p) || 1, 0.25, 10)) - PACE_LO) / (paceHi() - PACE_LO);
+    const t = (Math.log(clamp(Number(p) || 1, 0.25, PACE_CEIL)) - PACE_LO) / (paceHi() - PACE_LO);
     return clamp(Math.round(t * 100), 0, 100);
   }
+  /* The pace each size of machine carries at 1:1. The server owns the ladder;
+     this mirror only fills the guide before the first snapshot arrives. */
+  function recommendedPace(mb) {
+    if (mb >= 16384) return 20;
+    if (mb >= 8192) return 10;
+    if (mb >= 2048) return 3;
+    return 1;
+  }
+
   function fmtPace(p) {
     const n = Number(p) || 1;
     return (n < 1 ? n.toFixed(2) : n.toFixed(1)).replace(/\.0$/, "") + "x";
@@ -2363,6 +2401,24 @@
         ramAuto.disabled = false;
       };
     }
+
+    /* One click sets both rails. The sliders stay independent afterwards: a
+       preset is a request for a pair, never a mode the dashboard stays in. */
+    document.querySelectorAll("#preset-strip .preset").forEach((btn) => {
+      btn.onclick = async () => {
+        if (!S.id || btn.disabled) return;
+        const ram = Number(btn.dataset.ram);
+        const pace = Number(btn.dataset.pace);
+        const label = (btn.querySelector("b") || {}).textContent || "Preset";
+        try {
+          const r = await post(`/api/seeds/${S.id}/preset`, { ram_mb: ram, pace });
+          toast(`${label}: ${fmt(r.ram_mb)} MB · ${fmtPace(r.preset?.pace ?? pace)}` +
+                (r.clamped ? " (clamped to free RAM)" : "") +
+                (r.pace_clamped ? ` · pace clamped to ${fmtPace(r.pace)}` : ""));
+          await refreshState();
+        } catch (e) { toast("Preset failed: " + e.message); }
+      };
+    });
 
     const libAdd = $("#lib-add");
     if (libAdd) {

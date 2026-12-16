@@ -78,14 +78,21 @@ DEFAULT_PACE = 1.0
 PACE_MIN, PACE_MAX = 0.25, 5.0
 # A wide workspace unlocks a faster clock, but only as a deliberate choice:
 # moving the RAM slider never moves the pace by itself.
-PACE_WIDE_MAX = 10.0
+PACE_WIDE_MAX = 20.0
 PACE_WIDE_RAM_MB = 2048
+# The pace each size of machine can carry at 1:1 (every internal loop scaled,
+# nothing skipped). This is advice for the ratio guide and the presets, never
+# a clamp: the ceiling is the only hard limit.
+PACE_LADDER = ((16384, 20.0), (8192, 10.0), (PACE_WIDE_RAM_MB, 3.0))
 # Anti-entropy invariants. One reflection wave per this many passages keeps the
 # think-to-read ratio constant however large a batch is; the free-energy
 # governor drops feeding back to 1x when the day outruns consolidation.
 REFLECT_EVERY = 10
-FE_GOVERNOR_HIGH = 0.48
+FE_GOVERNOR_HIGH = 0.45
 FE_GOVERNOR_CLEAR = 0.35
+# A turbo batch stops a margin short of the ceiling so the passage already in
+# flight is unlikely to land past it. `settle()` covers the case where one does.
+FE_GOVERNOR_MARGIN = 0.05
 # Seeds created before the arc was rescaled still carry these; migrate them.
 LEGACY_X, LEGACY_XY = 50_000_000, 500_000_000
 # The three-stage arc shipped these; the fourth stage only adds Y between them.
@@ -512,6 +519,14 @@ def parse_count(value, default: int = 0) -> int:
         return default
 
 
+def recommended_pace(mb: int) -> float:
+    """The pace this much workspace carries at 1:1 without skipping a loop."""
+    for floor, pace in PACE_LADDER:
+        if mb >= floor:
+            return pace
+    return 1.0
+
+
 def repair_thresholds(meta: dict) -> None:
     """Keep X < Y < XY <= Z, whatever the caller asked for."""
     x = max(1_000_000, min(int(meta.get("x_params") or DEFAULT_X), ARC_CEILING))
@@ -559,6 +574,8 @@ class Seed:
         self._fe_guard = False       # free-energy entropy governor
         self._fe_guard_since = 0.0
         self._reflections = 0        # contemplation waves run this life
+        self._settles = 0            # extra waves spent settling a hot batch
+        self._fed_last = 0           # passages read on the last tick
         self._sleep_pending = False  # a night that has not consolidated yet
         self._sleep_tries = 0        # how often that night has been retried
         self._stranger_announced = False
@@ -672,6 +689,13 @@ class Seed:
             mb = DEFAULT_RAM_MB
         return PACE_WIDE_MAX if mb >= PACE_WIDE_RAM_MB else PACE_MAX
 
+    def pace_recommended(self) -> float:
+        try:
+            mb = int(self.meta.get("ram_mb", DEFAULT_RAM_MB))
+        except (TypeError, ValueError):
+            mb = DEFAULT_RAM_MB
+        return min(recommended_pace(mb), self.pace_ceiling())
+
     def pace(self) -> float:
         try:
             value = float(self.meta.get("pace", DEFAULT_PACE))
@@ -688,6 +712,41 @@ class Seed:
         self.meta["pace"] = round(pace, 2)
         self.save()
         return pace
+
+    def set_preset(self, ram_mb=None, pace=None) -> dict:
+        """Apply a hardware preset: workspace first, then the pace it carries.
+
+        Both sliders move together only because the user pressed a preset.
+        Dragging either slider on its own still touches nothing else."""
+        result = self.set_ram(ram_mb if ram_mb is not None else DEFAULT_RAM_MB)
+        if pace is not None:
+            before = self.pace()
+            applied = self.set_pace(pace)
+            result["pace"] = applied
+            result["pace_clamped"] = applied != max(PACE_MIN, float(pace))
+            result["pace_before"] = before
+        result["preset"] = {"ram_mb": result["ram_mb"], "pace": self.pace(),
+                            "recommended": self.pace_recommended()}
+        return result
+
+    def settle(self, cap: int = 8) -> int:
+        """Think the mind back under its ceiling after a turbo batch crossed it.
+
+        A contemplation wave is what a quiet minute is: it lowers free energy
+        by about five per cent. Running a few here is the difference between
+        'the brake is on' and 'the mind is calm again' at the end of the tick."""
+        waves = 0
+        for _ in range(cap):
+            try:
+                fe = float(self.core.call(cmd="status").get("free_energy", 0.0))  # type: ignore[union-attr]
+            except CoreError:
+                break
+            if fe <= FE_GOVERNOR_HIGH:
+                break
+            self.contemplate()
+            self._settles += 1
+            waves += 1
+        return waves
 
     def feeding_pace(self) -> float:
         """The pace feeding actually runs at, after the entropy governor.
@@ -923,12 +982,16 @@ class Seed:
                     pass
                 BUS.emit(self.id, "bond_voice", self.voice_view())
 
-    def practice(self, samples: int = 12000) -> dict:
-        """Autonomous phonetic self-practice: no microphone involved."""
+    def practice(self, samples: int = 12000, reps: int = 1) -> dict:
+        """Autonomous phonetic self-practice: no microphone involved.
+
+        `reps` is the clock: one round of babble per unit of pace, run inside
+        the engine so a 20x seed keeps its practice-to-experience ratio."""
         with self.lock:
             self.start()
             self.sync_proprio()
-            r = self.core.call(cmd="practice", samples=int(samples))  # type: ignore[union-attr]
+            r = self.core.call(cmd="practice", samples=int(samples),  # type: ignore[union-attr]
+                               reps=max(1, min(32, int(reps))))
             p = r.get("practice", {}) or {}
             audio = r.get("audio", {}) or {}
             live = self.meta.setdefault("voice", {})
@@ -939,6 +1002,7 @@ class Seed:
             })
             self.meta["practice"] = {
                 "samples": int(p.get("samples", 0)),
+                "reps": int(p.get("reps", 1)),
                 "cycles": int(p.get("cycles", 0)),
                 "syllables": int(p.get("syllables", 0)),
                 "total_syllables": int(audio.get("practice_syllables", 0)),
@@ -1167,7 +1231,7 @@ class Seed:
                 "clamped": budget < want,
             }
 
-    def sync_from(self, st: dict) -> None:
+    def sync_from(self, st: dict, save: bool = True) -> None:
         self.meta["params"] = int(st.get("params", self.meta.get("params", 0)))
         self.meta["stage"] = int(st.get("stage", self.meta.get("stage", 0)))
         self.meta["coined"] = int(st.get("coined_count", self.meta.get("coined", 0)))
@@ -1188,7 +1252,8 @@ class Seed:
                 "stage",
                 {"stage": stage, "name": STAGE_META[stage][0], "params": self.meta["params"]},
             )
-        self.save()
+        if save:
+            self.save()
 
     # -- organ gates ------------------------------------------------------
     def judge(self, text: str) -> dict:
@@ -1993,9 +2058,25 @@ class Seed:
                                              state["y_params"], state["xy_params"])
                 if abs(float(doc.get("depth", 0.0)) - carry) < 0.15:
                     bias += 0.04
+                # Leave room for the passage about to be read. Free energy
+                # only reveals itself after the fact, so a governor that waits
+                # for the crossing always overshoots it by one step; stopping a
+                # step early keeps the peak under the ceiling instead of just
+                # past it.
+                if (not self._fe_guard and self.feeding_pace() > 1.0 and fed
+                        and state["free_energy"] + FE_GOVERNOR_MARGIN > FE_GOVERNOR_HIGH):
+                    self._fe_guard = True
+                    self._fe_guard_since = now()
+                    BUS.emit(self.id, "governor",
+                             {"active": True, "free_energy": round(state["free_energy"], 3),
+                              "after": fed, "predicted": True})
+                    break
                 r = self.core.call(cmd="ingest", text=doc["text"], bias=bias)  # type: ignore[union-attr]
                 fed += 1
-                self.sync_from(r)
+                # One write per batch, not per passage: at 20x a tick reads a
+                # few hundred passages, and fsyncing meta each time cost more
+                # than the whole engine put together.
+                self.sync_from(r, save=False)
                 state.update(params=int(r.get("params", state["params"])),
                              lex_count=int(r.get("lex_count", state["lex_count"])),
                              curiosity=float(r.get("curiosity", state["curiosity"])),
@@ -2135,6 +2216,9 @@ class Seed:
         with self.lock:
             if not self.core or not self.core.alive():
                 return
+            # A tick that reads nothing (asleep, or waiting out a night) has
+            # read nothing: the counter must not keep an older batch's number.
+            self._fed_last = 0
             # A night that has not consolidated yet is retried before another
             # word is read: a sleep is never skipped, only repeated.
             if self._sleep_pending:
@@ -2174,6 +2258,7 @@ class Seed:
             if self._tick % 4 == 0:
                 self.sync_proprio()
             fed = self.feed_auto(docs if stage < 3 else max(1, docs // 4))
+            self._fed_last = int(fed.get("fed", 0) or 0)
             # Between passages the mind keeps moving on its own. One wave per
             # ten passages read, however wide the batch: at 10x a tick reads a
             # couple of hundred passages, and a single wave would let the
@@ -2182,16 +2267,20 @@ class Seed:
             for _ in range(waves):
                 self.contemplate()
                 self._reflections += 1
+            if self._fe_guard:
+                self.settle()
             # Phonetic self-practice rides along on every tick. It never blocks
             # a feeding tick and never runs while the user is speaking.
             if not self.sensor_view()["mic_active"]:
-                self.practice(int(12000 * self.pace()))
-            # The visual cortex also practises on its own: one or two imagined
-            # shapes per few ticks, at a measured cost well under a millisecond.
-            # Like the voice, it only practises while nothing is feeding it.
+                self.practice(12000, reps=max(1, int(round(self.pace()))))
+            # The visual cortex also practises on its own, and its cycles scale
+            # with the clock for the same reason the voice's samples do: at 20x
+            # the seed sees twenty times as much, so it must imagine twenty
+            # times as many shapes or the eye falls behind the mind.
             if (self._tick % 5 == 0 and (self.meta.get("cortex") or {}).get("awake")
                     and not self.sensor_view()["cam_active"]):
-                self.core.call(cmd="vision_practice", cycles=2)  # type: ignore[union-attr]
+                cycles = max(2, min(64, int(round(2 * self.pace()))))
+                self.core.call(cmd="vision_practice", cycles=cycles)  # type: ignore[union-attr]
             st = self.core.call(cmd="status")
             self.sync_from(st)
             # The governor reads free energy on every tick, awake or asleep,
@@ -2256,8 +2345,11 @@ class Seed:
             "ram_ceiling_mb": self.available_ram_mb(),
             "workspace": st.get("workspace", {}),
             "pace_ceiling": self.pace_ceiling(),
+            "pace_recommended": self.pace_recommended(),
             "feeding_pace": round(self.feeding_pace(), 2),
             "reflections": int(self._reflections),
+            "settle_waves": int(self._settles),
+            "fed_last_tick": int(self._fed_last),
             "governor": {"active": bool(self._fe_guard),
                          "free_energy": round(float(st.get("free_energy", 0.0) or 0.0), 3),
                          "since": round(self._fe_guard_since, 1),
@@ -2486,7 +2578,7 @@ MANAGER = Manager()
 # ------------------------------------------------------------ dev loop
 def developer_loop() -> None:
     while True:
-        time.sleep(GROW_TICK_SECONDS)
+        started = time.monotonic()
         try:
             for seed in MANAGER.all():
                 try:
@@ -2495,6 +2587,11 @@ def developer_loop() -> None:
                     log(f"auto_step {seed.id}: {exc}")
         except Exception as exc:  # pragma: no cover
             log(f"developer loop: {exc}")
+        # The interval is a floor on idle time, never a tax on work already
+        # done. A 1x tick reads ten passages in 40 ms and still rests 460 ms;
+        # a 20x tick that spent 400 ms reading rests the remainder and starts
+        # again, which is what makes the fast clock actually fast.
+        time.sleep(max(0.0, GROW_TICK_SECONDS - (time.monotonic() - started)))
 
 
 # ------------------------------------------------------------------ http
@@ -2775,7 +2872,7 @@ class Handler(BaseHTTPRequestHandler):
         m = re.fullmatch(
             r"/api/seeds/([0-9a-f]+)/"
             r"(chat|sleep|config|nurture|body|rename|greet|pause|resume|cortexcap|advance|tick|pace|"
-            r"rambudget|upbringing|library|contemplate|web|"
+            r"rambudget|preset|upbringing|library|contemplate|web|"
             r"bond|invention|invent|organs/forge|organs/run|organs/trust|"
             r"sensors|audio|vision|vision_practice|voice|practice|bond_voice|speech|"
             r"speech_frame|speech_stop|world|world_online)",
@@ -2847,6 +2944,18 @@ class Handler(BaseHTTPRequestHandler):
             result = seed.set_ram(body.get("mb", DEFAULT_RAM_MB),
                                   auto=bool(body.get("auto")))
             BUS.emit(sid, "workspace", result)
+            self._json(200, result)
+            return
+        if action == "preset":
+            ram = body.get("ram_mb", body.get("mb"))
+            pace = body.get("pace")
+            try:
+                pace = None if pace is None else float(pace)
+            except (TypeError, ValueError):
+                pace = None
+            result = seed.set_preset(ram, pace)
+            BUS.emit(sid, "workspace", result)
+            BUS.emit(sid, "pace", {"pace": result["preset"]["pace"]})
             self._json(200, result)
             return
         if action == "upbringing":
