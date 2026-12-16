@@ -519,6 +519,16 @@ In the dashboard the two controls sit under the seed list: **Export .zip**
 downloads the active seed, **Import .zip** uploads one, switches to it and
 shows a banner with its restored name, parameter count and bond.
 
+The shelf itself is whatever is on disk. Deleting a seed closes its engine,
+removes its folder (and its cortex, wherever that was pointed) and records the
+id in `runtime/seeds/.deleted.json`, so a straggling write or an old backup
+cannot bring it back; an emptied shelf stays empty until you make a new seed.
+Opening a seed marks it as the one that lived last, and the dashboard reopens
+that seed on the next launch. A folder whose `seed_meta.json` predates this
+binary, or was only half written, is lifted onto today's schema rather than
+dropped, and a brain that comes back smaller than its record is handed its
+mass again before anything reads it.
+
 ### The five systems under the mind
 
 Five learned organs sit beneath the liquid brain. None of them is a script: each

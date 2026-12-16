@@ -218,6 +218,7 @@
   async function loadSeeds() {
     const data = await api("/api/seeds");
     S.seeds = data.seeds || [];
+    S.selected = data.selected || "";
     renderSidebar();
   }
 
@@ -225,6 +226,8 @@
     if (S.id === id && S.snap) return;
     stopSenses();
     S.id = id;
+    S.selected = id;
+    post(`/api/seeds/${id}/select`, {}).catch(() => {});
     S.chat = [];
     S.slidersTouched = false;
     S.seen.clear();
@@ -3127,7 +3130,8 @@
           await api(`/api/seeds/${S.id}`, { method: "DELETE" });
           S.id = null; S.snap = null; S.chat = []; S.es?.close();
           await loadSeeds();
-          if (S.seeds.length) await selectSeed(S.seeds[0].id, true);
+          const open = S.seeds.find((x) => x.id === S.selected) || S.seeds[0];
+          if (open) await selectSeed(open.id, true);
         }
       };
     });
@@ -3150,7 +3154,9 @@
       $("#core-status").textContent = health.core_built ? "built" : "missing";
     } catch { /* ignore */ }
     await loadSeeds();
-    if (S.seeds.length) await selectSeed(S.seeds[0].id, true);
+    // The shelf remembers which seed lived last; open that one, not the first.
+    const open = S.seeds.find((x) => x.id === S.selected) || S.seeds[0];
+    if (open) await selectSeed(open.id, true);
     S.poll = setInterval(() => {
       if (document.hidden) return;
       refreshState().catch(() => {});

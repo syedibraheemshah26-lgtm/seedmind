@@ -6,6 +6,8 @@
 #ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE
 #endif
+#include <stddef.h>
+
 #include "seed_core.h"
 #include "seed_cortex.h"
 
@@ -1525,6 +1527,15 @@ static int serve(sm_brain *b) {
         } else if (!strcmp(cmd, "judge")) {
             if (!json_get_str(line, "text", text, sizeof(text))) text[0] = '\0';
             cmd_judge(&sb, b, text);
+        } else if (!strcmp(cmd, "layout")) {
+            /* Where the arena's organs sit, so a tool can lift an old
+             * checkpoint or read a field without guessing an offset. */
+            sm_buf_printf(&sb, "{\"ok\":true,\"size\":%zu,\"seen\":%zu,\"cell\":%zu,"
+                               "\"edge\":%zu,\"seen_max\":%d,\"version\":%u}",
+                          sizeof(sm_brain), offsetof(sm_brain, seen),
+                          offsetof(sm_brain, seen) + offsetof(sm_seen, cell),
+                          offsetof(sm_brain, seen) + offsetof(sm_seen, edge),
+                          SM_SEEN_MAX, SM_VERSION);
         } else if (!strcmp(cmd, "setparams")) {
             double v = 0;
             json_get_num(line, "params", &v);

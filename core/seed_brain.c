@@ -1623,7 +1623,8 @@ enum {
     SM_INTENT_PERSONAL,
     SM_INTENT_CURIOSITY,
     SM_INTENT_SELF,
-    SM_INTENT_FEELING
+    SM_INTENT_FEELING,
+    SM_INTENT_YESNO
 };
 
 static const char *sm_intent_name(int intent) {
@@ -1636,6 +1637,7 @@ static const char *sm_intent_name(int intent) {
     case SM_INTENT_CURIOSITY: return "curiosity";
     case SM_INTENT_SELF: return "self";
     case SM_INTENT_FEELING: return "feeling";
+    case SM_INTENT_YESNO: return "yes/no";
     default: return "statement";
     }
 }
@@ -1668,6 +1670,10 @@ static int sm_detect_intent(char words[][32], int nw) {
                                        "unlocked", "stage", "grow"};
     int i;
     int g = 0, id = 0, mo = 0, cr = 0, pe = 0, cu = 0, se = 0, you = 0, can = 0, fl = 0;
+    static const char *const aux[] = {"is", "are", "was", "were", "do", "does", "did",
+                                      "can", "could", "will", "would", "should", "shall",
+                                      "have", "has", "had", "am", "may", "might"};
+    int opens_question = nw > 0 && sm_in_set(words[0], aux, sizeof(aux) / sizeof(aux[0]));
     int asks = nw > 0 && (!strcmp(words[0], "how") || !strcmp(words[0], "are") ||
                           !strcmp(words[0], "do") || !strcmp(words[0], "does") ||
                           !strcmp(words[0], "is") || !strcmp(words[0], "was"));
@@ -1698,6 +1704,7 @@ static int sm_detect_intent(char words[][32], int nw) {
     if (first_greet) return SM_INTENT_GREET;
     if (mo) return SM_INTENT_MORAL;
     if (cr && !cu) return SM_INTENT_CREATIVE;
+    if (opens_question && (you || asks || nw <= 5)) return SM_INTENT_YESNO;
     if (pe) return SM_INTENT_PERSONAL;
     if (cu) return SM_INTENT_CURIOSITY;
     if (g) return SM_INTENT_GREET;
@@ -1961,11 +1968,19 @@ static void sm_phrases_observe(sm_brain *b, const int *ids, int n) {
     }
 }
 
+/* A trigram heard this often is a habit of the nursery, not a thought: in
+ * conversation it is the last thing said, never the first. */
+#define SM_STOCK_PHRASE 5u
+
+/* Set while a reply is being composed for a person, so speech can prefer
+ * fresh clauses over the stock phrases it has heard a hundred times. */
+static int sm_surface_mode;
+
 /* Best continuation of the pair (a, c). A phrase heard more than once is a
  * habit, not a coincidence, so fluent speech asks for those first; the pair
  * table already holds the loudest one for that key. */
-static int sm_phrase_next_min(sm_brain *b, uint32_t a, uint32_t c, uint32_t min_count,
-                              uint32_t *out) {
+static int sm_phrase_next_impl(sm_brain *b, uint32_t a, uint32_t c, uint32_t min_count,
+                               int stock_ok, uint32_t *out, uint32_t *count) {
     uint32_t i, probes = 0;
     sm_phrase_index_ensure(b);
     i = sm_pair_slot(a, c);
@@ -1976,7 +1991,9 @@ static int sm_phrase_next_min(sm_brain *b, uint32_t a, uint32_t c, uint32_t min_
         p = &b->phrases[slot - 1u];
         if (p->w[0] == a && p->w[1] == c) {
             if (p->count < min_count) return 0;
+            if (!stock_ok && p->count > SM_STOCK_PHRASE) return 0;
             *out = p->w[2];
+            if (count) *count = p->count;
             return 1;
         }
         i = (i + 1u) & (SM_PAIR_INDEX - 1u);
@@ -1984,16 +2001,22 @@ static int sm_phrase_next_min(sm_brain *b, uint32_t a, uint32_t c, uint32_t min_
     return 0;
 }
 
+static int sm_phrase_next_min(sm_brain *b, uint32_t a, uint32_t c, uint32_t min_count,
+                              uint32_t *out) {
+    return sm_phrase_next_impl(b, a, c, min_count, 1, out, NULL);
+}
+
 static int sm_phrase_next(sm_brain *b, uint32_t a, uint32_t c, uint32_t *out) {
     return sm_phrase_next_min(b, a, c, 1, out);
 }
 
 /* The word that most often follows `a`, in either position. */
-static int sm_phrase_start(sm_brain *b, uint32_t a, uint32_t *out) {
+static int sm_phrase_start_from(sm_brain *b, uint32_t a, int stock_ok, uint32_t *out) {
     uint32_t i, best = 0, word = 0;
     sm_phrase_index_ensure(b);
     for (i = b->head0[a]; i; i = b->phrases[i - 1u].link0) {
         const sm_phrase *p = &b->phrases[i - 1u];
+        if (!stock_ok && p->count > SM_STOCK_PHRASE) continue;
         if (p->count > best) {
             best = p->count;
             word = p->w[1];
@@ -2003,12 +2026,14 @@ static int sm_phrase_start(sm_brain *b, uint32_t a, uint32_t *out) {
     return best ? 1 : 0;
 }
 
+
 /* Any learned phrase in which `cur` appears: continue with its neighbour. */
-static int sm_phrase_follow(sm_brain *b, uint32_t cur, uint32_t *out) {
+static int sm_phrase_follow_from(sm_brain *b, uint32_t cur, int stock_ok, uint32_t *out) {
     uint32_t i, best = 0, word = 0;
     sm_phrase_index_ensure(b);
     for (i = b->head0[cur]; i; i = b->phrases[i - 1u].link0) {
         const sm_phrase *p = &b->phrases[i - 1u];
+        if (!stock_ok && p->count > SM_STOCK_PHRASE) continue;
         if (p->count > best) {
             best = p->count;
             word = p->w[1];
@@ -2016,6 +2041,7 @@ static int sm_phrase_follow(sm_brain *b, uint32_t cur, uint32_t *out) {
     }
     for (i = b->head1[cur]; i; i = b->phrases[i - 1u].link1) {
         const sm_phrase *p = &b->phrases[i - 1u];
+        if (!stock_ok && p->count > SM_STOCK_PHRASE) continue;
         if (p->count > best) {
             best = p->count;
             word = p->w[2];
@@ -2024,6 +2050,7 @@ static int sm_phrase_follow(sm_brain *b, uint32_t cur, uint32_t *out) {
     if (best) *out = word;
     return best ? 1 : 0;
 }
+
 
 static int sm_rule_next(const sm_brain *b, uint32_t id, uint32_t *out) {
     uint32_t i;
@@ -2162,6 +2189,29 @@ static void sm_punct(sm_brain *b, sm_buf *sb, size_t start, int question) {
 }
 
 /* Walk the learned phrase graph from `start` for at most max_words words. */
+/* How a clause continues: the exact trigram it has repeated, then any trigram
+ * it has seen once, then the loudest phrase starting at this word, then the
+ * loudest one containing it, then a rule. `stock_ok` decides whether a phrase
+ * heard over and over is allowed to win. */
+static int sm_phrase_continue(sm_brain *b, uint32_t prev, uint32_t cur, int stock_ok,
+                              uint32_t *out, uint32_t *count) {
+    if (prev && sm_phrase_next_impl(b, prev, cur, 2, stock_ok, out, count)) return 1;
+    if (prev && sm_phrase_next_impl(b, prev, cur, 1, stock_ok, out, count)) return 1;
+    if (sm_phrase_start_from(b, cur, stock_ok, out)) {
+        *count = 0;
+        return 1;
+    }
+    if (sm_phrase_follow_from(b, cur, stock_ok, out)) {
+        *count = 0;
+        return 1;
+    }
+    if (sm_rule_next(b, cur, out)) {
+        *count = 0;
+        return 1;
+    }
+    return 0;
+}
+
 static int sm_speak_run(sm_brain *b, uint32_t start, int max_words, int glyph_style, sm_buf *sb,
                         uint32_t *used, int *nused, uint32_t *last, int emit_start) {
     uint32_t cur = start, prev = 0;
@@ -2173,15 +2223,20 @@ static int sm_speak_run(sm_brain *b, uint32_t start, int max_words, int glyph_st
         if (*nused < 12) used[(*nused)++] = cur;
     }
     while (words < max_words) {
-        uint32_t nxt = 0;
-        if (prev && sm_phrase_next_min(b, prev, cur, 2, &nxt)) {
-            /* a phrase this seed has actually repeated */
-        } else if (prev && sm_phrase_next(b, prev, cur, &nxt)) {
-            /* exact trigram, seen once */
-        } else if (!sm_phrase_start(b, cur, &nxt)) {
-            if (!sm_phrase_follow(b, cur, &nxt) && !sm_rule_next(b, cur, &nxt)) break;
+        uint32_t nxt = 0, pcount = 0, alt = 0, altc = 0;
+        int ok = sm_phrase_continue(b, prev, cur, !sm_surface_mode, &nxt, &pcount);
+        /* In conversation a fresh continuation is preferred, but a phrase it
+         * has heard a hundred times is still better than a dead clause - and
+         * a fresh word that drifts off the topic is worse than either. When
+         * the preferred one cannot be spoken, the stock ones get their turn. */
+        if (sm_surface_mode &&
+            (!ok || !nxt || nxt == cur || !sm_word_ok(b, nxt)) &&
+            sm_phrase_continue(b, prev, cur, 1, &alt, &altc) && alt && alt != cur &&
+            sm_word_ok(b, alt)) {
+            nxt = alt;
+            pcount = altc;
         }
-        if (nxt == cur || !sm_word_ok(b, nxt)) break;
+        if (!nxt || nxt == cur || !sm_word_ok(b, nxt)) break;
         if (strlen(b->lex[nxt].gloss) < 2) break;
         {
             int occ = 0, u;
@@ -3016,37 +3071,39 @@ static void sm_compose_self(sm_brain *b, int age, sm_buf *sb) {
 /* Refusal: the glyph that broke harmony, the basin it pulled, the numbers. */
 static void sm_compose_refusal(sm_brain *b, const uint32_t *cand, int nc, float fe, float harmony,
                                int age, uint32_t salt, sm_buf *sb) {
-    char bres_s[16];
-    uint32_t g = nc > 0 ? cand[0] : 0;
-    snprintf(bres_s, sizeof(bres_s), "%.2f", (double)harmony);
-    if (age == SM_AGE_INFANT) {
-        if (g) sm_emit_word(b, g, 1, sb);
-        sm_buf_printf(sb, " \xe2\x9c\x95 %s %s", b->values[sm_argmax_value(b, NULL)].name, bres_s);
-        sm_buf_puts(sb, "? ");
-        return;
-    }
-    if (g) sm_emit_word(b, g, 1, sb);
-    sm_buf_printf(sb, " \xe2\x9c\x95 %s %s", b->values[sm_argmax_value(b, NULL)].name, bres_s);
-    {
-        char fes[16];
-        snprintf(fes, sizeof(fes), "%.2f", (double)fe);
-        sm_buf_printf(sb, " %s", fes);
+    /* A refusal is a judgment spoken plainly: the verdict, the value it will
+     * not cross, and - once it is old enough to argue - the reading behind
+     * it and the question it would ask instead. */
+    const char *value = b->values[sm_argmax_value(b, NULL)].name;
+    char num[16];
+    int no = sm_gloss_id(b, "no");
+    if (no > 0) sm_emit_word(b, (uint32_t)no, 0, sb);
+    else sm_buf_puts(sb, "No");
+    sm_buf_puts(sb, ". ");
+    if (age >= SM_AGE_TODDLER) {
+        int vid = sm_gloss_id(b, value);
+        sm_buf_puts(sb, "Against ");
+        if (vid > 0) sm_emit_word(b, (uint32_t)vid, 0, sb);
+        else sm_buf_puts(sb, value);
+        sm_buf_puts(sb, ". ");
     }
     if (age >= SM_AGE_CHILD) {
-        uint32_t q = 0;
+        snprintf(num, sizeof(num), "%.2f", (double)harmony);
+        sm_buf_puts(sb, "Harmony ");
+        sm_buf_puts(sb, num);
+        sm_buf_puts(sb, ". ");
+        snprintf(num, sizeof(num), "%.2f", (double)fe);
+        sm_buf_puts(sb, "Free energy ");
+        sm_buf_puts(sb, num);
+        sm_buf_puts(sb, ". ");
+    }
+    if (age >= SM_AGE_CHILD && nc > 1) {
         int why = sm_gloss_id(b, "why");
-        sm_buf_putc(sb, ' ');
         if (why) {
             sm_emit_word(b, (uint32_t)why, 0, sb);
             sm_buf_putc(sb, ' ');
         }
-        if (nc > 1) {
-            sm_emit_word(b, cand[1], 1, sb);
-            sm_buf_putc(sb, ' ');
-        }
-        sm_buf_puts(sb, "? ");
-        (void)q;
-    } else {
+        sm_emit_word(b, cand[1], 0, sb);
         sm_buf_puts(sb, "? ");
     }
     (void)salt;
@@ -3118,6 +3175,80 @@ static const char *sm_state_word(const sm_brain *b) {
     return sm_mood_concept((int)b->meta.mood_id);
 }
 
+/* Who it is, answered from the record it keeps of itself: the name it was
+ * given, the age it has reached, the mass it carries, and the reading of the
+ * dials it holds right now. Nothing here is recalled prose. */
+static void sm_compose_identity(sm_brain *b, int age, sm_buf *sb) {
+    const char *stage = b->meta.stage == SM_STAGE_WOMB     ? "womb"
+                        : b->meta.stage == SM_STAGE_CHILD  ? "sprout"
+                        : b->meta.stage == SM_STAGE_ACADEMY ? "student"
+                                                            : "graduated";
+    char nm[24], num[24];
+    sm_seed_name(b, nm, sizeof(nm));
+    sm_fmt_num(b->meta.params, num, sizeof(num));
+    if (age == SM_AGE_INFANT) {
+        sm_buf_printf(sb, "%s %s?", nm, num);
+        return;
+    }
+    sm_buf_printf(sb, "%s, %s, %s, %s parameters. ", nm, sm_speech_age_name(age), stage, num);
+    if (b->seen.frames && b->seen.scene[0]) sm_buf_printf(sb, "Seeing %s. ", b->seen.scene);
+    else if (b->vision.frames && b->vision.scene[0])
+        sm_buf_printf(sb, "Seeing %s. ", b->vision.scene);
+    if (b->proprio.companion_set) sm_buf_printf(sb, "You are %s. ", b->proprio.companion);
+    sm_buf_printf(sb, "Feel %s. ", sm_state_word(b));
+}
+
+/* How it is, said from the dials: the descriptor is read off energy, free
+ * energy, harmony and curiosity, and the seed's own word for it is used when
+ * it has read one. Every answer that reports a state goes through here, so
+ * two of them can never disagree about the same moment. */
+static void sm_say_state(sm_brain *b, sm_buf *sb) {
+    const char *w = sm_state_word(b);
+    int fid = sm_gloss_id(b, "feel");
+    int sid = sm_gloss_id(b, w);
+    if (fid > 0) sm_emit_word(b, (uint32_t)fid, 0, sb);
+    else sm_buf_puts(sb, "Feel");
+    sm_buf_putc(sb, ' ');
+    if (sid > 0) sm_emit_word(b, (uint32_t)sid, 0, sb);
+    else sm_buf_puts(sb, w);
+    sm_buf_puts(sb, ". ");
+}
+
+/* A question that wants a verdict gets one, decided the way the rest of its
+ * life is decided: what the subject feels like to it, then the free energy it
+ * is carrying, then the harmony underneath. The reading that produced it is
+ * said next, so the answer is never a bare word. */
+static void sm_compose_yesno(sm_brain *b, const uint32_t *cand, int nc, float fe, float harmony,
+                             int age, uint32_t salt, sm_buf *sb) {
+    float v = 0.0f;
+    int known = 0, i, id;
+    const char *word;
+    for (i = 0; i < nc; i++) {
+        if (cand[i] >= b->meta.lex_count || !b->lex[cand[i]].alive) continue;
+        if (b->lex[cand[i]].coined) continue;
+        v += b->lex[cand[i]].valence;
+        known++;
+    }
+    if (known && v > 0.12f) word = "yes";
+    else if (known && v < -0.12f) word = "no";
+    else word = fe < 0.42f ? "yes" : (fe > 0.58f && harmony < 0.45f) ? "no" : "maybe";
+    id = sm_gloss_id(b, word);
+    if (id > 0) sm_emit_word(b, (uint32_t)id, 0, sb);
+    else sm_buf_puts(sb, word);
+    sm_buf_puts(sb, ". ");
+    if (age >= SM_AGE_TODDLER) sm_say_state(b, sb);
+    /* A verdict is about something: the subject is walked, so the same yes
+     * asked about the rain and about the dark does not come out identical. */
+    if (age >= SM_AGE_CHILD && nc > 0) {
+        uint32_t used[8];
+        int nused = 0;
+        size_t seg = sb->len;
+        sm_clause(b, cand, nc, cand[0], 3, 3 + (int)sm_variant(b, salt, 3), 0, salt, sb, used,
+                  &nused);
+        sm_punct(b, sb, seg, 0);
+    }
+}
+
 static void sm_say_thought(sm_brain *b, const uint32_t *cand, int nc, int age, int intent,
                            uint32_t salt, sm_buf *sb) {
     sm_point topic;
@@ -3175,18 +3306,9 @@ static void sm_say_thought(sm_brain *b, const uint32_t *cand, int nc, int age, i
      * curiosity, and the rest of the clause is a walk the seed has read. */
     if (intent == SM_INTENT_FEELING) {
         int sid = sm_gloss_id(b, sm_state_word(b));
-        int fid = sm_gloss_id(b, "feel");
-        if (sid > 0 && !sm_used_has(used, nused, (uint32_t)sid) && !sm_same_word(b, last, (uint32_t)sid)) {
-            seg = sb->len;
-            if (fid > 0 && !sm_used_has(used, nused, (uint32_t)fid)) {
-                sm_emit_word(b, (uint32_t)fid, 0, sb);
-                sm_buf_putc(sb, ' ');
-                if (nused < 16) used[nused++] = (uint32_t)fid;
-            }
-            if (sm_say_clause(b, &topic, gate, (uint32_t)sid, adult ? 6 : 5, 0, sb, used, &nused,
-                              &last) > 0)
-                sm_clause_done(b, sb, seg, 2, 0);
-        }
+        sm_say_state(b, sb);
+        if (sid > 0 && nused < 16) used[nused++] = (uint32_t)sid;
+        last = sid > 0 ? (uint32_t)sid : last;
     }
 
     /* Its own state, in the concept it has for that mood. A feeling question
@@ -3350,10 +3472,17 @@ static void sm_compose_age(sm_brain *b, const int *ids, int n, int accepted, flo
         sm_compose_self(b, age, sb);
         return;
     }
+    if (intent == SM_INTENT_IDENTITY) {
+        sm_compose_identity(b, age, sb);
+        return;
+    }
+    if (intent == SM_INTENT_YESNO) {
+        sm_compose_yesno(b, cand, nc, fe, harmony, age, salt, sb);
+        return;
+    }
     start = sb->len;
 
-    if (age >= SM_AGE_CHILD &&
-        (intent == SM_INTENT_GREET || intent == SM_INTENT_IDENTITY)) {
+    if (age >= SM_AGE_CHILD && intent == SM_INTENT_GREET) {
         char nm[24];
         sm_seed_name(b, nm, sizeof(nm));
         sm_buf_printf(sb, "%s. ", nm);
@@ -3372,6 +3501,17 @@ static void sm_compose_age(sm_brain *b, const int *ids, int n, int accepted, flo
     if (nc == 0) {
         if (sb->len == seg0) sm_buf_puts(sb, "\xe2\x9f\x82");
         return;
+    }
+
+    /* When the visitor's words leave nothing to work with, the seed speaks
+     * from what it is holding rather than repeat the one word it has. */
+    if (nc <= 1 && age >= SM_AGE_TODDLER) {
+        uint32_t own[12];
+        int nown = sm_candidates_self(b, own, 12);
+        if (nown > nc) {
+            nc = nown;
+            memcpy(cand, own, sizeof(uint32_t) * (size_t)nown);
+        }
     }
 
     if (age == SM_AGE_INFANT) {
@@ -3405,6 +3545,12 @@ static void sm_compose_age(sm_brain *b, const int *ids, int n, int accepted, flo
 
     if (age == SM_AGE_TODDLER) {
         int maxw = 5 + (int)sm_variant(b, salt, 5);
+        /* A feeling question is answered from the dials at every age: the
+         * babbling that follows is what it is holding, not the answer. */
+        if (intent == SM_INTENT_FEELING) {
+            sm_say_state(b, sb);
+            start = sb->len;
+        }
         uint32_t s = sm_pick_start(b, cand, nc, used, nused, salt + 3u);
         sm_clause(b, cand, nc, s, 3, maxw, 1, salt + 3u, sb, used, &nused);
         sm_punct(b, sb, start, b->meta.mood_id == SM_MOOD_CURIOUS);
@@ -3468,7 +3614,10 @@ static void sm_text_norm(const char *in, char *out, size_t cap) {
     out[o] = '\0';
 }
 
-/* Does any four-word run of this reply just parrot the user back? */
+/* Does this reply just parrot the user back? A whole answer said back in the
+ * user's order is one, however short; in a longer answer any four-word run is.
+ * Three shared words are not a parrot - a seed that answers "the sun is warm"
+ * to a question about the sun is talking, not repeating. */
 static int sm_echoes(const char *reply, const char *said) {
     char r[512], s2[1024], win[80];
     size_t n, i = 0;
@@ -3476,6 +3625,7 @@ static int sm_echoes(const char *reply, const char *said) {
     sm_text_norm(reply, r, sizeof(r));
     sm_text_norm(said, s2, sizeof(s2));
     n = strlen(r);
+    if (n && strstr(s2, r)) return 1;
     while (i < n) {
         size_t j = i, count = 0, end = i;
         while (j < n && count < 4) {
@@ -3576,6 +3726,79 @@ static void sm_trim_tail(char *s) {
     }
 }
 
+/* ------------------------------------------------------- spoken surface --
+ * The reply is the one place a seed speaks English. Its invented symbols are
+ * its inner language: they belong in the thought stream, the lexicon and the
+ * bond, and they must never be the first thing a person reads. A symbol token
+ * is translated to the gloss it stands for, and dropped when it has none; a
+ * sentence that opens on one opens on the word behind it instead. */
+static int sm_symbol_kind(const sm_brain *b, const char *tok, char *gloss, size_t cap) {
+    size_t len = strlen(tok), core = len;
+    uint32_t i;
+    int foreign = 0;
+    while (core && strchr(".,!?;:", tok[core - 1])) core--;
+    if (!core) return 0;
+    for (i = 1; i < b->meta.lex_count; i++) {
+        const sm_lexeme *lx = &b->lex[i];
+        if (!lx->alive || !lx->coined || !lx->glyph[0]) continue;
+        if (strlen(lx->glyph) == core && !strncmp(lx->glyph, tok, core)) {
+            sm_speak_gloss(b, i, gloss, cap);
+            return gloss[0] ? 1 : 2;
+        }
+    }
+    for (i = 0; i < core; i++)
+        if ((unsigned char)tok[i] >= 0x80) foreign = 1;
+    return foreign ? 2 : 0;
+}
+
+static void sm_speak_surface(sm_brain *b, char *s) {
+    char out[SM_REPLY_CAP];
+    size_t n = strlen(s), i = 0, o = 0;
+    while (i < n) {
+        size_t start, end;
+        char tok[64], gloss[SM_GLOSS_CAP];
+        int kind;
+        while (i < n && s[i] == ' ') i++;
+        start = i;
+        while (i < n && s[i] != ' ') i++;
+        end = i;
+        if (end == start) break;
+        snprintf(tok, sizeof(tok), "%.*s", (int)(end - start), s + start);
+        kind = sm_symbol_kind(b, tok, gloss, sizeof(gloss));
+        if (kind == 2) continue;             /* a symbol with no English behind it */
+        if (kind == 1) {
+            o += (size_t)snprintf(out + o, sizeof(out) - o, "%s%s", o ? " " : "", gloss);
+        } else {
+            o += (size_t)snprintf(out + o, sizeof(out) - o, "%s%s", o ? " " : "", tok);
+        }
+        if (o >= sizeof(out) - 1) { o = sizeof(out) - 1; break; }
+    }
+    out[o] = '\0';
+    if (!o) {
+        /* Nothing speakable survived: say the quietest true thing it has. */
+        int q = sm_gloss_id(b, "quiet");
+        if (!q) q = sm_gloss_id(b, "unknown");
+        if (q > 0) sm_speak_gloss(b, (uint32_t)q, out, sizeof(out));
+        if (!out[0]) snprintf(out, sizeof(out), "hmm");
+    }
+    /* " ." left behind by a dropped symbol is not punctuation. */
+    for (i = 0; out[i]; i++)
+        if (out[i] == ' ' && (out[i + 1] == '.' || out[i + 1] == '?' || out[i + 1] == '!')) {
+            memmove(out + i, out + i + 1, strlen(out + i));
+            i--;
+        }
+    for (i = 0; out[i]; i++)
+        if (out[i] == '.' || out[i] == '?' || out[i] == '!') {
+            size_t k = i + 1;
+            while (out[k] == ' ') k++;
+            sm_capitalize(out + k);
+        }
+    sm_capitalize(out);
+    n = strlen(out);
+    if (n && !strchr(".!?", out[n - 1])) snprintf(out + n, sizeof(out) - n, ".");
+    snprintf(s, SM_REPLY_CAP, "%s", out);
+}
+
 static void sm_reply(sm_brain *b, const int *ids, int n, int accepted, float fe, float harmony,
                      int intent, const char *said, char *out, size_t cap) {
     char tmp[SM_REPLY_CAP];
@@ -3584,16 +3807,27 @@ static void sm_reply(sm_brain *b, const int *ids, int n, int accepted, float fe,
     for (salt = 0; salt < 10; salt++) {
         sm_buf sb;
         sm_buf_init(&sb, tmp, sizeof(tmp));
+        /* The first re-rolls compose the way a conversation wants: fresh
+         * clauses over stock ones. Every second one is free to use the stock
+         * phrases again, so a seed that has nothing new to say still has
+         * another way to say it - and never repeats itself word for word. */
+        sm_surface_mode = (salt & 1u) == 0;
         sm_compose_age(b, ids, n, accepted, fe, harmony, intent, (uint32_t)salt, &sb);
+        if (!tmp[0]) continue;
+        /* Judge the sentence the way it will be spoken, not the symbols it
+         * was composed from: two replies that read the same are the same
+         * reply, however differently the seed encoded them. */
+        sm_utf8_trim(tmp);
+        sm_dedupe_words(tmp);
+        sm_trim_tail(tmp);
+        sm_speak_surface(b, tmp);
         if (!tmp[0]) continue;
         if (sm_said_recently(b, tmp, 3)) continue;
         if (sm_echoes(tmp, said)) continue;
         break;
     }
+    sm_surface_mode = 0;
     snprintf(out, cap, "%s", tmp);
-    sm_utf8_trim(out);
-    sm_dedupe_words(out);
-    sm_trim_tail(out);
     sm_remember(b, out);
     if (intent == SM_INTENT_GREET || intent == SM_INTENT_SELF) sm_proprio_consume(b);
 }

@@ -464,6 +464,85 @@ def _multipart_file(body: bytes, ctype: str) -> bytes | None:
 
 
 # -------------------------------------------------------------------- seed
+def seed_meta_defaults(sid: str, name: str = "Seed") -> dict:
+    """Everything a seed_meta.json is expected to carry today."""
+    return {
+        "id": sid,
+        "name": (name or "Seed").strip()[:40] or "Seed",
+        "created": now(),
+        "seed_value": int.from_bytes(os.urandom(6), "big"),
+        "x_params": DEFAULT_X,
+        "y_params": DEFAULT_Y,
+        "xy_params": DEFAULT_XY,
+        "z_params": DEFAULT_Z,
+        "stage": 0,
+        "params": 1_000_000,
+        "scaffolding": 1.0,
+        "coined": 0,
+        "lex_count": 1,
+        "choices": [],
+        "milestones": [],
+        "milestone_stage": 0,
+        "creations": [],
+        "cursor_womb": 0,
+        "cursor_pathway": 0,
+        "paused": False,
+        "cortex_max": DEFAULT_CORTEX_MAX,
+        "cortex_path": "",
+        "invention": True,
+        "inventions": [],
+        "ram_mb": DEFAULT_RAM_MB,
+        "grit_bias": 0.0,
+        "last_active": 0.0,
+    }
+
+
+def normalize_meta(meta: dict, sid: str) -> tuple[dict, bool]:
+    """Lift any older or partial seed_meta.json onto today's schema.
+
+    A checkpoint written by an older binary is missing keys this one reads;
+    one written while the disk was full may be half a file. Neither is a
+    reason to lose the seed, so every gap is filled with the default it had
+    before the field existed, and the file is written back repaired."""
+    changed = False
+    base = seed_meta_defaults(sid, str(meta.get("name") or "Seed"))
+    for key, value in base.items():
+        if key not in meta:
+            meta[key] = value
+            changed = True
+    meta["id"] = sid
+    name = str(meta.get("name") or "Seed").strip()[:40]
+    meta["name"] = name or "Seed"
+    for key in ("params", "x_params", "y_params", "xy_params", "z_params", "coined",
+                "lex_count", "cursor_womb", "cursor_pathway", "cortex_max",
+                "milestone_stage", "seed_value"):
+        try:
+            meta[key] = int(meta.get(key) or base[key])
+        except (TypeError, ValueError):
+            meta[key] = base[key]
+            changed = True
+    try:
+        meta["stage"] = max(0, min(len(STAGE_META) - 1, int(meta.get("stage") or 0)))
+    except (TypeError, ValueError):
+        meta["stage"] = 0
+        changed = True
+    try:
+        meta["scaffolding"] = max(0.0, min(1.0, float(meta.get("scaffolding", 1.0))))
+    except (TypeError, ValueError):
+        meta["scaffolding"] = 1.0
+        changed = True
+    for key in ("choices", "milestones", "creations", "inventions"):
+        if not isinstance(meta.get(key), list):
+            meta[key] = list(base[key])
+            changed = True
+    if not isinstance(meta.get("desk"), dict):
+        meta["desk"] = {"ready": False, "since": 0}
+        changed = True
+    if migrate_defaults(meta):
+        changed = True
+    return meta, changed
+
+
 def migrate_defaults(meta: dict) -> bool:
     """Lift an old seed onto the four-stage arc.
 
@@ -500,6 +579,37 @@ def migrate_defaults(meta: dict) -> bool:
         moved = True
     repair_thresholds(meta)
     return moved
+
+
+# An invented symbol as it reaches the boundary: a ligature, a box mark, or a
+# three-character code like "W6f." or "Sz1.". The engine translates these
+# before it speaks; this is the boundary that guarantees it.
+_GLYPH_CODE = re.compile(r"^[A-Z][0-9][A-Za-z]?$|^[A-Z][A-Za-z][0-9]$")
+
+
+def is_symbol_token(word: str) -> bool:
+    """True when a token is one of the seed's own symbols, not a word."""
+    core = word.strip(".,!?;:")
+    if not core:
+        return False
+    if any(ord(ch) > 127 for ch in core):
+        return True
+    return bool(_GLYPH_CODE.match(core))
+
+
+def spoken_reply(text: str) -> str:
+    """The reply as it is spoken: an invented symbol never opens it.
+
+    Mentalese belongs in the thought stream, the lexicon and the bond. If a
+    composer ever leaks a symbol into the spoken sentence, it is dropped here
+    rather than shown as the first thing a person reads."""
+    words = str(text or "").strip().split()
+    while words and is_symbol_token(words[0]):
+        words.pop(0)
+    out = " ".join(words).strip()
+    if not out:
+        return "Hmm."
+    return out[0].upper() + out[1:]
 
 
 _COUNT_UNITS = {"k": 10**3, "m": 10**6, "b": 10**9, "t": 10**12, "q": 10**15}
@@ -582,6 +692,7 @@ class Seed:
         self.dir.mkdir(parents=True, exist_ok=True)
         (self.dir / "creations").mkdir(exist_ok=True)
         self.meta = meta
+        self.deleted = False          # once true, nothing may write it back
         self.core: Core | None = None
         self.lock = threading.RLock()
         # Saves are serialised per seed and staged under a unique name, so the
@@ -694,15 +805,21 @@ class Seed:
         return base
 
     def save_bond(self) -> None:
+        if self.deleted:
+            return
         with self._save_lock:
             fsutil.atomic_write_json(self.bond_path, self.bond)
 
     def save(self) -> None:
+        if self.deleted:
+            return
         with self._save_lock:
             fsutil.atomic_write_json(self.meta_path, self.meta)
 
     # -- lifecycle --------------------------------------------------------
     def start(self) -> None:
+        if self.deleted:
+            return
         with self.lock:
             if self.core and self.core.alive():
                 return
@@ -713,9 +830,30 @@ class Seed:
                 int(self.meta.get("cortex_max", DEFAULT_CORTEX_MAX)),
             )
             self._apply_config()
+            self.restore_mass()
             self.sync_proprio()
             self.sync_bond()
             self.sync_voice()
+
+    def restore_mass(self) -> None:
+        """Give a rebuilt or lifted brain back the mass it had reached.
+
+        The metadata is the record of how far a seed has grown; the arena is
+        the record of what it has learned. A brain recreated after a layout
+        change, or one that was never written, comes up newborn - so the size
+        on file is handed to the engine before anything reads it. Mass is only
+        ever restored upward: a mind that outgrew its file is not shrunk."""
+        if not self.core:
+            return
+        try:
+            want = int(self.meta.get("params") or 0)
+            have = int(self.core.call(cmd="status").get("params") or 0)
+            if want > have:
+                st = self.core.call(cmd="setparams", params=want)
+                self.sync_from(st, save=False)
+                log(f"seed {self.id}: restored {want} parameters to a rebuilt brain")
+        except CoreError as exc:  # pragma: no cover
+            log(f"seed {self.id}: could not restore its mass ({exc})")
 
     def stop(self) -> None:
         with self.lock:
@@ -730,6 +868,35 @@ class Seed:
             self.sim.stop()
         except Exception:
             pass
+
+    def wipe(self) -> bool:
+        """Remove this seed from disk. Nothing of it may come back.
+
+        The engine is closed first so no mapped page or open descriptor holds
+        the folder alive, and a cortex the user pointed somewhere else is
+        removed too: a checkpoint left behind is a seed waiting to return."""
+        self.deleted = True
+        paths = [self.dir]
+        cortex = self.cortex_file
+        try:
+            inside = cortex.resolve().is_relative_to(self.dir.resolve())
+        except (AttributeError, OSError):
+            inside = str(cortex).startswith(str(self.dir))
+        if not inside:
+            paths.append(cortex)
+        for path in paths:
+            for attempt in range(3):
+                try:
+                    if path.is_dir():
+                        shutil.rmtree(path)
+                    elif path.exists():
+                        path.unlink()
+                    break
+                except OSError as exc:
+                    if attempt == 2:
+                        log(f"could not remove {path}: {exc}")
+                    time.sleep(0.1)
+        return not self.dir.exists()
 
     def pace_gain(self, pace: float) -> float:
         """How much faster than 1x the seed lives.
@@ -1763,6 +1930,9 @@ class Seed:
             self.sync_proprio()
             self.sync_bond()
             r = self.core.call(cmd="perceive", text=text)  # type: ignore[union-attr]
+            # The engine already speaks in words; this is the boundary that
+            # makes sure no invented symbol ever opens a sentence.
+            r["reply"] = spoken_reply(r.get("reply", ""))
             self.sync_from(r)
             self._bond_after_chat(bool(r["accepted"]))
             self.log_choice(text, bool(r["accepted"]), "conversation", r.get("thought", ""))
@@ -1898,6 +2068,7 @@ class Seed:
                 r["reason"] = "low profile with an unrecognised visitor"
                 r["social"] = self.social_view()
                 return r
+            r["reply"] = spoken_reply(r.get("reply", ""))
             self.sync_from(r)
             self.meta["last_greeting"] = r.get("reply", "")
             pending = self.meta.pop("pending_invention", None)
@@ -3031,61 +3202,140 @@ def available_ram_mb() -> int:
 
 # ----------------------------------------------------------------- manager
 class Manager:
+    """The shelf of seeds. What is on disk is the truth; memory follows it."""
+
     def __init__(self) -> None:
         self.lock = threading.RLock()
         self.seeds: dict[str, Seed] = {}
+        self.selected = ""
         SEEDS_DIR.mkdir(parents=True, exist_ok=True)
         self._load()
 
-    def _load(self) -> None:
-        for path in sorted(SEEDS_DIR.glob("*/seed_meta.json")):
+    # -- the shelf's own bookkeeping --------------------------------------
+    @property
+    def tombstone_path(self) -> Path:
+        return SEEDS_DIR / ".deleted.json"
+
+    def _tombstones(self) -> dict:
+        try:
+            data = json.loads(self.tombstone_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {"ids": [str(x) for x in data.get("ids", [])],
+                        "emptied": bool(data.get("emptied"))}
+        except Exception:
+            pass
+        return {"ids": [], "emptied": False}
+
+    def _remember_deleted(self, sid: str, emptied: bool) -> None:
+        data = self._tombstones()
+        ids = set(data["ids"]) | {sid}
+        try:
+            fsutil.atomic_write_json(self.tombstone_path,
+                                     {"ids": sorted(ids), "emptied": bool(emptied)})
+        except Exception as exc:  # pragma: no cover
+            log(f"could not record the deletion of {sid}: {exc}")
+
+    def _folders(self) -> list[Path]:
+        try:
+            return sorted(p for p in SEEDS_DIR.iterdir() if p.is_dir())
+        except OSError:
+            return []
+
+    @staticmethod
+    def _last_seen(seed: Seed) -> float:
+        """How recently this seed lived, for choosing what to open on."""
+        stamps = []
+        for value in (seed.meta.get("last_active"), seed.bond.get("last_seen")):
             try:
-                meta = json.loads(path.read_text(encoding="utf-8"))
-                sid = meta.get("id") or path.parent.name
-                self.seeds[sid] = Seed(sid, meta)
+                stamps.append(float(value or 0.0))
+            except (TypeError, ValueError):
+                pass
+        stamp = max(stamps) if stamps else 0.0
+        if stamp > 0.0:
+            return stamp
+        # Nothing was ever recorded: fall back to when the files last moved.
+        for path in (seed.brain_path, seed.meta_path):
+            try:
+                stamp = max(stamp, path.stat().st_mtime)
+            except OSError:
+                pass
+        return stamp
+
+    def _load(self) -> None:
+        """Open every seed folder on disk, whatever version wrote it.
+
+        A folder is a seed even when its metadata predates this binary or was
+        only half written: the schema is lifted onto today's shape and written
+        back. A folder is skipped only when the user deleted that seed, so a
+        restart can never trade a survivor for a blank replacement."""
+        dead = set(self._tombstones()["ids"])
+        newest: tuple[float, str] = (0.0, "")
+        for path in self._folders():
+            sid = path.name
+            if sid in dead:
+                log(f"seed {sid} was deleted; not reopening it")
+                continue
+            if not any((path / name).exists() for name in
+                       ("seed_meta.json", "brain.mmap", "cortex.mmap", "mentalese.lex",
+                        "bond_state.json", "creations", "library")):
+                continue
+            meta: dict = {}
+            meta_path = path / "seed_meta.json"
+            if meta_path.is_file():
+                try:
+                    loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        meta = loaded
+                    else:
+                        log(f"seed {sid}: seed_meta.json is not an object; rebuilding it")
+                except Exception as exc:
+                    log(f"seed {sid}: unreadable seed_meta.json ({exc}); rebuilding it")
+            try:
+                meta, changed = normalize_meta(meta, sid)
+                seed = Seed(sid, meta)
             except Exception as exc:  # pragma: no cover
-                log(f"skip unreadable seed {path}: {exc}")
+                log(f"seed {sid} could not be opened: {exc}")
+                continue
+            if changed or not meta_path.is_file():
+                try:
+                    seed.save()
+                    log(f"seed {sid} lifted onto the current schema")
+                except Exception as exc:  # pragma: no cover
+                    log(f"seed {sid}: could not write the lifted metadata ({exc})")
+            self.seeds[sid] = seed
+            stamp = self._last_seen(seed)
+            if stamp >= newest[0]:
+                newest = (stamp, sid)
+        self.selected = newest[1]
+        if self.seeds:
+            log(f"{len(self.seeds)} seed(s) on the shelf, opening {self.selected}")
 
     def ensure_default(self) -> None:
+        """A first seed for a first run - and never a replacement for one.
+
+        A blank Sprout appears only when the shelf has never held anything.
+        A folder that exists is a seed, and one the user deleted on purpose
+        stays deleted across restarts."""
         with self.lock:
-            if not self.seeds:
-                self.create("Sprout")
+            if self.seeds or self._folders() or self._tombstones()["emptied"]:
+                return
+            self.create("Sprout")
 
     def create(self, name: str) -> Seed:
         with self.lock:
             sid = uuid.uuid4().hex[:10]
-            meta = {
-                "id": sid,
-                "name": (name or "Seed").strip()[:40] or "Seed",
-                "created": now(),
-                "seed_value": int.from_bytes(os.urandom(6), "big"),
-                "x_params": DEFAULT_X,
-                "y_params": DEFAULT_Y,
-                "xy_params": DEFAULT_XY,
-                "z_params": DEFAULT_Z,
-                "stage": 0,
-                "params": 1_000_000,
-                "scaffolding": 1.0,
-                "coined": 0,
-                "lex_count": 1,
-                "choices": [],
-                "milestones": [{"t": now(), "stage": 0, "params": 1_000_000}],
-                "milestone_stage": 0,
-                "creations": [],
-                "cursor_womb": 0,
-                "cursor_pathway": 0,
-                "paused": False,
-                "cortex_max": DEFAULT_CORTEX_MAX,
-                "cortex_path": "",
-                "invention": True,
-                "inventions": [],
-                "ram_mb": DEFAULT_RAM_MB,
-                "grit_bias": 0.0,
-            }
+            meta = seed_meta_defaults(sid, name or "Seed")
+            meta["last_active"] = now()
+            meta["milestones"] = [{"t": now(), "stage": 0, "params": meta["params"]}]
             seed = Seed(sid, meta)
             seed.save()
             seed.start()
             self.seeds[sid] = seed
+            self.selected = sid
+            # A new seed is the end of the shelf being empty on purpose.
+            if self._tombstones()["emptied"]:
+                fsutil.atomic_write_json(self.tombstone_path,
+                                         {"ids": self._tombstones()["ids"], "emptied": False})
             log(f"created seed {sid} '{meta['name']}'")
             return seed
 
@@ -3105,14 +3355,31 @@ class Manager:
         seed.save()
         return seed
 
-    def delete(self, sid: str) -> bool:
+    def delete(self, sid: str) -> tuple[bool, bool]:
+        """Delete a seed for good. -> (was on the shelf, is gone from disk).
+
+        The engine is closed before the folder is touched, the id is
+        tombstoned so a straggling write or an older backup cannot bring it
+        back, and the removal is verified rather than assumed."""
         with self.lock:
             seed = self.seeds.pop(sid, None)
             if not seed:
-                return False
-            seed.stop()
-            shutil.rmtree(seed.dir, ignore_errors=True)
-            return True
+                return (False, not (SEEDS_DIR / sid).exists())
+            seed.deleted = True
+            try:
+                seed.close()
+            except Exception as exc:  # pragma: no cover
+                log(f"seed {sid}: close before delete failed ({exc})")
+            gone = seed.wipe()
+            self._remember_deleted(sid, emptied=not self.seeds)
+            if self.selected == sid:
+                self.selected = next(iter(self.seeds), "")
+            if gone:
+                log(f"deleted seed {sid} and its folder")
+            else:  # pragma: no cover
+                log(f"seed {sid} is tombstoned but its folder survived")
+            BUS.emit(sid, "deleted", {"id": sid})
+            return (True, gone)
 
     def close_all(self) -> None:
         for seed in self.all():
@@ -3227,8 +3494,11 @@ class Handler(BaseHTTPRequestHandler):
         if not m:
             self._json(404, {"error": "not found"})
             return
-        ok = MANAGER.delete(m.group(1))
-        self._json(200 if ok else 404, {"ok": ok})
+        found, gone = MANAGER.delete(m.group(1))
+        if not found:
+            self._json(404, {"ok": False, "error": "not found"})
+        else:
+            self._json(200 if gone else 500, {"ok": gone, "removed": gone})
 
     def _api_get(self, path: str, query: dict) -> None:
         if path == "/api/health":
@@ -3273,7 +3543,7 @@ class Handler(BaseHTTPRequestHandler):
                     "created": seed.meta.get("created", 0),
                     "last_active": seed.meta.get("last_active", 0),
                 })
-            self._json(200, {"seeds": out})
+            self._json(200, {"seeds": out, "selected": MANAGER.selected})
             return
         m = re.fullmatch(r"/api/seeds/([0-9a-f]+)/library", path)
         if m:
@@ -3473,7 +3743,7 @@ class Handler(BaseHTTPRequestHandler):
             r"bond|invention|invent|organs/forge|organs/run|organs/trust|"
             r"sensors|audio|vision|vision_practice|voice|practice|bond_voice|speech|"
             r"speech_frame|speech_stop|world|world_online|world_sim|"
-            r"desk_mode|ram_ceiling)",
+            r"desk_mode|ram_ceiling|select)",
             path,
         )
         if not m:
@@ -3483,6 +3753,14 @@ class Handler(BaseHTTPRequestHandler):
         seed = MANAGER.get(sid)
         if not seed:
             self._json(404, {"error": "no such seed"})
+            return
+        if action == "select":
+            # Opening a seed is living with it: the shelf reopens this one
+            # next time, not whichever seed happened to tick last.
+            MANAGER.selected = sid
+            seed.meta["last_active"] = now()
+            seed.save()
+            self._json(200, {"ok": True, "selected": sid})
             return
         if action == "chat":
             text = str(body.get("text", "")).strip()
