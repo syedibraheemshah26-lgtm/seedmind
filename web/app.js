@@ -328,9 +328,27 @@
     $("#rss").textContent = s.rss_kb ? (s.rss_kb / 1024).toFixed(1) + " MB" : "–";
   }
 
+  /* ------------------------------------------------------------- controls
+   * Below 768px the sidebar is a slide-down drawer behind one button; the
+   * markup is the same one the desktop grid uses, so nothing else moves. */
+  function setDrawer(open) {
+    const bar = $("#sidebar");
+    const back = $("#sidebar-backdrop");
+    const btn = $("#controls-btn");
+    if (!bar) return;
+    bar.classList.toggle("open", !!open);
+    if (back) back.hidden = !open;
+    if (btn) btn.setAttribute("aria-expanded", open ? "true" : "false");
+  }
+
+  function drawerOpen() {
+    return !!$("#sidebar")?.classList.contains("open");
+  }
+
   /* ---------------------------------------------------------------- views */
   function switchView(view) {
     S.view = view;
+    setDrawer(false);
     $$(".tabs button").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
     $$(".view").forEach((v) => v.classList.toggle("active", v.id === "view-" + view));
     if (view === "growth") { renderGrowth(); drawRadar(); }
@@ -409,6 +427,8 @@
       `${s.stage_name} · ${s.age_name || "infant"} · ${s.stage_blurb}` +
       (s.bond && s.bond.callsign ? ` · with ${s.bond.callsign}` : "");
     $("#mood-chip").textContent = s.mood;
+    const mparams = $("#seed-params");
+    if (mparams) mparams.textContent = fmt(s.params);
     $("#stage-blurb").textContent = s.stage_blurb;
 
     $("#stop-x").textContent = "0 params";
@@ -1917,8 +1937,9 @@
   }
 
   function buildXray(meta) {
-    const wrap = document.createElement("div");
+    const wrap = document.createElement("details");
     wrap.className = "xray";
+    wrap.open = true;
     const chips = (meta.trace || "").split(/\s{2,}/).filter(Boolean).map((tok) => {
       const idx = tok.indexOf("·");
       const g = idx >= 0 ? tok.slice(0, idx) : tok;
@@ -1926,7 +1947,7 @@
       return `<span class="glyph">${esc(g)} <small>${esc(gloss)}</small></span>`;
     }).join("");
     wrap.innerHTML = `
-      <h4>Mentalese thought stream</h4>
+      <summary>Mentalese thought stream</summary>
       <div class="glyphs">${chips || '<span class="muted small">silence</span>'}</div>
       <div class="metrics">
         <span>free energy <b>${Number(meta.free_energy).toFixed(2)}</b></span>
@@ -2078,12 +2099,17 @@
       forget("lexicon");
       loadLexicon(true);
     };
+    $("#controls-btn").onclick = () => setDrawer(!drawerOpen());
+    $("#drawer-close").onclick = () => setDrawer(false);
+    $("#sidebar-backdrop").onclick = () => setDrawer(false);
     $("#region-close").onclick = closeRegion;
     $("#region-drawer").addEventListener("click", (e) => {
       if (e.target === $("#region-drawer")) closeRegion();
     });
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && S.region) closeRegion();
+      if (e.key !== "Escape") return;
+      if (S.region) closeRegion();
+      else if (drawerOpen()) setDrawer(false);
     });
 
     $("#world-visit").onclick = () => visitRegion(null);

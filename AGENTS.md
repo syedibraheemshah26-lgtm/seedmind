@@ -482,6 +482,20 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
 * Forged organs and the cortex are per-seed files (`organs/`, `cortex.mmap`);
   they must be included in export and removed on delete.
 
+## The dashboard
+
+* `web/style.css` is one system: matte surfaces (#0b0d10 canvas, #12151b panels,
+  #181c24 controls), 1px #232833 hairlines, 3px on controls, 4px on cards, 2px
+  on meters. No blur, no gradients as decoration, no pill shapes.
+* Telemetry (params, free energy, Mentalese glyphs) is `--font-mono` with
+  `font-variant-numeric: tabular-nums` so numbers do not shift between ticks.
+* Below 768px the sidebar is a slide-down drawer (`#controls-btn`), the three
+  views live in a fixed bottom bar (`#tabs`), and the chat composer is the last
+  flex item of `.chat-wrap`. Every element id in `web/index.html` is a hook for
+  `web/app.js`; add markup, never rename.
+* Anything that can hold a long string needs `min-width: 0` (or
+  `overflow-wrap: anywhere`) so a 360px phone never scrolls sideways.
+
 ## Style
 
 * C11, 4-space indent, 100-col soft limit, no external libraries.

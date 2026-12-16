@@ -8,13 +8,18 @@
 </head>
 <body>
 <div id="app">
-  <aside id="sidebar">
+  <aside id="sidebar" aria-label="Seed controls">
     <div class="brand">
       <span class="brand-mark">✶</span>
       <div>
         <h1>SeedMind</h1>
         <p>developmental seed brain</p>
       </div>
+    </div>
+
+    <div class="drawer-head">
+      <span class="drawer-title">Seed controls</span>
+      <button id="drawer-close" class="btn ghost small" type="button">Done</button>
     </div>
 
     <button id="new-seed" class="btn primary wide">+ New Seed</button>
@@ -35,18 +40,31 @@
 
   <main>
     <header id="topbar">
+      <button id="controls-btn" class="btn ghost controls-btn" type="button"
+              aria-controls="sidebar" aria-expanded="false"
+              title="Seeds, export, import, pace and pause">
+        <span class="cb-mark" aria-hidden="true">▤</span><span>Controls</span>
+      </button>
+
       <div class="seed-head">
         <span id="stage-icon" class="stage-icon">🥚</span>
-        <div>
+        <div class="seed-id">
           <h2 id="seed-name">—</h2>
           <p id="seed-sub" class="muted">womb</p>
         </div>
+        <span id="seed-params" class="seed-params">—</span>
       </div>
 
-      <nav class="tabs" id="tabs">
-        <button data-view="growth" class="active">Growth &amp; Pathway</button>
-        <button data-view="chat">Living Conversation</button>
-        <button data-view="body">Seed Body &amp; Creations</button>
+      <nav class="tabs" id="tabs" aria-label="Views">
+        <button data-view="growth" class="active" aria-label="Growth and Pathway">
+          <span class="tab-ico" aria-hidden="true">◱</span><span class="tab-full">Growth &amp; Pathway</span><span class="tab-short">Growth</span>
+        </button>
+        <button data-view="chat" aria-label="Living Conversation">
+          <span class="tab-ico" aria-hidden="true">◌</span><span class="tab-full">Living Conversation</span><span class="tab-short">Talk</span>
+        </button>
+        <button data-view="body" aria-label="Seed Body and Creations">
+          <span class="tab-ico" aria-hidden="true">◈</span><span class="tab-full">Seed Body &amp; Creations</span><span class="tab-short">Body</span>
+        </button>
       </nav>
 
       <div class="head-right">
@@ -463,6 +481,7 @@
     </section>
   </main>
 </div>
+<div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
 <div id="region-drawer" class="drawer hidden" role="dialog" aria-modal="true" aria-labelledby="region-title">
   <div class="drawer-card">
     <div class="panel-head">
