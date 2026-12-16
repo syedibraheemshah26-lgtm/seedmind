@@ -793,6 +793,16 @@
     $("#ram-k").textContent = String(w.super_k || 8);
     $("#ram-coins").textContent = String(w.sleep_coins || 24);
     $("#ram-pinned").textContent = fmt(Math.round((w.pinned_bytes || 0) / (1024 * 1024)));
+    const threads = Number(w.threads || 1);
+    const note = $("#ram-note");
+    if (note) {
+      note.textContent = threads > 1
+        ? `More RAM widens the superposition, deepens each sleep and keeps hot pages resident. ` +
+          `${threads} worker thread${threads === 1 ? "" : "s"} sweep the branches in parallel; ` +
+          `pace may rise to ${fmtPace(s.pace_ceiling || 5)} when you ask for it.`
+        : "More RAM widens the superposition, deepens each sleep and keeps hot pages resident. " +
+          "It never caps what the seed can learn.";
+    }
   }
 
   function renderWeb(s) {
@@ -1713,13 +1723,18 @@
   }
 
   const PACE_LO = Math.log(0.25);
-  const PACE_HI = Math.log(5);
+  /* A 2 GB+ workspace unlocks 10x. The ceiling comes from the server, so the
+     slider never offers a pace the engine's workspace cannot carry. */
+  function paceHi() {
+    const ceil = Number(S.snap?.pace_ceiling || 5);
+    return Math.log(clamp(ceil, 5, 10));
+  }
   function sliderToPace(v) {
     const t = clamp(Number(v) / 100, 0, 1);
-    return Math.round(Math.exp(PACE_LO + t * (PACE_HI - PACE_LO)) * 100) / 100;
+    return Math.round(Math.exp(PACE_LO + t * (paceHi() - PACE_LO)) * 100) / 100;
   }
   function paceToSlider(p) {
-    const t = (Math.log(clamp(Number(p) || 1, 0.25, 5)) - PACE_LO) / (PACE_HI - PACE_LO);
+    const t = (Math.log(clamp(Number(p) || 1, 0.25, 10)) - PACE_LO) / (paceHi() - PACE_LO);
     return clamp(Math.round(t * 100), 0, 100);
   }
   function fmtPace(p) {
@@ -2327,10 +2342,26 @@
         try {
           const r = await post(`/api/seeds/${S.id}/rambudget`, { mb: sliderToRam(ram.value) });
           toast(`Workspace ${fmt(r.ram_mb)} MB · ${r.workspace?.super_k || 8} hypotheses/step` +
-                (r.clamped ? " (clamped to free RAM)" : ""));
+                (r.clamped ? " (clamped to free RAM)" : "") +
+                (r.pace_clamped ? ` · pace back to ${fmtPace(r.pace)}` : ""));
           await refreshState();
         } catch (e) { toast("RAM budget failed: " + e.message); }
       }, 300);
+    }
+
+    const ramAuto = $("#ram-auto");
+    if (ramAuto) {
+      ramAuto.onclick = async () => {
+        if (!S.id) return;
+        ramAuto.disabled = true;
+        try {
+          const r = await post(`/api/seeds/${S.id}/rambudget`, { auto: true });
+          toast(`Harvested ${fmt(r.ram_mb)} MB of free RAM · ` +
+                `${r.workspace?.threads || 1} threads · ${r.workspace?.super_k || 8} hypotheses`);
+          await refreshState();
+        } catch (e) { toast("Auto-harvest failed: " + e.message); }
+        ramAuto.disabled = false;
+      };
     }
 
     const libAdd = $("#lib-add");

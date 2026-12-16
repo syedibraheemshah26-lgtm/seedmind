@@ -274,10 +274,12 @@ static void put_state_fields(sm_buf *sb, const sm_brain *b) {
     sm_buf_printf(sb,
                   ",\"workspace\":{\"ram_budget_mb\":%llu,\"super_k\":%u,\"sleep_coins\":%u,"
                   "\"sleep_grow\":%u,\"pinned_bytes\":%llu,\"hot_pins\":%u,"
-                  "\"stage_epoch\":%u}",
+                  "\"stage_epoch\":%u,\"threads\":%u,\"locked_bytes\":%llu,"
+                  "\"night_decay\":%.4f}",
                   (unsigned long long)b->ram_budget_mb, sm_super_k(b), sm_sleep_coins(b),
                   sm_sleep_grow(b), (unsigned long long)b->ram_pinned_bytes, b->hot_pins,
-                  b->stage_epoch);
+                  b->stage_epoch, sm_ram_threads(b),
+                  (unsigned long long)sm_ram_locked_bytes(b), (double)SM_NIGHT_DECAY);
     {
         const sm_proprio *p = &b->proprio;
         sm_buf_printf(sb,
@@ -576,9 +578,10 @@ static void cmd_sleep(sm_buf *sb, sm_brain *b) {
     put_result_fields(sb, &r);
     sm_buf_printf(sb, ",\"practice\":{\"samples\":%d,\"cycles\":%u,\"general_frames\":%u}",
                   practice, b->audio.practice_cycles, b->audio.general_frames);
-    sm_buf_printf(sb, ",\"passes\":%d,\"blocks\":%d,\"gap_ms\":%.0f,\"sleep_share\":%.3f",
-                  r.sleep_passes, r.sleep_blocks, (double)r.sleep_gap_ms,
-                  (double)sm_sleep_share(b));
+    sm_buf_printf(sb, ",\"passes\":%d,\"passes_done\":%d,\"blocks\":%d,\"gap_ms\":%.0f,"
+                      "\"sleep_share\":%.3f,\"night_decay\":%.4f",
+                  r.sleep_passes, r.passes_done, r.sleep_blocks, (double)r.sleep_gap_ms,
+                  (double)sm_sleep_share(b), (double)r.night_decay);
     sm_buf_puts(sb, ",\"reply\":");
     json_escape(sb, r.reply);
     sm_buf_puts(sb, ",\"coined_symbols\":[");
@@ -780,10 +783,11 @@ static void cmd_rambudget(sm_buf *sb, sm_brain *b, uint64_t mb) {
     }
     sm_buf_printf(sb, "{\"ok\":true,\"ram_budget_mb\":%llu,\"super_k\":%u,"
                       "\"sleep_coins\":%u,\"sleep_grow\":%u,\"cortex_pinned_bytes\":%llu,"
-                      "\"brain_pinned_bytes\":%llu,",
+                      "\"brain_pinned_bytes\":%llu,\"threads\":%u,\"locked_bytes\":%llu,",
                   (unsigned long long)b->ram_budget_mb, sm_super_k(b), sm_sleep_coins(b),
                   sm_sleep_grow(b), (unsigned long long)pinned,
-                  (unsigned long long)b->ram_pinned_bytes);
+                  (unsigned long long)b->ram_pinned_bytes, sm_ram_threads(b),
+                  (unsigned long long)sm_ram_locked_bytes(b));
     put_state_fields(sb, b);
     sm_buf_puts(sb, "}");
 }

@@ -167,6 +167,8 @@
           <label class="ram-field">Workspace <output id="ram-out">120 MB</output>
             <input id="ram-slider" type="range" min="0" max="1000" value="0">
           </label>
+          <button id="ram-auto" class="btn small wide" type="button"
+                  title="Take half of the RAM the host says is free right now">⇱ Auto-harvest free RAM</button>
           <div class="stat-row">
             <div class="stat"><span id="ram-k">8</span><label>hypotheses / step</label></div>
             <div class="stat"><span id="ram-coins">24</span><label>symbols / sleep</label></div>
@@ -327,7 +329,7 @@
             <label>Growth pace <output id="pace-out">1x</output>
               <input id="pace-slider" type="range" min="0" max="100" value="50">
             </label>
-            <span class="muted small" id="pace-note">gentle &larr; 0.25x &middot; 1x fast &middot; 5x turbo &rarr;</span>
+            <span class="muted small" id="pace-note">gentle &larr; 0.25x &middot; 1x fast &middot; 5x turbo &middot; 10x wide &rarr;</span>
           </div>
           <div class="bond-row">
             <input id="callsign" placeholder="Your name / callsign" autocomplete="off" maxlength="40">

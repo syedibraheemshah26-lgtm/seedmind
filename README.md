@@ -162,6 +162,7 @@ childhood.
 | 0.25× gentle | ~5 | ~66 min | ~252 min | ~800 min |
 | 1× (default) | ~20 | ~16 min | ~63 min | ~200 min |
 | 5× turbo | ~95 | ~1.7 min | ~6.6 min | ~21 min |
+| 10× wide (2 GB+) | ~250 | ~0.7 min | ~2.5 min | ~8 min |
 
 The upper academy is the fastest stretch per trillion: measured at 1× it grows
 about 2.2B parameters a second, so the 10T between 5T and graduation takes
@@ -173,6 +174,22 @@ stage-aware, so the womb moves fastest and the academy slowest. Turbo compounds
 (`gain = pace^1.4`) because it is a lab mode; below 1× the clock is honest, so
 0.25× really is four times slower. Type a larger `X`, `Y` or `XY` (up to `10Q`)
 if you want a longer childhood or a deeper Academy.
+
+**Width is depth, never pace.** The RAM slider never moves the clock: a 2 GB+
+workspace only *unlocks* the 10× setting, and you still have to ask for it. The
+one exception is honest — shrinking the workspace back under 2 GB brings a pace
+it can no longer carry down with it.
+
+**Entropy does not scale with the batch.** Two invariants keep a wide tick from
+outrunning the mind:
+
+* one contemplation wave per ten passages actually read, so a 250-passage tick
+  thinks 25 times instead of once, and
+* a free-energy governor: if live free energy crosses **0.48** while feeding
+  faster than 1×, the batch stops at that passage and the next ticks run at 1×
+  until a night's consolidation restores it under **0.35**. It throttles
+  *feeding*, never your chosen pace — the dashboard shows both, and the pace
+  resumes on its own once the mind is calm.
 
 ### Sleep is a lived interval
 
@@ -273,18 +290,27 @@ seed's own choices like any other passage: it is never force-fed.
 
 `POST /api/seeds/<id>/rambudget` (`{"mb": 4096}`) resizes the working set. The
 floor is 120 MB and the ceiling is the RAM the host actually has free — there
-is no rigid cap. More RAM buys three things at once:
+is no rigid cap. More RAM buys four things at once: wider superposition,
+more worker threads, deeper sleeps, and hot pages that stay resident.
 
-| Workspace | Superposition branches | Symbols minted per sleep | Symbols / second |
-|-----------|------------------------|--------------------------|------------------|
-| 120 MB | 8 | 24 | ~9,000 |
-| 2 GB | 23 | 104 | ~30,000 |
-| 8 GB+ | 32 | 256 | ~50,000 |
+| Workspace | Branches | Threads | Symbols / sleep | Symbols / second |
+|-----------|----------|---------|-----------------|------------------|
+| 120 MB | 8 | 1 | 24 | ~9,000 |
+| 2 GB | 23 | 4 | 144 | ~30,000 |
+| 8 GB+ | 32 | 16 | 320 | ~50,000 |
 
 The widened superposition evaluates more parallel hypotheses per step, so
 per-passage cost stays flat while consolidation throughput rises with the
-budget. Hot pages (arena header, live lexicon, the neurons and synapses in use)
-are pinned with `mlock`/`madvise` so they never fault back out.
+budget. Above 1 GB the branch sweep runs on the cores the budget buys
+(`mb/512`, capped by the machine and by 16), so a wide workspace uses the
+hardware it was given; the collapse onto the calmest branch stays serial, so
+the answer is identical however the sweep was scheduled. Hot pages (arena
+header, live lexicon, the neurons and synapses in use) are pinned with
+`mlock`/`madvise` so they never fault back out.
+
+`{"auto": true}` harvests half of what `GET /api/host` reports as free — the
+**⇱ Auto-harvest free RAM** button — and is never on by default, so a phone
+that cannot spare the memory is never asked to.
 
 The seed reads from two sources:
 

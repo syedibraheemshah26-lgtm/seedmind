@@ -66,7 +66,13 @@ enum {
  * rather than being boxed in by a constant. */
 #define SM_RAM_FLOOR_MB 120u
 #define SM_SLEEP_COINS_DEFAULT 24u
+#define SM_SLEEP_COINS_MAX 320u  /* a wide workspace distils more per night */
 #define SM_SLEEP_GROW_DEFAULT 3u
+#define SM_RAM_MLOCK_MB 1024u    /* above this, hot pages are locked, not just advised */
+/* One night's total homeostatic decay. Split across the passes, so a 16-pass
+ * womb night and an 8-pass adult night fade the same weight by the same
+ * amount: depth sharpens concepts, it never washes memory out. */
+#define SM_NIGHT_DECAY 0.9972f
 
 enum { SM_MOOD_CURIOUS = 0, SM_MOOD_REFLECTIVE, SM_MOOD_PLAYFUL, SM_MOOD_FOCUSED, SM_MOOD_FRANK };
 
@@ -332,6 +338,8 @@ typedef struct {
     int sleep_passes;    /* replay/settle passes this night */
     int sleep_blocks;    /* 2 when the night was biphasic */
     float sleep_gap_ms;  /* time spent in the quiet contemplation gap */
+    float night_decay;   /* total synaptic decay this night (invariant) */
+    int passes_done;     /* passes actually completed before waking */
     float coherence;     /* 0..1: how tightly the reply held its topic */
     int repeats;         /* consecutive duplicate words in the reply */
     char age_name[16];
@@ -813,6 +821,10 @@ uint32_t sm_sleep_coins(const sm_brain *b);
 uint32_t sm_sleep_grow(const sm_brain *b);
 void sm_set_ram_budget(sm_brain *b, uint64_t mb);
 void sm_brain_pin_hot(sm_brain *b);
+/* Widths of the machine the workspace is allowed to reach: worker threads for
+ * the superposition sweep, and bytes actually mlocked into RAM. */
+uint32_t sm_ram_threads(const sm_brain *b);
+uint64_t sm_ram_locked_bytes(const sm_brain *b);
 int sm_body_html(sm_brain *b, char *out, size_t cap);
 int sm_toy_html(sm_brain *b, char *out, size_t cap);
 void sm_refresh_mood(sm_brain *b);

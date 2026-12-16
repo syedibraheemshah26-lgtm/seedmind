@@ -3,7 +3,7 @@ CC      ?= cc
 CSTD    ?= -std=c11
 OPT     ?= -O3
 WARN    := -Wall -Wextra
-OPENMP  ?= 0
+OPENMP  ?= auto
 LDLIBS  := -lm
 PREFIX  ?= $(HOME)/.local
 
@@ -11,6 +11,11 @@ SRC := core/seed_mentalese.c core/seed_brain.c core/seed_cortex.c core/seed_stre
        core/seed_audio.c core/seed_vision.c core/main.c
 OBJ := $(SRC:.c=.o)
 BIN := bin/seedmind-core
+
+ifeq ($(OPENMP),auto)
+  # Probe once: a toolchain without libgomp/libomp simply builds serial.
+  OPENMP := $(shell printf 'int main(void){return 0;}' | $(CC) -fopenmp -x c - -o /dev/null >/dev/null 2>&1 && echo 1 || echo 0)
+endif
 
 ifeq ($(OPENMP),1)
   CFLAGS += -fopenmp -DSM_OPENMP

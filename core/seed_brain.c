@@ -13,6 +13,9 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef SM_OPENMP
+#include <omp.h>
+#endif
 
 #define SM_DT 0.16f
 /* Ontogenetic pacing: 1M -> 50B (womb exit) -> 1T (academy) -> 5T (graduation).
@@ -218,6 +221,8 @@ void sm_brain_setup(sm_brain *b, uint64_t seed) {
 
 /* --------------------------------------------------------- superposition */
 static sm_branch *g_branches;
+/* Defined with the elastic workspace below; the sweep needs it first. */
+static uint32_t threads_for(const sm_brain *b);
 
 int sm_superpose(sm_brain *b, const int *ids, const int *neg, int n) {
     int d, i, k, best = 0, n_branches;
@@ -269,34 +274,43 @@ int sm_superpose(sm_brain *b, const int *ids, const int *neg, int n) {
     if (!g_branches) g_branches = calloc(SM_MAX_BRANCHES, sizeof(sm_branch));
     if (!g_branches) return 0;
     n_branches = (int)sm_super_k(b);
+    /* Each branch is an independent wave, so a wide workspace sweeps them on
+     * every core it was given. Narrow workspaces stay serial: eight branches
+     * on a phone do not pay for waking threads. Indices are private to the
+     * body because a shared counter would race across workers. */
+#ifdef SM_OPENMP
+#pragma omp parallel for schedule(static) if (threads_for(b) > 1 && n_branches >= 16) \
+    num_threads(threads_for(b))
+#endif
     for (k = 0; k < n_branches; k++) {
         sm_branch *br = &g_branches[k];
         float mag = 0.0f, re = 0.0f, im = 0.0f;
         float focus_h;
         float complexity;
         float amp_norm;
+        int ii, dd;
         memset(br, 0, sizeof(*br));
         br->used = 1;
-        for (i = 0; i < n; i++) {
-            int id = ids[i];
+        for (ii = 0; ii < n; ii++) {
+            int id = ids[ii];
             float a, th;
             if (id < 0 || id >= (int)b->meta.lex_count) continue;
-            a = b->lex[id].amp * (neg && neg[i] ? 0.6f : 1.0f);
+            a = b->lex[id].amp * (neg && neg[ii] ? 0.6f : 1.0f);
             th = b->lex[id].phase + 6.2831853f * (float)k / (float)n_branches;
-            for (d = 0; d < SM_DIM; d++) {
-                float twist = 6.2831853f * (float)((d * (k + 1)) % SM_DIM) / (float)SM_DIM;
+            for (dd = 0; dd < SM_DIM; dd++) {
+                float twist = 6.2831853f * (float)((dd * (k + 1)) % SM_DIM) / (float)SM_DIM;
                 float ang = th + twist;
-                br->wave[d].re += a * cosf(ang);
-                br->wave[d].im += a * sinf(ang);
+                br->wave[dd].re += a * cosf(ang);
+                br->wave[dd].im += a * sinf(ang);
             }
             mag += a;
-            if (i < 8) br->trace[i] = (uint32_t)id;
+            if (ii < 8) br->trace[ii] = (uint32_t)id;
         }
         re = 0.0f;
         im = 0.0f;
-        for (d = 0; d < SM_DIM; d++) {
-            re += br->wave[d].re;
-            im += br->wave[d].im;
+        for (dd = 0; dd < SM_DIM; dd++) {
+            re += br->wave[dd].re;
+            im += br->wave[dd].im;
         }
         br->coherence = mag > 1e-6f ? sqrtf(re * re + im * im) / (mag * sqrtf((float)SM_DIM)) : 0.0f;
         if (br->coherence > 1.0f) br->coherence = 1.0f;
@@ -309,8 +323,12 @@ int sm_superpose(sm_brain *b, const int *ids, const int *neg, int n) {
         amp_norm = mag / (mag + 2.0f);
         br->free_energy = 0.45f * (1.0f - br->harmony) + 0.30f * (1.0f - br->coherence) +
                           0.15f * complexity + 0.10f * (1.0f - amp_norm);
-        if (br->free_energy < best_fe) {
-            best_fe = br->free_energy;
+    }
+    /* Collapse on the calmest branch. The reduction is serial so the winner is
+     * the same however the sweep was scheduled. */
+    for (k = 0; k < n_branches; k++) {
+        if (g_branches[k].free_energy < best_fe) {
+            best_fe = g_branches[k].free_energy;
             best = k;
         }
     }
@@ -328,17 +346,56 @@ int sm_superpose(sm_brain *b, const int *ids, const int *neg, int n) {
  * workspace widens the superposition, deepens consolidation and lets the hot
  * pages of the arena stay resident. There is no ceiling other than the host's
  * own memory, and no cap is written into the seed's mind. */
+/* How many cores a workspace may use. A phone at the floor stays on one: the
+ * overhead of waking threads would cost more than eight branches save. Width
+ * is bought in half-gigabyte steps, capped by the machine and by 16 workers. */
+static uint32_t ram_threads_for(uint64_t mb) {
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    uint64_t want;
+    if (cpus < 1) cpus = 1;
+    if (mb < SM_RAM_MLOCK_MB) return 1;
+    want = mb / 512u;
+    if (want > (uint64_t)cpus) want = (uint64_t)cpus;
+    if (want < 1) want = 1;
+    if (want > 16) want = 16;
+    return (uint32_t)want;
+}
+
+static uint32_t g_omp_threads = 1;
+static uint64_t g_omp_mb;
+static uint64_t g_locked_bytes;
+static int g_mlock_off;
+
+static uint32_t threads_for(const sm_brain *b) {
+    uint64_t mb = b->ram_budget_mb ? b->ram_budget_mb : SM_RAM_FLOOR_MB;
+    if (mb != g_omp_mb) {
+        g_omp_mb = mb;
+        g_omp_threads = ram_threads_for(mb);
+    }
+    return g_omp_threads;
+}
+
+uint32_t sm_ram_threads(const sm_brain *b) { return threads_for(b); }
+uint64_t sm_ram_locked_bytes(const sm_brain *b) { (void)b; return g_locked_bytes; }
+
 void sm_set_ram_budget(sm_brain *b, uint64_t mb) {
     uint64_t extra;
     if (mb < SM_RAM_FLOOR_MB) mb = SM_RAM_FLOOR_MB;
     b->ram_budget_mb = mb;
     extra = mb - SM_RAM_FLOOR_MB;
+    /* 8 branches at the floor, 23 at 2 GB, all 32 from ~3.2 GB upward. */
     b->super_k = (uint32_t)(SM_BRANCHES + extra / 128);
     if (b->super_k > SM_MAX_BRANCHES) b->super_k = SM_MAX_BRANCHES;
-    b->sleep_coins = (uint32_t)(SM_SLEEP_COINS_DEFAULT + extra / 24);
-    if (b->sleep_coins > 256) b->sleep_coins = 256;
+    /* 24 symbols a night at the floor, ~144 at 2 GB, all 320 from ~5.9 GB. */
+    b->sleep_coins = (uint32_t)(SM_SLEEP_COINS_DEFAULT + extra / 16);
+    if (b->sleep_coins > SM_SLEEP_COINS_MAX) b->sleep_coins = SM_SLEEP_COINS_MAX;
     b->sleep_grow = (uint32_t)(SM_SLEEP_GROW_DEFAULT + extra / 128);
     if (b->sleep_grow > 32) b->sleep_grow = 32;
+    g_omp_mb = mb;
+    g_omp_threads = ram_threads_for(mb);
+#ifdef SM_OPENMP
+    omp_set_num_threads((int)g_omp_threads);
+#endif
 }
 
 /* Keep the hot working set of the arena in RAM: the header, the live part of
@@ -359,10 +416,20 @@ static void sm_pin_range(sm_brain *b, size_t off, size_t len) {
         b->ram_pinned_bytes += (uint64_t)(end - begin);
         b->hot_pins++;
     }
+    /* A wide workspace also locks what it touches. mlock needs a privilege the
+     * phone and container builds do not have, so a single refusal switches the
+     * whole seed back to advice and the night goes on. */
+    if (b->ram_budget_mb >= SM_RAM_MLOCK_MB && !g_mlock_off) {
+        if (mlock((char *)b->map_base + begin, end - begin) == 0)
+            g_locked_bytes += (uint64_t)(end - begin);
+        else
+            g_mlock_off = 1;
+    }
 }
 
 void sm_brain_pin_hot(sm_brain *b) {
     b->ram_pinned_bytes = 0;
+    g_locked_bytes = 0;
     sm_pin_range(b, offsetof(sm_brain, meta), sizeof(sm_meta));
     sm_pin_range(b, offsetof(sm_brain, lex), (size_t)b->meta.lex_count * sizeof(sm_lexeme));
     sm_pin_range(b, offsetof(sm_brain, neurons), (size_t)b->meta.n_neurons * sizeof(sm_neuron));
@@ -3293,10 +3360,21 @@ void sm_contemplate(sm_brain *b, sm_result *out) {
     if (b->meta.rule_count)
         unresolved = (float)ripe / (float)b->meta.rule_count;
     if (unresolved > 1.0f) unresolved = 1.0f;
-    for (i = 0; i < SM_MAX_EPISODES; i++)
-        if (b->episodes[i].hash && !b->episodes[i].consolidated &&
-            b->episodes[i].surprise > surprise)
-            surprise = b->episodes[i].surprise;
+    /* How much of what arrived today is still unassimilated: the mean surprise
+     * of the unconsolidated backlog, not the single strangest passage. A max
+     * saturates on one outlier and would read as overload at any pace; a mean
+     * rises only when the backlog itself is genuinely heavy, which is what
+     * makes the free-energy governor a real signal. */
+    {
+        float ssum = 0.0f;
+        uint32_t sn = 0;
+        for (i = 0; i < SM_MAX_EPISODES; i++) {
+            if (!b->episodes[i].hash || b->episodes[i].consolidated) continue;
+            ssum += b->episodes[i].surprise;
+            sn++;
+        }
+        if (sn) surprise = ssum / (float)sn;
+    }
     live = (float)b->n_focus / 8.0f;
 
     /* A quiet mind still wanders: with nothing in focus the seed picks one of
@@ -3433,7 +3511,10 @@ static void sleep_contemplation_gap(sm_brain *b, int waves) {
         }
         b->meta.sleep_gap_waves++;
     }
-    b->meta.free_energy = 0.92f * b->meta.free_energy + 0.08f * 0.12f;
+    /* A consolidated night really does settle the mind: free energy drops most
+     * of the way to its resting floor, which is what lets a hard day be
+     * followed by a calm morning instead of a permanent deficit. */
+    b->meta.free_energy = 0.55f * b->meta.free_energy + 0.45f * 0.10f;
     b->meta.harmony = 0.90f * b->meta.harmony + 0.10f * 0.78f;
 }
 
@@ -3451,6 +3532,7 @@ void sm_sleep(sm_brain *b, sm_result *out) {
     int first = passes / 2 + passes % 2;
     int second = passes - first;
     int gap_waves;
+    float per_pass;
 
     memset(out, 0, sizeof(*out));
     b->meta.sleep_cycles++;
@@ -3600,11 +3682,12 @@ void sm_sleep(sm_brain *b, sm_result *out) {
         sm_grow_params(b, 512ull + b->meta.params / 50000ull);
     }
 
-    /* 3. First block: heavy replay and pruning. Each pass decays a little, and
-     * the night's total decay stays the same whatever the pass count, so a
-     * deeper night is not a harsher one. */
-    for (j = 1; j < (uint32_t)first; j++)
-        sleep_replay_pass(b, powf(0.997f, 1.0f / (float)passes));
+    /* 3. First block: heavy replay and pruning. The night's total decay is one
+     * constant split across its passes, so a 16-pass womb night and an 8-pass
+     * adult night fade the same weight by the same amount: depth buys sharper
+     * concepts, never a washed-out memory. */
+    per_pass = powf(SM_NIGHT_DECAY, 1.0f / (float)passes);
+    for (j = 0; j < (uint32_t)first; j++) sleep_replay_pass(b, per_pass);
 
     /* 3b. The quiet gap. Between the two blocks the seed does nothing but
      * reflect: no input, no words, only the liquid state turning over and the
@@ -3617,7 +3700,7 @@ void sm_sleep(sm_brain *b, sm_result *out) {
      * settle, and the last pass re-anchors the value basins. */
     for (j = 0; j < (uint32_t)second; j++) {
         for (i = 0; i < b->meta.n_synapses; i++) {
-            b->syn[i].w *= powf(0.998f, 1.0f / (float)passes);
+            b->syn[i].w *= per_pass;
             if (b->syn[i].w < 0.02f) b->syn[i].w = 0.02f;
         }
     }
@@ -3660,6 +3743,8 @@ void sm_sleep(sm_brain *b, sm_result *out) {
     out->coined = coined;
     out->sleep_passes = passes;
     out->sleep_blocks = 2;
+    out->passes_done = first + second;   /* every age-scaled pass ran */
+    out->night_decay = SM_NIGHT_DECAY;
     b->meta.sleep_passes = (uint32_t)passes;
     b->meta.sleep_blocks = 2;
     out->sleep_depth = surprise_n ? 0.25f + 0.75f * (surprise_sum / (float)surprise_n) : 0.25f;

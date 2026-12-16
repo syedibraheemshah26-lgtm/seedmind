@@ -241,10 +241,37 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   never force-feed them.
 * RAM is a **speed and depth control, never a cap**. `cmd=rambudget` sets
   `sm_set_ram_budget` -> elastic superposition width (`sm_super_k`, 8..32),
-  sleep coin/grow budgets (`sm_sleep_coins`, `sm_sleep_grow`) and hot-set
-  pinning (`sm_cortex_pin`, `mlock`/`madvise`). Floor 120 MB; the ceiling is
-  the host's free RAM reported by `GET /api/host`. Measured coinage throughput:
-  ~9k symbols/s at 120 MB, ~50k at 8 GB.
+  sleep coin/grow budgets (`sm_sleep_coins`, `sm_sleep_grow`), worker width
+  (`sm_ram_threads`) and hot-set pinning (`sm_cortex_pin`, `mlock`/`madvise`).
+  Floor 120 MB; the ceiling is the host's free RAM reported by
+  `GET /api/host`. Measured coinage throughput: ~9k symbols/s at 120 MB,
+  ~50k at 8 GB.
+* **Width is depth, never pace.** Moving the RAM slider must not move the
+  clock: `set_ram()` never touches `meta["pace"]`. A 2 GB+ workspace only
+  *raises the ceiling* (`pace_ceiling()` 5 -> 10) and the user has to ask for
+  the faster clock. The one exception is honest: shrinking back under 2 GB
+  pulls a pace the workspace can no longer carry down with it
+  (`pace_changed`/`pace_clamped` in the response).
+* **Cores scale with the workspace.** `ram_threads_for(mb)` = `mb/512` capped
+  by `_SC_NPROCESSORS_ONLN` and 16, and it is 1 below 1 GB. The branch sweep
+  runs under `#pragma omp parallel for ... if (threads_for(b) > 1 &&
+  n_branches >= 16)` - the `if` clause, never an `if` statement before the
+  pragma: a pragma binds to the loop, so an outer `if` turns the whole sweep
+  into dead code when it is false. The collapse (`best_fe`/`best`) stays
+  serial so the winner is identical however the sweep was scheduled; branch
+  indices are private to the body. `make` probes `-fopenmp` (`OPENMP=auto`)
+  and install.sh skips it on Termux.
+* **Entropy stays bounded at any pace.** Two invariants, both tested in 7c of
+  the smoke suite: (1) contemplation runs one wave per `REFLECT_EVERY` (10)
+  passages actually read, so a 250-passage tick thinks 25 times instead of
+  once - the think-to-read ratio never widens with the batch; (2) a free
+  energy governor throttles feeding to 1x while `free_energy > 0.48` and lifts
+  it at `< 0.35` (a night restores ~0.26). The governor cuts the batch the
+  moment it crosses the ceiling, but only while unarmed: once armed it feeds
+  a full 1x batch, so turbo is never *worse* than 1x. It never writes
+  `meta["pace"]` - `feeding_pace()` is the effective rate, `pace()` is the
+  user's. A newborn starts at F=0.5, so turbo begins throttled until the
+  first night settles it.
 * `Core` sends the engine's stderr to a temp file, never a pipe: an undrained
   pipe fills at 64 KB and wedges the engine mid-command.
 * `meta["paused"]` stops `auto_step` only. Chat, sleep, nurture and inspection

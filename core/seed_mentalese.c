@@ -576,7 +576,7 @@ void sm_syntax_observe(sm_brain *b, const char *text, const int *ids, int n) {
         b->syntax.tokens++;
     }
     b->syntax.clauses += (uint32_t)clauses;
-    if (!b->syntax.next_induce) b->syntax.next_induce = b->syntax.clauses + 128u;
+    if (!b->syntax.next_induce) b->syntax.next_induce = b->syntax.clauses + 256u;
     if (b->syntax.clauses >= b->syntax.next_induce) sm_syntax_induce(b);
 }
 

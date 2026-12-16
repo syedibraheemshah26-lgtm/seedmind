@@ -76,6 +76,16 @@ GROW_TICK_SECONDS = float(os.environ.get("SEEDMIND_TICK", "0.5"))
 NIGHT_MIN, NIGHT_MAX = 0.8, 30.0
 DEFAULT_PACE = 1.0
 PACE_MIN, PACE_MAX = 0.25, 5.0
+# A wide workspace unlocks a faster clock, but only as a deliberate choice:
+# moving the RAM slider never moves the pace by itself.
+PACE_WIDE_MAX = 10.0
+PACE_WIDE_RAM_MB = 2048
+# Anti-entropy invariants. One reflection wave per this many passages keeps the
+# think-to-read ratio constant however large a batch is; the free-energy
+# governor drops feeding back to 1x when the day outruns consolidation.
+REFLECT_EVERY = 10
+FE_GOVERNOR_HIGH = 0.48
+FE_GOVERNOR_CLEAR = 0.35
 # Seeds created before the arc was rescaled still carry these; migrate them.
 LEGACY_X, LEGACY_XY = 50_000_000, 500_000_000
 # The three-stage arc shipped these; the fourth stage only adds Y between them.
@@ -546,6 +556,11 @@ class Seed:
         self._last_invent = 0.0
         self._last_lex_write = 0.0
         self._tick = 0
+        self._fe_guard = False       # free-energy entropy governor
+        self._fe_guard_since = 0.0
+        self._reflections = 0        # contemplation waves run this life
+        self._sleep_pending = False  # a night that has not consolidated yet
+        self._sleep_tries = 0        # how often that night has been retried
         self._stranger_announced = False
         self._web_busy = False
         self.organs = organs.Organs(self.dir)
@@ -649,22 +664,56 @@ class Seed:
         pace = max(0.0, float(pace))
         return pace if pace <= 1.0 else pace ** 1.4
 
+    def pace_ceiling(self) -> float:
+        """The fastest clock this seed's workspace can carry."""
+        try:
+            mb = int(self.meta.get("ram_mb", DEFAULT_RAM_MB))
+        except (TypeError, ValueError):
+            mb = DEFAULT_RAM_MB
+        return PACE_WIDE_MAX if mb >= PACE_WIDE_RAM_MB else PACE_MAX
+
     def pace(self) -> float:
         try:
             value = float(self.meta.get("pace", DEFAULT_PACE))
         except (TypeError, ValueError):
             value = DEFAULT_PACE
-        return max(PACE_MIN, min(PACE_MAX, value))
+        return max(PACE_MIN, min(self.pace_ceiling(), value))
 
     def set_pace(self, value) -> float:
         try:
             pace = float(value)
         except (TypeError, ValueError):
             pace = DEFAULT_PACE
-        pace = max(PACE_MIN, min(PACE_MAX, pace))
+        pace = max(PACE_MIN, min(self.pace_ceiling(), pace))
         self.meta["pace"] = round(pace, 2)
         self.save()
         return pace
+
+    def feeding_pace(self) -> float:
+        """The pace feeding actually runs at, after the entropy governor.
+
+        Reading faster than the mind can consolidate is what raises free
+        energy, so the governor drops the batch back to 1x until a night has
+        restored it. The user's chosen pace is untouched: it resumes on its
+        own once the workspace is calm again."""
+        pace = self.pace()
+        return 1.0 if self._fe_guard else pace
+
+    def _governor(self, st: dict) -> None:
+        try:
+            fe = float(st.get("free_energy", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return
+        # Only turbo feeding can outrun consolidation; at or below 1x there is
+        # nothing to throttle.
+        if not self._fe_guard and fe > FE_GOVERNOR_HIGH and self.pace() > 1.0:
+            self._fe_guard = True
+            self._fe_guard_since = now()
+            BUS.emit(self.id, "governor", {"active": True, "free_energy": round(fe, 3)})
+        elif self._fe_guard and fe < FE_GOVERNOR_CLEAR:
+            self._fe_guard = False
+            self._fe_guard_since = 0.0
+            BUS.emit(self.id, "governor", {"active": False, "free_energy": round(fe, 3)})
 
     def _apply_config(self) -> None:
         assert self.core
@@ -1201,19 +1250,35 @@ class Seed:
     def available_ram_mb(self) -> int:
         return available_ram_mb()
 
-    def set_ram(self, mb) -> dict:
-        """Resize the workspace. RAM is only ever a speed and depth control."""
-        try:
-            want = int(float(mb))
-        except (TypeError, ValueError):
-            want = DEFAULT_RAM_MB
+    def set_ram(self, mb=None, auto: bool = False) -> dict:
+        """Resize the workspace. RAM is only ever a speed and depth control.
+
+        `auto` harvests half of what the host reports as free, which is the
+        opt-in button beside the slider: it is never on by default, so a
+        phone that cannot spare the memory is never asked to."""
         ceiling = self.available_ram_mb()
+        if auto:
+            want = max(RAM_FLOOR_MB, int(ceiling * 0.5))
+        else:
+            try:
+                want = int(float(mb))
+            except (TypeError, ValueError):
+                want = DEFAULT_RAM_MB
         budget = max(RAM_FLOOR_MB, min(want, ceiling))
         self.meta["ram_mb"] = budget
         self._last_config = None
+        # The slider is depth, never pace. Only a ceiling that shrank under a
+        # pace the user already chose pulls that pace back down.
+        pace = float(self.meta.get("pace", DEFAULT_PACE) or DEFAULT_PACE)
+        pace_clamped = pace > self.pace_ceiling()
+        if pace_clamped:
+            self.meta["pace"] = round(self.pace_ceiling(), 2)
         self.save()
         result = {"ok": True, "ram_mb": budget, "requested_mb": want,
-                  "ceiling_mb": ceiling, "clamped": budget < want}
+                  "ceiling_mb": ceiling, "clamped": budget < want,
+                  "auto": bool(auto), "pace": self.pace(),
+                  "pace_ceiling": self.pace_ceiling(),
+                  "pace_clamped": pace_clamped}
         with self.lock:
             self.start()
             self._apply_config()
@@ -1293,6 +1358,17 @@ class Seed:
         day of hard problems earns a longer night. Reading resumes only when
         the interval ends."""
         r = self.sleep()
+        # A night is only over when every age-scaled pass has run. A short
+        # answer from the engine is a night to repeat, not a night to skip:
+        # waking early on half-consolidated weights is what makes a fast pace
+        # shallow.
+        passes = int(r.get("passes", 0) or 0)
+        done = int(r.get("passes_done", passes) or 0)
+        self._sleep_pending = bool(passes and done < passes)
+        # A core that cannot finish a night must not stall the seed forever:
+        # three attempts is a whole night's worth of patience.
+        if not self._sleep_pending:
+            self._sleep_tries = 0
         depth = max(0.0, min(1.0, float(r.get("sleep_depth", 0.25) or 0.25)))
         # A newborn sleeps half its life and an adult a quarter, so the night
         # is sized from the awake stretch that just ended. The core reports the
@@ -1317,6 +1393,9 @@ class Seed:
         out = dict(r)
         out.update({"seconds": round(seconds, 2), "share": round(share, 3),
                     "blocks": self._sleep_blocks, "passes": self._sleep_passes,
+                    "passes_done": int(r.get("passes_done", self._sleep_passes) or 0),
+                    "night_decay": float(r.get("night_decay", 0.0) or 0.0),
+                    "complete": not self._sleep_pending,
                     "gap_ms": round(self._sleep_gap_ms, 1)})
         return out
 
@@ -1941,6 +2020,18 @@ class Seed:
                     declined += 1
                 self.log_choice(doc["text"], bool(r.get("accepted", r.get("mode") == "absorb")),
                                 source, reason)
+                # Entropy governor. The moment free energy crosses its ceiling
+                # the rest of the batch waits: a wide tick must never outrun
+                # what consolidation can carry. The next tick runs at 1x until
+                # a night brings free energy back down.
+                if (not self._fe_guard and self.pace() > 1.0 and i + 1 < count
+                        and float(r.get("free_energy", 0.0) or 0.0) > FE_GOVERNOR_HIGH):
+                    self._fe_guard = True
+                    self._fe_guard_since = now()
+                    BUS.emit(self.id, "governor",
+                             {"active": True, "free_energy": round(float(r["free_energy"]), 3),
+                              "after": fed})
+                    break
             self.save()
         return {"fed": fed, "blocked": blocked, "declined": declined, "held": held,
                 "level": pathway.curriculum_level(state["params"], state["x_params"],
@@ -2041,15 +2132,30 @@ class Seed:
 
     def step(self) -> None:
         """One developmental tick, whether or not the loop is running."""
-        pace = self.pace()
         with self.lock:
             if not self.core or not self.core.alive():
                 return
+            # A night that has not consolidated yet is retried before another
+            # word is read: a sleep is never skipped, only repeated.
+            if self._sleep_pending:
+                self._sleep_tries += 1
+                try:
+                    self._begin_sleep(self.core.call(cmd="status"))  # type: ignore[union-attr]
+                except Exception:  # the engine is busy or restarting
+                    if self._sleep_tries > 3:
+                        self._sleep_pending = False
+                        self._sleep_tries = 0
+                    return
+                if self._sleep_pending:
+                    if self._sleep_tries > 3:
+                        self._sleep_pending = False
+                        self._sleep_tries = 0
+                    return
             # Sleep is a real interval, not an instant: while it lasts the seed
             # reads nothing and the dashboard shows it resting. It keeps
             # growing, though: an infant builds mostly while asleep, so the
             # night advances the ontogenetic clock without reading a word.
-            docs = max(1, int(round(BATCH * self.pace_gain(pace))))
+            docs = max(1, int(round(BATCH * self.pace_gain(self.feeding_pace()))))
             if self._sleep_until > now():
                 self.core.call(cmd="mature", docs=docs)  # type: ignore[union-attr]
                 return
@@ -2060,20 +2166,26 @@ class Seed:
             self._sleep_until = 0.0
             st = self.core.call(cmd="status")
             self.sync_from(st)
+            self._governor(st)
             self.refresh_scaffolding()
             self._apply_config()
             stage = int(self.meta.get("stage", 0))
             self._tick += 1
             if self._tick % 4 == 0:
                 self.sync_proprio()
-            self.feed_auto(docs if stage < 3 else max(1, docs // 4))
-            # Between passages the mind keeps moving on its own: one
-            # contemplation wave per tick keeps curiosity and free energy live.
-            self.contemplate()
+            fed = self.feed_auto(docs if stage < 3 else max(1, docs // 4))
+            # Between passages the mind keeps moving on its own. One wave per
+            # ten passages read, however wide the batch: at 10x a tick reads a
+            # couple of hundred passages, and a single wave would let the
+            # reading outrun the thinking and drift toward entropy.
+            waves = max(1, int(round(int(fed.get("fed", 0) or 0) / REFLECT_EVERY)))
+            for _ in range(waves):
+                self.contemplate()
+                self._reflections += 1
             # Phonetic self-practice rides along on every tick. It never blocks
             # a feeding tick and never runs while the user is speaking.
             if not self.sensor_view()["mic_active"]:
-                self.practice(int(12000 * pace))
+                self.practice(int(12000 * self.pace()))
             # The visual cortex also practises on its own: one or two imagined
             # shapes per few ticks, at a measured cost well under a millisecond.
             # Like the voice, it only practises while nothing is feeding it.
@@ -2082,8 +2194,14 @@ class Seed:
                 self.core.call(cmd="vision_practice", cycles=2)  # type: ignore[union-attr]
             st = self.core.call(cmd="status")
             self.sync_from(st)
+            # The governor reads free energy on every tick, awake or asleep,
+            # so a night that calms the mind lifts the throttle by itself.
+            self._governor(st)
             if float(st.get("sleep_pressure", 0.0)) >= 0.995:
-                self._begin_sleep(st)
+                try:
+                    self._begin_sleep(st)
+                except Exception:
+                    self._sleep_pending = True
             if self._tick % 3 == 0:
                 BUS.emit(self.id, "growth", self.snapshot(st))
             if self._tick % 96 == 0:
@@ -2137,6 +2255,14 @@ class Seed:
             "ram_mb": int(self.meta.get("ram_mb", DEFAULT_RAM_MB)),
             "ram_ceiling_mb": self.available_ram_mb(),
             "workspace": st.get("workspace", {}),
+            "pace_ceiling": self.pace_ceiling(),
+            "feeding_pace": round(self.feeding_pace(), 2),
+            "reflections": int(self._reflections),
+            "governor": {"active": bool(self._fe_guard),
+                         "free_energy": round(float(st.get("free_energy", 0.0) or 0.0), 3),
+                         "since": round(self._fe_guard_since, 1),
+                         "high": FE_GOVERNOR_HIGH, "clear": FE_GOVERNOR_CLEAR},
+            "sleep_pending": bool(self._sleep_pending),
             "library": self.library.stats(),
             "lex_count": int(st.get("lex_count", self.meta.get("lex_count", 0))),
             "coined_count": int(st.get("coined_count", self.meta.get("coined", 0))),
@@ -2718,7 +2844,8 @@ class Handler(BaseHTTPRequestHandler):
                              "upbringing": seed.upbringing()})
             return
         if action == "rambudget":
-            result = seed.set_ram(body.get("mb", DEFAULT_RAM_MB))
+            result = seed.set_ram(body.get("mb", DEFAULT_RAM_MB),
+                                  auto=bool(body.get("auto")))
             BUS.emit(sid, "workspace", result)
             self._json(200, result)
             return

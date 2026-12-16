@@ -591,6 +591,109 @@ def main() -> int:
               str(swork.get("workspace")))
         client.req("DELETE", f"/api/seeds/{cid}")
 
+        print("\n\033[1m7c. a wide workspace uses every core without raising entropy\033[0m")
+        _, made_w = client.req("POST", "/api/seeds", {"name": "Wide"})
+        wid = made_w.get("id", "")
+        _, floor = client.req("POST", f"/api/seeds/{wid}/rambudget", {"mb": 120})
+        check("the floor workspace sweeps on one thread",
+              int(floor.get("workspace", {}).get("threads", 0)) == 1,
+              str(floor.get("workspace")))
+        check("the floor pace ceiling is 5x",
+              abs(float(floor.get("pace_ceiling", 0)) - 5.0) < 1e-6,
+              str(floor.get("pace_ceiling")))
+        _, fast = client.req("POST", f"/api/seeds/{wid}/pace", {"pace": 10})
+        check("the floor refuses a pace it cannot carry",
+              abs(float(fast.get("pace", 0)) - 5.0) < 1e-6, str(fast.get("pace")))
+        # Width is depth, never pace: the slider must not move the clock.
+        client.req("POST", f"/api/seeds/{wid}/pace", {"pace": 2})
+        _, wide = client.req("POST", f"/api/seeds/{wid}/rambudget", {"mb": 4096})
+        check("a 4 GB workspace keeps the pace the user chose",
+              abs(float(wide.get("pace", 0)) - 2.0) < 1e-6,
+              f"{wide.get('ram_mb')} MB -> pace {wide.get('pace')}")
+        check("a 4 GB workspace unlocks 10x", float(wide.get("pace_ceiling", 0)) == 10.0,
+              str(wide.get("pace_ceiling")))
+        cores = os.cpu_count() or 1
+        check("a 4 GB workspace sweeps on more cores",
+              int(wide.get("workspace", {}).get("threads", 1)) == min(8, cores)
+              and (cores < 2 or int(wide["workspace"]["threads"]) > 1),
+              f"{wide.get('workspace', {}).get('threads')} of {cores} cores")
+        # Shrinking back under 2 GB pulls a too-fast pace down with the ceiling.
+        client.req("POST", f"/api/seeds/{wid}/pace", {"pace": 10})
+        _, shrunk = client.req("POST", f"/api/seeds/{wid}/rambudget", {"mb": 120})
+        check("a shrinking workspace brings a too-fast pace back with it",
+              shrunk.get("pace_clamped") is True
+              and abs(float(shrunk.get("pace", 0)) - 5.0) < 1e-6, str(shrunk.get("pace")))
+
+        # Ten times the reading must not buy ten times the entropy: free energy
+        # stays under its 0.48 ceiling, one passage of overshoot at most.
+        client.req("POST", f"/api/seeds/{wid}/rambudget", {"mb": 4096})
+        client.req("POST", f"/api/seeds/{wid}/pace", {"pace": 10})
+        fes = []
+        for _ in range(14):
+            client.req("POST", f"/api/seeds/{wid}/tick", {})
+            time.sleep(0.35)  # a night is a real interval, not an instant
+            _, sw = client.req("GET", f"/api/seeds/{wid}/state")
+            fes.append(float(sw.get("free_energy", 0.0)))
+        mean_fe = sum(fes) / len(fes)
+        check("free energy stays inside the governor band at 10x",
+              mean_fe <= 0.48 and max(fes) <= 0.60,
+              f"mean {mean_fe:.3f}, peak {max(fes):.3f}")
+        _, swide = client.req("GET", f"/api/seeds/{wid}/state")
+        check("the governor band is visible in state",
+              abs(float(swide.get("governor", {}).get("high", 0)) - 0.48) < 1e-6
+              and abs(float(swide.get("governor", {}).get("clear", 0)) - 0.35) < 1e-6,
+              str(swide.get("governor")))
+        check("feeding never outruns the pace the user chose",
+              float(swide.get("feeding_pace", 99)) <= float(swide.get("pace", 0)) + 1e-9,
+              f"feeding {swide.get('feeding_pace')} of {swide.get('pace')}")
+        check("contemplation keeps pace with a wide batch",
+              int(swide.get("reflections", 0)) > 0, str(swide.get("reflections")))
+        _, reply = client.req("POST", f"/api/seeds/{wid}/chat",
+                              {"text": "Tell me how a careful mind reads a wide page."})
+        check("the reply holds together at 10x",
+              bool(reply.get("reply")) and int(reply.get("repeats", 1)) == 0,
+              f"{int(reply.get('repeats', -1))} repeats: {reply.get('reply', '')[:50]}")
+        check("a wide workspace still fits in the RAM floor of a phone",
+              int(swide.get("rss_kb", 0)) < 100 * 1024, f"{int(swide.get('rss_kb', 0))} kB")
+        client.req("DELETE", f"/api/seeds/{wid}")
+
+        # The governor is a feedback loop, so exercise it on its own logic with
+        # the real Seed class: the live corpus is too gentle to heat a seed up
+        # to 0.48 inside a test run, and a governor that never fires proves
+        # nothing.
+        os.environ.setdefault("SEEDMIND_RUNTIME", str(RUNTIME))
+        import app as seedmind_app  # noqa: PLC0415 - the server module, in-process
+        unit = seedmind_app.Seed("governor-unit", {"name": "Governor", "ram_mb": 120,
+                                                  "pace": 1.0, "x_params": 50 * 10**9,
+                                                  "y_params": 10**12, "xy_params": 15 * 10**12})
+        check("a narrow workspace refuses a wide pace",
+              unit.set_pace(10) == 5.0 and unit.pace_ceiling() == 5.0, str(unit.pace()))
+        unit.meta["ram_mb"] = 4096
+        check("widening the workspace keeps the chosen pace",
+              unit.set_pace(2) == 2.0 and unit.pace() == 2.0, str(unit.pace()))
+        check("a wide workspace raises the ceiling, not the pace",
+              unit.pace_ceiling() == 10.0 and unit.set_pace(10) == 10.0, str(unit.pace()))
+        check("feeding starts at the chosen pace", unit.feeding_pace() == 10.0,
+              str(unit.feeding_pace()))
+        unit._governor({"free_energy": 0.52})
+        check("free energy above 0.48 throttles feeding to 1x",
+              unit._fe_guard is True and unit.feeding_pace() == 1.0,
+              f"guard={unit._fe_guard} feeding={unit.feeding_pace()}")
+        unit._governor({"free_energy": 0.40})
+        check("the throttle holds until a night clears it",
+              unit._fe_guard is True and unit.feeding_pace() == 1.0, str(unit.feeding_pace()))
+        unit._governor({"free_energy": 0.30})
+        check("free energy under 0.35 restores the chosen pace",
+              unit._fe_guard is False and unit.feeding_pace() == 10.0,
+              str(unit.feeding_pace()))
+        check("the chosen pace survives the whole loop", unit.pace() == 10.0, str(unit.pace()))
+        auto = unit.set_ram(auto=True)
+        check("auto-harvest takes half of what the host can spare",
+              auto["ram_mb"] <= auto["ceiling_mb"]
+              and auto["ram_mb"] >= max(120, int(auto["ceiling_mb"] * 0.5)) - 1,
+              f"{auto['ram_mb']} of {auto['ceiling_mb']} MB")
+        shutil.rmtree(unit.dir, ignore_errors=True)
+
         print("\n\033[1m8. graduation and spontaneous agency\033[0m")
         _, snap = client.req("GET", f"/api/seeds/{sid}/state")
         check("graduated at XY", snap.get("stage") == 3,
