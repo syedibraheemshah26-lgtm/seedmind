@@ -230,6 +230,46 @@ def main() -> int:
           .endswith("mnop") and "abcdefgh" not in
           str(pool.pool()["endpoints"]), str(pool.pool()["endpoints"][-1]["api_key"]))
 
+    print("\n\033[1m4b. a cloudflare endpoint is composed from an id and a token\033[0m")
+    cf_id = "0123456789abcdef0123456789abcdef"
+    gateway = (f"https://api.cloudflare.com/client/v4/accounts/{cf_id}"
+               "/ai/v1/chat/completions")
+    cf = pool.add({"provider": "cloudflare", "label": "cf", "enabled": False,
+                   "account_id": f'$accountId = "{cf_id}"',
+                   "api_token": 'Bearer "cfut_pasted_from_a_doc"'})
+    check("a shell-shaped account id is read", cf.get("ok") is True, str(cf.get("error")))
+    ep_cf = cf.get("endpoint") or {}
+    check("the gateway url is composed from the id, not typed",
+          ep_cf.get("url") == gateway, str(ep_cf.get("url")))
+    check("the account is kept as the bare id", ep_cf.get("account_id") == cf_id,
+          str(ep_cf.get("account_id")))
+    check("no base url survives for a composed provider",
+          ep_cf.get("base_url") == "", repr(ep_cf.get("base_url")))
+    check("a token pasted with its wrapper is stored bare",
+          pool.endpoints[-1].get("api_key") == "cfut_pasted_from_a_doc",
+          str(pool.endpoints[-1].get("api_key")))
+    check("the token is never echoed back", "cfut_pasted" not in str(cf),
+          str(ep_cf.get("api_key")))
+    whole = pool.add({"provider": "cloudflare", "label": "cf-url", "enabled": False,
+                      "base_url": gateway, "api_token": "k"})
+    check("a whole gateway url names the same account",
+          (whole.get("endpoint") or {}).get("url") == gateway,
+          str((whole.get("endpoint") or {}).get("url")))
+    check("an id with no token is refused, and says why",
+          "token" in str(pool.add({"provider": "cloudflare",
+                                   "account_id": cf_id}).get("error", "")))
+    check("a url in the account field is refused, and says why",
+          "url" in str(pool.add({"provider": "cloudflare", "account_id": "https://x/y",
+                                 "api_token": "k"}).get("error", "")))
+    check("a nonsense id is refused, and says why",
+          "account id" in str(pool.add({"provider": "cloudflare", "account_id": "abc",
+                                        "api_token": "k"}).get("error", "")))
+    for row in list(pool.endpoints):
+        if row.get("provider") == "cloudflare":
+            pool.remove(row["id"])
+    check("no cloudflare row is left to call out from this test",
+          not any(e.get("provider") == "cloudflare" for e in pool.endpoints))
+
     world_room._LLM, world_room._LLM_TRIED = pool, True
     doc = world_room.synthesize("backyard", random.Random(2), params=300_000_000_000)
     check("a live endpoint writes the room", doc["source"] == "llm", doc["source"])

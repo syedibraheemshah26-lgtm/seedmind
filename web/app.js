@@ -2683,6 +2683,41 @@
     $("#world-visit").onclick = () => visitRegion(null);
     $("#sim-step").onclick = () => liveMoment();
     $("#world-online").onchange = (e) => toggleWorldOnline(e.target.checked);
+    // The fields follow the provider: cloudflare names an account and a token,
+    // everything else names a base url. The gateway path is composed by the
+    // server, never typed here.
+    const CF_GATEWAY = "https://api.cloudflare.com/client/v4/accounts/<account id>/ai/v1/chat/completions";
+    function syncLlmFields() {
+      const provider = $("#llm-provider").value;
+      const cf = provider === "cloudflare";
+      const base = $("#llm-base");
+      const account = $("#llm-account");
+      const key = $("#llm-key");
+      const model = $("#llm-model");
+      if (base) {
+        base.hidden = cf;
+        base.placeholder = provider === "local" ? "http://127.0.0.1:11434/v1"
+                                                : "https://api.example.com/v1";
+      }
+      if (account) {
+        account.hidden = !cf;
+        account.placeholder = "account id (32 characters)";
+      }
+      if (key) key.placeholder = cf ? "api token (required)" : "api token (optional)";
+      if (model) {
+        model.placeholder = cf ? "@cf/meta/llama-3.2-3b-instruct" : "model";
+      }
+      const hint = $("#llm-hint");
+      if (hint) {
+        hint.textContent = cf
+          ? `Posts to ${CF_GATEWAY} with your token as a Bearer header. Paste the id on its own, `
+            + "quoted, or the whole gateway url — all three are read."
+          : "Any OpenAI-compatible /v1 base url. Nothing is sent anywhere until you add it.";
+      }
+    }
+    $("#llm-provider").onchange = syncLlmFields;
+    syncLlmFields();
+
     $("#llm-add-btn").onclick = () => {
       const provider = $("#llm-provider").value;
       const body = {
@@ -2692,10 +2727,22 @@
         model: $("#llm-model").value.trim(),
       };
       const key = $("#llm-key").value.trim();
-      if (key) body.api_key = key;
       if (provider === "cloudflare") {
-        body.account_id = $("#llm-base").value.trim();
+        const account = ($("#llm-account").value || "").trim();
+        if (!account) {
+          $("#llm-note").textContent = "paste the account id (32 characters) or the gateway url";
+          return;
+        }
+        if (!key) {
+          $("#llm-note").textContent = "paste the api token for this account";
+          return;
+        }
+        body.account_id = account;
+        body.api_token = key;
         delete body.base_url;
+        delete body.api_key;
+      } else if (key) {
+        body.api_key = key;
       }
       $("#llm-key").value = "";
       poolAction("add", body);

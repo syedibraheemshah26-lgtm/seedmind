@@ -155,6 +155,27 @@ process.exit(bad === 0 ? 0 : 1);
           "Escape" in src and "region-drawer" in src)
     check("the drawer styles exist", ".drawer-card" in css and ".region-passages" in css)
 
+    print("\n\033[1m7. the cloudflare fields ask for an account, not a url\033[0m")
+    check("the form has its own account field", 'id="llm-account"' in html)
+    check("the hint line exists", 'id="llm-hint"' in html)
+    body = function_body(src, "syncLlmFields")
+    check("the account field follows the provider",
+          'account.hidden = !cf' in body, body.strip()[:60])
+    check("the token is required for cloudflare",
+          "api token (required)" in body)
+    check("the gateway url is composed, never typed by hand",
+          "CF_GATEWAY" in body
+          and "api.cloudflare.com/client/v4/accounts" in src
+          and '<input id="llm-base" placeholder="https://api.cloudflare' not in html)
+    add = src[src.index('$("#llm-add-btn").onclick'):]
+    add = add[:add.index('$("#llm-discover-btn")')]
+    check("adding a cloudflare endpoint sends the id and the token",
+          "body.account_id" in add and "body.api_token" in add, add.strip()[:60])
+    check("it no longer steals the base url field",
+          'body.account_id = $("#llm-base")' not in src)
+    check("an empty id or token is refused before the request",
+          "paste the account id" in add and "paste the api token" in add)
+
     print("\n" + "-" * 62)
     if FAILS:
         print(f"\033[31m{len(FAILS)} check(s) failed: {', '.join(FAILS)}\033[0m")

@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -76,6 +77,51 @@ def _mask(secret: str) -> str:
     if len(secret) <= 8:
         return "*" * len(secret)
     return f"{secret[:4]}...{secret[-4:]}"
+
+
+# A Cloudflare account id is 32 hex characters, but nobody pastes it that way:
+# it arrives as `$accountId = "..."`, quoted, or as the whole gateway URL.
+_CF_ID = re.compile(r"(?<![0-9a-fA-F])([0-9a-fA-F]{32})(?![0-9a-fA-F])")
+_CF_PATH = re.compile(r"/accounts/([^/\s'\"?#]+)")
+
+
+def _clean_account(value) -> str:
+    """Read an account id however it was pasted.
+
+    The field is not a form letter. A shell assignment, a quoted id and the
+    full gateway URL all name the same account, so all three are accepted and
+    only the id is kept."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    hit = _CF_PATH.search(text)
+    if hit:
+        text = hit.group(1)
+    hit = _CF_ID.search(text)
+    if hit:
+        return hit.group(1).lower()
+    return text.strip("'\"` ").lower()
+
+
+def _account_problem(account: str) -> str:
+    """Why this is not an account id, or "" if it is usable."""
+    if not account:
+        return "cloudflare needs the account id (32 characters)"
+    if "://" in account or "/" in account:
+        return "that is a url, not an account id"
+    if not re.fullmatch(r"[0-9a-z-]{16,}", account):
+        return "that does not look like an account id"
+    return ""
+
+
+def _clean_token(value) -> str:
+    """A token pasted from a shell, a doc or a header, without its wrapper."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    text = re.sub(r"^\$?[A-Za-z_]*[Tt]oken\s*=\s*", "", text)
+    text = re.sub(r"^Bearer\s+", "", text, flags=re.I)
+    return text.strip().strip("'\"` ").strip()
 
 
 def _clean_base(url: str) -> str:
@@ -155,8 +201,8 @@ class WorldLLM:
             "label": str(row.get("label") or provider.title())[:60],
             "provider": provider,
             "base_url": _clean_base(row.get("base_url") or row.get("url") or ""),
-            "api_key": str(row.get("api_key") or row.get("api_token") or ""),
-            "account_id": str(row.get("account_id") or ""),
+            "api_key": _clean_token(row.get("api_key") or row.get("api_token") or ""),
+            "account_id": _clean_account(row.get("account_id") or ""),
             "model": str(row.get("model") or ""),
             "enabled": bool(row.get("enabled", True)),
             "temperature": float(row.get("temperature", 0.8) or 0.8),
@@ -170,6 +216,10 @@ class WorldLLM:
             "last_error": "",
         }
         if provider == "cloudflare":
+            # The gateway URL is composed from the id, never stored: a stale
+            # base url is how a pasted one silently wins over the real path.
+            ep["account_id"] = ep["account_id"] or _clean_account(ep["base_url"])
+            ep["base_url"] = ""
             ep["model"] = ep["model"] or DEFAULT_CLOUDFLARE_MODEL
         elif provider == "local":
             ep["model"] = ep["model"] or DEFAULT_LOCAL_MODEL
@@ -241,11 +291,16 @@ class WorldLLM:
             return {"ok": False, "error": f"provider must be one of {PROVIDERS}",
                     "pool": self.pool()}
         base = _clean_base(payload.get("base_url") or "")
-        account = str(payload.get("account_id") or "").strip()
+        account = _clean_account(payload.get("account_id") or base)
+        token = _clean_token(payload.get("api_token") or payload.get("api_key") or "")
         if provider == "cloudflare":
-            if not account or not payload.get("api_token") and not payload.get("api_key"):
-                return {"ok": False, "error": "cloudflare needs account_id and api_token",
+            problem = _account_problem(account)
+            if problem:
+                return {"ok": False, "error": problem, "pool": self.pool()}
+            if not token:
+                return {"ok": False, "error": "cloudflare needs an api token",
                         "pool": self.pool()}
+            base = ""
         elif not base:
             return {"ok": False, "error": f"{provider} needs a base_url", "pool": self.pool()}
         ep = self._normalise({
@@ -253,7 +308,7 @@ class WorldLLM:
             "provider": provider,
             "base_url": base,
             "account_id": account,
-            "api_key": payload.get("api_key") or payload.get("api_token") or "",
+            "api_key": token,
             "id": payload.get("id") or "",
         })
         existing = next((e for e in self.endpoints if e.get("id") == ep["id"]), None)
@@ -301,11 +356,13 @@ class WorldLLM:
         self.save()
         return {"ok": True, "pool": self.pool()}
 
-    @staticmethod
-    def _public(ep: dict) -> dict:
+    def _public(self, ep: dict) -> dict:
         row = {k: v for k, v in ep.items() if k != "api_key"}
         row["api_key"] = _mask(ep.get("api_key", ""))
         row["has_key"] = bool(ep.get("api_key"))
+        # The composed URL is what the caller needs to see: for cloudflare it
+        # is built from the account id, never typed in.
+        row["url"] = self._endpoint_url(ep)
         return row
 
     # ------------------------------------------------------------ requests

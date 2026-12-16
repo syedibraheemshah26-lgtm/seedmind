@@ -533,12 +533,14 @@
             </select>
             <input id="llm-label" placeholder="label" aria-label="Label" />
             <input id="llm-base" placeholder="http://127.0.0.1:11434/v1" aria-label="Base URL" />
+            <input id="llm-account" placeholder="account id" aria-label="Cloudflare account id" hidden />
             <input id="llm-model" placeholder="model" aria-label="Model" />
             <input id="llm-key" type="password" placeholder="api token (optional)" aria-label="Token" />
             <button id="llm-add-btn" class="btn small" type="button">Add endpoint</button>
             <button id="llm-discover-btn" class="btn ghost small" type="button">Find local</button>
             <button id="llm-test-btn" class="btn ghost small" type="button">Test pool</button>
           </div>
+          <p id="llm-hint" class="muted small"></p>
           <p id="llm-note" class="muted small"></p>
         </div>
       </div>

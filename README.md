@@ -899,6 +899,27 @@ without losing a passage. Keys are masked in every response.
 | `POST /api/world/llm/test` | one round trip, with the error if it fails |
 | `GET /api/world/llm/discover` | probe the usual local ports on `127.0.0.1` only |
 
+**Cloudflare takes an account, not a URL.** The gateway path is composed by the
+server, so the dashboard asks for the two things a Cloudflare account actually
+has:
+
+```text
+account id  0123456789abcdef0123456789abcdef
+api token   (the value of your `cfut_…` / API token, sent as a Bearer header)
+
+POST https://api.cloudflare.com/client/v4/accounts/<account id>/ai/v1/chat/completions
+Authorization: Bearer <api token>
+{"model": "@cf/meta/llama-3.2-3b-instruct", "messages": [...], "max_tokens": 30}
+```
+
+Both fields accept what people actually paste: `$accountId = "…"`, a quoted id,
+a bare id, or the whole gateway URL — `_clean_account()` keeps only the 32 hex
+characters, and `_clean_token()` strips `$apiToken = `, `Bearer ` and quotes. A
+URL left in the account field, a short id or a missing token is refused with a
+sentence saying which one it is, instead of a 7003 from Cloudflare. The token is
+stored in `runtime/world/llm.json` (gitignored), never in the repo, and is masked
+in every response.
+
 ### Heard prosody
 
 A companion that only reads text never learns how people *sound*. Every ten
