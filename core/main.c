@@ -230,6 +230,8 @@ static void put_state_fields(sm_buf *sb, const sm_brain *b) {
                   "\"ticks\":%llu,\"absorbed_docs\":%u,\"absorbed_tokens\":%u,\"numbers\":%u,"
                   "\"general_pitch\":%.1f,\"general_span\":%.2f,\"general_cadence\":%.2f,"
                   "\"general_frames\":%u,"
+                  "\"infant\":%.3f,\"infant_frames\":%u,\"contour\":\"%s\","
+                  "\"protests\":%u,\"protest\":%u,"
                   "\"n_neurons\":%u,\"n_synapses\":%u,\"branches\":%u,"
                   "\"value_stability\":%.3f,\"sleep_pressure\":%.3f,"
                   "\"sleep_share\":%.3f,\"sleep_passes\":%u,\"sleep_blocks\":%u,"
@@ -245,6 +247,10 @@ static void put_state_fields(sm_buf *sb, const sm_brain *b) {
                   b->meta.absorbed_tokens, b->syntax.numbers,
                   (double)b->audio.general_pitch, (double)b->audio.general_span,
                   (double)b->audio.general_cadence, b->audio.general_frames,
+                  (double)b->audio.infant, b->audio.infant_frames,
+                  b->audio.contour == SM_CONTOUR_COO ? "coo"
+                  : b->audio.contour == SM_CONTOUR_BABBLE ? "babble" : "speech",
+                  b->audio.protests, (unsigned)b->audio.protest,
                   b->meta.n_neurons, b->meta.n_synapses,
                   b->meta.branch_count, (double)b->meta.value_stability,
                   (double)b->meta.sleep_pressure,
@@ -916,6 +922,12 @@ static void put_senses(sm_buf *sb, const sm_brain *b) {
     json_escape(sb, a->glyph);
     sm_buf_puts(sb, ",\"prosody\":");
     json_escape(sb, a->prosody);
+    sm_buf_printf(sb, ",\"infant\":%.3f,\"infant_frames\":%u,\"contour\":\"%s\","
+                      "\"protests\":%u,\"protest\":%u",
+                  (double)a->infant, a->infant_frames,
+                  a->contour == SM_CONTOUR_COO ? "coo"
+                  : a->contour == SM_CONTOUR_BABBLE ? "babble" : "speech",
+                  a->protests, (unsigned)a->protest);
     sm_buf_printf(sb, ",\"voiceprint\":%llu,\"learned\":%u,\"bond_locked\":%u,"
                       "\"bond_print\":%llu,\"bond_frames\":%u,\"general_frames\":%u,"
                       "\"practice_cycles\":%u,\"practice_syllables\":%u,"

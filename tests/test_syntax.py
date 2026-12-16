@@ -225,7 +225,36 @@ def main() -> int:
         check("adult always closes with a question",
               all(r.strip().endswith("?") for r in adult), adult[-1][:48])
 
-        print("\n\033[1m5. a seed that has read nothing, and the memory budget\033[0m")
+        print("\n\033[1m5. no generator tells: openers, bigrams, endings\033[0m")
+        core.call(cmd="setparams", params=2_800_000_000_000)
+        said = [core.call(cmd="perceive", text=q)["reply"]
+                for q in ["hello", "what is a lock?", "why does curiosity matter to you?",
+                          "how do you feel?", "tell me about the wall",
+                          "what is a friend?", "how does a clock work?",
+                          "what should we build?"]]
+        opens = []
+        for reply in said:
+            first = re.match(r"^(?:\"|')?([A-Za-z']+)", reply.strip())
+            opens.append(first.group(1).lower() if first else "")
+            low = reply.lower()
+            pairs = [f"{a} {b}" for a, b in zip(re.findall(r"[a-z']+", low),
+                                                re.findall(r"[a-z']+", low)[1:])]
+            repeated = [p_ for p_ in set(pairs) if pairs.count(p_) > 1]
+            check("no phrase said twice inside a reply", not repeated,
+                  f"{repeated[:3]} in {reply[:48]}")
+            tail = re.findall(r"[A-Za-z']+", reply)
+            check("a reply does not end on a function word",
+                  bool(tail) and tail[-1].lower() not in
+                  {"the", "a", "an", "of", "to", "and", "or", "but", "that", "with",
+                   "in", "on", "for", "is", "was", "be", "as", "at", "by", "it"},
+                  tail[-1] if tail else "")
+        distinct = len({o for o in opens if o})
+        check("eight answers do not all open the same way", distinct >= 5,
+              f"{distinct} distinct openers: {opens}")
+        check("no two consecutive answers open identically",
+              all(a != b for a, b in zip(opens, opens[1:])), str(opens))
+
+        print("\n\033[1m6. a seed that has read nothing, and the memory budget\033[0m")
         fresh = Core(RUNTIME / "fresh.mmap")
         try:
             r = fresh.call(cmd="perceive", text="hello")
@@ -239,7 +268,7 @@ def main() -> int:
         rss = core.rss_mb()
         check("the engine stays under 100 MB", 0 < rss < 100.0, f"{rss:.1f} MB")
 
-        print("\n\033[1m6. the same fluency reaches the dashboard over HTTP\033[0m")
+        print("\n\033[1m7. the same fluency reaches the dashboard over HTTP\033[0m")
         port = free_port()
         env = dict(os.environ)
         env.update(SEEDMIND_RUNTIME=str(RUNTIME / "srv"), SEEDMIND_PORT=str(port),

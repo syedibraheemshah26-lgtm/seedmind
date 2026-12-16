@@ -153,6 +153,25 @@ def _depth_estimate(text: str) -> float:
     return max(0.0, min(1.0, 0.55 * long_words / len(words) + 0.06 * clauses / len(words) + 0.10))
 
 
+# How much each mood pulls toward each stream. A mood is a number the seed
+# reports; this table only says which kind of attention it usually goes with.
+_STREAM_PREF = {
+    "": {"chatter": 0.55, "story": 0.50, "inquiry": 0.55},
+    "curious": {"chatter": 0.40, "story": 0.45, "inquiry": 0.85},
+    "reflective": {"chatter": 0.35, "story": 0.80, "inquiry": 0.55},
+    "playful": {"chatter": 0.80, "story": 0.55, "inquiry": 0.40},
+    "focused": {"chatter": 0.30, "story": 0.35, "inquiry": 0.85},
+    "frank": {"chatter": 0.70, "story": 0.45, "inquiry": 0.55},
+}
+
+
+def _clamp01(v) -> float:
+    try:
+        return max(0.0, min(1.0, float(v)))
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def depth_for(params: int, x: int, y: int, xy: int) -> float:
     """The band of the world the seed can carry today."""
     params = max(1, int(params))
@@ -187,15 +206,108 @@ def _cap(text: str, n: int = ENTRY_TEXT_CAP) -> str:
     return text[:n]
 
 
-def synthesize(region_id: str, rng: random.Random) -> dict:
-    """One composed passage for a region, with its depth inside the band."""
+# ------------------------------------------------------- optional model pool
+# The world is written offline by default. If the companion has put model
+# endpoints in the pool, the room's chatter is written by them instead, and
+# anything that comes back goes through the same screen and the same deduper
+# as composed prose. A model that fails is cooled and the next passage is
+# composed locally: the world never stalls waiting for a socket.
+_LLM = None
+_LLM_TRIED = False
+_WORLD_DEDUPE = world_prose.Deduper(1024)
+
+
+def llm_pool():
+    global _LLM, _LLM_TRIED
+    if not _LLM_TRIED:
+        _LLM_TRIED = True
+        try:
+            import world_llm
+            _LLM = world_llm.WorldLLM()
+        except Exception:
+            _LLM = None
+    return _LLM
+
+
+def _llm_enabled() -> bool:
+    if os.environ.get("SEEDMIND_WORLD_LLM", "1") == "0":
+        return False
+    pool = llm_pool()
+    return bool(pool and pool.healthy())
+
+
+_STREAM_BRIEF = {
+    "chatter": "Two or three people talking to each other, or one of them speaking to a baby.",
+    "story": "Somebody telling a short story or recalling something that happened.",
+    "inquiry": "Somebody working a question out loud: a number, a shape, a rule, or why a thing behaves as it does.",
+}
+
+
+def _llm_prompt(ctx: dict, stream: str, region: dict) -> str:
+    return (
+        f"You are writing the background life of {region['name']}. "
+        f"The scene: {ctx.get('stage_description', region.get('blurb', ''))}. "
+        f"{_STREAM_BRIEF.get(stream, _STREAM_BRIEF['chatter'])} "
+        "Write three or four plain sentences of natural speech or narration, warm and concrete, "
+        "at the level of a person talking to a child who is learning. "
+        "Use specific objects, numbers and names. Do not explain the moral. "
+        "Do not mention a program, a model, or being an assistant."
+    )
+
+
+def _clean_world_text(text: str) -> str:
+    text = " ".join(str(text or "").split())
+    for bad in ("```", "As an AI", "as an AI", "I cannot", "I'm sorry, but"):
+        if bad in text:
+            return ""
+    return text[:ENTRY_TEXT_CAP]
+
+
+def synthesize(region_id: str, rng: random.Random, ctx: dict | None = None,
+               params: int = 0) -> dict:
+    """One passage for a region: written by the pool when it is up, composed
+    offline when it is not, and never a passage the seed has already read."""
     region = REGION_BY_ID.get(region_id, REGIONS[0])
-    kinds = [k for k in region["kinds"] if k != "any"] or ["dialogue"]
-    doc = world_prose.compose(region_id, rng.choice(kinds), rng)
+    ctx = dict(ctx or world_prose.room_context(region_id, params))
+    ctx["_params"] = params
+    stream = rng.choice(world_prose.STREAMS)
+    doc = None
+    if _llm_enabled():
+        pool = llm_pool()
+        got = pool.chat([{"role": "user", "content": _llm_prompt(ctx, stream, region)}],
+                        max_tokens=180)
+        if got:
+            text = _clean_world_text(got[0])
+            if len(text) >= 80 and _WORLD_DEDUPE.fresh(text):
+                doc = {"title": region["name"], "text": text, "kind": stream,
+                       "stream": stream, "dialogue": '"' in text, "room": region_id,
+                       "direct": False, "band": world_prose.inquiry_band(params),
+                       "source": "llm", "model": got[1]}
+    if doc is None:
+        for attempt in range(12):
+            cand = world_prose.compose_stream(region_id, stream, ctx, rng)
+            if _WORLD_DEDUPE.fresh(cand["text"]) or attempt == 11:
+                doc = cand
+                break
+        doc["source"] = "weaver"
+    _WORLD_DEDUPE.remember(doc["text"])
     lo, hi = region["depth"]
     depth = round(rng.uniform(lo, hi), 3)
-    return {**doc, "region": region_id, "depth": depth, "source": "weaver",
+    return {**doc, "region": region_id, "depth": depth,
             "url": "", "complexity": depth}
+
+
+def world_status(params: int = 0, x: int = 50_000_000_000, y: int = 1_000_000_000_000,
+                 xy: int = 15_000_000_000_000) -> dict:
+    """The world's own health, for the dashboard."""
+    pool = llm_pool()
+    return {
+        "dedupe_window": len(_WORLD_DEDUPE),
+        "llm": pool.stats() if pool else {"endpoints": 0, "enabled": 0, "healthy": 0},
+        "llm_enabled": _llm_enabled(),
+        "rooms": {r["id"]: world_prose.room_context(r["id"], params, x, y, xy)
+                  for r in REGIONS},
+    }
 
 
 # ----------------------------------------------------------------- prosody
@@ -211,7 +323,7 @@ def _pitch(frame: list[float], rate: int) -> float:
     energy = sum(v * v for v in frame) / n
     if energy < 1e-6:
         return 0.0
-    lo = max(2, rate // 400)
+    lo = max(2, rate // 640)      # an infant coo sits above adult speech
     hi = min(n - 2, rate // 60)
     norm = sum(v * v for v in frame)
     if norm <= 0.0:
@@ -286,16 +398,28 @@ def analyse_prosody(pcm: bytes, rate: int) -> dict:
             "rich": round(rich, 3)}
 
 
-def sketch_pcm(seed: int, rate: int = 16000, seconds: float = 2.4) -> bytes:
-    """A synthesised human-like contour: syllables, pauses, a final fall."""
+def sketch_pcm(seed: int, rate: int = 16000, seconds: float = 2.4,
+               infant: bool = False) -> bytes:
+    """A synthesised human-like contour: syllables, pauses, a final fall.
+
+    `infant` moves the whole contour into the coo range (420-560 Hz) with a
+    wide glide and a quick rhythm, which is the shape a peer or a baby makes
+    and an adult voice does not. It is how the seed can be tested on hearing
+    one without a recording.
+    """
     import array
     import math
     rng = random.Random(seed)
     n = int(rate * seconds)
     out = array.array("h", [0]) * n
-    f0 = rng.uniform(95.0, 215.0)
-    drift = rng.uniform(-0.60, 0.45)          # rising question or falling statement
-    syllables = rng.randint(4, 8)
+    if infant:
+        f0 = rng.uniform(430.0, 550.0)
+        drift = rng.uniform(-0.55, 0.70)      # a coo glides wide
+        syllables = rng.randint(6, 11)
+    else:
+        f0 = rng.uniform(95.0, 215.0)
+        drift = rng.uniform(-0.60, 0.45)      # rising question or falling statement
+        syllables = rng.randint(4, 8)
     cursor = int(rng.uniform(0.04, 0.12) * rate)
     for k in range(syllables):
         dur = rng.uniform(0.07, 0.20)
@@ -339,6 +463,9 @@ class WorldRoom:
         self._corpus_cursor: dict[str, int] = {}
         self._last_save = 0.0
         self._disk_cache: tuple[int, float] = (0, 0.0)
+        self.last_focus: dict = {}
+        self.params_hint: tuple[int, int, int, int] = (
+            0, 50_000_000_000, 1_000_000_000_000, 15_000_000_000_000)
         self.load()
 
     # ------------------------------------------------------------ storage
@@ -421,6 +548,9 @@ class WorldRoom:
             "depth": float(doc.get("depth", 0.2)),
             "dialogue": bool(doc.get("dialogue", False)),
             "source": str(doc.get("source", "weaver")),
+            "stream": str(doc.get("stream", doc.get("kind", "passage"))),
+            "direct": bool(doc.get("direct", False)),
+            "band": str(doc.get("band", "")),
             "url": str(doc.get("url", ""))[:300],
             "t": time.time(),
             "fp": _fp(_cap(str(doc.get("text", "")))),
@@ -437,6 +567,33 @@ class WorldRoom:
         return entry
 
     # -------------------------------------------------------------- explore
+    def latest_by_stream(self) -> dict:
+        """The newest passage of each stream in the regions the seed has open.
+
+        Three streams run at once in a room; the dashboard shows the latest of
+        each so the companion can see what is happening around the seed rather
+        than only what the seed happened to read.
+        """
+        out: dict[str, dict] = {}
+        with self.lock:
+            for e in reversed(self.entries[-400:]):
+                name = str(e.get("stream") or "")
+                if not name or name == "passage" or name in out:
+                    continue
+                out[name] = {"text": e.get("text", ""), "source": e.get("source", ""),
+                             "direct": bool(e.get("direct")), "region": e.get("region", "")}
+                if len(out) >= 3:
+                    break
+            if not out:
+                # A room filled from the shipped corpora has no stream tags;
+                # show its newest passages rather than an empty panel.
+                for e in reversed(self.entries[-3:]):
+                    out.setdefault(str(e.get("kind") or "story"),
+                                   {"text": e.get("text", ""), "source": e.get("source", ""),
+                                    "direct": bool(e.get("direct")),
+                                    "region": e.get("region", "")})
+        return out
+
     def region_entries(self, region_id: str, limit: int = 24,
                        state: dict | None = None) -> dict:
         """What is actually inside one region, for the dashboard explorer.
@@ -556,10 +713,14 @@ class WorldRoom:
         docs += self._corpus_docs(region_id, n - len(docs))
         if len(docs) < n:
             rng = random.Random(int(time.time() * 1e6) ^ len(self.entries))
-            docs += [synthesize(region_id, rng) for _ in range(n - len(docs))]
+            ctx = world_prose.room_context(region_id, self.params_hint[0],
+                                           self.params_hint[1], self.params_hint[2],
+                                           self.params_hint[3])
+            docs += [synthesize(region_id, rng, ctx, self.params_hint[0])
+                     for _ in range(n - len(docs))]
         if not docs:
             rng = random.Random(int(time.time() * 1000) ^ hash(region_id) & 0xFFFF)
-            docs = [synthesize(region_id, rng) for _ in range(n)]
+            docs = [synthesize(region_id, rng, params=self.params_hint[0]) for _ in range(n)]
         added = 0
         for doc in docs:
             if doc.get("text"):
@@ -585,6 +746,7 @@ class WorldRoom:
         x = int(state.get("x_params", 50_000_000_000))
         y = int(state.get("y_params", 1_000_000_000_000))
         xy = int(state.get("xy_params", 15_000_000_000_000))
+        self.params_hint = (params, x, y, xy)
         open_regions = unlocked_ids(params, x, y, xy)
         if not open_regions:
             return
@@ -609,6 +771,57 @@ class WorldRoom:
         threading.Thread(target=run, daemon=True, name=f"world-{target}").start()
 
     # -------------------------------------------------------------- taking
+    # -------------------------------------------------- foreground focus
+    # Which stream the seed attends to is the seed's own call. Every candidate
+    # is scored from numbers the seed already reports about itself - novelty,
+    # curiosity, free energy, energy, mood and the glyphs it is holding - and
+    # the highest score wins. Nothing here knows what a topic is.
+    def foreground(self, state: dict, pool: list[dict],
+                   window: list[int] | None = None) -> tuple[dict | None, dict]:
+        if not pool:
+            return None, {}
+        params = int(state.get("params", 0))
+        curiosity = _clamp01(state.get("curiosity", 0.5))
+        fe = _clamp01(state.get("free_energy", 0.2))
+        energy = _clamp01(state.get("energy", 0.6))
+        mood = str(state.get("mood") or "")
+        focus = []
+        for f in state.get("focus") or []:
+            try:
+                focus.append(int(f))
+            except (TypeError, ValueError):
+                continue
+        seen = set(int(f) for f in (window or []))
+        want = depth_for(params, int(state.get("x_params", 50_000_000_000)),
+                         int(state.get("y_params", 1_000_000_000_000)),
+                         int(state.get("xy_params", 15_000_000_000_000)))
+        best, best_meta, best_score = None, {}, -1e9
+        for e in pool:
+            fp = int(e.get("fp") or _fp(e.get("text", "")))
+            novelty = 0.0 if fp in seen else 1.0
+            stream = str(e.get("stream") or e.get("kind") or "passage")
+            pref = _STREAM_PREF.get(mood, _STREAM_PREF[""]).get(stream, 0.5)
+            depth_fit = 1.0 - min(1.0, abs(float(e.get("depth", 0.2)) - want) / 0.5)
+            if focus:
+                pull = 0.0
+                for g in focus:
+                    if (fp ^ (g * 2654435761)) % 7 == 0:
+                        pull += 1.0
+                pull = 0.5 + 0.5 * (pull / len(focus))
+            else:
+                pull = 0.5
+            direct = 0.08 if e.get("direct") else 0.0
+            score = (0.30 * novelty + 0.22 * pull + 0.18 * pref + 0.18 * depth_fit
+                     + 0.06 * (1.0 - fe) + 0.06 * energy + direct)
+            if score > best_score:
+                best, best_score = e, score
+                best_meta = {"stream": stream, "novelty": round(novelty, 2),
+                             "pull": round(pull, 2), "preference": round(pref, 2),
+                             "depth_fit": round(depth_fit, 2), "score": round(score, 3),
+                             "curiosity": round(curiosity, 2), "free_energy": round(fe, 2),
+                             "mood": mood}
+        return best, best_meta
+
     def take(self, state: dict, window: list[int] | None = None) -> dict | None:
         """One passage from an unlocked region, chosen by the seed's state."""
         params = int(state.get("params", 0))
@@ -645,8 +858,11 @@ class WorldRoom:
             fresh = [e for e in pool if (e.get("fp") or _fp(e["text"])) not in seen]
         if not fresh:
             return None
-        entry = rng.choice(fresh)
-        return {**entry, "complexity": entry["depth"]}
+        entry, meta = self.foreground(state, fresh, window)
+        if entry is None:
+            return None
+        self.last_focus = meta
+        return {**entry, "complexity": entry["depth"], "focus": meta}
 
     # ------------------------------------------------------------- prosody
     def _clip_bytes(self) -> tuple[bytes, str, str]:

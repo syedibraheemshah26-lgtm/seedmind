@@ -1,0 +1,10 @@
+Small logic puzzles
+
+Three boxes are labelled apples, oranges and mixed, and every label is wrong. Reach into one box and you can name all three.
+The guard always lies and the other always tells the truth. One question, one door, and you must know which one leads out.
+If it rains, the path is muddy. The path is muddy. That does not prove it rained; a bucket could have spilled.
+Two people carry a log. One says it is heavy. The other says it is not. Both can be telling the truth if one is holding the middle.
+A clock strikes six in five seconds. How long to strike twelve? Count the gaps, not the strikes, and the answer is eleven.
+Every tool in the box is sharp. This is not sharp. Therefore this is not in the box, which is a conclusion you can trust.
+Four people cross a bridge at night with one lamp, and the bridge holds two at a time. The slow one must not walk alone twice.
+A claim that cannot fail cannot teach you anything. Ask what would have shown it to be wrong, and listen for the answer.

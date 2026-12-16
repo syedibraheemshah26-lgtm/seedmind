@@ -451,6 +451,41 @@
           <ul id="choices" class="choices"></ul>
           <button id="choices-more" class="btn ghost small hidden" type="button">Load more</button>
         </div>
+
+        <div class="panel span2" id="world-panel">
+          <div class="panel-head">
+            <h3>The room it is standing in</h3>
+            <span id="world-room" class="muted">—</span>
+          </div>
+          <p id="world-blurb" class="muted small"></p>
+          <div class="world-stats" id="world-stats"></div>
+          <div class="streams" id="world-streams"></div>
+          <div class="panel-head sub"><h4>What it chose to attend to</h4><span id="focus-why" class="muted small"></span></div>
+          <div id="focus-meter" class="focus-meter"></div>
+        </div>
+
+        <div class="panel span2" id="llm-panel">
+          <div class="panel-head">
+            <h3>World chatter models</h3>
+            <span class="muted small">optional · the world is composed offline without them</span>
+          </div>
+          <div id="llm-list" class="llm-list"></div>
+          <div class="llm-add">
+            <select id="llm-provider" aria-label="Provider">
+              <option value="local">local</option>
+              <option value="cloudflare">cloudflare</option>
+              <option value="openai">openai-compatible</option>
+            </select>
+            <input id="llm-label" placeholder="label" aria-label="Label" />
+            <input id="llm-base" placeholder="http://127.0.0.1:11434/v1" aria-label="Base URL" />
+            <input id="llm-model" placeholder="model" aria-label="Model" />
+            <input id="llm-key" type="password" placeholder="api token (optional)" aria-label="Token" />
+            <button id="llm-add-btn" class="btn small" type="button">Add endpoint</button>
+            <button id="llm-discover-btn" class="btn ghost small" type="button">Find local</button>
+            <button id="llm-test-btn" class="btn ghost small" type="button">Test pool</button>
+          </div>
+          <p id="llm-note" class="muted small"></p>
+        </div>
       </div>
     </section>
 

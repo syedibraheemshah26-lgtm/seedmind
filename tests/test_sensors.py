@@ -83,6 +83,20 @@ CONS = {"P", "B", "T", "D", "K", "G", "F", "V", "TH", "DH", "S", "Z", "SH", "ZH"
 PHONEMES = VOWELS | CONS | {"_"}
 
 
+def coo(f0: float, dur: float = 0.46, rate: int = 16000) -> dict:
+    """A coo: three syllables in the 420-560 Hz register, held on one note."""
+    n = int(rate * dur)
+    samples = []
+    for i in range(n):
+        t = i / rate
+        env = math.sin(math.pi * ((t * 3.0) % 1.0)) ** 0.8
+        v = (math.sin(2 * math.pi * f0 * t)
+             + 0.30 * math.sin(4 * math.pi * f0 * t)) * env * 0.30
+        samples.append(int(max(-1.0, min(1.0, v)) * 32767))
+    pcm = struct.pack("<%dh" % len(samples), *samples)
+    return {"pcm": base64.b64encode(pcm).decode(), "rate": rate}
+
+
 def tone(f0: float, dur: float = 0.32, amp: float = 0.32, rate: int = 16000,
          harm: tuple = (1.0, 0.5, 0.3, 0.12), phase: float = 0.0) -> dict:
     """A synthetic voice: fundamental plus harmonics with an attack/decay."""
@@ -233,6 +247,31 @@ def main() -> int:
         check("same voice still heard", r["audio"].get("heard") == 1)
         check("timbre match is high", float(r["audio"].get("match", 0)) > 0.9,
               str(r["audio"].get("match")))
+
+        print("\n\033[1m6b. an infant coo is not an adult voice\033[0m")
+        # A coo is not adult speech: it is high, syllabic, and held on one
+        # note. The ear must read the pitch where it actually is and name the
+        # contour, rather than folding a coo into the background.
+        for f0 in (440.0, 500.0, 540.0):
+            code, r = client.req("POST", f"/api/seeds/{sid}/audio", coo(f0))
+            a = r.get("audio", {})
+            pitch = float(a.get("pitch", 0) or 0)
+            check(f"a {f0:.0f} Hz coo is measured near {f0:.0f} Hz",
+                  abs(pitch - f0) <= 70, f"{pitch:.0f} Hz")
+            check(f"a {f0:.0f} Hz coo is named a coo", a.get("contour") == "coo",
+                  f"contour={a.get('contour')} infant={a.get('infant')}")
+        code, r = client.req("POST", f"/api/seeds/{sid}/audio", coo(480.0))
+        a = r.get("audio", {})
+        check("the infant reading is a number, not a flag",
+              float(a.get("infant", 0) or 0) > 0.0, str(a.get("infant")))
+        check("infant frames are counted", int(a.get("infant_frames", 0) or 0) >= 1,
+              str(a.get("infant_frames")))
+        code, st = client.req("GET", f"/api/seeds/{sid}/state")
+        hearing = st.get("hearing") or {}
+        check("the dashboard reports the same hearing",
+              hearing.get("contour") in ("coo", "babble"), str(hearing))
+        check("the dashboard carries the infant reading as a number",
+              isinstance(hearing.get("infant"), (int, float)), str(hearing.get("infant")))
 
         print("\n\033[1m7. bystanders are never interrupted\033[0m")
         bystander_seen = False

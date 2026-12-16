@@ -285,16 +285,89 @@ def upbringing(params: int, x_params: int, y_params: int, xy_params: int,
     }
 
 
-def corpus_for(stage: int) -> list[dict]:
-    return WOMB_DOCS if stage <= 0 else PATHWAY_DOCS
+# What a room is asking for at a given depth. A corpus document is placed in
+# a band by the words it actually contains, so a new file dropped into
+# data/pathway/ sorts itself without a tag.
+BAND_THEMES = {
+    "everyday": ("nursery", "care", "story", "values", "family", "everyday",
+                 "kindness", "honest", "friend", "help"),
+    "math": ("number", "math", "arithmetic", "count", "counting", "fraction", "geometry",
+             "angle", "shape", "measure", "measurement", "logic", "proof", "triangle",
+             "ratio", "sum", "total", "double", "half", "quarter", "circle", "square",
+             "area", "volume", "symmetry"),
+    "code": ("code", "function", "program", "bug", "test", "variable", "loop",
+             "software", "system", "cache", "debug", "compiler"),
+    "open": ("science", "history", "philosophy", "engineer", "ethic", "society",
+             "experiment", "evidence", "argument", "uncertainty", "knowledge",
+             "language", "languages", "word", "words", "speak", "sentence", "greeting"),
+}
+
+
+def doc_band(doc: dict) -> str:
+    """The band a document belongs to, from its own words.
+
+    Whole words, not substrings: "measure" in a sentence about a ruler and
+    "measure" in a sentence about a function are the same word, but "logic"
+    inside "logical" should not outvote the rest of the page. The file name
+    counts double, because whoever wrote the file knew what it was about.
+    """
+    body = set(re.findall(r"[a-z]+", str(doc.get("text", "")).lower()))
+    name = set(re.findall(r"[a-z]+", str(doc.get("file", "")).lower().replace(".txt", "")))
+    best, score = "everyday", 0
+    for band, words in BAND_THEMES.items():
+        n = len(body & set(words)) + 2 * len(name & set(words))
+        if n > score:
+            best, score = band, n
+    return best
+
+
+_BANDED: dict[int, dict[str, list[dict]]] = {}
+
+
+def _banded(stage: int) -> dict[str, list[dict]]:
+    stage = 0 if stage <= 0 else 1
+    if stage not in _BANDED:
+        docs = WOMB_DOCS if stage == 0 else PATHWAY_DOCS
+        table: dict[str, list[dict]] = {b: [] for b in BAND_THEMES}
+        for doc in docs:
+            table[doc_band(doc)].append(doc)
+        _BANDED[stage] = table
+    return _BANDED[stage]
+
+
+def corpus_for(stage: int, room: str | None = None, band: str | None = None) -> list[dict]:
+    """The documents this room should offer at this stage.
+
+    `band` puts the documents of that depth first and leaves the rest behind
+    them, so an early seed is not handed a compiler manual and a late one is
+    not handed a lullaby. `room` rotates the order, so two rooms read the same
+    library in different sequences.
+    """
+    docs = WOMB_DOCS if stage <= 0 else PATHWAY_DOCS
+    if not band or band not in BAND_THEMES:
+        return docs
+    table = _banded(stage)
+    preferred = list(table.get(band, ()))
+    rest = [d for d in docs if d not in preferred]
+    if room and len(preferred) > 1:
+        shift = sum(ord(c) for c in str(room)) % len(preferred)
+        preferred = preferred[shift:] + preferred[:shift]
+    if room and len(rest) > 1:
+        shift = sum(ord(c) for c in str(room)) % len(rest)
+        rest = rest[shift:] + rest[:shift]
+    return preferred + rest
 
 
 def corpus_stats() -> dict:
+    bands = {b: 0 for b in BAND_THEMES}
+    for doc in WOMB_DOCS + PATHWAY_DOCS:
+        bands[doc_band(doc)] = bands.get(doc_band(doc), 0) + 1
     return {
         "womb_docs": len(WOMB_DOCS),
         "pathway_docs": len(PATHWAY_DOCS),
         "womb_words": sum(len(d["text"].split()) for d in WOMB_DOCS),
         "pathway_words": sum(len(d["text"].split()) for d in PATHWAY_DOCS),
+        "bands": bands,
     }
 
 
@@ -513,7 +586,8 @@ class Weaver:
         self._recent: list[str] = []
         self._seen: set[str] = set()
 
-    def passage(self, level: float, theme: str | None = None) -> dict:
+    def passage(self, level: float, theme: str | None = None,
+                stream: str | None = None) -> dict:
         level = max(0.0, min(1.0, float(level)))
         rng = self.rng
         text = ""
@@ -529,7 +603,7 @@ class Weaver:
         if len(self._recent) > self.RECENT:
             self._seen.discard(self._recent.pop(0))
         return {"text": text, "complexity": level, "theme": theme or "open",
-                "source": "weaver", "generated": True}
+                "stream": stream, "source": "weaver", "generated": True}
 
 
 def curriculum_level(params: int, x_params: int, y_params: int, xy_params: int,

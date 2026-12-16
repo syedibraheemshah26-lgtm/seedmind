@@ -135,6 +135,30 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   `absorbed_tokens`, no spike, no reply). Background reading is what grows the
   lexicon during ordinary life, so do not route world passages through
   `sm_perceive` unconditionally.
+* `world_prose.room_context(region, params, x, y, xy, intention)` is the single
+  description of a room: depth, direct/overheard ratio, voices, theme. Streams
+  are `world_prose.STREAMS` (`chatter`, `story`, `inquiry`); `compose_stream()`
+  writes one passage of one stream and always returns `stream`/`direct`/`band`.
+  `_with_detail()` weaves one concrete sentence from `_DETAIL_BANK` into half the
+  passages: composed prose reuses its banks, and without a wide vocabulary the
+  seed stops interning new words. Feeding must therefore keep the corpora in the
+  mix (`feed_auto` gives every third passage to `pathway.choose`) - dropping them
+  drops the interning rate by an order of magnitude.
+* `WorldRoom.foreground()` is the focus arbiter: it scores candidates on
+  novelty, curiosity, free energy, energy, mood and focus glyphs, and writes the
+  decision into the passage's `focus` block. Mood is a real input; do not
+  replace it with a fixed stream preference.
+* `pathway.doc_band()` classifies a doc by its own words (not its title), and
+  `pathway.corpus_for(stage, room, band)` orders the library for the room.
+  `corpus_stats()` is what the dashboard shows; every band needs material.
+* `server/world_llm.py` is an optional pool of OpenAI-compatible endpoints.
+  It is empty by default, fails over fast (`_cool`), never blocks a passage
+  (the composer is the floor) and masks keys in every response. Only
+  `discover()` touches the network, only `127.0.0.1`, only `/v1/models`.
+* `world_view()` in `server/app.py` enriches `/state.world` with `llm`,
+  `streams`, `latest` and `focus_arbitration`; `/state.hearing` carries the
+  audio contour (`infant`, `infant_frames`, `contour`, `protests`), which the
+  core emits both at the top level of `status` and inside `senses.audio`.
 * Heard prosody: `sketch_pcm()` synthesises a contour (syllables, pauses,
   rising/falling cadence) when no clip can be fetched, and `analyse_prosody()`
   measures pitch, span in semitones and cadence. Contours go to the **general**

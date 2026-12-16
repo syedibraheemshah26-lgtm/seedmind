@@ -1072,14 +1072,19 @@ static int sm_said_recently(const sm_brain *b, const char *s, int window) {
     return 0;
 }
 
-static int sm_best_rule(const sm_brain *b, const int *concepts, int nc, uint32_t *cause,
-                        uint32_t *effect, uint32_t *support) {
+static int sm_utter_opened(const sm_brain *b, uint32_t id);
+
+static int sm_best_rule_avoid(const sm_brain *b, const int *concepts, int nc, uint32_t *cause,
+                              uint32_t *effect, uint32_t *support, int strict) {
     int i, k, best = -1;
     uint32_t bs = 0;
     for (i = 0; i < (int)b->meta.rule_count; i++) {
         const sm_rule *r = &b->rules[i];
         int hit = 0;
         if (!r->alive) continue;
+        /* A rule whose cause already opened a clause is not offered again:
+         * the same rule opener in every reply is a crutch. */
+        if (strict && (sm_utter_opened(b, r->cause) || r->cause == b->prev_first)) continue;
         for (k = 0; k < nc; k++)
             if ((int)r->cause == concepts[k] || (int)r->effect == concepts[k]) hit = 1;
         if (hit && r->support > bs) {
@@ -1101,6 +1106,14 @@ static int sm_best_rule(const sm_brain *b, const int *concepts, int nc, uint32_t
     *effect = b->rules[best].effect;
     *support = bs;
     return 1;
+}
+
+/* The strongest rule that mentions the thought, or - when the strongest one
+ * already opened a clause - the strongest one that has not. */
+static int sm_best_rule(const sm_brain *b, const int *concepts, int nc, uint32_t *cause,
+                        uint32_t *effect, uint32_t *support) {
+    if (sm_best_rule_avoid(b, concepts, nc, cause, effect, support, 1)) return 1;
+    return sm_best_rule_avoid(b, concepts, nc, cause, effect, support, 0);
 }
 
 static int sm_favorite_coined(const sm_brain *b) {
@@ -1620,6 +1633,86 @@ static int sm_link_mask_has(uint32_t id) {
     return (g_link_mask[id >> 3] >> (id & 7u)) & 1u;
 }
 
+/* ------------------------------------------------- per-utterance speech memory
+ * A reply is one utterance, and an utterance may not repeat itself. Words and
+ * two-word runs are remembered here for the length of the reply only, so the
+ * seed's habits across replies are untouched while a single answer stops
+ * looping ("Real invention real invention"). */
+static void sm_utter_reset(sm_brain *b) {
+    b->say_nused = 0;
+    b->say_nbigram = 0;
+    b->say_nopener = 0;
+}
+
+static int sm_utter_word(const sm_brain *b, uint32_t id) {
+    int i;
+    for (i = 0; i < b->say_nused; i++)
+        if (b->say_used[i] == id) return 1;
+    return 0;
+}
+
+static void sm_utter_say(sm_brain *b, uint32_t id) {
+    if (b->say_nused < (int)(sizeof(b->say_used) / sizeof(b->say_used[0])))
+        b->say_used[b->say_nused++] = id;
+}
+
+static int sm_utter_bigram(const sm_brain *b, uint32_t a, uint32_t c) {
+    int i;
+    for (i = 0; i < b->say_nbigram; i++)
+        if (b->say_bigram[i][0] == a && b->say_bigram[i][1] == c) return 1;
+    return 0;
+}
+
+static void sm_utter_pair(sm_brain *b, uint32_t a, uint32_t c) {
+    if (b->say_nbigram < (int)(sizeof(b->say_bigram) / sizeof(b->say_bigram[0]))) {
+        b->say_bigram[b->say_nbigram][0] = a;
+        b->say_bigram[b->say_nbigram][1] = c;
+        b->say_nbigram++;
+    }
+}
+
+/* A word that has already opened a clause in this reply is a crutch: two
+ * sentences of one answer starting on the same word is the tell of a
+ * generator, not a mind. 2 = opened here, 1 = opened the previous reply. */
+static int sm_utter_opened(const sm_brain *b, uint32_t id) {
+    int i;
+    for (i = 0; i < b->say_nopener; i++)
+        if (b->say_opener[i] == id) return 2;
+    for (i = 0; i < b->prev_nopener; i++)
+        if (b->prev_opener[i] == id) return 1;
+    return 0;
+}
+
+static void sm_utter_open(sm_brain *b, uint32_t id) {
+    int i;
+    if (b->say_nopener >= (int)(sizeof(b->say_opener) / sizeof(b->say_opener[0]))) return;
+    for (i = 0; i < b->say_nopener; i++)
+        if (b->say_opener[i] == id) return;
+    b->say_opener[b->say_nopener++] = id;
+}
+
+static void sm_utter_carry(sm_brain *b) {
+    int i, n = b->say_nopener < 4 ? b->say_nopener : 4;
+    for (i = 0; i < n; i++) b->prev_opener[i] = b->say_opener[i];
+    b->prev_nopener = n;
+    if (b->say_nopener > 0) b->prev_first = b->say_opener[0];
+}
+
+/* Words that cannot end a sentence: a clause left hanging on "and" or "the"
+ * reads as a machine running out of ideas, not a mind pausing. */
+static int sm_tail_glue(const char *w) {
+    static const char *const glue[] = {
+        "and", "the", "a", "an", "to", "if", "that", "by", "of", "in", "on", "at", "for",
+        "with", "or", "but", "so", "as", "than", "then", "from", "into", "onto", "over",
+        "under", "about", "is", "are", "was", "were", "be", "been", "its", "his", "her",
+        "their", "our", "your", "my", "this", "these", "those", "not", "very", "more",
+    };
+    size_t i;
+    for (i = 0; i < sizeof(glue) / sizeof(glue[0]); i++)
+        if (!strcmp(w, glue[i])) return 1;
+    return 0;
+}
+
 static uint32_t sm_pick_next(sm_brain *b, const sm_point *topic, float gate, uint32_t prev,
                              uint32_t cur, const uint32_t *used, int nused, int has_verb) {
     uint32_t i, best = 0, last_content = 0, probe = 0;
@@ -1674,6 +1767,11 @@ static uint32_t sm_pick_next(sm_brain *b, const sm_point *topic, float gate, uin
             }
         if (seen) continue;
         role = sm_lex_role(b, cand);
+        /* One reply, one utterance: no content word twice, no two-word run
+         * twice. Glue ("the", "and") is allowed to recur, as it must be. */
+        if ((role != SM_ROLE_HUB && sm_utter_word(b, cand)) ||
+            sm_utter_bigram(b, cur, cand))
+            continue;
         if (role != SM_ROLE_HUB) {
             if (sm_dist(&b->lex[cand].pos, topic) > gate) continue;
             if (last_content && cand != last_content && !sm_link_mask_has(cand) &&
@@ -1708,39 +1806,72 @@ static int sm_say_clause(sm_brain *b, const sm_point *topic, float gate, uint32_
                          uint32_t *last_id) {
     uint32_t cur = start, prev = 0, avoid = last_id ? *last_id : 0;
     char lastw[SM_GLOSS_CAP], w[SM_GLOSS_CAP];
-    int words = 0, has_verb = 0;
+    int words = 0, has_verb = 0, k;
+    /* Where each word began, so a clause can give back a hanging tail. */
+    uint32_t chain[16];
+    size_t marks[16];
 
     if (!sm_word_ok(b, start) || maxw <= 0) return 0;
     if (avoid && sm_same_word(b, avoid, start)) return 0;
+    /* Once a reply has opened on something, a later clause may not open on
+     * the same word again. The caller falls through to its next candidate. */
+    if (b->say_nopener > 0 && sm_utter_opened(b, start) == 2) return 0;
+    if (maxw > 16) maxw = 16;
+    marks[0] = sb->len;
+    chain[0] = cur;
     sm_emit_word(b, cur, glyph_style, sb);
     sm_speak_gloss(b, cur, lastw, sizeof(lastw));
     words++;
-    if (*nused < 16) used[(*nused)++] = cur;
+    sm_utter_say(b, cur);
+    sm_utter_open(b, cur);
+    if (*nused < 32) used[(*nused)++] = cur;
     if (sm_lex_role(b, cur) == SM_ROLE_VERB) has_verb = 1;
     while (words < maxw) {
         uint32_t nxt = sm_pick_next(b, topic, gate, prev, cur, used, *nused, has_verb);
         if (!nxt) break;
+        if (sm_utter_bigram(b, cur, nxt)) break;
         sm_speak_gloss(b, nxt, w, sizeof(w));
         if (!strcmp(w, lastw)) break;
+        marks[words] = sb->len;
+        chain[words] = nxt;
         sm_buf_putc(sb, ' ');
         sm_emit_word(b, nxt, glyph_style, sb);
         words++;
-        if (*nused < 16) used[(*nused)++] = nxt;
+        sm_utter_say(b, nxt);
+        sm_utter_pair(b, cur, nxt);
+        if (*nused < 32) used[(*nused)++] = nxt;
         if (sm_lex_role(b, nxt) == SM_ROLE_VERB) has_verb = 1;
         snprintf(lastw, sizeof(lastw), "%s", w);
         prev = cur;
         cur = nxt;
     }
-    if (last_id) *last_id = cur;
+    /* Give back a dangling tail: a clause may not end on "and", "the" or
+     * "that". The last word of substance is the one that closes it. */
+    for (k = words - 1; k >= 1; k--) {
+        char g[SM_GLOSS_CAP];
+        sm_speak_gloss(b, chain[k], g, sizeof(g));
+        if (!sm_tail_glue(g)) break;
+        sb->len = marks[k];
+        sb->buf[marks[k]] = '\0';
+        if (*nused > 0) (*nused)--;
+        words--;
+    }
+    if (words < 1) {
+        sb->len = marks[0];
+        sb->buf[marks[0]] = '\0';
+        return 0;
+    }
+    if (last_id) *last_id = chain[words - 1];
     return words;
 }
 
 /* Choose the word that will carry a slot of the thought frame. The induced
  * role decides what may fill the slot; hyperbolic distance decides which
  * eligible word belongs to this thought. */
-static uint32_t sm_pick_role_word(const sm_brain *b, const sm_point *topic, float gate, int role,
-                                  const uint32_t *cand, int nc, const uint32_t *used, int nused,
-                                  uint32_t salt, uint32_t avoid) {
+static uint32_t sm_pick_role_word_pass(const sm_brain *b, const sm_point *topic, float gate,
+                                       int role, const uint32_t *cand, int nc,
+                                       const uint32_t *used, int nused, uint32_t salt,
+                                       uint32_t avoid, int allow_crutch) {
     uint32_t best = 0, i, span;
     float best_score = -1e9f;
 
@@ -1774,12 +1905,32 @@ static uint32_t sm_pick_role_word(const sm_brain *b, const sm_point *topic, floa
         score -= 0.42f * d;
         score += 0.12f * (float)(((id * 2654435761u) ^ salt) % 97u) / 97.0f;
         score -= 0.60f * (float)sm_recent_uses(b, id);
+        /* A clause opener is not a crutch. A word that opened a clause of
+         * this reply is passed over outright; so is the word the previous
+         * reply opened on, which is the "Together ... Real ... Standing ..."
+         * habit itself. The second pass accepts one only if nothing else
+         * can open a clause. */
+        if (sm_utter_opened(b, id) || (b->prev_first && id == b->prev_first)) {
+            if (!allow_crutch) continue;
+            score -= 4.0f;
+        }
         if (score > best_score) {
             best_score = score;
             best = id;
         }
     }
     return best;
+}
+
+/* Two passes: the first refuses to open on a word that already opened this
+ * reply or the last one; the second accepts a crutch only when the lexicon
+ * genuinely offers nothing else. */
+static uint32_t sm_pick_role_word(const sm_brain *b, const sm_point *topic, float gate, int role,
+                                  const uint32_t *cand, int nc, const uint32_t *used, int nused,
+                                  uint32_t salt, uint32_t avoid) {
+    uint32_t s = sm_pick_role_word_pass(b, topic, gate, role, cand, nc, used, nused, salt, avoid, 0);
+    if (!s) s = sm_pick_role_word_pass(b, topic, gate, role, cand, nc, used, nused, salt, avoid, 1);
+    return s;
 }
 
 /* A connector is a function word that keeps opening clauses: the seed has
@@ -2315,12 +2466,13 @@ static void sm_say_thought(sm_brain *b, const uint32_t *cand, int nc, int age, i
     sm_point topic;
     float gate, coh_acc = 0.0f;
     int coh_n = 0;
-    uint32_t used[16];
+    uint32_t used[32];
     int nused = 0, adult = age >= SM_AGE_ADULT, i;
     uint32_t last = 0, s = 0, conn = 0;
     size_t seg;
     int maxw = adult ? 9 : 7;
 
+    sm_utter_reset(b);
     sm_recent_snapshot(b);
     sm_topic_anchor(b, cand, (int)nc, &topic);
     gate = sm_topic_gate(b, cand, nc, &topic);
@@ -2415,7 +2567,8 @@ static void sm_say_thought(sm_brain *b, const uint32_t *cand, int nc, int age, i
                                   sb, used, &nused, &last) > 0)
                     sm_clause_done(b, sb, seg, 3, 0);
             }
-            if (rc && !sm_used_has(used, nused, rc) && !sm_same_word(b, last, rc)) {
+            if (rc && !sm_used_has(used, nused, rc) && !sm_same_word(b, last, rc) &&
+                sm_utter_opened(b, rc) != 2) {
                 seg = sb->len;
                 if (sm_say_clause(b, &topic, gate, rc, 5 + (int)sm_variant(b, salt + 7u, 4u), 0, sb,
                                   used, &nused, &last) > 0) {
@@ -2434,16 +2587,26 @@ static void sm_say_thought(sm_brain *b, const uint32_t *cand, int nc, int age, i
      * through are what the thought turned into. */
     if (b->wm_len >= 3) {
         uint32_t k;
-        for (k = 1; k < b->wm_len; k++) {
+        int said = 0, pass;
+        /* The settled inner monologue, said aloud. Its steps stay closer to
+         * the thought than a fresh walk does (0.8 of the topic gate), because
+         * these are the words the mind actually worked through. The first
+         * pass refuses a word that already opened a clause; the second takes
+         * one only if the chain offers nothing else. */
+        float wgate = 0.8f * gate;
+        for (pass = 0; pass < 2 && said < 2; pass++)
+        for (k = 1; k < b->wm_len && said < 2; k++) {
             uint32_t id = b->wm_chain[k];
             if (id >= b->meta.lex_count || !b->lex[id].alive) continue;
             if (sm_used_has(used, nused, id) || sm_same_word(b, last, id)) continue;
             if (sm_lex_role(b, id) == SM_ROLE_HUB) continue;
+            if (pass == 0 && sm_utter_opened(b, id)) continue;
+            if (sm_dist(&b->lex[id].pos, &topic) > wgate) continue;
             seg = sb->len;
-            if (sm_say_clause(b, &topic, gate, id, 5 + (int)sm_variant(b, salt + 61u + k, 4u), 0,
+            if (sm_say_clause(b, &topic, wgate, id, 5 + (int)sm_variant(b, salt + 61u + k, 4u), 0,
                               sb, used, &nused, &last) > 0 &&
                 sm_clause_done(b, sb, seg, 2, 0))
-                break;
+                said++;
         }
     }
 
@@ -2452,6 +2615,8 @@ static void sm_say_thought(sm_brain *b, const uint32_t *cand, int nc, int age, i
         char label[24];
         uint32_t cids[4];
         int cn = sm_cortex_pick((sm_cortex *)b->cortex, salt + 23u, label, sizeof(label), cids, 4);
+        int pass, done = 0;
+        for (pass = 0; pass < 2 && !done; pass++)
         for (i = 0; i < cn; i++) {
             uint32_t id = cids[i];
             if (!sm_word_ok(b, id) || b->lex[id].coined) continue;
@@ -2459,12 +2624,15 @@ static void sm_say_thought(sm_brain *b, const uint32_t *cand, int nc, int age, i
             if (sm_used_has(used, nused, id) || sm_same_word(b, last, id)) continue;
             if (sm_recent_uses(b, id) >= 2) continue;          /* not last turn's memory */
             if (sm_lex_role(b, id) == SM_ROLE_HUB) continue;   /* memories name things */
+            if (pass == 0 && sm_utter_opened(b, id)) continue; /* not a repeated opener */
             if (sm_dist(&b->lex[id].pos, &topic) > gate) continue;
             seg = sb->len;
             if (sm_say_clause(b, &topic, gate, id, 5 + (int)sm_variant(b, salt + 29u, 4u), 0, sb,
                               used, &nused, &last) > 0
-                && sm_clause_done(b, sb, seg, 3, 0))
+                && sm_clause_done(b, sb, seg, 3, 0)) {
+                done = 1;
                 break;
+            }
         }
     }
 
@@ -2504,6 +2672,8 @@ static void sm_say_thought(sm_brain *b, const uint32_t *cand, int nc, int age, i
     }
     b->syntax.last_coherence = coh_n ? coh_acc / (float)coh_n : 0.0f;
     b->syntax.topic_pull = 0.85f * b->syntax.topic_pull + 0.15f * b->syntax.last_coherence;
+    /* Remember what opened this reply so the next one does not open the same. */
+    sm_utter_carry(b);
 }
 
 static void sm_compose_age(sm_brain *b, const int *ids, int n, int accepted, float fe,
@@ -2713,6 +2883,42 @@ static void sm_dedupe_words(char *s) {
     }
 }
 
+/* A finished reply may not end on a function word. Clauses strip their own
+ * tails, but a reply can also end on a fragment appended outside a clause
+ * ("... curiosity matter to"); this is the boundary that guarantees it. */
+static void sm_trim_tail(char *s) {
+    int guard;
+    for (guard = 0; guard < 4; guard++) {
+        size_t len = strlen(s), end, start;
+        char tok[SM_GLOSS_CAP];
+        char term = 0;
+        size_t i;
+        if (!len) return;
+        end = len;
+        while (end > 0 && (s[end - 1] == '.' || s[end - 1] == '?' || s[end - 1] == '!')) {
+            if (!term) term = s[end - 1];
+            end--;
+        }
+        while (end > 0 && s[end - 1] == ' ') end--;
+        start = end;
+        while (start > 0 && s[start - 1] != ' ') start--;
+        if (end <= start || end - start >= sizeof(tok)) return;
+        for (i = 0; i < end - start; i++) tok[i] = (char)tolower((unsigned char)s[start + i]);
+        tok[end - start] = '\0';
+        if (!sm_tail_glue(tok)) return;
+        s[start] = '\0';
+        while (start > 0 && s[start - 1] == ' ') s[--start] = '\0';
+        if (term) {
+            size_t l = strlen(s);
+            if (l + 1 < 4096) {
+                s[l] = term;
+                s[l + 1] = '\0';
+            }
+        }
+        if (start == 0) return;
+    }
+}
+
 static void sm_reply(sm_brain *b, const int *ids, int n, int accepted, float fe, float harmony,
                      int intent, const char *said, char *out, size_t cap) {
     char tmp[SM_REPLY_CAP];
@@ -2730,6 +2936,7 @@ static void sm_reply(sm_brain *b, const int *ids, int n, int accepted, float fe,
     snprintf(out, cap, "%s", tmp);
     sm_utf8_trim(out);
     sm_dedupe_words(out);
+    sm_trim_tail(out);
     sm_remember(b, out);
     if (intent == SM_INTENT_GREET || intent == SM_INTENT_SELF) sm_proprio_consume(b);
 }

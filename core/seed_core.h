@@ -424,9 +424,19 @@ typedef struct {
     uint8_t voiced;               /* speech present in the frame */
     uint8_t bond_locked;          /* personal voiceprint is anchored */
     uint8_t source;               /* last frame: SM_SRC_* */
+    /* Contour class of the last voiced frame. A high register with a wide
+     * glide and a quick, even rhythm is an infant or a peer answering, not
+     * an adult speaking; the seed keeps that apart from ordinary speech. */
+    uint8_t contour;              /* SM_CONTOUR_* */
+    uint8_t protest;              /* an unfamiliar harsh voice is still ringing */
+    float infant;                 /* 0..1 evidence of an infant/peer contour */
+    uint32_t infant_frames;
+    uint32_t protests;            /* refusals made against a harsh visitor */
     char glyph[SM_GLYPH_CAP];
     char prosody[48];
 } sm_audio;
+
+enum { SM_CONTOUR_SPEECH = 0, SM_CONTOUR_COO = 1, SM_CONTOUR_BABBLE = 2 };
 
 /* Continuous frame-delta vision: motion, presence, scene salience and a
  * facial feature hash, compiled into visual Mentalese glyphs. */
@@ -695,6 +705,19 @@ typedef struct {
     uint32_t wm_steps;         /* steps taken since birth */
     float wm_delta;            /* total free-energy change of the chain */
     float wm_fe;
+    /* Per-utterance speech memory. One reply may not say a word twice, may
+     * not repeat a two-word run, and may not open two clauses on the same
+     * word - which is what kept producing "Real invention real invention"
+     * and a run of replies that all began on the same crutch word. */
+    uint32_t say_used[64];
+    int say_nused;
+    uint32_t say_bigram[64][2];
+    int say_nbigram;
+    uint32_t say_opener[8];
+    int say_nopener;
+    uint32_t prev_opener[4];
+    int prev_nopener;
+    uint32_t prev_first;      /* the word the previous reply opened on */
     sm_intention intentions[SM_INTENTIONS];
     uint32_t intention_count;
     uint32_t intention_open;

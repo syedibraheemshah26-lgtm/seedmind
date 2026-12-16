@@ -1,0 +1,9 @@
+Shapes and measure
+
+A triangle holds its shape even when the sides are pushed, which is why bridges are full of them.
+To measure the height of a wall without climbing it, measure its shadow and the shadow of a stick you already know.
+A circle is the set of points the same distance from one centre. That distance has a name, and the rim has a formula.
+If you fold a square along its diagonal, the two halves land exactly on each other. That fold is a line of symmetry.
+Area is the number of unit squares that fit inside. Volume is the number of unit cubes, and it grows much faster.
+A right angle is a quarter turn. Two of them make a straight line, and four make a full turn back to the start.
+The shortest fence around a field is not the one with the fewest posts; it is the one that follows the shape of the land.

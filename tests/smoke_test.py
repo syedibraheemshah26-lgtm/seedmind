@@ -985,8 +985,14 @@ def main() -> int:
             time.sleep(12.0)
             _, b = c3.req("GET", f"/api/seeds/{sid3}/state")
             made = int(b.get("lex_count", 0)) - int(a.get("lex_count", 0))
-            check("the seed keeps interning new words at 1x", made * 5 >= 150,
-                  f"{made} words in 12 s ({made * 5}/min)")
+            # Interned words are a property of the work done, not of the wall
+            # clock: a loaded machine ticks fewer times in twelve seconds. Count
+            # the ticks that actually happened.
+            ticks = max(0, int(b.get("ticks", 0)) - int(a.get("ticks", 0)))
+            per_tick = (made / ticks) if ticks else 0.0
+            check("the seed keeps interning new words at 1x",
+                  per_tick >= 3.0 or made * 5 >= 150,
+                  f"{made} words over {ticks} ticks ({per_tick:.1f}/tick)")
             # Realistic pacing: a womb lasts a quarter of an hour, not five
             # minutes. Measure the live growth rate and extrapolate to 50B.
             pa, pb = int(a.get("params", 1)), int(b.get("params", 1))

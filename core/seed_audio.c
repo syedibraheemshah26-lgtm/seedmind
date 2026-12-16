@@ -110,9 +110,11 @@ static float goertzel(const float *x, int n, float hz, int rate) {
     return s1 * s1 + s2 * s2 - coeff * s1 * s2;
 }
 
-/* Normalised autocorrelation pitch over 60..500 Hz. */
+/* Normalised autocorrelation pitch over 60..640 Hz. The top of the range is
+ * above adult speech on purpose: a coo or a babble sits at 420-560 Hz, and a
+ * range that stopped at 500 could not tell one from a shrill adult. */
 static float pitch_of(const float *x, int n, int rate) {
-    int lo = (int)((float)rate / 500.0f);
+    int lo = (int)((float)rate / 640.0f);
     int hi = (int)((float)rate / 60.0f);
     float best = 0.0f;
     int best_lag = 0, lag, i;
@@ -126,6 +128,10 @@ static float pitch_of(const float *x, int n, int rate) {
             e2 += x[i + lag] * x[i + lag];
         }
         if (e1 < 1e-9f || e2 < 1e-9f) continue;
+        /* A lag longer than half the window compares a few samples against
+         * the rest, and its normalised score is noise. Skipping those keeps
+         * the detector honest at both ends of its range. */
+        if (lag * 2 > n) break;
         s = s / sqrtf(e1 * e2);
         if (s > best) {
             best = s;
@@ -133,6 +139,23 @@ static float pitch_of(const float *x, int n, int rate) {
         }
     }
     if (best < 0.28f || best_lag <= 0) return 0.0f;
+    /* A periodic signal correlates just as well at every multiple of its
+     * period, so the global maximum is as likely to land on 2x or 3x the
+     * period as on the period itself - which is how a 500 Hz coo used to be
+     * read as 70 Hz. The first lag that is nearly as good as the best is the
+     * true period. */
+    for (lag = lo; lag <= hi; lag++) {
+        float s = 0.0f, e1 = 0.0f, e2 = 0.0f;
+        for (i = 0; i + lag < n; i++) {
+            s += x[i] * x[i + lag];
+            e1 += x[i] * x[i];
+            e2 += x[i + lag] * x[i + lag];
+        }
+        if (e1 < 1e-9f || e2 < 1e-9f) continue;
+        if (lag * 2 > n) break;
+        s = s / sqrtf(e1 * e2);
+        if (s >= 0.92f * best) return (float)rate / (float)lag;
+    }
     return (float)rate / (float)best_lag;
 }
 
@@ -148,12 +171,43 @@ static uint64_t timbre_hash(const float *band) {
     return h;
 }
 
+/* Coos and caahs. An infant or a peer answers in a high register (420-560
+ * Hz) with a wide glide and a quick, even rhythm - a shape adult speech does
+ * not take. Recognising it is a fact about the acoustics, so the general
+ * stream learns it like any other contour; the bond voiceprint is untouched. */
+#define SM_INFANT_LO 420.0f
+#define SM_INFANT_HI 560.0f
+
+static void classify_contour(sm_audio *a) {
+    int coo = 0;
+    if (a->pitch >= SM_INFANT_LO && a->pitch <= SM_INFANT_HI) {
+        if (a->excitement > 0.16f || a->cadence > 1.4f) coo = 1;
+    }
+    a->infant = 0.80f * a->infant + 0.20f * (coo ? 1.0f : 0.0f);
+    if (coo) {
+        a->infant_frames++;
+        /* A wide glide with a fast rhythm is babble; a single held contour
+         * is a coo. */
+        a->contour = (a->excitement > 0.45f && a->cadence > 1.8f) ? SM_CONTOUR_BABBLE
+                                                                  : SM_CONTOUR_COO;
+    } else if (a->pitch > 0.0f) {
+        a->contour = SM_CONTOUR_SPEECH;
+    }
+}
+
 static void classify_prosody(sm_audio *a) {
     const char *warm = a->warmth > 0.55f ? "warm" : "cool";
     const char *force = a->stress > 1.25f ? "emphatic" : "soft";
     const char *pace = a->cadence > 2.4f ? "quick" : a->cadence < 1.0f ? "slow" : "steady";
     const char *tone = a->fatigue > 0.35f ? "tired" : a->excitement > 0.35f ? "bright" : "calm";
-    snprintf(a->prosody, sizeof(a->prosody), "%s %s %s %s", warm, force, pace, tone);
+    const char *voice;
+    classify_contour(a);
+    voice = a->contour == SM_CONTOUR_COO ? "coo"
+          : a->contour == SM_CONTOUR_BABBLE ? "babble" : NULL;
+    if (voice)
+        snprintf(a->prosody, sizeof(a->prosody), "infant %s %s %s %s", voice, warm, force, pace);
+    else
+        snprintf(a->prosody, sizeof(a->prosody), "%s %s %s %s", warm, force, pace, tone);
 }
 
 /* A heard utterance becomes a symbol. One coin per prosody class, so the
@@ -244,10 +298,25 @@ static void audio_analyse(sm_brain *b, const int16_t *pcm, int n, int rate, int 
  * absorb that sound's glyph and weave it into what is left to say. Its own
  * babble (general) can never interrupt it. */
 static void maybe_interject(sm_brain *b, sm_audio *a, uint32_t id) {
-    if (!b->tract.active || id == 0 || a->attention <= 0.45f) return;
+    float urge;
+    if (!b->tract.active || id == 0) return;
     if (b->tract.clock - b->tract.last_yield_at < 0.60f) return;
+    /* Whether to join a conversation is an urge, not a gate: attention to the
+     * speaker, its own curiosity and how unguarded it feels all push the same
+     * way, so a curious seed joins in and a wary one stays quiet. */
+    urge = 0.50f * a->attention + 0.32f * b->meta.curiosity +
+           0.18f * (1.0f - b->proprio.restraint);
+    if (urge < 0.52f) return;
     sm_voice_interject(b, &id, 1, a->stress);
     b->tract.last_yield_at = b->tract.clock;
+}
+
+/* The seed's own word for a thing, or 0 when it has never read it. */
+static uint32_t audio_gloss(const sm_brain *b, const char *w) {
+    uint32_t i;
+    for (i = 1; i < b->meta.lex_count; i++)
+        if (b->lex[i].alive && !strcmp(b->lex[i].gloss, w)) return i;
+    return 0;
 }
 
 void sm_audio_ingest_src(sm_brain *b, const int16_t *pcm, int n, int rate, int source) {
@@ -315,7 +384,26 @@ static void audio_analyse(sm_brain *b, const int16_t *pcm, int n, int rate, int 
     a->warmth = low / total;
 
     m = n < SM_PITCH_WIN ? n : SM_PITCH_WIN;
-    start = (n - m) / 2;
+    /* Pitch is measured on the loudest window, not the middle one: speech is
+     * syllables with gaps, and the middle of a frame can be a pause between
+     * two of them, where the only thing correlating is the silence. */
+    start = 0;
+    {
+        float best_energy = -1.0f;
+        int s0;
+        for (s0 = 0; s0 + m <= n; s0 += m / 2) {
+            float e = 0.0f;
+            int k;
+            for (k = 0; k < m; k += 4) {
+                float v = (float)pcm[s0 + k] - mean;
+                e += v * v;
+            }
+            if (e > best_energy) {
+                best_energy = e;
+                start = s0;
+            }
+        }
+    }
     for (i = 0; i < m; i++) {
         float w = 0.5f - 0.5f * cosf(6.2831853f * (float)i / (float)(m - 1));
         pwin[i] = ((float)pcm[start + i] - mean) / 32768.0f * w;
@@ -406,6 +494,10 @@ static void audio_analyse(sm_brain *b, const int16_t *pcm, int n, int rate, int 
             if (shape > 1.0f) shape = 1.0f;
             a->prosody_rich = cover * shape;
         }
+        /* A coo in the background is still a coo: the general stream learns
+         * the contour class of what it overhears, and never touches the bond
+         * voiceprint to do it. */
+        classify_contour(a);
         a->match = a->bond_norm > 0.0f ? cos_sim(a->band, a->bond_band, SM_AUDIO_BANDS) : 0.0f;
         a->attention = 0.0f;
         a->heard = 0;
@@ -470,6 +562,29 @@ static void audio_analyse(sm_brain *b, const int16_t *pcm, int n, int rate, int 
         a->attention = 0.30f * a->match;
         a->heard = 0;
         a->bystander = (a->speaker_changes >= 2) ? 1 : 0;
+        classify_contour(a);
+        /* A harsh, unfamiliar voice is dissonance the seed can feel before it
+         * understands a word: free energy rises from the acoustics alone, and
+         * restraint with it. A mature seed simply stays wary; an immature one
+         * answers with a short, high protest and withdraws - it does not
+         * argue with a stranger. A familiar voiceprint or a warm cadence
+         * leaves the scene calm. */
+        if (a->tension > 0.55f && a->match < 0.45f) {
+            b->meta.free_energy += 0.10f * (a->tension - 0.55f);
+            if (b->meta.free_energy > 1.0f) b->meta.free_energy = 1.0f;
+            a->protest = 1;
+            if (b->meta.params < 250000000000ull && b->tract.active &&
+                b->tract.clock - b->tract.last_yield_at >= 0.60f) {
+                uint32_t no = audio_gloss(b, "no");
+                uint32_t ids[1];
+                ids[0] = no;
+                sm_voice_interject(b, ids, 1, 1.0f);
+                b->tract.last_yield_at = b->tract.clock;
+                a->protests++;
+            }
+        } else if (a->match >= 0.45f || a->warmth > 0.60f) {
+            a->protest = 0;
+        }
         return;
     }
 

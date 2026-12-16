@@ -807,13 +807,58 @@ ordinary life, and it is exactly what a person does in a busy room: most of what
 is said is heard, a little of it is attended to.
 
 `/state.world` reports the regions, their unlock thresholds, the passage pool,
-encounters, attention vs. background, screening, depth and the prosody the seed
-has heard. `POST /api/seeds/<id>/world` (optional `{"region": "backyard"}`)
+encounters, attention vs. background, screening, depth, the room context, the
+three streams and the latest passage in each, the focus arbitration, the model
+pool and the prosody the seed has heard. `/state.hearing` reports what the ear
+decided about the last sounds: `infant` (0..1), `infant_frames`, `contour`
+(`coo` / `babble` / `speech`) and `protests`. `POST /api/seeds/<id>/world` (optional `{"region": "backyard"}`)
 reads one passage on demand; `POST /api/seeds/<id>/world_online`
 (`{"online": true}`) turns external sources on. They are **off by default**: the
 shipped corpora and the composer already are a world, and nothing reaches the
 network until the companion asks for it (`SEEDMIND_WORLD_ONLINE=1` sets the
 default).
+
+### The room, its streams and its models
+
+A region is not a list of texts; it is a *room* with a shape. `world_prose.room_context()`
+describes the room the seed is in at its current age: how deep the material sits
+(`curriculum_depth`), how much speech is aimed at the seed versus overheard
+(`direct_vs_overheard_ratio`), who is in it (`voices`), what the seed is trying to
+do (`active_intention_theme`) and what the place is like in one line.
+
+Three streams run at once, each written for that room: **chatter** (two people
+talking over the work), **story** (something that happened, told plainly) and
+**inquiry** (a question worked through out loud). Each passage carries `stream`,
+`direct` and `band`, so the dashboard can show which kind of speech the seed is
+hearing, not just that it is hearing something.
+
+**Foreground focus.** The seed, not the server, decides which stream it attends
+to. `WorldRoom.foreground()` scores every candidate on novelty, curiosity,
+free energy, energy, mood and the glyphs currently in focus, and records the
+winner and its reason on the passage (`focus: {stream, score, novelty, ...}`).
+A curious seed leans to inquiry, a playful one to chatter, and a dissonant one
+is pulled toward calm rather than novelty — the same active-inference logic that
+governs attention, applied one level up.
+
+**Corpus bands.** `data/womb` and `data/pathway` are sorted by their own words
+(`pathway.doc_band`: everyday, math, code, open), so a room that is working on
+counting is offered counting material first. `pathway.corpus_stats()` reports the
+band counts; a band with nothing in it is a bug, not a preference.
+
+**The model pool (optional).** A companion can hand the seed a local or hosted
+model (`server/world_llm.py`) and the room's prose is then written by it instead
+of by the composer. Nothing is configured by default, nothing is required, and a
+dead endpoint cools off for a minute and hands the room back to the composer
+without losing a passage. Keys are masked in every response.
+
+| Endpoint | What it does |
+|----------|--------------|
+| `GET /api/world/llm` | the pool, its health, calls, errors and cooldowns |
+| `POST /api/world/llm/add` | add or update an endpoint (`provider`: `local`, `openai`, `cloudflare`) |
+| `POST /api/world/llm/toggle` | pause or resume one endpoint |
+| `POST /api/world/llm/remove` | forget one endpoint |
+| `POST /api/world/llm/test` | one round trip, with the error if it fails |
+| `GET /api/world/llm/discover` | probe the usual local ports on `127.0.0.1` only |
 
 ### Heard prosody
 

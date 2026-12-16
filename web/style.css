@@ -1193,3 +1193,43 @@ body.seed-asleep #radar {
     animation-duration: 0.001ms !important;
   }
 }
+
+/* ---------------------------------------------------- the room & its models
+   The world panel is a reading surface, not a control panel: three streams of
+   what is happening in the room, one meter for what the seed chose to attend
+   to, and a quiet list of the optional model endpoints behind it all. */
+.world-stats { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 8px 0 10px; }
+.world-stats .ws { display: flex; flex-direction: column; gap: 1px; min-width: 84px; }
+.world-stats .ws b { font-size: 13px; font-weight: 600; }
+.world-stats .ws span { font-size: 9.5px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+
+.streams { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.stream { border: 1px solid var(--line); border-radius: 10px; padding: 8px 9px; background: var(--panel-2); min-height: 96px; }
+.stream h4 { margin: 0 0 5px; font-size: 10px; letter-spacing: .1em; text-transform: uppercase; color: var(--muted); font-weight: 600; }
+.stream p { margin: 0; font-size: 12px; line-height: 1.45; color: var(--text); }
+.stream .tag { display: inline-block; margin-top: 6px; font-size: 9.5px; color: var(--muted); }
+.stream.chosen { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+
+.focus-meter { display: grid; gap: 4px; margin-top: 4px; }
+.focus-row { display: grid; grid-template-columns: 78px 1fr 40px; gap: 8px; align-items: center; font-size: 11px; }
+.focus-row span:first-child { color: var(--muted); }
+.focus-bar { height: 5px; border-radius: 3px; background: var(--line); overflow: hidden; }
+.focus-bar i { display: block; height: 100%; background: var(--accent); border-radius: 3px; }
+
+.llm-list { display: grid; gap: 6px; margin-bottom: 10px; }
+.llm-ep { display: grid; grid-template-columns: 1fr auto auto; gap: 8px; align-items: center;
+  border: 1px solid var(--line); border-radius: 9px; padding: 7px 9px; background: var(--panel-2); }
+.llm-ep b { font-size: 12px; font-weight: 600; }
+.llm-ep .meta { font-size: 10px; color: var(--muted); }
+.llm-ep .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; margin-right: 5px; background: var(--muted); }
+.llm-ep .dot.up { background: var(--good, #57c785); }
+.llm-ep .dot.cool { background: var(--warn, #d8a13a); }
+.llm-add { display: flex; flex-wrap: wrap; gap: 6px; }
+.llm-add input, .llm-add select { background: var(--panel-2); color: var(--text); border: 1px solid var(--line);
+  border-radius: 8px; padding: 6px 8px; font-size: 11.5px; min-width: 0; flex: 1 1 120px; }
+.llm-add input:focus, .llm-add select:focus { outline: 1px solid var(--accent); }
+
+@media (max-width: 760px) {
+  .streams { grid-template-columns: 1fr; }
+  .stream { min-height: 0; }
+}

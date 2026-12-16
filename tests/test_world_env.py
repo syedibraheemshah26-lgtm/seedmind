@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+"""The Living World as a place the seed actually lives in.
+
+Everything here runs the real modules: the real room context, the real
+composer, the real model pool talking to a real HTTP server on loopback, and
+the real dashboard server over HTTP. Nothing is stubbed, because the thing
+being tested is whether the pieces agree with each other.
+
+Covers:
+
+1. A room knows what it is: depth band, aim-at-it ratio, intention theme.
+2. Three streams run at once and the seed never reads the same passage twice.
+3. The shipped corpora sort themselves into bands, so a room offers what fits.
+4. The model pool is empty by default, and a real endpoint writes the room.
+5. A dead endpoint cools off and the world falls back to composed prose.
+6. The seed, not the server, chooses which stream it attends to.
+7. The dashboard shows all of it through the HTTP surface.
+"""
+from __future__ import annotations
+
+import json
+import os
+import random
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+RUNTIME = ROOT / "runtime" / "test-world-env"
+PY = sys.executable
+
+FAILS: list[str] = []
+PASSES = 0
+
+
+def check(name: str, cond: bool, detail: str = "") -> bool:
+    global PASSES
+    if cond:
+        PASSES += 1
+        print(f"  \033[32mok\033[0m   {name}" + (f"  ({detail})" if detail else ""))
+    else:
+        FAILS.append(name)
+        print(f"  \033[31mFAIL\033[0m {name}" + (f"  ({detail})" if detail else ""))
+    return cond
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def wait_for(port: int, seconds: float = 20.0) -> bool:
+    end = time.time() + seconds
+    while time.time() < end:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.4):
+                return True
+        except OSError:
+            time.sleep(0.1)
+    return False
+
+
+class FakeModel:
+    """A real HTTP server that answers like an OpenAI-compatible endpoint."""
+
+    def __init__(self, port: int) -> None:
+        self.port = port
+        self.hits = 0
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):  # silence
+                pass
+
+            def do_GET(self):  # noqa: N802
+                if self.path.rstrip("/").endswith("/v1/models"):
+                    outer._send({"data": [{"id": "test-model"}]})
+                else:
+                    self.send_error(404)
+
+            def do_POST(self):  # noqa: N802
+                length = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(length)
+                outer.hits += 1
+                self._send({"choices": [{"message": {"content": outer.prose()}}]})
+
+            def _send(self, payload: dict) -> None:
+                raw = json.dumps(payload).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def prose(self) -> str:
+        n = self.hits
+        return (f"Rosa carried the lamp down to the bench and set it beside the bowl of nails. "
+                f"\"Count them again,\" she said, \"there should be {40 + n} and I only see "
+                f"{37 + n}.\" Bram counted twice and found the missing ones under the cloth. "
+                f"They put the lamp back and went in for supper, one of them still counting.")
+
+    def start(self) -> "FakeModel":
+        self.thread.start()
+        return self
+
+    def stop(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def main() -> int:
+    global PASSES
+    print("\033[1mSeedMind · the living world, end to end\033[0m")
+    if RUNTIME.exists():
+        shutil.rmtree(RUNTIME, ignore_errors=True)
+    RUNTIME.mkdir(parents=True, exist_ok=True)
+    os.environ["SEEDMIND_RUNTIME"] = str(RUNTIME)
+    os.environ["SEEDMIND_WORLD_DIR"] = str(RUNTIME / "world")
+    os.environ["SEEDMIND_WORLD_LLM"] = "1"
+    sys.path.insert(0, str(ROOT / "server"))
+
+    import pathway
+    import world_llm
+    import world_prose
+    import world_room
+
+    X, Y, XY = 50_000_000_000, 1_000_000_000_000, 15_000_000_000_000
+
+    print("\n\033[1m1. a room knows what it is\033[0m")
+    for room in ("nursery", "backyard", "open_world", "unbounded"):
+        ctx = world_prose.room_context(room, 300_000_000_000, X, Y, XY, "counting")
+        ratio = ctx["direct_vs_overheard_ratio"]
+        check(f"{room} carries a stage description", len(ctx["stage_description"]) > 20,
+              ctx["stage_description"][:40])
+        check(f"{room} splits speech into two ratios", len(ratio) == 2, str(ratio))
+        check(f"{room} ratios add up", abs(sum(ratio) - 1.0) < 0.06, str(ratio))
+        check(f"{room} carries the intention theme", ctx["active_intention_theme"] == "counting",
+              ctx["active_intention_theme"])
+        check(f"{room} names the voices in it", len(ctx["voices"]) >= 1,
+              str(ctx["voices"])[:40])
+    low = world_prose.room_context("backyard", 100_000_000_000, X, Y, XY)["curriculum_depth"]
+    high = world_prose.room_context("backyard", 5_000_000_000_000, X, Y, XY)["curriculum_depth"]
+    check("a room deepens as the seed grows", high > low, f"{low:.2f} -> {high:.2f}")
+    check("the room stays inside its band", 0.0 <= low <= high <= 1.0, f"{low:.2f} {high:.2f}")
+
+    print("\n\033[1m2. three streams, and nothing said twice\033[0m")
+    rng = random.Random(7)
+    ctx = world_prose.room_context("backyard", 300_000_000_000, X, Y, XY)
+    seen_streams = set()
+    texts = []
+    for i in range(300):
+        stream = world_prose.STREAMS[i % 3]
+        doc = world_prose.compose_stream("backyard", stream, dict(ctx), rng)
+        seen_streams.add(doc["stream"])
+        texts.append(doc["text"])
+        if i < 12:
+            check(f"{stream} passage reads as prose", len(doc["text"]) > 60,
+                  doc["text"][:44])
+    check("all three streams compose", seen_streams == set(world_prose.STREAMS),
+          str(sorted(seen_streams)))
+    check("the composer keeps its passages varied", len(set(texts)) >= 290,
+          f"{len(set(texts))} unique of 300")
+    os.environ["SEEDMIND_WORLD_LLM"] = "0"
+    try:
+        deduped = [world_room.synthesize("backyard", random.Random(i), params=300_000_000_000)
+                   for i in range(200)]
+    finally:
+        os.environ["SEEDMIND_WORLD_LLM"] = "1"
+    check("the world never offers the same passage twice",
+          len({d["text"] for d in deduped}) == 200,
+          f"{len({d['text'] for d in deduped})} unique of 200")
+    check("every passage carries its stream", all(d.get("stream") in world_prose.STREAMS
+                                                  for d in deduped),
+          str(sorted({d.get("stream") for d in deduped})))
+    check("no passage repeats a sentence inside itself",
+          all(len(set(t.split(". "))) == len(t.split(". ")) for t in texts[:60]))
+    direct = sum(1 for t in texts if t.startswith('"'))
+    check("some of the room is aimed at the seed and some is overheard",
+          0 < direct < len(texts), f"{direct}/{len(texts)} spoken aloud")
+
+    print("\n\033[1m3. the corpora sort themselves into bands\033[0m")
+    stats = pathway.corpus_stats()
+    check("the corpora are counted", stats["womb_docs"] > 40 and stats["pathway_docs"] > 100,
+          f"{stats['womb_docs']} womb / {stats['pathway_docs']} pathway")
+    check("every band has material", all(v >= 10 for v in stats["bands"].values()),
+          str(stats["bands"]))
+    for band in pathway.BAND_THEMES:
+        first = pathway.corpus_for(1, room="backyard", band=band)[0]
+        check(f"{band} is offered first for its own band",
+              pathway.doc_band(first) == band, f"{first['file']} -> {pathway.doc_band(first)}")
+    check("a womb seed is offered womb material",
+          pathway.corpus_for(0, band="math")[0] in pathway.WOMB_DOCS)
+    check("two rooms read the library in different orders",
+          pathway.corpus_for(1, room="nursery", band="code") !=
+          pathway.corpus_for(1, room="workshop", band="code"))
+
+    print("\n\033[1m4. the model pool is empty by default, and a real endpoint writes\033[0m")
+    pool = world_llm.WorldLLM(RUNTIME / "llm.json")
+    check("an untouched pool is empty", len(pool.pool()["endpoints"]) == 0,
+          str(pool.stats()))
+    check("an empty pool is not healthy", not pool.healthy())
+    check("the world composes offline without it", world_room.llm_pool() is not None)
+    doc = world_room.synthesize("nursery", random.Random(1), params=0)
+    check("an offline passage is marked as composed", doc["source"] == "weaver",
+          doc["source"])
+
+    fake = FakeModel(free_port()).start()
+    added = pool.add({"provider": "local", "label": "test", "model": "test-model",
+                      "base_url": f"http://127.0.0.1:{fake.port}/v1"})
+    check("a local endpoint can be added", added.get("ok") is True, str(added.get("error")))
+    check("the endpoint's key is never shown", "api_key" not in added["endpoint"]
+          or added["endpoint"]["api_key"] in ("", "····"), str(added["endpoint"].get("api_key")))
+    check("the pool is healthy with it", pool.healthy(), str(pool.stats()))
+    check("a token is masked when one is given",
+          pool.add({"provider": "local", "label": "keyed", "model": "m",
+                    "base_url": f"http://127.0.0.1:{fake.port}/v1",
+                    "api_key": "sk-abcdefghijklmnop"})["endpoint"]["api_key"]
+          .endswith("mnop") and "abcdefgh" not in
+          str(pool.pool()["endpoints"]), str(pool.pool()["endpoints"][-1]["api_key"]))
+
+    world_room._LLM, world_room._LLM_TRIED = pool, True
+    doc = world_room.synthesize("backyard", random.Random(2), params=300_000_000_000)
+    check("a live endpoint writes the room", doc["source"] == "llm", doc["source"])
+    check("what it wrote is real prose", len(doc["text"]) > 120, doc["text"][:60])
+    check("the writer is named on the passage", bool(doc.get("model")), str(doc.get("model")))
+
+    print("\n\033[1m5. a dead endpoint cools, and the world keeps going\033[0m")
+    fake.stop()
+    pool.endpoints = [e for e in pool.endpoints if e.get("label") == "test"]
+    pool._reindex()
+    doc = world_room.synthesize("backyard", random.Random(3), params=300_000_000_000)
+    check("the world fell back to composed prose", doc["source"] == "weaver", doc["source"])
+    check("the failure was recorded", pool.stats()["errors"] >= 1, str(pool.stats()))
+    check("the pool reports itself unhealthy", not pool.healthy(), str(pool.stats()))
+    check("the dashboard is told why", any(e.get("last_error")
+          for e in pool.pool()["endpoints"]), str(pool.pool()["endpoints"]))
+    check("the passage is still a passage", len(doc["text"]) > 60, doc["text"][:44])
+
+    print("\n\033[1m6. the seed chooses what it attends to\033[0m")
+    room = world_room.WorldRoom(RUNTIME / "world2")
+    room.harvest("backyard", 30)
+    ctx = world_prose.room_context("backyard", 300_000_000_000, X, Y, XY)
+    rng2 = random.Random(11)
+    pool_entries = []
+    for i in range(90):
+        stream = world_prose.STREAMS[i % 3]
+        doc = world_prose.compose_stream("backyard", stream, dict(ctx), rng2)
+        pool_entries.append({**doc, "region": "backyard", "depth": 0.5,
+                             "fp": world_room._fp(doc["text"])})
+    check("the room has material to choose between", len(pool_entries) >= 40,
+          str(len(pool_entries)))
+    check("the pool it chooses from carries all three streams",
+          {e["stream"] for e in pool_entries} == set(world_prose.STREAMS),
+          str(sorted({e["stream"] for e in pool_entries})))
+    picked = {}
+    for mood in ("curious", "playful"):
+        chosen = []
+        for i in range(240):
+            state = {"params": 300_000_000_000, "curiosity": 0.8, "free_energy": 0.2,
+                     "energy": 0.7, "mood": mood, "focus": [11, 23, 37]}
+            entry, meta = room.foreground(state, pool_entries, [])
+            chosen.append(meta.get("stream"))
+        picked[mood] = chosen
+    check("attention is scored, not random",
+          all(picked["curious"]) and all(picked["playful"]), str(picked)[:60])
+    check("a curious seed leans to inquiry more than a playful one",
+          picked["curious"].count("inquiry") >= picked["playful"].count("inquiry"),
+          f"{picked['curious'].count('inquiry')} vs {picked['playful'].count('inquiry')}")
+    check("a playful seed leans to chatter more than a curious one",
+          picked["playful"].count("chatter") >= picked["curious"].count("chatter"),
+          f"{picked['playful'].count('chatter')} vs {picked['curious'].count('chatter')}")
+    tired = {"params": 300_000_000_000, "curiosity": 0.1, "free_energy": 0.9,
+             "energy": 0.1, "mood": "reflective", "focus": []}
+    entry, meta = room.foreground(tired, pool_entries, [])
+    check("a dissonant seed is pulled toward calm, not novelty",
+          meta.get("preference") is not None and meta["free_energy"] > 0.8, str(meta))
+    taken = room.take({"params": 300_000_000_000, "curiosity": 0.9, "energy": 0.6,
+                       "free_energy": 0.2, "mood": "curious", "focus": [5]})
+    check("the seed's choice is recorded on the passage", isinstance(taken.get("focus"), dict)
+          and "score" in taken["focus"], str(taken.get("focus"))[:60])
+
+    print("\n\033[1m7. the dashboard shows all of it\033[0m")
+    port = free_port()
+    env = dict(os.environ)
+    env.update(SEEDMIND_RUNTIME=str(RUNTIME / "srv"), SEEDMIND_PORT=str(port),
+               SEEDMIND_TEST_MODE="1", SEEDMIND_AUTOGROW="0")
+    server = subprocess.Popen([PY, str(ROOT / "server" / "app.py")], env=env,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    base = f"http://127.0.0.1:{port}"
+    try:
+        check("the dashboard server starts", wait_for(port), f"port {port}")
+
+        def api(path: str, body: dict | None = None) -> dict:
+            if body is None:
+                with urllib.request.urlopen(base + path, timeout=20) as r:
+                    return json.loads(r.read())
+            req = urllib.request.Request(base + path, data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json"},
+                                         method="POST")
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return json.loads(r.read())
+
+        seed = api("/api/seeds", {"name": "Env"})
+        sid = seed["id"]
+        check("a seed can be created", bool(sid), sid[:8])
+        state = api(f"/api/seeds/{sid}/state")
+        world = state.get("world") or {}
+        check("the dashboard carries the room context", "context" in world,
+              str(list(world))[:80])
+        check("the room is named", bool(world.get("context", {}).get("room_name")),
+              str(world.get("context", {}).get("room_name")))
+        check("three streams are advertised", len(world.get("streams") or []) == 3,
+              str(world.get("streams")))
+        check("the pool is reported", "llm" in world, str(world.get("llm")))
+
+        view = api("/api/world/llm")
+        check("the pool is readable over HTTP", view.get("ok") is True, str(view)[:60])
+        r = api("/api/world/llm/add", {"provider": "local", "label": "dash",
+                                       "model": "m", "base_url": "http://127.0.0.1:9/v1"})
+        check("an endpoint can be added over HTTP", r.get("ok") is True, str(r.get("error")))
+        check("the pool reports the new endpoint", len(r["pool"]["endpoints"]) >= 1,
+              str(len(r["pool"]["endpoints"])))
+        r = api("/api/world/llm/toggle", {"id": r["endpoint"]["id"], "enabled": False})
+        check("an endpoint can be paused", r.get("ok") is True and
+              any(not e["enabled"] for e in r["pool"]["endpoints"]), str(r.get("error")))
+        r = api("/api/world/llm/remove", {"id": r["pool"]["endpoints"][0]["id"]})
+        check("an endpoint can be removed", r.get("ok") is True, str(r.get("error")))
+        bad = None
+        try:
+            api("/api/world/llm/add", {"provider": "nope", "label": "x"})
+        except urllib.error.HTTPError as exc:
+            bad = json.loads(exc.read()).get("error", "")
+        check("a bad provider is refused, not crashed on", bool(bad), str(bad))
+        disc = api("/api/world/llm/discover")
+        check("discovery answers on loopback only", "found" in disc, str(disc)[:60])
+    finally:
+        server.terminate()
+        try:
+            server.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            server.kill()
+
+    print(f"\n\033[1m{'all' if not FAILS else len(FAILS)} {PASSES} checks "
+          f"{'passed' if not FAILS else 'passed, ' + str(len(FAILS)) + ' failed'}\033[0m")
+    if FAILS:
+        for name in FAILS:
+            print(f"  \033[31m·\033[0m {name}")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

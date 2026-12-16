@@ -33,6 +33,7 @@ import invention  # noqa: E402
 import organs  # noqa: E402
 import pathway  # noqa: E402
 import sensors  # noqa: E402
+import world_prose  # noqa: E402
 import world_room  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -1810,11 +1811,20 @@ class Seed:
         }
 
     def world_view(self, st: dict | None = None) -> dict:
-        view = self.world.view(self.world_state(st))
+        state = self.world_state(st)
+        view = self.world.view(state)
         view["visits"] = int(self.meta.get("world_visits", 0))
         view["focused"] = int(self.meta.get("world_focus", 0))
         view["absorbed"] = int(self.meta.get("world_absorb", 0))
         view["home"] = self.meta.get("world_home", "nursery")
+        view["context"] = world_prose.room_context(
+            view["home"], state["params"], state["x_params"],
+            state["y_params"], state["xy_params"],
+            self.meta.get("intention_theme"), int(self.meta.get("stage", 0)))
+        view["llm"] = world_room.llm_pool().stats()
+        view["streams"] = list(world_prose.STREAMS)
+        view["latest"] = self.world.latest_by_stream()
+        view["focus_arbitration"] = self.world.last_focus
         return view
 
     def world_region(self, region: str, limit: int = 24) -> dict:
@@ -2030,11 +2040,14 @@ class Seed:
                 if guided.get("custom"):
                     doc = guided
                 else:
-                    # The living world supplies most of what the seed meets, so
-                    # vocabulary keeps widening instead of circling one small
-                    # room. The guided pathway stays as the floor under it.
-                    doc = (self.world.take(state, window)
-                           if self.meta.get("world", True) else None) or guided
+                    # The living world supplies most of what the seed meets, and
+                    # the guided pathway keeps every third passage. Composed room
+                    # prose reuses its banks; without the corpus in the mix the
+                    # seed meets no word it has not already interned.
+                    doc = None
+                    if self.meta.get("world", True) and (i % 3) != 2:
+                        doc = self.world.take(state, window)
+                    doc = doc or guided
                 pathway.remember(window, pathway.fingerprint(doc["text"]))
                 stage = int(self.meta.get("stage", 0))
                 scaf = self.refresh_scaffolding()
@@ -2429,6 +2442,16 @@ class Seed:
             },
             "proprio": st.get("proprio", {}),
             "senses": st.get("senses", {}),
+            # What the ear decided about the last sounds it heard: a coo in the
+            # 420-560 Hz register is not adult speech, and the dashboard shows
+            # the difference rather than folding one into the other.
+            "hearing": {
+                "infant": round(float(st.get("infant", 0) or 0), 3),
+                "infant_frames": int(st.get("infant_frames", 0) or 0),
+                "contour": str(st.get("contour") or "speech"),
+                "protests": int(st.get("protests", 0) or 0),
+                "protest": bool(st.get("protest", 0)),
+            },
             "perception": st.get("perception", {}),
             "voice": self.voice_view(),
             "practice": self.meta.get("practice", {}),
@@ -2745,6 +2768,15 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._json(200, seed.world_region(m.group(2), int(query.get("limit", ["24"])[0])))
             return
+        if path == "/api/world/llm":
+            self._json(200, {"ok": True, **world_room.llm_pool().pool()})
+            return
+        if path == "/api/world/llm/discover":
+            self._json(200, world_room.llm_pool().discover())
+            return
+        if path == "/api/world/llm/test":
+            self._json(200, {"ok": True, **world_room.llm_pool().test()})
+            return
         m = re.fullmatch(r"/api/world/regions/([a-z_]+)", path)
         if m:
             seeds = MANAGER.all()
@@ -2865,6 +2897,14 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, {"ok": True, "seed": snap})
 
     def _api_post(self, path: str, body: dict) -> None:
+        if path.startswith("/api/world/llm"):
+            pool = world_room.llm_pool()
+            action = path.rsplit("/", 1)[-1]
+            if action == "llm":
+                action = "pool"
+            result = pool.apply(action, body)
+            self._json(200 if result.get("ok") else 400, result)
+            return
         if path == "/api/seeds":
             seed = MANAGER.create(str(body.get("name", "Seed")))
             self._json(200, {"ok": True, "id": seed.id, "name": seed.meta["name"]})

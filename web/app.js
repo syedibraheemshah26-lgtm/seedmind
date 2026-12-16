@@ -616,6 +616,138 @@
     if (box) box.checked = !!w.online;
     const btn = $("#world-visit");
     btn.disabled = !(w.regions || []).some((r) => r.unlocked);
+    renderRoom(w);
+    renderPool(w.llm);
+  }
+
+  /* ------------------------------------------------------------- the room
+   * What is actually happening around the seed: the three streams running at
+   * once, how much of the speech is aimed at it rather than overheard, and
+   * the numbers behind its own choice of what to attend to. */
+  function renderRoom(w) {
+    const c = w.context || {};
+    $("#world-room").textContent = c.room_name || w.home || "nursery";
+    $("#world-blurb").textContent = c.stage_description || "";
+    const stats = $("#world-stats");
+    const rows = [
+      ["depth", Math.round((c.curriculum_depth || 0) * 100) + "%"],
+      ["aimed at it", Math.round(((c.direct_vs_overheard_ratio || [0.6])[0]) * 100) + "%"],
+      ["overheard", Math.round(((c.direct_vs_overheard_ratio || [0, 0.4])[1]) * 100) + "%"],
+      ["theme", c.active_intention_theme || "none yet"],
+      ["passages", fmt(w.entries || 0)],
+    ];
+    if (changed("room", rows)) {
+      stats.innerHTML = "";
+      for (const [label, value] of rows) {
+        const d = document.createElement("div");
+        d.className = "ws";
+        const b = document.createElement("b");
+        b.textContent = value;
+        const sp = document.createElement("span");
+        sp.textContent = label;
+        d.append(b, sp);
+        stats.append(d);
+      }
+    }
+    const latest = w.latest || {};
+    const chosen = (w.focus_arbitration || {}).stream || "";
+    const box = $("#world-streams");
+    const streams = w.streams || ["chatter", "story", "inquiry"];
+    if (changed("streams", [streams, latest, chosen])) {
+      box.innerHTML = "";
+      for (const name of streams) {
+        const card = document.createElement("div");
+        card.className = "stream" + (name === chosen ? " chosen" : "");
+        const h = document.createElement("h4");
+        h.textContent = name;
+        const p = document.createElement("p");
+        p.textContent = (latest[name] || {}).text || "nothing yet";
+        const tag = document.createElement("span");
+        tag.className = "tag";
+        const src = (latest[name] || {}).source;
+        tag.textContent = src ? `${src}${(latest[name] || {}).direct ? " · spoken to it" : ""}` : "";
+        card.append(h, p, tag);
+        box.append(card);
+      }
+    }
+    const fa = w.focus_arbitration || {};
+    $("#focus-why").textContent = fa.stream
+      ? `${fa.stream} · score ${fa.score ?? "—"} · mood ${fa.mood || "—"}`
+      : "nothing in the room yet";
+    const meter = $("#focus-meter");
+    const parts = [["novelty", fa.novelty], ["attention pull", fa.pull],
+                   ["preference", fa.preference], ["depth fit", fa.depth_fit]];
+    if (changed("focus", fa)) {
+      meter.innerHTML = "";
+      for (const [label, value] of parts) {
+        const row = document.createElement("div");
+        row.className = "focus-row";
+        const l = document.createElement("span");
+        l.textContent = label;
+        const bar = document.createElement("div");
+        bar.className = "focus-bar";
+        const fill = document.createElement("i");
+        fill.style.width = Math.round((Number(value) || 0) * 100) + "%";
+        bar.append(fill);
+        const v = document.createElement("span");
+        v.textContent = value == null ? "—" : Number(value).toFixed(2);
+        row.append(l, bar, v);
+        meter.append(row);
+      }
+    }
+  }
+
+  /* --------------------------------------------------------- the model pool
+   * Optional, and quiet about it: an empty pool is the normal state. */
+  function renderPool(pool) {
+    const note = $("#llm-note");
+    if (!pool) { note.textContent = ""; return; }
+    note.textContent = pool.healthy
+      ? `${pool.healthy} of ${pool.endpoints} endpoint${pool.endpoints === 1 ? "" : "s"} answering.`
+      : pool.endpoints
+        ? "No endpoint is answering; the world is being composed offline."
+        : "No endpoints. The world is composed offline, which is the default.";
+    const list = $("#llm-list");
+    const rows = pool.endpoints || [];
+    if (!changed("pool", rows)) return;
+    list.innerHTML = "";
+    if (!rows.length) return;
+    for (const ep of rows) {
+      const row = document.createElement("div");
+      row.className = "llm-ep";
+      const left = document.createElement("div");
+      const dot = document.createElement("span");
+      dot.className = "dot " + (ep.cooling ? "cool" : ep.enabled ? "up" : "");
+      const b = document.createElement("b");
+      b.textContent = ep.label || ep.provider;
+      const meta = document.createElement("div");
+      meta.className = "meta";
+      meta.textContent = `${ep.provider} · ${ep.model || "default"} · ${ep.url || ""}` +
+        (ep.cooldown_left ? ` · cooling ${ep.cooldown_left}s` : "") +
+        (ep.last_latency ? ` · ${Math.round(ep.last_latency * 1000)} ms` : "");
+      left.append(dot, b, meta);
+      const t = document.createElement("button");
+      t.className = "btn ghost small";
+      t.textContent = ep.enabled ? "pause" : "use";
+      t.addEventListener("click", () => poolAction("toggle", { id: ep.id, enabled: !ep.enabled }));
+      const x = document.createElement("button");
+      x.className = "btn ghost small";
+      x.textContent = "remove";
+      x.addEventListener("click", () => poolAction("remove", { id: ep.id }));
+      row.append(left, t, x);
+      list.append(row);
+    }
+  }
+
+  async function poolAction(action, body) {
+    try {
+      const r = await post(`/api/world/llm/${action}`, body);
+      forget("pool");
+      if (r.pool) renderPool(r.pool);
+      toast("pool updated");
+    } catch (e) {
+      toast("could not change the pool: " + e.message);
+    }
   }
 
   /* ------------------------------------------------------ region explorer */
@@ -2167,6 +2299,53 @@
 
     $("#world-visit").onclick = () => visitRegion(null);
     $("#world-online").onchange = (e) => toggleWorldOnline(e.target.checked);
+    $("#llm-add-btn").onclick = () => {
+      const provider = $("#llm-provider").value;
+      const body = {
+        provider,
+        label: $("#llm-label").value.trim() || provider,
+        base_url: $("#llm-base").value.trim(),
+        model: $("#llm-model").value.trim(),
+      };
+      const key = $("#llm-key").value.trim();
+      if (key) body.api_key = key;
+      if (provider === "cloudflare") {
+        body.account_id = $("#llm-base").value.trim();
+        delete body.base_url;
+      }
+      $("#llm-key").value = "";
+      poolAction("add", body);
+    };
+    $("#llm-discover-btn").onclick = async () => {
+      try {
+        const r = await api("/api/world/llm/discover");
+        const found = r.found || [];
+        $("#llm-note").textContent = found.length
+          ? `found ${found.length}: ` + found.map((f) => `${f.kind} on ${f.port}`).join(", ")
+          : "no local model answered on the usual ports";
+        for (const f of found) {
+          await post("/api/world/llm/add", {
+            provider: "local", label: f.kind, base_url: f.base_url, model: f.model,
+          });
+        }
+        forget("pool");
+      } catch (e) {
+        $("#llm-note").textContent = "could not look: " + e.message;
+      }
+    };
+    $("#llm-test-btn").onclick = async () => {
+      $("#llm-note").textContent = "testing…";
+      try {
+        const r = await api("/api/world/llm/test");
+        const rows = r.results || [];
+        $("#llm-note").textContent = rows.length
+          ? rows.map((x) => `${x.label}: ${x.ok ? "ok" : "no"} ${Math.round(x.ms)}ms`).join(" · ")
+          : "no endpoints to test";
+        forget("pool");
+      } catch (e) {
+        $("#llm-note").textContent = "test failed: " + e.message;
+      }
+    };
 
     $("#pause-btn").onclick = async () => {
       if (!S.id) return;

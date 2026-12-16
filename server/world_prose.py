@@ -39,8 +39,18 @@ def _cap(text: str, n: int = ENTRY_TEXT_CAP) -> str:
     return " ".join(text.split())[:n]
 
 
-def _fill(t: str, rng: random.Random) -> str:
-    return (t.replace("{a}", rng.choice(_NAMES)).replace("{b}", rng.choice(_NAMES))
+def _fill(t: str, rng: random.Random, cast: list[str] | None = None) -> str:
+    """Fill the slots. `cast` keeps a passage to two or three people, so a
+    story is about somebody rather than about a bag of names."""
+    if not cast:
+        cast = []
+        while len(cast) < 3:
+            n = rng.choice(_NAMES)
+            if n not in cast:
+                cast.append(n)
+    a = rng.choice(cast)
+    b = rng.choice([n for n in cast if n != a] or cast)
+    return (t.replace("{a}", a).replace("{b}", b)
              .replace("{t}", rng.choice(_THINGS)).replace("{p}", rng.choice(_PLACES))
              .replace("{f}", rng.choice(_FEELINGS)).replace("{n}", rng.choice(_ANIMALS))
              .replace("{c}", rng.choice(_CRAFTS)).replace("{s}", rng.choice(_STARS))
@@ -224,6 +234,289 @@ _OPEN_BANKS = {
     ),
 }
 
+
+# --------------------------------------------------------------- the streams
+# A room is not one stream of text. Three run inside it at once: people
+# talking (chatter), somebody telling a story (story), and a question being
+# worked through (inquiry). Which one the seed attends to is its own business;
+# the composer only guarantees that all three are present and that each fits
+# the room the seed is actually standing in.
+STREAMS = ("chatter", "story", "inquiry")
+
+_OVERHEARD_BANKS = {
+    "nursery": (
+        '"Did you find it?" "Under the {t}, yes. I nearly gave up."',
+        '"She is asleep," {a} whispered. "Leave the light."',
+        '"Two more minutes," said {b}, and meant twenty.',
+        '"You take the heavy end," said {a}. "I have the stairs."',
+        '"It rained all afternoon." "Then the {p} will be soft tomorrow."',
+        '"I forgot the {t}." "We can go back. It is not far."',
+        '"Sit. I will do the rest." "You already did the rest."',
+        '"Is that the last of it?" "Nearly. One more box."',
+    ),
+    "backyard": (
+        '"Pass me the {c}." "Which one?" "The short one, by the {t}."',
+        '"It will not turn." "Then it is the wrong thread. Try the other."',
+        '"Did you hear that?" "The {n}, probably. It is early for them."',
+        '"Three of these and one of those." "That is not how it fits." "Then show me."',
+        '"The water is higher than last week." "The rain came from the north."',
+        '"You go first." "No, you know the way." "I know the way badly."',
+        '"Why the long one?" "Because the load hangs from the middle."',
+        '"Leave it overnight." "It will be the same in the morning." "Probably."',
+    ),
+    "open_world": (
+        '"That number cannot be right." "Then check the units, not the number."',
+        '"Who decided this?" "Nobody. It accumulated."',
+        '"It worked in the small case." "That is what the small case is for."',
+        '"They disagree." "They disagree about the model, not the reading."',
+        '"We were wrong for eleven years." "And we found out. That is the part that matters."',
+        '"Cheaper now, or cheaper over ten years?" "Say which one you are answering."',
+        '"The record says one thing, the letters say another." "Then the record is a summary of a memory."',
+        '"If it fails, who notices?" "Exactly. That is the design question."',
+    ),
+}
+
+_CLUE_BANKS = (
+    '"The one by the {p}?" "No, that one is his brother\'s. It has the same handle."',
+    '"She said she would come after the {n} went quiet." "So, at dusk."',
+    '"It is not the {t} that broke. Listen." "The sound is behind it."',
+    '"You said the third shelf." "I said the third from the top. You counted from the floor."',
+    '"He never answers before noon." "Then his silence at nine means nothing."',
+    '"It only happens when the {x} comes from the east." "So it is the wind, not the wall."',
+    '"Both of them blame the other." "Then look at what they both touched."',
+    '"The {n} left before the rain." "So the rain was not what moved it."',
+    '"It fits when the {c} is cold." "Metal shrinks. That is your answer."',
+    '"Why would she lie about a small thing?" "Because the small thing is not the small thing."',
+)
+
+_BEDTIME_BANKS = (
+    "The {n} came in from the {p} and shook the rain from its coat, and {a} made room on the step.",
+    "In the small house by the {p}, the {t} was put away and the lamp was turned down low.",
+    "The last thing {a} did was check the door, and the last thing {b} did was check it again.",
+    "Out in the {p} the {x} kept working, the way it does whether or not anyone is awake to see it.",
+    "The {n} settled into the warm corner of the {p} and slept with its nose under its tail.",
+    "{a} told the same story a third time, and {b} listened as though it were new, because it was new to the telling.",
+    "The {t} ticked, the fire settled, and the house held its breath until morning.",
+    "Tomorrow there would be bread, and a list, and one small thing that had been put off too long.",
+    "The {p} was quiet in the way that only a place full of sleeping things can be.",
+    "And that was the end of the day, which is the only ending a day needs.",
+)
+
+_MATH_BANKS = {
+    "arithmetic": (
+        "Three crates and four crates make seven; if two are carried away, five are left on the {p}.",
+        "If {a} walks twelve steps and {b} walks nine, they are three steps apart, not twenty-one.",
+        "Half of a dozen eggs is six, and half of that is three, and each answer is smaller than the last.",
+        "Add the tens first and the units after, and the sum comes out the same either way.",
+        "A shop that sells four loaves an hour for six hours has sold twenty-four, unless one is returned.",
+        "Double a number, then double it again, and you have multiplied by four.",
+    ),
+    "fractions": (
+        "A third of a {w} is more than a quarter of it, because the same whole is cut into fewer pieces.",
+        "Two quarters and one half are the same amount written two ways.",
+        "If a {t} is shared among four people, each gets one quarter, and the pieces must be equal to count.",
+        "Three eighths plus one eighth is four eighths, which is one half, and nothing is lost in the adding.",
+        "A fraction is a division waiting to be done, and a division is a question about how many fit.",
+    ),
+    "geometry": (
+        "A triangle's angles always add to the same total, however long its sides are drawn.",
+        "The shortest path between two points is a straight line, and a road that bends is longer than it looks on a map.",
+        "A square turned by a quarter looks exactly the same, which is what symmetry means.",
+        "To find the area of the {p}, count the squares inside it and add the half-squares at the edge.",
+        "A circle's width and its rim are tied together by one fixed ratio, the same for a cup and for the moon.",
+    ),
+    "logic": (
+        "If every tool in the box is sharp, and this is not sharp, then it is not in the box.",
+        "If it rains the path is muddy; the path is dry, so it has not rained since the last sweeping.",
+        "Two people can disagree and one of them must be wrong, or the question was not a yes-or-no question.",
+        "A claim that cannot fail cannot teach you anything.",
+        "If the premise is only usually true, the conclusion is only usually true, and saying so is the honest part.",
+    ),
+}
+
+_CODING_BANKS = {
+    "function": (
+        "A function that does one thing can be named for that one thing, and then the name is a promise.",
+        "Return the answer instead of writing it somewhere else, and the caller can decide what to do with it.",
+        "If the input is empty, say what happens, because the empty case is the one that arrives at three in the morning.",
+        "A loop needs a reason to stop that does not depend on the thing it is walking over.",
+        "Name a variable after what it means, not after the type it happens to be.",
+    ),
+    "debug": (
+        "When a program surprises you, write down what you expected before you look at what it did.",
+        "A test that never fails is a test that is not checking anything.",
+        "The bug is usually where the data changes shape, not where the error appears.",
+        "Half the work of a fix is a case that fails before the fix and passes after it.",
+        "If two parts disagree, print both and find the first moment they stop agreeing.",
+    ),
+    "systems": (
+        "A queue that grows without a limit is a queue that will eventually stop the thing that feeds it.",
+        "Cache the answer and you must also decide when the answer stops being true.",
+        "A retry without a cap turns one failure into a storm.",
+        "Measure the whole path, because each part can be fast and the path still slow.",
+        "A lock held while waiting on the network is a lock held too long.",
+    ),
+}
+
+_LANGUAGE_BANKS = {
+    "arabic": (
+        '"Sabah al-khair," said {a}, which means good morning, and the {p} answered in kind.',
+        'The word "kitab" means book, and "maktab" means the place of books, which is a library or a desk.',
+        '"Shukran" is thank you; the answer, "afwan", means it was nothing.',
+        "In Arabic the letters join, so a word is a single shape rather than a row of separate marks.",
+    ),
+    "urdu": (
+        '"Assalam-o-alaikum," said {b}, and {a} answered "wa-alaikum-assalam", which returns the peace.',
+        'The word "dost" means friend, and "dosti" is the thing between two of them.',
+        '"Kitab" is book here too, because the two languages grew up near each other.',
+        "In Urdu the verb comes last, so a sentence waits for its ending the way a question waits for its answer.",
+    ),
+    "spanish": (
+        '"Buenos dias," said {a} to the {p}, and the morning was acknowledged.',
+        '"Gracias" is thank you, and "de nada" is the answer, literally of nothing.',
+        'Spanish nouns carry a gender, so "la mesa" is the table and "el libro" is the book, and the article agrees.',
+        'The word "manana" means tomorrow, and also the morning, which is a hopeful way to name a time.',
+    ),
+    "french": (
+        '"Bonjour," said {b}, and the whole room turned to say it back.',
+        '"Merci" is thank you, and "de rien" is the answer: it was nothing.',
+        "In French the adjective usually follows the noun, so a {c} is described after it is named.",
+        '"Le temps" means both time and weather, which is a small joke the language has kept for centuries.',
+    ),
+    "mandarin": (
+        '"Ni hao," said {a}, which is you-good, and that is the whole of a greeting.',
+        'The word "shu" means book, and the measure word before it depends on what kind of thing it is.',
+        "Mandarin is written in characters that carry meaning, so a reader can guess a new word from its parts.",
+        '"Xie xie" is thank you, said twice, because once is too small for the favour.',
+    ),
+}
+
+
+# ------------------------------------------------------------- room context
+# What the room is, in numbers the composer can use. `direct` is the share of
+# speech aimed at the seed; the rest is overheard. A nursery speaks to a baby;
+# a backyard lets it listen in; an open world argues in front of it.
+_ROOM_STYLE = {
+    "nursery": {
+        "direct": 0.60, "overheard": 0.40,
+        "description": "a warm room where a caregiver speaks to the seed directly and a family talks nearby",
+        "voices": ("caregiver", "family", "bedtime"),
+    },
+    "backyard": {
+        "direct": 0.30, "overheard": 0.70,
+        "description": "a garden and workshop where two people work and talk, mostly to each other",
+        "voices": ("neighbours", "workshop", "clues"),
+    },
+    "open_world": {
+        "direct": 0.45, "overheard": 0.55,
+        "description": "a wide world of science, history and code, discussed by people who disagree",
+        "voices": ("colleagues", "lecture", "field"),
+    },
+    "unbounded": {
+        "direct": 0.35, "overheard": 0.65,
+        "description": "every region at once, with nothing external screening what the seed meets",
+        "voices": ("mixed", "argument", "frontier"),
+    },
+}
+
+
+def room_context(region_id: str, params: int = 0, x: int = 50_000_000_000,
+                 y: int = 1_000_000_000_000, xy: int = 15_000_000_000_000,
+                 intention: str | None = None, stage: int = 0) -> dict:
+    """Everything the composer needs to write for the room the seed is in."""
+    style = _ROOM_STYLE.get(region_id, _ROOM_STYLE["open_world"])
+    if region_id == "backyard" and params >= 250_000_000_000:
+        # Late childhood blends arithmetic and geometry into the workshop talk.
+        direct, overheard = 0.60, 0.40
+        description = ("a workshop where a caregiver explains numbers, shapes and logic "
+                       "while two people talk over the work")
+    else:
+        direct, overheard = style["direct"], style["overheard"]
+    return {
+        "room_name": region_id,
+        "curriculum_depth": round(_depth(params, x, y, xy), 3),
+        "direct_vs_overheard_ratio": [round(direct, 2), round(overheard, 2)],
+        "active_intention_theme": intention,
+        "stage_description": description if region_id == "backyard" and params >= 250_000_000_000
+                             else style["description"],
+        "voices": list(style["voices"]),
+        "stage": int(stage),
+    }
+
+
+def _depth(params: int, x: int, y: int, xy: int) -> float:
+    params = max(1, int(params))
+    if params < x:
+        return 0.18 * (params / max(1, x)) ** 0.5
+    if params < y:
+        import math
+        t = math.log(max(1.0, params / x)) / math.log(max(1.01, y / x))
+        return 0.25 + 0.40 * t
+    if params < xy:
+        import math
+        t = math.log(max(1.0, params / y)) / math.log(max(1.01, xy / y))
+        return 0.65 + 0.35 * t
+    return 1.0
+
+
+# ------------------------------------------------------------ 4-gram deduper
+class Deduper:
+    """Remembers the four-word runs of the last 1024 passages.
+
+    A combinatorial composer can produce the same sentence twice by accident;
+    a seed that reads it twice learns nothing the second time. Four words is
+    long enough to be specific and short enough to catch a recombined passage.
+    """
+
+    WINDOW = 1024
+
+    def __init__(self, window: int = WINDOW) -> None:
+        self.window = int(window)
+        self._ring: list[frozenset] = []
+        self._at = 0
+        self._seen: set[str] = set()
+        self._counts: dict[str, int] = {}
+
+    @staticmethod
+    def grams(text: str) -> set[str]:
+        words = " ".join(text.lower().split())
+        toks = [w for w in words.replace(",", " ").replace(".", " ").split() if w]
+        if len(toks) < 4:
+            return {" ".join(toks)} if toks else set()
+        return {" ".join(toks[i:i + 4]) for i in range(len(toks) - 3)}
+
+    def remember(self, text: str) -> None:
+        g = frozenset(self.grams(text))
+        if not g:
+            return
+        if len(self._ring) < self.window:
+            self._ring.append(g)
+        else:
+            old = self._ring[self._at]
+            self._ring[self._at] = g
+            self._at = (self._at + 1) % self.window
+            for k in old:
+                c = self._counts.get(k, 0) - 1
+                if c > 0:
+                    self._counts[k] = c
+                else:
+                    self._counts.pop(k, None)
+                    self._seen.discard(k)
+        for k in g:
+            self._counts[k] = self._counts.get(k, 0) + 1
+            self._seen.add(k)
+
+    def fresh(self, text: str) -> bool:
+        """True when none of the passage's four-word runs were read recently."""
+        g = self.grams(text)
+        return not (g & self._seen)
+
+    def overlap(self, text: str) -> int:
+        return len(self.grams(text) & self._seen)
+
+    def __len__(self) -> int:
+        return len(self._seen)
+
 _BANKS = {
     "nursery": _NURSERY_BANKS,
     "backyard": _BACKYARD_BANKS,
@@ -243,6 +536,265 @@ _TITLES = {
 }
 
 
+def _numbers(text: str, rng: random.Random) -> str:
+    """Fill the counting slots with a fresh small count."""
+    k = rng.randint(2, 9)
+    return (text.replace("{k1}", str(k - 1)).replace("{k2}", str(max(0, k - 2)))
+                .replace("{k}", str(k)))
+
+
+# ---------------------------------------------------------------- composing
+# Which banks belong to which stream, and to which room. A stream is a kind of
+# attention, not a topic: the same room can offer all three, and the seed's own
+# state decides which one it is looking at.
+_STREAM_BANKS = {
+    "chatter": {
+        "nursery": (_NURSERY_BANKS["dialogue"], _NURSERY_BANKS["care"]),
+        "backyard": (_BACKYARD_BANKS["dialogue"], _OVERHEARD_BANKS["backyard"]),
+        "open_world": (_OPEN_BANKS["dilemma"], _OVERHEARD_BANKS["open_world"]),
+        "unbounded": (_OPEN_BANKS["philosophy"], _OVERHEARD_BANKS["open_world"]),
+    },
+    "story": {
+        "nursery": (_NURSERY_BANKS["fable"], _BEDTIME_BANKS, _NURSERY_BANKS["close"]),
+        "backyard": (_BACKYARD_BANKS["nature"], _NURSERY_BANKS["fable"]),
+        "open_world": (_OPEN_BANKS["history"], _OPEN_BANKS["dilemma"]),
+        "unbounded": (_OPEN_BANKS["history"], _OPEN_BANKS["philosophy"]),
+    },
+    "inquiry": {
+        "nursery": (_NURSERY_BANKS["numbers"], _NURSERY_BANKS["dignity"]),
+        "backyard": (_BACKYARD_BANKS["logic"], _BACKYARD_BANKS["math"],
+                     _BACKYARD_BANKS["craft"], _CLUE_BANKS),
+        "open_world": (_OPEN_BANKS["science"], _OPEN_BANKS["engineering"]),
+        "unbounded": (_OPEN_BANKS["science"], _OPEN_BANKS["philosophy"]),
+    },
+}
+
+# Inquiry follows the developmental curve, not the room alone: numbers and
+# cause-and-effect early, arithmetic and geometry at 250B-1T, coding logic and
+# other languages at 1T-XY, and open questions after that.
+def inquiry_band(params: int, x: int = 50_000_000_000, y: int = 1_000_000_000_000,
+                 xy: int = 15_000_000_000_000) -> str:
+    params = int(params)
+    if params >= max(1, int(xy)):
+        return "open"
+    if params >= max(1, int(y)):
+        return "code"
+    if params >= 250_000_000_000:
+        return "math"
+    return "everyday"
+
+
+_BAND_BANKS = {
+    "everyday": ("cause", "logic"),
+    "math": ("arithmetic", "fractions", "geometry", "logic"),
+    "code": ("function", "debug", "systems"),
+    "open": ("science", "engineering", "philosophy"),
+}
+
+
+def _bank_set(region_id: str, stream: str) -> list:
+    table = _STREAM_BANKS.get(stream, _STREAM_BANKS["chatter"])
+    banks = table.get(region_id) or table["open_world"]
+    return list(banks)
+
+
+def _compose_from(banks: list, rng: random.Random, cast: list[str]) -> tuple[str, str]:
+    """Three or four sentences from different banks, one cast, slots fresh."""
+    pool = [b for b in banks if b]
+    rng.shuffle(pool)
+    parts = []
+    for bank in pool[:3]:
+        if isinstance(bank, dict):
+            key = rng.choice(list(bank))
+            line = rng.choice(bank[key])
+        else:
+            line = rng.choice(bank)
+        parts.append(_fill(line, rng, cast))
+    if rng.random() < 0.35 and len(pool) > 3:
+        extra = pool[3]
+        line = rng.choice(extra) if not isinstance(extra, dict) else rng.choice(
+            extra[rng.choice(list(extra))])
+        parts.insert(rng.randrange(len(parts) + 1), _fill(line, rng, cast))
+    return _numbers(" ".join(parts), rng)
+
+
+def _stream_bank(region_id: str, stream: str, band: str) -> list:
+    """The banks one stream offers in this room at this age."""
+    banks = _bank_set(region_id, stream)
+    if stream != "inquiry":
+        return banks
+    keys = _BAND_BANKS.get(band, _BAND_BANKS["everyday"])
+    extra = []
+    for key in keys:
+        if key in _MATH_BANKS:
+            extra.append(_MATH_BANKS[key])
+        elif key in _CODING_BANKS:
+            extra.append(_CODING_BANKS[key])
+    if band == "code" and region_id in ("open_world", "unbounded"):
+        extra.append(_LANGUAGE_BANKS)
+    return banks + extra
+
+
+def compose_stream(region_id: str, stream: str, ctx: dict | None = None,
+                   rng: random.Random | None = None) -> dict:
+    """One passage of one stream, written for the room in `ctx`."""
+    rng = rng or random.Random()
+    ctx = ctx or room_context(region_id)
+    params = int(ctx.get("_params", 0) or 0)
+    band = inquiry_band(params)
+    banks = _stream_bank(region_id, stream, band)
+    cast: list[str] = []
+    while len(cast) < 3:
+        n = rng.choice(_NAMES)
+        if n not in cast:
+            cast.append(n)
+    text = _cap(_texture(_with_detail(_compose_from(banks, rng, cast), rng), rng, stream))
+    direct = float(ctx.get("direct_vs_overheard_ratio", [0.6, 0.4])[0])
+    # Direct speech is second person, addressed to the seed; overheard speech
+    # is two other people talking. Both are real speech; the ratio is the
+    # room's, and the seed's state decides which one it attends to.
+    if rng.random() < direct and stream == "chatter":
+        text = _direct_address(text, rng)
+    title = _fill(rng.choice(_TITLES.get(region_id, _TITLES["open_world"])), rng, cast)
+    return {
+        "title": title,
+        "text": text,
+        "kind": stream,
+        "stream": stream,
+        "dialogue": ('"' in text) or stream == "chatter",
+        "room": region_id,
+        "direct": bool(rng.random() < direct),
+        "band": band,
+    }
+
+
+# Texture: a lead and a tail chosen independently of the banks. Three
+# sentences drawn from fixed banks collide quickly; a lead and a closing
+# observation multiply the space without adding a single new claim.
+_TEXTURE_LEADS = (
+    "", "", "", "", "", "",
+    "It was that kind of afternoon. ",
+    "Nobody had planned it this way. ",
+    "The room was warm enough to work in. ",
+    "This is the part worth repeating. ",
+    "There was time for one more thing. ",
+    "Earlier the same day, the same question had come up. ",
+    "It started with something small. ",
+    "The light had moved across the bench by then. ",
+    "Someone had left the door open again. ",
+    "It had been raining since morning. ",
+    "The work had been going on for an hour. ",
+    "Everyone was in a better mood than yesterday. ",
+)
+
+_TEXTURE_TAILS = (
+    "", "", "", "", "", "",
+    "That was the whole of it.",
+    "Then it was time to eat.",
+    "Nobody said anything for a moment.",
+    "They left it where it was, for tomorrow.",
+    "It made more sense the second time.",
+    "The rest could wait.",
+    "And that settled it.",
+    "It was not a large thing, but it was theirs.",
+    "They wrote it down so it would not be lost.",
+    "The answer had been in the room all along.",
+    "Later, one of them would tell it again, slightly differently.",
+)
+
+
+# A wide, concrete vocabulary: one detail sentence is woven into every
+# passage, so the room keeps saying words the seed has not met yet. Without
+# this the banks saturate within a minute and the seed stops learning.
+_DETAIL_BANK = (
+    "The kettle had been on since the kettle had been on.",
+    "A wasp worked the window frame and gave up.",
+    "The hinge needed oil; it complained in a low voice.",
+    "Someone had stacked the jars by size, then by colour.",
+    "The slate was still damp from the morning.",
+    "A bucket of nails sat beside a coil of rope.",
+    "The shelf held a lantern, a spool of twine and a broken compass.",
+    "There was a map on the wall with three corners pinned.",
+    "The chair had one leg shorter than the others and rocked.",
+    "Chalk dust settled on the floorboards in a pale drift.",
+    "A tin of buttons had spilled behind the drawer.",
+    "The window let in the smell of cut grass and rain.",
+    "A clock in the hall struck once and thought better of it.",
+    "The pencil had been sharpened down to a stub.",
+    "Two mugs stood on the sill, one still warm.",
+    "The rug had a worn path from the door to the stove.",
+    "A sparrow argued with its reflection in the glass.",
+    "The ledger's spine had cracked and been mended with tape.",
+    "The apron hung on a hook, stiff with flour.",
+    "A bicycle leaned against the wall with a flat tyre.",
+    "The lamp flickered, then settled into a steady glow.",
+    "A jar of screws had been sorted by length and thread.",
+    "The step outside had a chip out of its edge.",
+    "Somebody had drawn a circle on the board and left it.",
+    "The curtain moved when the door below was opened.",
+    "A cat slept in the sun on the warm stone.",
+    "The saw hung above the bench, teeth up, as it should be.",
+    "There was a smell of turpentine and bread.",
+    "A wooden ruler had a notch cut into its edge.",
+    "The water in the jug had a skin of dust on it.",
+    "Two boots stood by the door, one on its side.",
+    "A brass key hung from a nail, too big for any lock here.",
+    "The paper on the wall had curled at the corners.",
+    "The floor creaked where the joist had been patched.",
+    "A row of beans climbed a frame of tied sticks.",
+    "The fire had burned low and left a white ash.",
+    "A length of wire lay coiled like something asleep.",
+    "The bucket had a dent that caught the light.",
+    "A broom leaned in the corner, bristles splayed.",
+    "The calendar still showed last month.",
+    "A glass marble rolled and stopped against a stone.",
+    "The tools had been wiped and put back in order.",
+    "There was a ladder under the eaves, painted grey.",
+    "A bird had built in the gutter and been tolerated.",
+    "The chalk line on the wall marked a height from years ago.",
+    "A padlock hung open on the gate, forgotten.",
+    "The bench had initials carved in one corner.",
+    "A jug of water stood in the shade to keep cool.",
+)
+
+
+def _with_detail(text: str, rng: random.Random) -> str:
+    """Add one concrete detail sentence, so the room keeps its vocabulary wide."""
+    if rng.random() < 0.5:
+        return text
+    parts = text.split(". ")
+    parts.insert(rng.randrange(len(parts) + 1), rng.choice(_DETAIL_BANK).rstrip("."))
+    return ". ".join(p if p.endswith(".") else p + "." for p in parts).replace("..", ".")
+
+
+def _texture(text: str, rng: random.Random, stream: str) -> str:
+    """Wrap a composed passage in a lead or a tail, sometimes both."""
+    lead = rng.choice(_TEXTURE_LEADS)
+    tail = rng.choice(_TEXTURE_TAILS)
+    if stream == "inquiry" and rng.random() < 0.5:
+        lead = ""
+    body = (lead + text).strip()
+    if tail and rng.random() < 0.55:
+        body = f"{body} {tail}"
+    return body
+
+
+_DIRECT_OPENERS = (
+    "Come and look at this. ",
+    "Here, sit by me. ",
+    "Look what we have here. ",
+    "Let me show you something. ",
+    "You can hold it if you like. ",
+    "Watch what happens next. ",
+    "I will say it once more, slowly. ",
+)
+
+
+def _direct_address(text: str, rng: random.Random) -> str:
+    """Turn a passage into something said to the seed rather than near it."""
+    return rng.choice(_DIRECT_OPENERS) + text
+
+
 def compose(region_id: str, kind: str, rng: random.Random) -> dict:
     """Three or four sentences from different banks, slots filled fresh."""
     banks = _BANKS.get(region_id, _OPEN_BANKS)
@@ -251,21 +803,19 @@ def compose(region_id: str, kind: str, rng: random.Random) -> dict:
     order = [first] + rng.sample([k for k in keys if k != first], 2)
     if len(keys) > 3 and rng.random() < 0.5:
         order.append(rng.choice([k for k in keys if k not in order]))
-    parts = [_fill(rng.choice(banks[k]), rng) for k in order]
+    cast: list[str] = []
+    while len(cast) < 3:
+        n = rng.choice(_NAMES)
+        if n not in cast:
+            cast.append(n)
+    parts = [_fill(rng.choice(banks[k]), rng, cast) for k in order]
     if region_id == "nursery" and rng.random() < 0.55:
-        parts.insert(1, _fill(rng.choice(_NURSERY_BANKS["care"]), rng))
+        parts.insert(1, _fill(rng.choice(_NURSERY_BANKS["care"]), rng, cast))
     text = " ".join(parts)
     text = _numbers(text, rng)
     return {
-        "title": _fill(rng.choice(_TITLES.get(region_id, _TITLES["open_world"])), rng),
+        "title": _fill(rng.choice(_TITLES.get(region_id, _TITLES["open_world"])), rng, cast),
         "text": _cap(text),
         "kind": first,
         "dialogue": ('"' in text) or (region_id == "nursery" and rng.random() < 0.45),
     }
-
-
-def _numbers(text: str, rng: random.Random) -> str:
-    """Fill the counting slots with a fresh small count."""
-    k = rng.randint(2, 9)
-    return (text.replace("{k1}", str(k - 1)).replace("{k2}", str(max(0, k - 2)))
-                .replace("{k}", str(k)))
