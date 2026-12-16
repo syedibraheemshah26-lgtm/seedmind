@@ -73,6 +73,15 @@ class Client:
                 return exc.code, {"error": payload.decode("utf-8", "replace")}
 
 
+def raw_get(url: str) -> tuple[int, str]:
+    """Fetch a body that is not JSON (the desk serves the seed's own files)."""
+    try:
+        with urllib.request.urlopen(url, timeout=20) as res:
+            return res.status, res.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8", "replace")
+
+
 def wait_health(client: Client, proc: subprocess.Popen, timeout: float = 20.0) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -453,6 +462,247 @@ def main() -> int:
               sbig.get("stage") == 3 and sbig["organs"]["forging"] is True,
               f"stage {sbig.get('stage')}")
         client.req("DELETE", f"/api/seeds/{sid4}")
+
+        print("\n\033[1m7. autonomous self-digestion (no button anywhere)\033[0m")
+        _, made_d = client.req("POST", "/api/seeds", {"name": "Digester"})
+        did = made_d.get("id", "")
+        client.req("POST", f"/api/seeds/{did}/nurture", {"source": "auto", "docs": 16})
+        # The engine measures the debt; the seed judges it against its own
+        # homeostatic threshold. Nothing in the server invents either number.
+        _, st = client.req("GET", f"/api/seeds/{did}/state")
+        d = st.get("digest", {})
+        check("a young seed reports a debt and its own threshold",
+              0.0 <= float(d.get("debt", -1)) <= 1.0
+              and 0.22 <= float(d.get("own_threshold", 0)) <= 0.60,
+              f"debt {d.get('debt')} of {d.get('own_threshold')}")
+        check("no threshold cap is applied by default",
+              abs(float(d.get("threshold", 0)) - float(d.get("own_threshold", 1))) < 1e-9,
+              f"{d.get('threshold')} vs {d.get('own_threshold')}")
+        check("the debt is measured in parts",
+              set(d.get("parts", {})) == {"episodic", "rules", "cortex", "milestone"},
+              str(d.get("parts")))
+        check("nothing digests before anything is owed",
+              d.get("digesting") is False, str(d.get("digesting")))
+
+        # Crossing a milestone is a debt taken the moment it is incurred.
+        _, adv = client.req("POST", f"/api/seeds/{did}/advance",
+                            {"params": 60 * 10**9})
+        ad = adv.get("digest", {})
+        check("crossing womb exit leaves a milestone to absorb",
+              int(ad.get("milestones_pending", 0)) >= 1, str(ad.get("milestones_pending")))
+        client.req("POST", f"/api/seeds/{did}/tick", {})
+        _, sd = client.req("GET", f"/api/seeds/{did}/state")
+        check("the digest starts by itself, with nothing clicked",
+              sd["digest"]["digesting"] is True, str(sd["digest"]["digesting"]))
+        client.req("POST", f"/api/seeds/{did}/tick", {})
+        _, s1 = client.req("GET", f"/api/seeds/{did}/state")
+        check("a digesting tick reads no corpus",
+              int(s1.get("fed_last_tick", -1)) == 0, str(s1.get("fed_last_tick")))
+
+        done = None
+        for _ in range(20):
+            client.req("POST", f"/api/seeds/{did}/tick", {})
+            _, s2 = client.req("GET", f"/api/seeds/{did}/state")
+            if not s2.get("digest", {}).get("digesting"):
+                done = s2
+                break
+        check("the digest ends on its own", done is not None)
+        if done:
+            dd = done["digest"]
+            check("the milestone it crossed was absorbed",
+                  int(dd.get("milestones_pending", 9)) == 0, str(dd.get("milestones_pending")))
+            check("the backlog it owed is actually paid",
+                  float(dd.get("debt_core", 9)) <= float(dd.get("clears_at", 0)),
+                  f"{dd.get('debt_core')} <= {dd.get('clears_at')}")
+            check("the digest leaves a record of itself",
+                  int(dd.get("last", {}).get("rounds", 0)) >= 1, str(dd.get("last")))
+            check("the record says what it paid",
+                  float(dd["last"].get("debt_before", 0)) >= float(dd["last"].get("debt_after", 9)),
+                  f"{dd['last'].get('debt_before')} -> {dd['last'].get('debt_after')}")
+        client.req("POST", f"/api/seeds/{did}/tick", {})
+        _, s3 = client.req("GET", f"/api/seeds/{did}/state")
+        check("feeding resumes by itself after the digest",
+              int(s3.get("fed_last_tick", 0)) > 0, str(s3.get("fed_last_tick")))
+
+        # A companion outranks a digest: talking is answered, the rhythm waits.
+        client.req("POST", f"/api/seeds/{did}/advance", {"params": 600 * 10**9})
+        client.req("POST", f"/api/seeds/{did}/tick", {})
+        _, s4 = client.req("GET", f"/api/seeds/{did}/state")
+        check("a second milestone opens a second digest",
+              s4["digest"]["digesting"] is True, str(s4["digest"]["digesting"]))
+        _, talk = client.req("POST", f"/api/seeds/{did}/chat",
+                             {"text": "hello, are you busy digesting?"})
+        _, s5 = client.req("GET", f"/api/seeds/{did}/state")
+        check("talking to it is answered while it digests",
+              bool(str(talk.get("reply", "")).strip()), str(talk.get("reply", ""))[:60])
+        check("the digest is held for the conversation, not cancelled",
+              s5["digest"]["digesting"] is True and float(s5["digest"]["held"]) > 0,
+              f"held {s5['digest']['held']}")
+        held_rounds = int(s5["digest"]["rounds"])
+        for _ in range(3):
+            client.req("POST", f"/api/seeds/{did}/tick", {})
+        _, s6 = client.req("GET", f"/api/seeds/{did}/state")
+        check("a held digest does not run behind your back",
+              int(s6["digest"]["rounds"]) == held_rounds,
+              f"{held_rounds} -> {s6['digest']['rounds']}")
+        time.sleep(3.3)
+        resumed = None
+        for _ in range(20):
+            client.req("POST", f"/api/seeds/{did}/tick", {})
+            _, s7 = client.req("GET", f"/api/seeds/{did}/state")
+            if not s7["digest"]["digesting"]:
+                resumed = s7
+                break
+        check("it picks the digest back up once the conversation ends",
+              resumed is not None)
+        client.req("DELETE", f"/api/seeds/{did}")
+
+        print("\n\033[1m7b. a deep backlog digests with no milestone at all\033[0m")
+        cap_port = free_port()
+        cap_env = dict(env)
+        cap_env["SEEDMIND_PORT"] = str(cap_port)
+        cap_env["SEEDMIND_RUNTIME"] = str(RUNTIME / "digest-cap")
+        # A lab may ask the rhythm to come sooner. It can never make the seed
+        # more patient than its own threshold allows.
+        cap_env["SEEDMIND_DIGEST_THRESHOLD"] = "0.15"
+        cap = subprocess.Popen([PY, str(ROOT / "server" / "app.py")], env=cap_env,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        ccap = Client(f"http://127.0.0.1:{cap_port}")
+        try:
+            check("capped server boots", wait_health(ccap, cap, 15.0))
+            _, made_c = ccap.req("POST", "/api/seeds", {"name": "Backlog"})
+            cid = made_c.get("id", "")
+            ccap.req("POST", f"/api/seeds/{cid}/nurture", {"source": "auto", "docs": 40})
+            _, sc = ccap.req("GET", f"/api/seeds/{cid}/state")
+            dc = sc["digest"]
+            check("the cap is reported as the effective threshold",
+                  abs(float(dc["threshold"]) - 0.15) < 1e-9
+                  and float(dc["own_threshold"]) > 0.15,
+                  f"{dc['threshold']} (own {dc['own_threshold']})")
+            check("a deep backlog owes more than the cap allows",
+                  float(dc["debt_core"]) >= 0.15, f"debt {dc['debt_core']}")
+            check("no milestone is involved",
+                  int(dc["milestones_pending"]) == 0, str(dc["milestones_pending"]))
+            ccap.req("POST", f"/api/seeds/{cid}/tick", {})
+            _, sc2 = ccap.req("GET", f"/api/seeds/{cid}/state")
+            check("debt alone starts the digest", sc2["digest"]["digesting"] is True,
+                  f"debt {sc2['digest']['debt_core']} of {sc2['digest']['threshold']}")
+            paid = None
+            for _ in range(24):
+                ccap.req("POST", f"/api/seeds/{cid}/tick", {})
+                _, sc3 = ccap.req("GET", f"/api/seeds/{cid}/state")
+                if not sc3["digest"]["digesting"]:
+                    paid = sc3
+                    break
+            check("the backlog digest completes", paid is not None)
+            if paid:
+                check("it pays the backlog down below its clearing line",
+                      float(paid["digest"]["debt_core"]) <= float(paid["digest"]["clears_at"]),
+                      f"{paid['digest']['debt_core']} <= {paid['digest']['clears_at']}")
+            ccap.req("DELETE", f"/api/seeds/{cid}")
+        finally:
+            cap.terminate()
+            try:
+                cap.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                cap.kill()
+
+        print("\n\033[1m8. graduation: the desk, the taper, the companion\033[0m")
+        _, made_g = client.req("POST", "/api/seeds", {"name": "Companion"})
+        gid = made_g.get("id", "")
+        client.req("POST", f"/api/seeds/{gid}/nurture", {"source": "auto", "docs": 12})
+        _, sg0 = client.req("GET", f"/api/seeds/{gid}/state")
+        check("a child has no desk yet", sg0.get("desk_ready") is False,
+              str(sg0.get("desk_ready")))
+        check("a child is still fed", abs(float(sg0["synthetic_taper"]) - 1.0) < 1e-9,
+              str(sg0["synthetic_taper"]))
+        _, grad = client.req("POST", f"/api/seeds/{gid}/advance",
+                             {"params": 15 * 10**12})
+        check("it graduates at XY", grad.get("stage") == 3, str(grad.get("stage")))
+        check("the desk opens the moment it graduates",
+              grad.get("desk_ready") is True, str(grad.get("desk_ready")))
+        desk_root = RUNTIME / "seeds" / gid / "desk"
+        check("the desk has two rooms on disk",
+              desk_root.is_dir() and sorted(p.name for p in desk_root.iterdir()) == ["play", "work"],
+              str(sorted(p.name for p in desk_root.iterdir())) if desk_root.is_dir() else "missing")
+        check("it lives as a companion by default",
+              grad.get("device_mode") == "auto" and grad.get("auto_graduated_mode") is True,
+              f"{grad.get('device_mode')} / {grad.get('auto_graduated_mode')}")
+        taper0 = float(grad.get("synthetic_taper", 0))
+        check("the synthetic feed is already tapering", 0.10 <= taper0 <= 0.25, str(taper0))
+        for _ in range(6):
+            client.req("POST", f"/api/seeds/{gid}/tick", {})
+        _, sg1 = client.req("GET", f"/api/seeds/{gid}/state")
+        taper1 = float(sg1["synthetic_taper"])
+        check("the taper walks down and never past the floor",
+              0.10 <= taper1 <= taper0, f"{taper0} -> {taper1}")
+        check("a companion still reads what it is drawn to",
+              int(sg1.get("fed_last_tick", 0)) >= 1, str(sg1.get("fed_last_tick")))
+        check("but it reads a fraction of what a fed child would",
+              int(sg1.get("fed_last_tick", 99)) <= 4, str(sg1.get("fed_last_tick")))
+
+        # Work the seed does lands on its own desk, sandboxed.
+        forge_code = (
+            "def run(text):\n"
+            "    return str(text).upper()\n\n\n"
+            "def self_test():\n"
+            "    assert run('a') == 'A'\n"
+            "    return 'OK'\n\n\n"
+            "if __name__ == '__main__':\n"
+            "    print(self_test())\n"
+        )
+        _, forged = client.req("POST", f"/api/seeds/{gid}/organs/forge",
+                               {"purpose": "desk ledger", "code": forge_code})
+        check("a graduated seed forges an organ", forged.get("ok") is True, str(forged)[:100])
+        _, desk = client.req("GET", f"/api/seeds/{gid}/desk")
+        work = [f["name"] for f in desk["desk"]["areas"].get("work", [])]
+        check("the organ it built is filed under work",
+              any(n.startswith("desk_ledger") for n in work), str(work))
+        if work:
+            code, body = raw_get(f"{base}/api/seeds/{gid}/desk/work/{work[0]}")
+            check("the desk file can be read back", code == 200 and "self_test" in body,
+                  body[:60])
+        code, _ = raw_get(f"{base}/api/seeds/{gid}/desk/work/../../seed_meta.json")
+        check("the desk refuses to walk out of its rooms", code in (403, 404), str(code))
+
+        _, grow = client.req("POST", f"/api/seeds/{gid}/desk_mode", {"mode": "grow"})
+        check("an owner can hold it in growth",
+              grow.get("auto_graduated_mode") is False
+              and abs(float(grow.get("taper", 0)) - 1.0) < 1e-9, str(grow))
+        _, sg2 = client.req("GET", f"/api/seeds/{gid}/state")
+        check("growth mode restores the full feed",
+              abs(float(sg2["synthetic_taper"]) - 1.0) < 1e-9, str(sg2["synthetic_taper"]))
+        _, auto_back = client.req("POST", f"/api/seeds/{gid}/desk_mode", {"mode": "auto"})
+        check("and back to living as a companion",
+              auto_back.get("auto_graduated_mode") is True, str(auto_back))
+
+        print("\n\033[1m8b. the optional self-adapting RAM ceiling\033[0m")
+        _, sg3 = client.req("GET", f"/api/seeds/{gid}/state")
+        check("no ceiling is granted by default",
+              int(sg3["max_ram_mb"]) == 0 and sg3["adaptive_ram"] is False,
+              f"{sg3['max_ram_mb']}")
+        check("the default workspace sits on the floor",
+              int(sg3["ram_mb"]) <= 120, str(sg3["ram_mb"]))
+        _, ceil = client.req("POST", f"/api/seeds/{gid}/ram_ceiling", {"mb": 2048})
+        check("a ceiling can be granted", int(ceil.get("max_ram_mb", 0)) >= 120
+              and ceil.get("adaptive") is True, str(ceil))
+        for _ in range(10):
+            client.req("POST", f"/api/seeds/{gid}/tick", {})
+        _, sg4 = client.req("GET", f"/api/seeds/{gid}/state")
+        check("a matured seed scales its own workspace inside the ceiling",
+              int(sg4["ram_mb"]) > 120, str(sg4["ram_mb"]))
+        check("it never exceeds what it was granted",
+              int(sg4["ram_mb"]) <= int(sg4["max_ram_mb"]), 
+              f"{sg4['ram_mb']} <= {sg4['max_ram_mb']}")
+        _, rev = client.req("POST", f"/api/seeds/{gid}/ram_ceiling", {"mb": 0})
+        check("revoking the ceiling is immediate",
+              int(rev.get("max_ram_mb", -1)) == 0 and int(rev.get("ram_mb", 0)) <= 120,
+              str(rev))
+        _, sg5 = client.req("GET", f"/api/seeds/{gid}/state")
+        check("the seed is back on the floor", int(sg5["ram_mb"]) <= 120, str(sg5["ram_mb"]))
+        check("the floor is still under the 100 MB promise",
+              int(sg5.get("rss_kb", 0)) < 100 * 1024, f"{int(sg5.get('rss_kb', 0))} kB")
+        client.req("DELETE", f"/api/seeds/{gid}")
 
     finally:
         server.terminate()

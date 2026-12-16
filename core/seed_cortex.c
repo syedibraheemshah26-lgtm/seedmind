@@ -537,6 +537,14 @@ int sm_cortex_pick(const sm_cortex *cx, uint32_t salt, char *label, size_t cap, 
     return 0;
 }
 
+/* What a digest needs to know about this organ, without parsing its stats. */
+void sm_cortex_debt_counts(const sm_cortex *cx, uint32_t *nodes, uint64_t *learned,
+                           uint64_t *pruned) {
+    if (nodes) *nodes = (cx && cx->h) ? cx->h->node_count : 0;
+    if (learned) *learned = (cx && cx->h) ? cx->h->learned : 0;
+    if (pruned) *pruned = (cx && cx->h) ? cx->h->pruned : 0;
+}
+
 void sm_cortex_stats(const sm_cortex *cx, char *out, size_t cap) {
     if (!cx || !cx->h) {
         snprintf(out, cap,

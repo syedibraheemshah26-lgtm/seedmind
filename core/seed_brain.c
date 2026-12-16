@@ -82,6 +82,114 @@ float sm_sleep_share(const sm_brain *b) {
     return 0.50f - 0.23f * u;
 }
 
+/* -------------------------------------------------- consolidation debt
+ * A seed that reads faster than it consolidates is not learning more, it is
+ * only accumulating: surprising episodes it has never replayed, causal rules
+ * it has never named, cortex nodes it has never pruned, and milestones it
+ * crossed without a night to absorb them. Debt is measured from the state the
+ * work itself changes, so it cannot be paid down by waiting - only by
+ * digesting. Nothing here stores a counter that could drift. */
+static uint32_t milestone_bits(const sm_brain *b) {
+    uint64_t p = b->meta.params;
+    uint32_t bits = 0;
+    if (p >= 50ull * 1000000000ull) bits |= 1u;          /* womb exit */
+    if (p >= 250ull * 1000000000ull) bits |= 2u;         /* fluent speech */
+    if (p >= 1000ull * 1000000000ull) bits |= 4u;        /* academy entry */
+    if (p >= 5000ull * 1000000000ull) bits |= 8u;        /* upper academy */
+    if (b->meta.xy_params && p >= b->meta.xy_params) bits |= 16u; /* graduation */
+    return bits;
+}
+
+/* A milestone crossed is a debt incurred, not a badge earned. A bit stays set
+ * until a digest pays it, and once paid it is remembered: the same milestone
+ * is never charged twice, and params falling back in a lab must not quietly
+ * forgive work the mind still owes. */
+void sm_debt_mark_milestones(sm_brain *b) {
+    uint32_t crossed, absorbed;
+    if (!b) return;
+    crossed = milestone_bits(b) & SM_DEBT_MILESTONE_MASK;
+    absorbed = (b->meta.flags & SM_DEBT_ABSORBED_MASK) >> SM_DEBT_ACK_SHIFT;
+    b->meta.flags |= crossed & ~absorbed;
+}
+
+uint32_t sm_milestones_pending(const sm_brain *b) {
+    uint32_t bits, n = 0;
+    if (!b) return 0;
+    bits = b->meta.flags & SM_DEBT_MILESTONE_MASK;
+    while (bits) {
+        n += bits & 1u;
+        bits >>= 1;
+    }
+    return n;
+}
+
+void sm_digest_ack(sm_brain *b) {
+    uint32_t paid;
+    if (!b) return;
+    paid = b->meta.flags & SM_DEBT_MILESTONE_MASK;
+    b->meta.flags &= ~SM_DEBT_MILESTONE_MASK;
+    b->meta.flags |= (paid << SM_DEBT_ACK_SHIFT) & SM_DEBT_ABSORBED_MASK;
+}
+
+float sm_consolidation_debt(const sm_brain *b, float *episodic, float *rules,
+                            float *cortex, float *milestone) {
+    uint32_t i, backlog = 0, ripe = 0, nodes = 0, pending;
+    uint64_t learned = 0, pruned = 0;
+    float ep = 0.0f, ru = 0.0f, cx = 0.0f, ml, debt;
+    if (!b) return 0.0f;
+    for (i = 0; i < SM_MAX_EPISODES; i++) {
+        const sm_episode *e = &b->episodes[i];
+        if (e->hash && !e->consolidated && e->surprise >= 0.42f) backlog++;
+    }
+    ep = (float)backlog / 8.0f;
+    if (ep > 1.0f) ep = 1.0f;
+    for (i = 0; i < b->meta.rule_count && i < SM_MAX_RULES; i++) {
+        const sm_rule *r = &b->rules[i];
+        if (r->alive && !r->coined && r->support >= 2) ripe++;
+    }
+    ru = (float)ripe / (float)(2u * sm_sleep_coins(b));
+    if (ru > 1.0f) ru = 1.0f;
+    if (b->cortex) {
+        float pruned_share = 0.0f;
+        sm_cortex_debt_counts((const sm_cortex *)b->cortex, &nodes, &learned, &pruned);
+        cx = (float)nodes / 4096.0f;
+        if (cx > 1.0f) cx = 1.0f;
+        if (learned) {
+            pruned_share = (float)((double)pruned / (double)learned);
+            if (pruned_share > 1.0f) pruned_share = 1.0f;
+        }
+        cx *= 1.0f - pruned_share;
+    }
+    pending = sm_milestones_pending(b);
+    ml = 0.22f * (float)pending;
+    if (ml > 0.5f) ml = 0.5f;
+    debt = 0.34f * ep + 0.30f * ru + 0.16f * cx + ml;
+    if (debt > 1.0f) debt = 1.0f;
+    if (episodic) *episodic = ep;
+    if (rules) *rules = ru;
+    if (cortex) *cortex = cx;
+    if (milestone) *milestone = ml;
+    return debt;
+}
+
+/* The seed's own homeostatic threshold. Values it has settled into buy it
+ * patience; a mind running hot asks for a digest sooner. A womb seed has a
+ * nightly consolidation anyway, so it tolerates a little more backlog by day. */
+float sm_debt_threshold(const sm_brain *b) {
+    float fe, vs, thr;
+    if (!b) return 0.45f;
+    fe = b->meta.free_energy;
+    vs = b->meta.value_stability;
+    if (vs < 0.0f) vs = 0.0f;
+    if (vs > 1.0f) vs = 1.0f;
+    thr = 0.34f + 0.18f * vs;
+    if (fe > 0.30f) thr -= 0.22f * (fe - 0.30f);
+    if (b->meta.stage == SM_STAGE_WOMB) thr += 0.06f;
+    if (thr < 0.22f) thr = 0.22f;
+    if (thr > 0.60f) thr = 0.60f;
+    return thr;
+}
+
 /* How fast living tires a seed. Sleep pressure is time, not a document count:
  * a quiet tick is the unit, and a passage adds a fraction of one, so reading
  * hurries the night along without a corpus deciding when a seed rests. The
@@ -1260,6 +1368,9 @@ void sm_update_stage(sm_brain *b) {
         }
     }
     b->proprio.prev_stage = b->meta.stage;
+    /* Every milestone crossed leaves a debt to be digested, whether or not a
+     * night was due: the seed earned a new capacity and must absorb it. */
+    sm_debt_mark_milestones(b);
     /* The cortex wakes on real maturity, not on the user's womb-exit slider:
      * a seed with a very long womb still gains its clustering brain at 50B. */
     if (b->meta.stage >= SM_STAGE_CHILD || b->meta.params >= SM_CORTEX_AWAKE_PARAMS) {

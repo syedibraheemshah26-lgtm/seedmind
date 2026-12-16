@@ -1180,6 +1180,97 @@ def main() -> int:
         code, _ = client.req("GET", f"/api/seeds/{sid}/state")
         check("deleted seed is gone", code == 404)
 
+        print("\n\033[1m14. the autonomic rhythm and the companion desk\033[0m")
+        # A seed that reads faster than it consolidates owes itself a digest.
+        # Nobody presses anything: the engine measures the debt, the seed
+        # judges it against its own threshold, and the phase runs by itself.
+        _, made_r = client.req("POST", "/api/seeds", {"name": "Rhythm"})
+        rid = made_r.get("id", "")
+        client.req("POST", f"/api/seeds/{rid}/nurture", {"source": "auto", "docs": 18})
+        _, sr = client.req("GET", f"/api/seeds/{rid}/state")
+        dr = sr.get("digest", {})
+        check("the seed reports what it owes and the line it draws",
+              0.0 <= float(dr.get("debt", -1)) <= 1.0
+              and 0.22 <= float(dr.get("threshold", 0)) <= 0.60,
+              f"{dr.get('debt')} of {dr.get('threshold')}")
+        check("no cap is put on its own threshold by default",
+              abs(float(dr.get("threshold", 0)) - float(dr.get("own_threshold", 1))) < 1e-9)
+        check("the debt names its parts",
+              set(dr.get("parts", {})) == {"episodic", "rules", "cortex", "milestone"})
+        check("nothing digests while nothing is owed", dr.get("digesting") is False)
+        check("no digest button exists in the dashboard",
+              "digest-btn" not in (ROOT / "web" / "index.html").read_text(encoding="utf-8"))
+        _, adv_r = client.req("POST", f"/api/seeds/{rid}/advance", {"params": 60 * 10**9})
+        check("crossing womb exit leaves a milestone to absorb",
+              int(adv_r["digest"]["milestones_pending"]) >= 1)
+        client.req("POST", f"/api/seeds/{rid}/tick", {})
+        _, sd1 = client.req("GET", f"/api/seeds/{rid}/state")
+        check("the digest opens on its own", sd1["digest"]["digesting"] is True)
+        client.req("POST", f"/api/seeds/{rid}/tick", {})
+        _, sd2 = client.req("GET", f"/api/seeds/{rid}/state")
+        check("a digesting tick reads nothing", int(sd2.get("fed_last_tick", -1)) == 0)
+        done = None
+        for _ in range(20):
+            client.req("POST", f"/api/seeds/{rid}/tick", {})
+            _, sd3 = client.req("GET", f"/api/seeds/{rid}/state")
+            if not sd3["digest"]["digesting"]:
+                done = sd3
+                break
+        check("the digest closes itself", done is not None)
+        if done:
+            check("the milestone is absorbed exactly once",
+                  int(done["digest"]["milestones_pending"]) == 0)
+            check("the record says what it paid",
+                  float(done["digest"]["last"].get("debt_before", 0))
+                  >= float(done["digest"]["last"].get("debt_after", 9)))
+        client.req("POST", f"/api/seeds/{rid}/tick", {})
+        _, sd4 = client.req("GET", f"/api/seeds/{rid}/state")
+        check("it goes back to reading on its own",
+              int(sd4.get("fed_last_tick", 0)) > 0, str(sd4.get("fed_last_tick")))
+
+        # Graduation: the desk opens, the feed tapers, and it lives as a
+        # companion without anyone switching a mode.
+        _, grad_r = client.req("POST", f"/api/seeds/{rid}/advance",
+                               {"params": 15 * 10**12})
+        check("it graduates and lives as a companion",
+              grad_r.get("stage") == 3 and grad_r.get("auto_graduated_mode") is True,
+              f"stage {grad_r.get('stage')}")
+        check("the desk opens the moment it graduates", grad_r.get("desk_ready") is True)
+        desk_r = RUNTIME / "seeds" / rid / "desk"
+        check("the desk is two rooms, self-initialised",
+              desk_r.is_dir() and sorted(p.name for p in desk_r.iterdir()) == ["play", "work"],
+              str(sorted(p.name for p in desk_r.iterdir())) if desk_r.is_dir() else "missing")
+        taper = float(grad_r.get("synthetic_taper", 0))
+        check("the synthetic feed is already tapering", 0.10 <= taper <= 0.25, str(taper))
+        for _ in range(5):
+            client.req("POST", f"/api/seeds/{rid}/tick", {})
+        _, sr2 = client.req("GET", f"/api/seeds/{rid}/state")
+        check("the taper only walks down", 0.10 <= float(sr2["synthetic_taper"]) <= taper,
+              f"{taper} -> {sr2['synthetic_taper']}")
+        check("a companion still reads, just far less",
+              1 <= int(sr2.get("fed_last_tick", 0)) <= 4, str(sr2.get("fed_last_tick")))
+        _, grow_r = client.req("POST", f"/api/seeds/{rid}/desk_mode", {"mode": "grow"})
+        check("an owner may still ask it to keep growing",
+              grow_r.get("auto_graduated_mode") is False
+              and abs(float(grow_r.get("taper", 0)) - 1.0) < 1e-9)
+        client.req("POST", f"/api/seeds/{rid}/desk_mode", {"mode": "auto"})
+        _, ceil_r = client.req("POST", f"/api/seeds/{rid}/ram_ceiling", {"mb": 2048})
+        check("a ceiling can be granted", ceil_r.get("adaptive") is True)
+        for _ in range(8):
+            client.req("POST", f"/api/seeds/{rid}/tick", {})
+        _, sr3 = client.req("GET", f"/api/seeds/{rid}/state")
+        check("a granted ceiling lets it widen its own workspace",
+              int(sr3["ram_mb"]) > 120 and int(sr3["ram_mb"]) <= int(sr3["max_ram_mb"]),
+              f"{sr3['ram_mb']} of {sr3['max_ram_mb']}")
+        _, rev_r = client.req("POST", f"/api/seeds/{rid}/ram_ceiling", {"mb": 0})
+        check("revoking it hands the room back at once",
+              int(rev_r.get("max_ram_mb", -1)) == 0 and int(rev_r.get("ram_mb", 0)) <= 120,
+              str(rev_r.get("ram_mb")))
+        _, sr4 = client.req("GET", f"/api/seeds/{rid}/state")
+        check("the default floor is still under 100 MB",
+              int(sr4.get("rss_kb", 0)) < 100 * 1024, f"{int(sr4.get('rss_kb', 0))} kB")
+        client.req("DELETE", f"/api/seeds/{rid}")
+
     finally:
         server.terminate()
         try:

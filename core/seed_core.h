@@ -47,6 +47,14 @@ enum { SM_VALUE_CURIOSITY = 0, SM_VALUE_HONESTY, SM_VALUE_EMPATHY, SM_VALUE_CREA
 #define SM_MAGIC 0x53454544u /* "SEED" */
 #define SM_VERSION 19u
 
+/* Milestones that leave a debt behind: crossing one asks for a consolidation,
+ * it is not a badge. The bits live in sm_meta.flags, which nothing else uses,
+ * so the arena layout (and every seed already on disk) stays valid. */
+#define SM_DEBT_MILESTONE_MASK 0x1Fu
+#define SM_DEBT_ABSORBED_MASK (0x1Fu << 8)
+#define SM_DEBT_ACK_SHIFT 8u
+#define SM_DEBT_MILESTONES 5u
+
 /* Four stages: protected womb, early childhood, the self-directed academy,
  * and graduation. Thresholds are x (womb exit), y (academy entry) and xy
  * (graduation); each is owned by the server and pushed in `config`. */
@@ -1053,6 +1061,19 @@ uint32_t sm_sleep_coins(const sm_brain *b);
 uint32_t sm_sleep_grow(const sm_brain *b);
 void sm_set_ram_budget(sm_brain *b, uint64_t mb);
 void sm_brain_pin_hot(sm_brain *b);
+/* ---- consolidation debt ------------------------------------------------
+ * What the mind still owes itself: surprising episodes it has not replayed,
+ * ripe rules it has not named, cortex nodes it has not pruned, and milestones
+ * crossed without a night to absorb them. Debt is measured from live state,
+ * never stored, so it falls exactly when the work is actually done. */
+float sm_consolidation_debt(const sm_brain *b, float *episodic, float *rules,
+                            float *cortex, float *milestone);
+/* The seed's own homeostatic threshold: a calm, value-stable mind tolerates a
+ * deeper backlog; a hot one asks for a digest sooner. */
+float sm_debt_threshold(const sm_brain *b);
+uint32_t sm_milestones_pending(const sm_brain *b);
+void sm_debt_mark_milestones(sm_brain *b);
+void sm_digest_ack(sm_brain *b);
 /* Widths of the machine the workspace is allowed to reach: worker threads for
  * the superposition sweep, and bytes actually mlocked into RAM. */
 uint32_t sm_ram_threads(const sm_brain *b);
@@ -1169,6 +1190,8 @@ int sm_cortex_sleep(sm_cortex *cx);
 int sm_cortex_set_max(sm_cortex *cx, uint64_t max_bytes);
 int sm_cortex_save(sm_cortex *cx);
 void sm_cortex_stats(const sm_cortex *cx, char *out, size_t cap);
+void sm_cortex_debt_counts(const sm_cortex *cx, uint32_t *nodes, uint64_t *learned,
+                           uint64_t *pruned);
 int sm_cortex_cluster_count(const sm_cortex *cx);
 int sm_cortex_node_count(const sm_cortex *cx);
 int sm_cortex_dormant_store(sm_cortex *cx, const sm_dormant_node *n);

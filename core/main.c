@@ -351,6 +351,21 @@ static void put_state_fields(sm_buf *sb, const sm_brain *b) {
                   b->stage_epoch, sm_ram_threads(b),
                   (unsigned long long)sm_ram_locked_bytes(b), (double)SM_NIGHT_DECAY);
     {
+        /* What the mind still owes itself, and the threshold it judges that
+         * against. The parts are reported so the dashboard can say which kind
+         * of backlog the digest is paying down. */
+        float ep = 0.0f, ru = 0.0f, cx = 0.0f, ml = 0.0f;
+        float debt = sm_consolidation_debt(b, &ep, &ru, &cx, &ml);
+        sm_buf_printf(sb,
+                      ",\"consolidation_debt\":%.4f,\"debt_threshold\":%.4f,"
+                      "\"milestones_pending\":%u,"
+                      "\"debt_parts\":{\"episodic\":%.4f,\"rules\":%.4f,"
+                      "\"cortex\":%.4f,\"milestone\":%.4f}",
+                      (double)debt, (double)sm_debt_threshold(b),
+                      sm_milestones_pending(b), (double)ep, (double)ru,
+                      (double)cx, (double)ml);
+    }
+    {
         const sm_proprio *p = &b->proprio;
         sm_buf_printf(sb,
                       ",\"proprio\":{\"cortex_budget\":%llu,\"cortex_used\":%llu,"
@@ -997,6 +1012,14 @@ static void cmd_rambudget(sm_buf *sb, sm_brain *b, uint64_t mb) {
     sm_buf_puts(sb, "}");
 }
 
+/* A digest that ran to completion pays the milestone debt it was called for. */
+static void cmd_digest_ack(sm_buf *sb, sm_brain *b) {
+    sm_digest_ack(b);
+    sm_buf_puts(sb, "{\"ok\":true,");
+    put_state_fields(sb, b);
+    sm_buf_puts(sb, "}");
+}
+
 static void cmd_cortexcap(sm_buf *sb, sm_brain *b, uint64_t bytes) {
     if (!b->cortex && b->cortex_path[0])
         b->cortex = sm_cortex_open(b->cortex_path, b->meta.seed, bytes, 1);
@@ -1534,6 +1557,8 @@ static int serve(sm_brain *b) {
             double v = 0;
             json_get_num(line, "mb", &v);
             cmd_rambudget(&sb, b, v > 0 ? (uint64_t)v : 0);
+        } else if (!strcmp(cmd, "digest_ack")) {
+            cmd_digest_ack(&sb, b);
         } else if (!strcmp(cmd, "cortexcap")) {
             double v = 0;
             json_get_num(line, "bytes", &v);

@@ -277,7 +277,9 @@
       S.snap.choices = (S.snap.choices || []).concat([data]).slice(-40);
       renderChoices();
     } else if (kind === "sleep" && data) {
-      toast("Sleep thought: " + (data.thought || "").slice(0, 140));
+      // A digest runs several nights back to back; the badge says so, so only
+      // an ordinary night gets its own toast.
+      if (!data.quiet) toast("Sleep thought: " + (data.thought || "").slice(0, 140));
       refreshState();
     } else if (kind === "sleeping" && data) {
       const p = Number(data.passes || 0);
@@ -305,6 +307,22 @@
     } else if (kind === "sensors" && data) {
       if (S.snap) S.snap.sensors = data;
       renderSenses();
+    } else if (kind === "digest" && data) {
+      if (S.snap) {
+        const d = { ...(S.snap.digest || {}) };
+        if (data.phase === "start") { d.digesting = true; d.rounds = 0; }
+        if (data.phase === "round") { d.digesting = true; d.rounds = Number(data.round || 0); }
+        if (data.phase === "held") { d.held = Number(data.held || 0); }
+        if (data.phase === "done") {
+          d.digesting = false; d.held = 0;
+          d.last = data;
+          d.count = Number(d.count || 0) + 1;
+        }
+        S.snap.digest = d;
+        renderDigest(S.snap);
+      }
+    } else if (kind === "desk" || kind === "device") {
+      refreshState();
     } else if (kind === "creation") {
       if (S.snap) S.snap.creations = (S.snap.creations || []).concat([data]).slice(-12);
       renderGallery();
@@ -471,6 +489,8 @@
       "Filter off. The seed accepts or declines on its own judgment.";
 
     renderUpbringing(s);
+    renderDigest(s);
+    renderDesk(s);
     renderRam(s);
     renderWeb(s);
     renderTree(s.tree);
@@ -1098,6 +1118,97 @@
       bias < -0.25 ? "nurture" : bias > 0.25 ? "high grit" : "balanced";
   }
 
+  /* The autonomic rhythm, as a phase of life rather than a statistic: a
+     badge while it digests, the debt it owes, and what the last one paid. */
+  function renderDigest(s) {
+    const d = s.digest || {};
+    const debt = clamp(Number(d.debt_core != null ? d.debt_core : d.debt) || 0, 0, 1);
+    const thr = Number(d.threshold) || 0.45;
+    const badge = $("#digest-badge");
+    if (badge) badge.classList.toggle("hidden", !d.digesting);
+    document.body.classList.toggle("seed-digesting", !!d.digesting);
+    setBar("#bar-debt", debt / Math.max(0.2, thr));
+    const m = $("#m-debt");
+    if (m) m.textContent = debt.toFixed(2);
+    const note = $("#digest-note");
+    if (!note) return;
+    const last = d.last || {};
+    if (d.digesting) {
+      const part = Object.entries(d.parts || {})
+        .filter(([, v]) => Number(v) > 0.02)
+        .sort((a, b) => Number(b[1]) - Number(a[1]))
+        .map(([k]) => k)[0];
+      note.textContent = `Round ${d.rounds || 1} of ${d.milestones_pending ? "a milestone digest" : "a backlog digest"}`
+        + (part ? ` · paying down ${part} debt` : "")
+        + (d.held > 0 ? " · holding for you" : "")
+        + ` · debt ${debt.toFixed(2)} of ${thr.toFixed(2)}`;
+    } else if (last && last.rounds) {
+      const when = last.at ? new Date(last.at * 1000).toLocaleTimeString() : "";
+      note.textContent = `Last digest ${when}: ${last.rounds} round${last.rounds === 1 ? "" : "s"}, `
+        + `${Number(last.debt_before || 0).toFixed(2)} → ${Number(last.debt_after || 0).toFixed(2)} debt`
+        + (last.milestones ? ` · absorbed ${last.milestones} milestone${last.milestones === 1 ? "" : "s"}` : "")
+        + ` · ${d.count || 1} in its life`;
+    } else {
+      note.textContent = debt > 0.01
+        ? `Owing ${debt.toFixed(2)} of ${thr.toFixed(2)}: it digests on its own when the backlog is deeper than that.`
+        : "Nothing owed: it is reading faster than it forgets.";
+    }
+  }
+
+  /* The desk: two rooms the seed keeps once it is living as a companion. */
+  function renderDesk(s) {
+    const desk = s.desk || {};
+    const ready = !!desk.ready;
+    const chip = $("#desk-chip");
+    if (chip) {
+      chip.textContent = ready ? `${desk.count || 0} on the desk` : "opens at graduation";
+      chip.classList.toggle("on", ready);
+    }
+    const grow = (s.device_mode || "auto") === "grow";
+    const modeNote = $("#desk-mode-note");
+    if (modeNote) {
+      modeNote.textContent = ready
+        ? (grow ? "Held in growth: still fed, still climbing."
+                : `Living as a companion: ${Math.round((Number(s.synthetic_taper) || 0.25) * 100)}% of the old feed, the rest self-directed.`)
+        : "The desk opens on its own the moment the seed graduates.";
+    }
+    for (const [id, area] of [["#desk-work", "work"], ["#desk-play", "play"]]) {
+      const ul = $(id);
+      if (!ul) continue;
+      const items = (desk.areas || {})[area] || [];
+      ul.textContent = "";
+      if (!items.length) {
+        const li = document.createElement("li");
+        li.className = "empty";
+        li.textContent = ready ? "nothing here yet" : "closed";
+        ul.appendChild(li);
+        continue;
+      }
+      for (const f of items.slice(0, 12)) {
+        const li = document.createElement("li");
+        li.className = "desk-item";
+        const b = document.createElement("b");
+        b.textContent = f.name.replace(/^\d+-/, "");
+        const span = document.createElement("span");
+        span.textContent = `${f.kind} · ${fmt(Math.max(1, Math.round((f.bytes || 0) / 1024)))}k`;
+        li.append(b, span);
+        if (f.viewable) {
+          li.onclick = () => {
+            const frame = $("#desk-frame");
+            if (!frame) return;
+            frame.hidden = false;
+            frame.src = `/api/seeds/${S.id}/desk/${area}/${encodeURIComponent(f.name)}`;
+          };
+        }
+        ul.appendChild(li);
+      }
+    }
+    const auto = $("#desk-mode-auto");
+    const keep = $("#desk-mode-grow");
+    if (auto) auto.classList.toggle("on", !grow && ready);
+    if (keep) keep.classList.toggle("on", grow && ready);
+  }
+
   const RAM_LO = Math.log(120);
   const RAM_HI_DEFAULT = Math.log(8192);
   let ramCeiling = 8192;
@@ -1118,6 +1229,21 @@
     }
     $("#ram-out").textContent = fmt(mb) + " MB";
     $("#ram-chip").textContent = "ceiling " + fmt(ramCeiling) + " MB";
+    const max = Number(s.max_ram_mb || 0);
+    const maxSlider = $("#maxram-slider");
+    if (maxSlider && document.activeElement !== maxSlider) {
+      maxSlider.value = max ? String(ramToSlider(max)) : "0";
+    }
+    const maxOut = $("#maxram-out");
+    if (maxOut) maxOut.textContent = max ? fmt(max) + " MB" : "off — floor only";
+    const maxNote = $("#maxram-note");
+    if (maxNote) {
+      maxNote.textContent = max
+        ? `Granted: a graduated seed may scale its own workspace between `
+          + `${fmt(120)} and ${fmt(max)} MB as its memory fills and its nights deepen.`
+        : "Off by default: the seed stays on its 120 MB floor. Grant a ceiling and a "
+          + "graduated seed scales its own workspace with what it is carrying.";
+    }
     $("#ram-k").textContent = String(w.super_k || 8);
     $("#ram-coins").textContent = String(w.sleep_coins || 24);
     $("#ram-pinned").textContent = fmt(Math.round((w.pinned_bytes || 0) / (1024 * 1024)));
@@ -2822,6 +2948,41 @@
           await refreshState();
         } catch (e) { toast("RAM budget failed: " + e.message); }
       }, 300);
+    }
+
+    const maxRam = $("#maxram-slider");
+    if (maxRam) {
+      maxRam.oninput = () => {
+        const v = Number(maxRam.value);
+        const out = $("#maxram-out");
+        if (out) out.textContent = v ? fmt(sliderToRam(v)) + " MB" : "off — floor only";
+      };
+      maxRam.onchange = debounce(async () => {
+        if (!S.id) return;
+        const v = Number(maxRam.value);
+        try {
+          const r = await post(`/api/seeds/${S.id}/ram_ceiling`, { mb: v ? sliderToRam(v) : 0 });
+          toast(r.max_ram_mb
+            ? `Ceiling granted: ${fmt(r.max_ram_mb)} MB (the seed scales inside it)`
+            : "Ceiling revoked: back to the floor");
+          await refreshState();
+        } catch (e) { toast("Ceiling failed: " + e.message); }
+      }, 300);
+    }
+
+    for (const [id, mode] of [["#desk-mode-auto", "auto"], ["#desk-mode-grow", "grow"]]) {
+      const btn = $(id);
+      if (!btn) continue;
+      btn.onclick = async () => {
+        if (!S.id) return;
+        try {
+          await post(`/api/seeds/${S.id}/desk_mode`, { mode });
+          toast(mode === "grow"
+            ? "Back to growth: it keeps climbing and keeps being fed."
+            : "Living as a companion: it reads what it is drawn to.");
+          await refreshState();
+        } catch (e) { toast("Mode failed: " + e.message); }
+      };
     }
 
     const ramAuto = $("#ram-auto");

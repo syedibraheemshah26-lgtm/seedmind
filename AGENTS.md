@@ -110,6 +110,35 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   `last_variant[]` and `sm_echoes()` rejects any reply that repeats a
   four-word run of the prompt. Adding a canned sentence back is a regression.
 
+## The autonomic rhythm and the companion desk
+
+* Debt is **measured, never stored**: `sm_consolidation_debt()` (episodic +
+  rules + cortex + milestone) is computed from live state in
+  `core/seed_brain.c` and emitted in every `status`. Do not add a debt counter
+  to `sm_meta`: a stored number drifts from the work it is supposed to track.
+* The threshold is the seed's own (`sm_debt_threshold`: value stability buys
+  patience, free energy spends it). `SEEDMIND_DIGEST_THRESHOLD` may only
+  *lower* it; `min(own, cap)` in `Seed.debt_view()` is the whole rule.
+* Milestone bits live in `sm_meta.flags`: `0x1F` pending, `0x1F << 8` already
+  absorbed. `sm_debt_mark_milestones()` ORs only unabsorbed bits, and
+  `sm_digest_ack()` moves paid bits to the absorbed half - otherwise the next
+  `sm_update_stage` re-charges a milestone that was already digested.
+* `Seed.digest_tick()` returns True when the tick read nothing. `step()` must
+  still run `world_step`/`_web_step_async` on such a tick: only feeding stops.
+* A conversation holds the phase (`wake_for_companion` sets
+  `_digest_resume_at`); it never cancels it. `DIGEST_COOLDOWN` (8 s) applies to
+  ordinary backlog only - a pending milestone bypasses it.
+* Graduation is observed, not switched: `auto_graduated_mode()` (params >= xy
+  and `device_mode != "grow"`) gates the desk, the taper and the adaptive
+  workspace. `graduation_step()` is called from `step()` and from `advance`.
+* The desk (`runtime/seeds/<id>/desk/{work,play}`) is the seed's room. The
+  server creates the two directories and nothing else - no README, no starter
+  files, no templates. `desk_file()` rejects `/`, `..` and dotfiles, and the
+  handler serves `.html`/`.svg` with `default-src 'none'`.
+* `max_ram_mb` is permission, not a setting: 0 (default) keeps the floor.
+  Revoking it calls `set_ram(RAM_FLOOR_MB)` immediately, and `adapt_workspace`
+  never runs below graduation.
+
 ## The living world (regions, attention, heard prosody)
 
 * `server/world_room.py` owns the world: four regions (`nursery`, `backyard`,

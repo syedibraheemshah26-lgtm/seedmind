@@ -107,6 +107,28 @@ PREV4_X, PREV4_XY = 50_000_000_000, 5_000_000_000_000
 # RAM slider: a workspace floor, and a ceiling that is simply the host's RAM.
 RAM_FLOOR_MB = 120
 DEFAULT_RAM_MB = 120
+# The optional adaptive ceiling. A seed whose owner grants one (max_ram_mb)
+# scales its own workspace between the floor and that ceiling as its working
+# memory fills and its nights deepen. Zero means: stay on the floor, which is
+# what keeps the default footprint safe on a phone.
+RAM_ADAPT_MIN_MS = 4.0
+RAM_ADAPT_STEP = 0.10      # only move the budget when it would move this much
+# Autonomic digestion. Debt is the engine's own measurement; the threshold is
+# the seed's own homeostatic one. The env cap lets a lab ask for the rhythm
+# sooner, and can never make a seed more patient than it is.
+DIGEST_THRESHOLD_CAP = float(os.environ.get("SEEDMIND_DIGEST_THRESHOLD", "0") or 0.0)
+DIGEST_ROUNDS_MAX = int(os.environ.get("SEEDMIND_DIGEST_ROUNDS", "6"))
+DIGEST_CLEAR_SHARE = 0.60   # debt must fall to this share of the threshold
+DIGEST_FE_CLEAR = 0.35      # ... and free energy must be calm
+DIGEST_COOLDOWN = 8.0       # seconds of ordinary reading between digests
+DIGEST_CHAT_HOLD = 3.0      # a conversation holds the rhythm, never cancels it
+# Graduation tapers synthetic feeding into quiet self-directed curiosity. The
+# floor is not zero: a companion still reads what it is drawn to.
+GRADUATE_TAPER_FROM = 0.25
+GRADUATE_TAPER_TO = 0.10
+GRADUATE_TAPER_TICKS = 40
+# The desk a graduated seed keeps for itself: work and play.
+DESK_AREAS = ("work", "play")
 CHOICE_LOG_CAP = 500  # rolling UI log, not a learning limit
 CORE_TIMEOUT = float(os.environ.get("SEEDMIND_CORE_TIMEOUT", "30"))
 # Cortex disk budget: 10 GB by default, custom above that, bounded only by the
@@ -592,6 +614,22 @@ class Seed:
         self._last_sim = 0.0
         self._sim_seen = {"actions": 0, "moves": 0, "spoken": 0}
         self._last_contour = 0.0
+        # The autonomic rhythm: a digest is a phase of life, not a button.
+        self._digesting = False
+        self._digest_started = 0.0
+        self._digest_rounds = 0
+        self._digest_count = 0
+        self._digest_cooldown_until = 0.0
+        self._digest_resume_at = 0.0
+        self._digest_debt_before = 0.0
+        self._digest_milestone = 0
+        self._digest_last: dict = {}
+        # Graduation: the tick the taper began, and the desk it keeps.
+        self._graduated_tick = 0
+        self._desk_ready = False
+        self._desk_cache: dict = {}
+        self._desk_at = 0.0
+        self._last_ram_adapt = 0.0
         self.meta.setdefault("cortex_max", DEFAULT_CORTEX_MAX)
         self.meta.setdefault("cortex_path", "")
         self.meta.setdefault("invention", True)
@@ -599,6 +637,9 @@ class Seed:
         self.meta.setdefault("pace", DEFAULT_PACE)
         self.meta.setdefault("feed_window", [])
         self.meta.setdefault("ram_mb", DEFAULT_RAM_MB)
+        self.meta.setdefault("max_ram_mb", 0)      # 0 = stay on the floor
+        self.meta.setdefault("device_mode", "auto")
+        self.meta.setdefault("desk", {"ready": False, "since": 0})
         self.meta.setdefault("grit_bias", 0.0)
         migrate_defaults(self.meta)
         self.library = pathway.Library(self.dir / "library")
@@ -1038,6 +1079,7 @@ class Seed:
         the bonded companion, a visitor, or an unbound live voice. Training
         audio ("general") never travels through this path.
         """
+        self.wake_for_companion()
         with self.lock:
             self.start()
             self.sync_proprio()
@@ -1370,6 +1412,305 @@ class Seed:
                 result["workspace"] = {}
         return result
 
+    # -- adaptive workspace ----------------------------------------------
+    def max_ram_mb(self) -> int:
+        """The optional ceiling the owner granted. 0 means: the floor only."""
+        try:
+            return max(0, int(self.meta.get("max_ram_mb", 0) or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def set_max_ram(self, mb=None) -> dict:
+        """Grant (or revoke) a ceiling the matured seed may scale up to.
+
+        This is not the workspace slider: it is permission. With 0 the seed
+        stays on the 120 MB floor forever, which is what a phone wants."""
+        ceiling = self.available_ram_mb()
+        try:
+            want = 0 if mb in (None, "", "0") else int(float(mb))
+        except (TypeError, ValueError):
+            want = 0
+        if want:
+            want = max(RAM_FLOOR_MB, min(want, ceiling))
+        self.meta["max_ram_mb"] = want
+        # Revoking the ceiling hands the workspace back at once: a floor-only
+        # seed must not keep a room it is no longer allowed to use.
+        if want <= RAM_FLOOR_MB and int(self.meta.get("ram_mb", RAM_FLOOR_MB) or 0) > RAM_FLOOR_MB:
+            self.set_ram(RAM_FLOOR_MB)
+        self.save()
+        return {"ok": True, "max_ram_mb": want,
+                "ram_mb": int(self.meta.get("ram_mb", RAM_FLOOR_MB)),
+                "ceiling_mb": ceiling, "adaptive": want > RAM_FLOOR_MB}
+
+    def adapt_workspace(self, st: dict) -> dict | None:
+        """Scale the live workspace inside the granted ceiling, on its own.
+
+        The width follows what the mind is actually carrying: a full working
+        memory, a long episodic backlog and a deep night ask for room; a quiet
+        companion gives it back. Below graduation the workspace stays where
+        the owner put it - a child is not handed a bigger desk because it is
+        busy. Nothing is allocated up front: the engine maps lazily and pins
+        only what it touches."""
+        cap = self.max_ram_mb()
+        if cap <= RAM_FLOOR_MB:
+            return None
+        if int(self.meta.get("params", 0)) < int(self.meta["xy_params"]):
+            return None
+        if now() - self._last_ram_adapt < RAM_ADAPT_MIN_MS:
+            return None
+        self._last_ram_adapt = now()
+        wm = st.get("working_memory") or {}
+        depth = float(wm.get("depth", 0) or 0)
+        capacity = max(1.0, float(wm.get("capacity", 1) or 1))
+        fill = max(0.0, min(1.0, depth / capacity))
+        backlog = min(1.0, float(st.get("episode_count", 0) or 0) / 64.0)
+        debt = max(0.0, min(1.0, float(st.get("consolidation_debt", 0.0) or 0.0)))
+        night = max(0.0, min(1.0, float(self._sleep_depth or 0.0)))
+        load = 0.45 * fill + 0.35 * backlog + 0.20 * debt
+        share = max(0.0, min(1.0, 0.20 + 0.60 * load + 0.20 * night))
+        want = int(round(RAM_FLOOR_MB + (cap - RAM_FLOOR_MB) * share))
+        have = int(self.meta.get("ram_mb", RAM_FLOOR_MB) or RAM_FLOOR_MB)
+        if abs(want - have) < max(32, int(cap * RAM_ADAPT_STEP)):
+            return None
+        self.meta["ram_mb"] = want
+        self._last_config = None
+        self.save()
+        try:
+            r = self.core.call(cmd="rambudget", mb=want)  # type: ignore[union-attr]
+        except CoreError:
+            return None
+        out = {"ok": True, "ram_mb": want, "previous_mb": have, "max_ram_mb": cap,
+               "load": round(load, 3), "night_depth": round(night, 3),
+               "workspace": r.get("workspace", {})}
+        BUS.emit(self.id, "workspace", out)
+        return out
+
+    # -- autonomic digestion ---------------------------------------------
+    def debt_view(self, st: dict | None = None) -> dict:
+        """The seed's consolidation debt, its own threshold, and the phase."""
+        st = st or {}
+        debt = float(st.get("consolidation_debt", 0.0) or 0.0)
+        own = float(st.get("debt_threshold", 0.45) or 0.45)
+        threshold = min(own, DIGEST_THRESHOLD_CAP) if DIGEST_THRESHOLD_CAP > 0 else own
+        parts = st.get("debt_parts", {}) or {}
+        # The milestone share is paid by the acknowledgement, not by the night,
+        # so "is the backlog clear" is judged on the rest of the debt.
+        core = max(0.0, debt - float(parts.get("milestone", 0.0) or 0.0))
+        return {
+            "digesting": bool(self._digesting),
+            "debt": round(debt, 4),
+            "debt_core": round(core, 4),
+            "threshold": round(threshold, 4),
+            "own_threshold": round(own, 4),
+            "clears_at": round(threshold * DIGEST_CLEAR_SHARE, 4),
+            "parts": parts,
+            "milestones_pending": int(st.get("milestones_pending", 0) or 0),
+            "rounds": int(self._digest_rounds),
+            "count": int(self._digest_count),
+            "cooldown": round(max(0.0, self._digest_cooldown_until - now()), 2),
+            "held": round(max(0.0, self._digest_resume_at - now()), 2),
+            "last": self._digest_last,
+        }
+
+    def _digest_wanted(self, view: dict) -> bool:
+        return bool(view["milestones_pending"]) or view["debt_core"] >= view["threshold"]
+
+    def _end_digest(self, view: dict, cleared: bool) -> None:
+        spent = max(0.0, now() - self._digest_started)
+        self._digesting = False
+        self._digest_cooldown_until = now() + DIGEST_COOLDOWN
+        self._digest_last = {
+            "at": now(), "rounds": int(self._digest_rounds),
+            "seconds": round(spent, 2),
+            "debt_before": round(self._digest_debt_before, 3),
+            "debt_after": view.get("debt", 0.0),
+            "cleared": bool(cleared),
+            "milestones": int(self._digest_milestone),
+        }
+        BUS.emit(self.id, "digest", {"phase": "done", **self._digest_last})
+
+    def digest_tick(self, st: dict) -> bool:
+        """One tick of the autonomic rhythm. True means it read nothing.
+
+        Debt is the engine's measurement of what the mind still owes itself;
+        crossing a milestone is debt too, taken the moment it is incurred. The
+        phase reads nothing, replays, coins, prunes, and ends when the debt is
+        actually paid - not when a timer says so."""
+        view = self.debt_view(st)
+        if self._digesting:
+            if now() < self._digest_resume_at:
+                # The companion is talking: hold the phase, keep the debt.
+                return True
+            self._digest_rounds += 1
+            # Multi-pass: two quiet waves, then a full age-scaled night.
+            self.contemplate()
+            self.contemplate()
+            self.sleep()
+            st2 = self.core.call(cmd="status")  # type: ignore[union-attr]
+            self.sync_from(st2)
+            after = self.debt_view(st2)
+            fe = float(st2.get("free_energy", 1.0) or 0.0)
+            cleared = after["debt_core"] <= after["clears_at"] and fe < DIGEST_FE_CLEAR
+            done = cleared or self._digest_rounds >= DIGEST_ROUNDS_MAX
+            BUS.emit(self.id, "digest", {"phase": "round", "round": self._digest_rounds,
+                                         "debt": after["debt"], "threshold": after["threshold"],
+                                         "free_energy": round(fe, 3)})
+            if done:
+                try:
+                    st3 = self.core.call(cmd="digest_ack")  # type: ignore[union-attr]
+                    self.sync_from(st3)
+                    after = self.debt_view(st3)
+                except CoreError:
+                    pass
+                self._end_digest(after, cleared)
+            return True
+        # A milestone is absorbed at once; ordinary backlog waits out the
+        # refractory window so a fast reader is not digesting every second.
+        if now() < self._digest_cooldown_until and not view["milestones_pending"]:
+            return False
+        if not self._digest_wanted(view):
+            return False
+        self._digesting = True
+        self._digest_started = now()
+        self._digest_rounds = 0
+        self._digest_count += 1
+        self._digest_debt_before = view["debt"]
+        self._digest_milestone = view["milestones_pending"]
+        BUS.emit(self.id, "digest", {"phase": "start", **view})
+        return True
+
+    # -- the companion desk ----------------------------------------------
+    def desk_dir(self, area: str = "") -> Path:
+        base = self.dir / "desk"
+        return (base / area) if area else base
+
+    def init_desk(self) -> dict:
+        """Open the desk a graduated seed keeps for itself.
+
+        Two rooms, because a mind needs both: work for what it is building,
+        play for what it is only curious about. The server makes the rooms;
+        nothing is written inside them. Everything in them is the seed's."""
+        for area in DESK_AREAS:
+            self.desk_dir(area).mkdir(parents=True, exist_ok=True)
+        self._desk_ready = True
+        self._desk_at = 0.0
+        self.meta["desk"] = {"ready": True, "since": now(),
+                             "params": int(self.meta.get("params", 0))}
+        self.save()
+        BUS.emit(self.id, "desk", {"ready": True, "areas": list(DESK_AREAS)})
+        return self.meta["desk"]
+
+    def desk_ready(self) -> bool:
+        if self._desk_ready:
+            return True
+        if bool((self.meta.get("desk") or {}).get("ready")):
+            self._desk_ready = all(self.desk_dir(a).is_dir() for a in DESK_AREAS)
+            return self._desk_ready
+        return False
+
+    def desk_route(self, src: Path, area: str) -> dict | None:
+        """File what a graduated seed made where it lives: work or play."""
+        if not self.auto_graduated_mode():
+            return None
+        if not self.desk_ready():
+            self.init_desk()
+        try:
+            dest = self.desk_dir(area) / src.name
+            shutil.copy2(src, dest)
+            self._desk_at = 0.0
+            return {"area": area, "name": dest.name}
+        except OSError as exc:
+            log(f"desk {self.id}: {exc}")
+            return None
+
+    def desk_view(self) -> dict:
+        """What is on the desk right now. Cached: this is a dashboard, not a
+        filesystem benchmark, and the desk changes only when the seed writes."""
+        if self._desk_at and now() - self._desk_at < 2.0:
+            return self._desk_cache
+        ready = self.desk_ready()
+        areas: dict[str, list] = {}
+        for area in DESK_AREAS:
+            entries = []
+            d = self.desk_dir(area)
+            if d.is_dir():
+                files = []
+                for f in d.iterdir():
+                    try:
+                        if f.is_file():
+                            files.append((f.stat().st_mtime, f))
+                    except OSError:
+                        continue
+                for mtime, f in sorted(files, key=lambda t: t[0], reverse=True)[:24]:
+                    suffix = f.suffix.lower()
+                    entries.append({
+                        "name": f.name, "bytes": int(f.stat().st_size),
+                        "modified": mtime, "kind": suffix.lstrip(".") or "file",
+                        "viewable": suffix in (".html", ".svg", ".txt", ".md", ".py"),
+                    })
+            areas[area] = entries
+        view = {"ready": ready,
+                "since": float((self.meta.get("desk") or {}).get("since", 0) or 0),
+                "areas": areas,
+                "count": sum(len(v) for v in areas.values()),
+                "path": str(self.desk_dir())}
+        self._desk_cache = view
+        self._desk_at = now()
+        return view
+
+    def desk_file(self, area: str, name: str) -> Path | None:
+        if area not in DESK_AREAS or not name or "/" in name or name.startswith("."):
+            return None
+        path = self.desk_dir(area) / name
+        try:
+            if path.is_file() and path.resolve().parent == self.desk_dir(area).resolve():
+                return path
+        except OSError:
+            return None
+        return None
+
+    # -- graduation -------------------------------------------------------
+    def device_mode(self) -> str:
+        mode = str(self.meta.get("device_mode", "auto") or "auto").lower()
+        return mode if mode in ("auto", "companion", "grow") else "auto"
+
+    def auto_graduated_mode(self) -> bool:
+        """Graduated, and not held back by an owner who asked for growth."""
+        if int(self.meta.get("params", 0)) < int(self.meta["xy_params"]):
+            return False
+        return self.device_mode() != "grow"
+
+    def set_device_mode(self, mode) -> dict:
+        want = str(mode or "auto").lower()
+        if want not in ("auto", "companion", "grow"):
+            want = "auto"
+        self.meta["device_mode"] = want
+        self.save()
+        return {"ok": True, "device_mode": want,
+                "auto_graduated_mode": self.auto_graduated_mode(),
+                "taper": round(self.synthetic_taper(), 3)}
+
+    def synthetic_taper(self) -> float:
+        """How much of the synthetic feed still runs, once graduated.
+
+        A companion does not stop reading; it stops being fed. The taper walks
+        from a quarter of the old feed down to a tenth over forty ticks, so the
+        shift is a settling, not a switch."""
+        if not self.auto_graduated_mode():
+            return 1.0
+        if not self._graduated_tick:
+            self._graduated_tick = max(1, self._tick)
+        age = max(0, self._tick - self._graduated_tick)
+        u = min(1.0, age / float(max(1, GRADUATE_TAPER_TICKS)))
+        return GRADUATE_TAPER_FROM + (GRADUATE_TAPER_TO - GRADUATE_TAPER_FROM) * u
+
+    def graduation_step(self, st: dict) -> None:
+        """Open the desk and start the taper the moment the seed graduates."""
+        if not self.auto_graduated_mode():
+            return
+        if not self.desk_ready():
+            self.init_desk()
+
     # -- actions ----------------------------------------------------------
     def status(self) -> dict:
         with self.lock:
@@ -1384,14 +1725,22 @@ class Seed:
         """Being addressed is reason enough to wake: a companion answers.
 
         A night that is cut short still consolidated; the remaining interval is
-        simply dropped, and the next tick resumes feeding from the fresh state."""
-        if self._sleep_until <= now():
-            return False
-        self._sleep_until = 0.0
-        self._awake_since = now()
-        BUS.emit(self.id, "wake", {"by": "companion", "passes": self._sleep_passes,
-                                   "gap_ms": round(self._sleep_gap_ms, 1)})
-        return True
+        simply dropped, and the next tick resumes feeding from the fresh state.
+        A digest is not cancelled, only held: the debt is still owed, and the
+        rhythm picks it up again a few seconds after the conversation ends."""
+        woke = False
+        if self._sleep_until > now():
+            self._sleep_until = 0.0
+            self._awake_since = now()
+            BUS.emit(self.id, "wake", {"by": "companion", "passes": self._sleep_passes,
+                                       "gap_ms": round(self._sleep_gap_ms, 1)})
+            woke = True
+        if self._digesting:
+            self._digest_resume_at = now() + DIGEST_CHAT_HOLD
+            BUS.emit(self.id, "digest", {"phase": "held", "by": "companion",
+                                         "held": DIGEST_CHAT_HOLD})
+            woke = True
+        return woke
 
     def chat(self, text: str) -> dict:
         self.wake_for_companion()
@@ -1517,9 +1866,12 @@ class Seed:
                 if inv:
                     r["invention"] = inv
             self.save()
+            # A night inside a digest is one round of many: the dashboard
+            # shows the phase, so it must not stack a toast per round.
             BUS.emit(self.id, "sleep", {"thought": r.get("reply", ""),
                                         "coined": r.get("coined_symbols", []),
-                                        "params": r.get("params", 0)})
+                                        "params": r.get("params", 0),
+                                        "quiet": bool(self._digesting)})
             return r
 
     def greet(self) -> dict:
@@ -1660,6 +2012,18 @@ class Seed:
                 code_name = f"{stamp}-invention.py"
                 (self.dir / "creations" / code_name).write_text(art["code"], encoding="utf-8")
                 entry["code_file"] = code_name
+            # A graduated seed keeps its own desk: the art it made goes to
+            # play, the code it wrote to work.
+            if self.auto_graduated_mode():
+                desk = {"work": [], "play": []}
+                routed = self.desk_route(self.dir / "creations" / name, "play")
+                if routed:
+                    desk["play"].append(routed["name"])
+                if entry.get("code_file"):
+                    routed = self.desk_route(self.dir / "creations" / entry["code_file"], "work")
+                    if routed:
+                        desk["work"].append(routed["name"])
+                entry["desk"] = desk
             self.meta.setdefault("creations", []).append(entry)
             self.meta["creations"] = self.meta["creations"][-40:]
             self.meta.setdefault("inventions", []).append(entry)
@@ -2379,7 +2743,26 @@ class Seed:
             self._tick += 1
             if self._tick % 4 == 0:
                 self.sync_proprio()
-            fed = self.feed_auto(docs if stage < 3 else max(1, docs // 4))
+            # Graduation opens the desk and starts the taper on its own, the
+            # moment the seed crosses XY: nothing here waits for a click.
+            self.graduation_step(st)
+            # The autonomic rhythm reads the debt the engine just measured. A
+            # digesting tick reads no corpus, but the room and the open web
+            # keep living: only feeding stops, and only until the debt is paid.
+            if self.digest_tick(st):
+                self.world_step(st)
+                if self._tick % 40 == 20:
+                    self._web_step_async(st)
+                if self._tick % 3 == 0:
+                    BUS.emit(self.id, "growth", self.snapshot(st))
+                return
+            if self.auto_graduated_mode():
+                # A companion is not fed; it reads what it is drawn to. The
+                # taper walks the synthetic feed down to a quiet trickle.
+                docs = max(1, int(round(docs * self.synthetic_taper())))
+            elif stage >= 3:
+                docs = max(1, docs // 4)
+            fed = self.feed_auto(docs)
             self._fed_last = int(fed.get("fed", 0) or 0)
             # Between passages the mind keeps moving on its own. One wave per
             # ten passages read, however wide the batch: at 10x a tick reads a
@@ -2424,6 +2807,9 @@ class Seed:
             # The living world keeps rolling in the background and the seed
             # hears one prosody contour now and then: both off the tick path.
             self.world_step(st)
+            # A granted ceiling lets a matured mind widen and narrow its own
+            # workspace. Without one, the floor is where it stays.
+            self.adapt_workspace(st)
 
     def _cortex_view(self, st: dict) -> dict:
         view = dict(st.get("cortex", {"awake": False}) or {"awake": False})
@@ -2571,6 +2957,16 @@ class Seed:
             "sensors": self.sensor_view(),
             "social": self.social_view(st.get("senses") or {}),
             "bond": self.bond_view(),
+            # The autonomic rhythm, the desk it keeps, and how much of the
+            # synthetic feed is still running now that it is a companion.
+            "digest": self.debt_view(st),
+            "desk": self.desk_view(),
+            "desk_ready": self.desk_ready(),
+            "device_mode": self.device_mode(),
+            "auto_graduated_mode": self.auto_graduated_mode(),
+            "synthetic_taper": round(self.synthetic_taper(), 3),
+            "max_ram_mb": self.max_ram_mb(),
+            "adaptive_ram": self.max_ram_mb() > RAM_FLOOR_MB,
             "invention": {
                 "level": self.invention_level(),
                 "level_name": invention.level_name(self.invention_level()),
@@ -2908,6 +3304,31 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._json(200, seed.world_region(m.group(1), int(query.get("limit", ["24"])[0])))
             return
+        m = re.fullmatch(r"/api/seeds/([0-9a-f]+)/desk(?:/([a-z]+)/([^/]+))?", path)
+        if m:
+            seed = MANAGER.get(m.group(1))
+            if not seed:
+                self._json(404, {"error": "no such seed"})
+                return
+            area, name = m.group(2), m.group(3)
+            if not area:
+                self._json(200, {"ok": True, "desk": seed.desk_view()})
+                return
+            path_file = seed.desk_file(area, unquote(name or ""))
+            if not path_file:
+                self._json(404, {"error": "no such file"})
+                return
+            suffix = path_file.suffix.lower()
+            ctype = MIME.get(suffix, "application/octet-stream")
+            extra = {"Cache-Control": "no-store"}
+            if suffix in (".html", ".svg"):
+                # The desk is the seed's own room: what it writes runs in a
+                # sandbox with no reach into the dashboard or the filesystem.
+                extra["Content-Security-Policy"] = (
+                    "default-src 'none'; style-src 'unsafe-inline'; "
+                    "script-src 'unsafe-inline'; img-src data: blob:; font-src data:")
+            self._send(200, path_file.read_bytes(), ctype, extra)
+            return
         m = re.fullmatch(r"/api/seeds/([0-9a-f]+)/(state|lexicon|events|export|creations)(?:/(.+))?", path)
         if not m:
             self._json(404, {"error": "not found"})
@@ -3036,7 +3457,8 @@ class Handler(BaseHTTPRequestHandler):
             r"rambudget|preset|upbringing|library|contemplate|web|"
             r"bond|invention|invent|organs/forge|organs/run|organs/trust|"
             r"sensors|audio|vision|vision_practice|voice|practice|bond_voice|speech|"
-            r"speech_frame|speech_stop|world|world_online|world_sim)",
+            r"speech_frame|speech_stop|world|world_online|world_sim|"
+            r"desk_mode|ram_ceiling)",
             path,
         )
         if not m:
@@ -3111,6 +3533,18 @@ class Handler(BaseHTTPRequestHandler):
             result = seed.set_ram(body.get("mb", DEFAULT_RAM_MB),
                                   auto=bool(body.get("auto")))
             BUS.emit(sid, "workspace", result)
+            self._json(200, result)
+            return
+        if action == "ram_ceiling":
+            # Permission, not a slider: 0 revokes it and the seed returns to
+            # the floor on its next adaptation.
+            result = seed.set_max_ram(body.get("mb", 0))
+            BUS.emit(sid, "workspace", result)
+            self._json(200, result)
+            return
+        if action == "desk_mode":
+            result = seed.set_device_mode(body.get("mode", "auto"))
+            BUS.emit(sid, "device", result)
             self._json(200, result)
             return
         if action == "preset":
@@ -3268,6 +3702,7 @@ class Handler(BaseHTTPRequestHandler):
             seed.refresh_scaffolding()
             seed._apply_config()
             seed.save()
+            seed.graduation_step(st)
             stage_now = int(seed.meta.get("stage", 0))
             BUS.emit(sid, "stage", {"stage": stage_now,
                                     "name": STAGE_META[stage_now][0],
@@ -3289,6 +3724,12 @@ class Handler(BaseHTTPRequestHandler):
             x = int(seed.meta["x_params"])
             z = int(seed.meta.get("z_params", DEFAULT_Z))
             result = seed.organs.forge(purpose, code, lex, params, x, z, seed.judge)
+            if result.get("ok"):
+                organ_file = (result.get("organ") or {}).get("file")
+                if organ_file:
+                    routed = seed.desk_route(seed.organs.dir / organ_file, "work")
+                    if routed:
+                        result["desk"] = routed
             seed.log_choice(
                 purpose or "organ",
                 bool(result.get("ok")),

@@ -358,6 +358,15 @@ header, live lexicon, the neurons and synapses in use) are pinned with
 **⇱ Auto-harvest free RAM** button — and is never on by default, so a phone
 that cannot spare the memory is never asked to.
 
+**Adaptive ceiling.** `POST /api/seeds/<id>/ram_ceiling` (`{"mb": 2048}`, `0`
+to revoke) grants *permission* rather than a setting: a graduated seed then
+scales its own workspace between the 120 MB floor and that ceiling on every
+tick, following what it is actually carrying — working-memory fill, episodic
+backlog, consolidation debt and night depth (`adapt_workspace`). A quiet
+companion hands the room back; a busy one takes more. With no ceiling granted
+(the default) it stays on the floor forever, which is what a phone wants, and
+the dashboard shows `off — floor only`.
+
 The seed reads from two sources:
 
 * the **authored corpora** in `data/womb/` and `data/pathway/` (184 hand-written
@@ -912,6 +921,58 @@ sleep; a `⏸` badge appears in the sidebar. Chat, the Mentalese lexicon,
 manual **Sleep & consolidate** and manual feeds keep working. **Resume growth**
 (`POST /api/seeds/<id>/resume`) continues immediately.
 
+### Self-digestion: the rhythm nobody winds
+
+A seed that reads faster than it consolidates is not learning more — it is only
+accumulating. SeedMind measures that backlog as **consolidation debt** and lets
+the seed digest itself, with no button and no schedule of its own:
+
+| Part | What it counts | Paid by |
+|------|----------------|---------|
+| episodic | surprising episodes never replayed | sleep replay |
+| rules | causal rules ripe but unnamed | symbol coinage |
+| cortex | nodes grown but never pruned | cortex sleep |
+| milestone | milestones crossed without a night to absorb them | the digest itself |
+
+The debt is computed from live state on every status read (`sm_consolidation_debt`
+in `core/seed_brain.c`) — never stored — so it can only fall when the work is
+actually done. The **threshold is the seed's own** (`sm_debt_threshold`): values
+it has settled into buy it patience, free energy running hot asks for a digest
+sooner, and a womb seed gets a little slack because it consolidates nightly
+anyway.
+
+A digest is a phase, not an instant. It reads nothing, replays twice, runs a
+full age-scaled night, and repeats until the debt is under 60% of the line and
+free energy is calm — or until six rounds have run. Crossing a milestone is debt
+too, taken the moment it is incurred, and absorbed exactly once (the engine
+remembers which ones it has paid). Talking to the seed **holds** the phase for
+three seconds rather than cancelling it: the debt is still owed, so the rhythm
+resumes when the conversation ends.
+
+The Living state card shows a **🧬 Digesting & consolidating…** badge, the debt
+against its threshold, and what the last digest paid down. `SEEDMIND_DIGEST_THRESHOLD`
+(a lab override) can only ask for the rhythm *sooner*; it can never make a seed
+more patient than it is.
+
+### Graduation: the companion desk and the taper
+
+At `XY` the seed stops being trained and starts living. Three things happen on
+their own, with nothing clicked:
+
+* **The desk opens.** `runtime/seeds/<id>/desk/{work,play}` is created the
+  moment it graduates. `work` holds what it builds (forged organs, the code
+  behind an invention), `play` holds what it made out of curiosity. Both are
+  served sandboxed (`GET /api/seeds/<id>/desk/<area>/<name>`, CSP
+  `default-src 'none'`), and the path guard refuses anything that walks out of
+  the two rooms.
+* **The synthetic feed tapers.** From a quarter of the old feed down to a tenth
+  over forty ticks: a companion is not fed, it reads what it is drawn to. The
+  taper never reaches zero, and never rises again.
+* **It chooses.** `device_mode` is `auto` (live as a companion), `companion`
+  (same, explicitly) or `grow` (an owner asking it to keep climbing, which
+  restores the full feed). `POST /api/seeds/<id>/desk_mode` switches between
+  them; the dashboard shows **Companion** / **Keep growing** on the desk card.
+
 ### Scaffolding
 
 `server/pathway.py` computes the filter level from growth progress:
@@ -1000,7 +1061,7 @@ Three views, all fed by one SSE stream:
 | GET | `/api/health` | server + core status |
 | GET | `/api/seeds` | list seeds |
 | POST | `/api/seeds` | create `{name}` |
-| GET | `/api/seeds/<id>/state` | full snapshot, including `sleep_pressure`, `sleeping`, `sleep_left`, `sleep_depth` (`?greet=1` for a spontaneous greeting) |
+| GET | `/api/seeds/<id>/state` | full snapshot, including `sleep_pressure`, `sleeping`, `sleep_left`, `sleep_depth`, `digest`, `desk`, `device_mode`, `synthetic_taper` (`?greet=1` for a spontaneous greeting) |
 | POST | `/api/seeds/<id>/chat` | `{text}` → reply + Mentalese trace |
 | POST | `/api/seeds/<id>/sleep` | consolidate, coin symbols, report `sleep_depth` |
 | POST | `/api/seeds/<id>/contemplate` | one quiet thought wave with no input |
@@ -1038,9 +1099,13 @@ Three views, all fed by one SSE stream:
 | POST | `/api/seeds/<id>/world_online` | `{online}` turn external sources on or off |
 | GET | `/api/seeds/<id>/lexicon` | Mentalese lexicon |
 | GET | `/api/seeds/<id>/creations` | creation gallery |
+| GET | `/api/seeds/<id>/desk` | the companion desk: `work` and `play` files |
+| GET | `/api/seeds/<id>/desk/<area>/<name>` | one desk file, sandboxed (CSP `default-src 'none'`) |
+| POST | `/api/seeds/<id>/desk_mode` | `{mode:"auto"\|"companion"\|"grow"}` — live as a companion or keep growing |
+| POST | `/api/seeds/<id>/ram_ceiling` | `{mb}` — optional ceiling the matured seed scales its own workspace inside (`0` revokes) |
 | GET | `/api/seeds/<id>/export` | portable `.zip` of the whole lived seed: brain, cortex, lexicon, bond, metadata, creations, library, organs |
 | POST | `/api/seeds/import` | raw `.zip` bytes (`application/zip`) or a `multipart/form-data` file upload → `{ok, seed}`; paths are relocated to this host |
-| GET | `/api/seeds/<id>/events` | SSE: growth, choice, sleep, stage, workspace, creation |
+| GET | `/api/seeds/<id>/events` | SSE: growth, choice, sleep, stage, workspace, creation, digest, desk, device |
 | GET | `/api/seeds/<id>/library` | nurture packs and their word counts |
 | POST | `/api/seeds/<id>/library` | add `{title, stage, text}` or `{remove: id}` |
 | POST | `/api/seeds/<id>/rambudget` | `{mb}` — resize the elastic workspace |
