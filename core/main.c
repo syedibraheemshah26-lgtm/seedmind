@@ -1411,6 +1411,15 @@ static void cmd_vision(sm_buf *sb, sm_brain *b, const char *line) {
         f.source = SM_SEEN_SCREEN;
     f.cells = json_get_floats(line, "cell", f.cell, SM_SEEN_MAX);
     json_get_floats(line, "edge", f.edge, SM_SEEN_MAX);
+    {
+        /* The grid the client drew. Absent, the count names it; a 4x3 frame
+         * sent to a 16x12 eye is upsampled by sm_see(). */
+        double cw = 0, ch = 0;
+        if (json_get_num(line, "cell_w", &cw) || json_get_num(line, "grid_w", &cw))
+            f.cell_w = (int)cw;
+        if (json_get_num(line, "cell_h", &ch) || json_get_num(line, "grid_h", &ch))
+            f.cell_h = (int)ch;
+    }
     sm_see(b, &f);
     {
         double trust = 0;

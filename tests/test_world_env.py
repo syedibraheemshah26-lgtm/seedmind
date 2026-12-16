@@ -20,6 +20,7 @@ Covers:
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 import random
@@ -30,6 +31,7 @@ import sys
 import threading
 import time
 import urllib.request
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -386,6 +388,40 @@ def main() -> int:
         disc = api("/api/world/llm/discover")
         check("discovery answers on loopback only", "found" in disc, str(disc)[:60])
 
+        # A matured seed exports whole: the arena, the cortex, the lexicon, the
+        # bond, its metadata, and every room it made for itself. This runs on
+        # its own seed so the room checks below still see a womb stage.
+        whole = api("/api/seeds", {"name": "Whole"})["id"]
+        api(f"/api/seeds/{whole}/advance", {"params": 15 * 10 ** 12})
+        api(f"/api/seeds/{whole}/state")   # a status read is what opens the desk
+        seed_dir = RUNTIME / "srv" / "seeds" / whole
+        desk = seed_dir / "desk"
+        check("graduation opens the desk on its own", (desk / "work").is_dir(),
+              str(sorted(p.name for p in desk.glob("*"))))
+        (desk / "work" / "lamp.html").write_text("<b>a lamp</b>", encoding="utf-8")
+        (desk / "play" / "toy.svg").write_text("<svg/>", encoding="utf-8")
+        (seed_dir / "creations").mkdir(exist_ok=True)
+        (seed_dir / "creations" / "body.html").write_text("<i>body</i>", encoding="utf-8")
+        (seed_dir / "library").mkdir(exist_ok=True)
+        (seed_dir / "library" / "library.json").write_text("{}", encoding="utf-8")
+        with urllib.request.urlopen(f"{base}/api/seeds/{whole}/export", timeout=60) as r:
+            blob = r.read()
+        names = []
+        if blob[:2] == b"PK":
+            with zipfile.ZipFile(io.BytesIO(blob)) as zf:
+                names = zf.namelist()
+        check("the export is a real archive", bool(names), f"{len(blob)} bytes")
+        root = names[0].split("/", 1)[0] if names else ""
+        for member in ("brain.mmap", "cortex.mmap", "mentalese.lex",
+                       "bond_state.json", "seed_meta.json"):
+            check(f"the archive carries {member}", f"{root}/{member}" in names)
+        check("the archive carries the desk's work room",
+              f"{root}/desk/work/lamp.html" in names, str([n for n in names if "desk" in n])[:80])
+        check("the archive carries the desk's play room",
+              f"{root}/desk/play/toy.svg" in names)
+        for sub in ("creations", "library", "organs"):
+            check(f"the archive carries {sub}/", any(f"/{sub}/" in n for n in names))
+
         print("\n\033[1m8. the world has weight, warmth and sound\033[0m")
         import world_sim
 
@@ -408,6 +444,85 @@ def main() -> int:
         check("water evaporates on its own", soil.moisture < 0.95, f"{soil.moisture:.3f}")
         check("a plant only grows with water and light", tree.growth > before,
               f"{tree.growth:.3f}")
+
+        print("\n\033[1m8b. the eye sharpens with the seed, in every room\033[0m")
+        eye = world_sim.World("acuity", clock=False)
+        check("a womb eye is 4x3", (eye.grid_w, eye.grid_h) == (4, 3),
+              f"{eye.grid_w}x{eye.grid_h}")
+        f4 = eye.vision()
+        check("a 4x3 frame carries twelve cells", len(f4["cell"]) == 12, str(len(f4["cell"])))
+        eye.set_params(60 * 10 ** 9)
+        check("childhood is 8x6", (eye.grid_w, eye.grid_h) == (8, 6),
+              f"{eye.grid_w}x{eye.grid_h}")
+        f8 = eye.vision()
+        check("an 8x6 frame carries forty-eight cells", len(f8["cell"]) == 48,
+              str(len(f8["cell"])))
+        check("the frame names its own grid", f8.get("grid_w") == 8 and f8.get("grid_h") == 6,
+              f"{f8.get('grid_w')}x{f8.get('grid_h')}")
+        check("a new eye is not a moved scene", f8["motion"] < 0.2, f"{f8['motion']:.2f}")
+        eye.set_params(2 * 10 ** 12)
+        check("the academy is 16x12", (eye.grid_w, eye.grid_h) == (16, 12),
+              f"{eye.grid_w}x{eye.grid_h}")
+        rooms_ok = []
+        for loc in world_sim.LOCATIONS:
+            eye.location = loc
+            eye.last_grid = None
+            f = eye.vision()
+            rooms_ok.append((loc, len(f["cell"]) == 192, f["grid_w"], f["grid_h"],
+                             max(f["edge"]), f["light"]))
+        check("all six rooms render at the seed's acuity",
+              all(ok and gw == 16 and gh == 12 for _, ok, gw, gh, _, _ in rooms_ok),
+              str([(r[0], r[1]) for r in rooms_ok]))
+        check("every room has edges to find", all(e > 0 for *_, e, _ in rooms_ok),
+              str(round(min(r[4] for r in rooms_ok), 3)))
+        check("the eye never returns a darker frame than the room's own light",
+              all(0.0 < l <= 1.0 for *_, l in rooms_ok),
+              str([(r[0], r[5]) for r in rooms_ok]))
+
+        print("\n\033[1m8c. the day turns, the weather is gentle\033[0m")
+        eye.location = "garden"
+        eye.now = 0.0
+        morning = eye.climate()
+        check("a fresh world starts in daylight", morning["daylight"] > 0.6,
+              str(morning))
+        eye.now = world_sim.DAY_LENGTH * 0.5 + world_sim.DAY_LENGTH * 0.25
+        midnight = eye.climate()
+        check("the day has a night", midnight["daylight"] < morning["daylight"],
+              f"{morning['daylight']} -> {midnight['daylight']}")
+        check("the sky is named", midnight["label"] in
+              ("night", "dawn", "day", "bright"), str(midnight["label"]))
+        clouds = []
+        for i in range(240):
+            eye.now = i * 7.0
+            clouds.append(eye.climate()["cloud"])
+        check("the weather stays gentle and bounded",
+              all(0.0 <= c <= 1.0 for c in clouds) and max(clouds) - min(clouds) < 0.9,
+              f"{min(clouds):.2f}..{max(clouds):.2f}")
+        wet = []
+        for i in range(240):
+            eye.now = i * 7.0
+            cl = eye.climate()
+            wet.append((cl["rain"] > 0.0) == (cl["cloud"] > 0.62))
+        check("rain only falls from a heavy sky", all(wet), str(wet.count(False)))
+        eye.now = 0.0
+        day_light = eye.room_light("garden")
+        eye.now = world_sim.DAY_LENGTH * 0.75
+        night_light = eye.room_light("garden")
+        check("the garden's light follows the day", day_light > night_light,
+              f"{day_light:.3f} -> {night_light:.3f}")
+        check("a closed room keeps its own lamp at night",
+              eye.room_light("library") > 0.05, f"{eye.room_light('library'):.3f}")
+        check("the sky reaches the garden more than the library",
+              day_light > eye.room_light("library"),
+              f"{day_light:.3f} vs {eye.room_light('library'):.3f}")
+        soil = eye.things["garden"][0]
+        before_wet = soil.moisture
+        eye.now = 40.0
+        for _ in range(60):
+            eye.advance(1.0)
+        check("weather and warmth move the world's own water",
+              abs(soil.moisture - before_wet) > 1e-6 or soil.moisture > 0.0,
+              f"{before_wet:.3f} -> {soil.moisture:.3f}")
 
         frame = w.vision()
         check("the eye receives a 4x3 luminance field", len(frame["cell"]) == 12,

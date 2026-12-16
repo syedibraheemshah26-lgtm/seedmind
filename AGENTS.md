@@ -581,19 +581,26 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   (the adaptive organ: region grid → `detail`, `contours`, `depth`, `rate`,
   Mentalese glyph). `sm_vision` is the old scene state; `sm_seen` (`b->seen`)
   is the new organ. Practice state lives in `b->seen`, not `b->vision`.
-* The browser sends a 4x3 grid of mean luminance plus per-region edge motion.
-  Never send pixels; the server clamps and truncates `cell`/`edge` to 16 values
-  each before they reach the core.
-* Capacity scaling is continuous and uncapped: `detail` blends in the
-  parameter count (`log2` of params vs the 50B cortex awakening), and the grid
-  is `2 + 2*detail` by `2 + 1*detail` cells, so `grid_w/grid_h/cells` are
-  read-outs, never stage flags. Do not add a stage gate or a ceiling to
-  `detail`, `depth`, `contours` or `rate`.
+* The browser sends a grid of mean luminance plus per-region edge motion.
+  Never send pixels. The server accepts up to `VISION_CELLS_MAX` (192) values
+  and forwards `cell_w`/`cell_h` when the client sends them.
+* **Acuity is discrete and mass-gated** (`sm_vision_acuity`): 4x3 below 50B,
+  8x6 from 50B, 16x12 from 1T. `sm_seen` holds the full 16x12 field
+  (`SM_SEEN_MAX` 192); every frame is resampled into the eye's own grid by
+  `sample_grid()` (bilinear, exact pass-through when the shapes agree). Keep
+  `world_sim.acuity_for()` and `sm_vision_acuity()` in lockstep — a test
+  asserts the same tiers on both sides.
+* `depth` is measured on the *source* grid, so a scene reads equally deep at
+  every acuity; `contours` is measured on the eye's own grid, so it rises with
+  acuity. Do not move `depth` back onto the resampled grid.
+* `detail`/`rate` are still continuous read-outs (`log2` of params vs the 50B
+  cortex awakening). Do not add a stage gate or a ceiling to `detail`, `depth`,
+  `contours` or `rate`.
 * `depth` is `sqrt(var) * 1.9 + 0.28 * edge_mean`, deliberately not clipped
   for ordinary layouts; a 2.6 scale saturated every busy frame at 1.0.
 * `sm_vision_practice()` needs `params >= SM_CORTEX_AWAKE_PARAMS` and an awake
-  cortex. It imagines 4x3 grids, coins one glyph per new form (12 forms), and
-  must never call `sm_vision_ingest()` with a face: the companion anchor
+  cortex. It imagines at the eye's own acuity, coins one glyph per new form
+  (12 forms), and must never call `sm_vision_ingest()` with a face: the companion anchor
   (`b->vision.known`) is not its business. The server tick practises every 5th
   tick only while `cam_active` is false, mirroring the mic gate.
 * Screen sharing is the same sense: `source: "screen"` sets `SM_SEEN_SCREEN`,

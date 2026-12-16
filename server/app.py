@@ -518,7 +518,10 @@ def human_params(n: int) -> str:
 
 # What travels in a portable seed archive, and what a seed owns on disk.
 ARCHIVE_ROOT_FILES = ("brain.mmap", "mentalese.lex", "bond_state.json", "seed_meta.json")
-ARCHIVE_DIRS = ("creations", "library", "organs")
+# The finest region grid the eye grows into: 16x12. Anything coarser is
+# upsampled by the engine, so an older client keeps working.
+VISION_CELLS_MAX = 192
+ARCHIVE_DIRS = ("creations", "library", "organs", "desk")
 # An import is streamed to disk, so this bounds the archive, not the RAM.
 IMPORT_MAX_BYTES = int(os.environ.get("SEEDMIND_IMPORT_MAX", str(4 * 1024**3)))
 # A path written on another device: POSIX absolute, a Windows drive, or ~.
@@ -1125,10 +1128,17 @@ class Seed:
         cells = payload.get("cell") or []
         edges = payload.get("edge") or []
         try:
-            cells = [max(0.0, min(1.0, float(v))) for v in list(cells)[:16]]
-            edges = [max(0.0, min(1.0, float(v))) for v in list(edges)[:16]]
+            cells = [max(0.0, min(1.0, float(v))) for v in list(cells)[:VISION_CELLS_MAX]]
+            edges = [max(0.0, min(1.0, float(v))) for v in list(edges)[:VISION_CELLS_MAX]]
         except (TypeError, ValueError):
             cells, edges = [], []
+        # The grid the client drew. Optional: the engine reads the shape from
+        # the count, and a 4x3 frame is upsampled into a 16x12 eye.
+        try:
+            cell_w = int(payload.get("cell_w") or payload.get("grid_w") or 0)
+            cell_h = int(payload.get("cell_h") or payload.get("grid_h") or 0)
+        except (TypeError, ValueError):
+            cell_w = cell_h = 0
         source = "screen" if str(payload.get("source", "")) == "screen" else "camera"
         with self.lock:
             self.start()
@@ -1145,6 +1155,8 @@ class Seed:
                 source=source,
                 cell=cells,
                 edge=edges,
+                cell_w=cell_w,
+                cell_h=cell_h,
             )  # type: ignore[union-attr]
             vision = r.get("vision", {})
             if vision.get("stranger") and not self._stranger_announced:
@@ -2342,6 +2354,7 @@ class Seed:
             return {}
         stage = int(self.meta.get("stage", 0))
         self.sim.stage = stage
+        self.sim.set_params(int(self.meta.get("params", 0)))
         frame = self.sim.vision()
         # A household face is a known face. Without this the seed reads the
         # people it lives beside as intruders and grows wary of its own room.
@@ -2349,7 +2362,8 @@ class Seed:
         self.core.call(cmd="vision", motion=frame["motion"], presence=frame["presence"],
                        salience=frame["salience"], source="camera", trust=known,
                        face=frame.get("face", 0),
-                       cell=frame["cell"], edge=frame["edge"])
+                       cell=frame["cell"], edge=frame["edge"],
+                       cell_w=frame.get("grid_w", 0), cell_h=frame.get("grid_h", 0))
         # The room tone is a steady state, not news: re-hearing the same hum
         # every step would keep the liquid state stirred for no information.
         # The ear samples the room now and then and listens to a person when
@@ -2391,6 +2405,7 @@ class Seed:
     def sim_view(self, st: dict | None = None) -> dict:
         stage = int(self.meta.get("stage", 0))
         self.sim.stage = stage
+        self.sim.set_params(int(self.meta.get("params", 0)))
         view = self.sim.view(stage)
         view["seen"] = dict(self._sim_seen)
         return view

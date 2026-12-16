@@ -694,7 +694,12 @@
   function renderSim(sim) {
     if (!sim) return;
     $("#sim-chip").textContent = sim.name || sim.location || "home";
-    $("#sim-blurb").textContent = `${sim.blurb || ""} · ${Math.round(sim.temp)}°C · light ${Math.round((sim.light || 0) * 100)}% · echo ${Math.round((sim.echo || 0) * 100)}%`;
+    const wx = sim.climate || {};
+    $("#sim-blurb").textContent = `${sim.blurb || ""} · ${Math.round(sim.temp)}°C`
+      + ` · light ${Math.round((sim.light || 0) * 100)}%`
+      + (wx.label ? ` · ${wx.label}` : "")
+      + (wx.rain > 0.05 ? ` · rain ${Math.round(wx.rain * 100)}%` : "")
+      + ` · echo ${Math.round((sim.echo || 0) * 100)}%`;
 
     const rooms = $("#sim-rooms");
     const key = (sim.locations || []).map((r) => [r.id, r.unlocked, r.current]).flat();
@@ -738,30 +743,40 @@
       }
     }
 
+    // The eye draws at whatever acuity the seed has grown into: 4x3 in the
+    // womb, 8x6 in childhood, 16x12 from the academy on. The grid comes from
+    // the server, never from a constant here.
     const eyes = $("#sim-eyes");
     const v = sim.vision || {};
-    if (eyes && (v.cell || []).length === 12) {
+    const gw = Math.max(1, Number(v.grid_w || (sim.acuity || {}).grid_w || 4));
+    const gh = Math.max(1, Number(v.grid_h || (sim.acuity || {}).grid_h || 3));
+    const n = gw * gh;
+    if (eyes && (v.cell || []).length >= n) {
+      const label = $("#sim-eyes-label");
+      if (label) label.textContent = `eyes · ${gw}×${gh} luminance`;
       const g = eyes.getContext("2d");
-      const cw = eyes.width / 4;
-      const ch = eyes.height / 3;
+      const cw = eyes.width / gw;
+      const ch = eyes.height / gh;
       g.fillStyle = "#05070b";
       g.fillRect(0, 0, eyes.width, eyes.height);
-      for (let i = 0; i < 12; i++) {
+      for (let i = 0; i < n; i++) {
         const lum = Math.max(0, Math.min(1, v.cell[i] || 0));
         const edge = Math.max(0, Math.min(1, (v.edge || [])[i] || 0));
-        const x = (i % 4) * cw;
-        const y = Math.floor(i / 4) * ch;
+        const x = (i % gw) * cw;
+        const y = Math.floor(i / gw) * ch;
         const shade = Math.round(18 + lum * 210);
         g.fillStyle = `rgb(${shade},${Math.round(shade * 0.96)},${Math.round(shade * 0.84)})`;
-        g.fillRect(x + 1, y + 1, cw - 2, ch - 2);
+        g.fillRect(x + 0.5, y + 0.5, cw - 1, ch - 1);
         if (edge > 0.05) {
           g.strokeStyle = `rgba(120,220,255,${Math.min(0.85, edge)})`;
           g.lineWidth = 1;
-          g.strokeRect(x + 1.5, y + 1.5, cw - 3, ch - 3);
+          g.strokeRect(x + 0.5, y + 0.5, cw - 1, ch - 1);
         }
       }
+      const cl = v.climate || sim.climate || {};
       $("#sim-eyes-note").textContent =
-        `motion ${Math.round((v.motion || 0) * 100)}% · salience ${Math.round((v.salience || 0) * 100)}%`;
+        `motion ${Math.round((v.motion || 0) * 100)}% · salience ${Math.round((v.salience || 0) * 100)}%`
+        + (cl.label ? ` · ${cl.label}` : "");
     }
 
     const ears = $("#sim-ears");

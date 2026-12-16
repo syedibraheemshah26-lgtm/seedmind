@@ -45,7 +45,9 @@ enum { SM_VALUE_CURIOSITY = 0, SM_VALUE_HONESTY, SM_VALUE_EMPATHY, SM_VALUE_CREA
 #define SM_ARENA_MAX (64u * 1024u * 1024u)
 
 #define SM_MAGIC 0x53454544u /* "SEED" */
-#define SM_VERSION 19u
+/* v20 grew the visual region grid from 16 cells to 16x12: the arena layout
+ * changed, so a v19 brain.mmap is recreated rather than misread. */
+#define SM_VERSION 20u
 
 /* Milestones that leave a debt behind: crossing one asks for a consolidation,
  * it is not a badge. The bits live in sm_meta.flags, which nothing else uses,
@@ -501,7 +503,11 @@ typedef struct {
  * A frame is a handful of measurements plus a coarse luminance/edge grid.
  * Nothing here is a picture: the client reduces what it sees before anything
  * leaves the browser, and the engine never stores an image. */
-#define SM_SEEN_MAX 16
+/* The eye's own finest grid: 16x12. Acuity is a read-out of mass, so a womb
+ * seed samples 4x3 of these cells, a child 8x6, and an adult all 192. */
+#define SM_SEEN_COLS 16u
+#define SM_SEEN_ROWS 12u
+#define SM_SEEN_MAX ((int)(SM_SEEN_COLS * SM_SEEN_ROWS))
 #define SM_SEEN_CAMERA 0u
 #define SM_SEEN_SCREEN 1u
 #define SM_SEEN_PRACTICE 2u
@@ -514,6 +520,8 @@ typedef struct {
     float dy;
     uint64_t face;                /* 48-bit face-region hash, 0 when absent */
     int cells;                    /* region cells supplied, 0..SM_SEEN_MAX */
+    int cell_w;                   /* grid the client drew, 0 = infer from cells */
+    int cell_h;
     float cell[SM_SEEN_MAX];      /* per-region luminance 0..1 */
     float edge[SM_SEEN_MAX];      /* per-region contour energy 0..1 */
     int form;                     /* imagined shape id, -1 for a real frame */
@@ -1150,6 +1158,7 @@ int sm_pron_lexicon_size(void);
 int sm_voice_ipa(sm_brain *b, const char *text, char *out, int cap);
 uint64_t sm_audio_timbre(const sm_brain *b);
 int sm_audio_synthesize(sm_brain *b, const char *text, int16_t *out, int max_samples, int *rate);
+void sm_vision_acuity(uint64_t params, uint32_t *w, uint32_t *h);
 void sm_vision_ingest(sm_brain *b, float motion, float presence, float salience, float dx,
                       float dy, uint64_t face);
 /* The single perceptual entry point: camera, screen or imagination all arrive

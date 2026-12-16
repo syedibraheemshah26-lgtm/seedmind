@@ -74,11 +74,95 @@ static float adapt_detail(const sm_brain *b, const sm_frame *f) {
     return clamp01(0.34f * capacity_detail(b) + 0.42f * cue + 0.24f * clamp01(b->meta.curiosity));
 }
 
-/* A grown, attentive seed samples a 4x3 region grid; a young one starts at
- * 2x2 and widens as detail rises. Never a cap, only a read-out. */
-static void adapt_grid(float detail, uint32_t *w, uint32_t *h) {
-    *w = 2u + (uint32_t)(detail * 2.99f);
-    *h = 2u + (uint32_t)(detail * 1.99f);
+/* Visual acuity is a read-out of mass, not a permission: the region grid the
+ * eye samples widens as the seed grows, and nothing has to be unlocked.
+ *
+ *   4x3   (12 cells)  womb, before the cortex wakes
+ *   8x6   (48 cells)  childhood, silhouettes and movement
+ *   16x12 (192 cells) academy and after, edges and contour detail
+ */
+void sm_vision_acuity(uint64_t params, uint32_t *w, uint32_t *h) {
+    if (params >= 1000000000000ull) {       /* 1T */
+        *w = 16u;
+        *h = 12u;
+    } else if (params >= 50000000000ull) {  /* 50B */
+        *w = 8u;
+        *h = 6u;
+    } else {
+        *w = 4u;
+        *h = 3u;
+    }
+}
+
+/* Where a frame's grid came from. A client that still sends 4x3 to a 16x12
+ * eye is understood: the count alone names the layout it was drawn at. */
+static void source_dims(const sm_frame *f, int *sw, int *sh) {
+    int n = f->cells;
+    if (n < 0) n = 0;
+    if (n > SM_SEEN_MAX) n = SM_SEEN_MAX;
+    if (f->cell_w > 0 && f->cell_h > 0 && f->cell_w * f->cell_h >= n) {
+        *sw = f->cell_w;
+        *sh = f->cell_h;
+        return;
+    }
+    if (n == 0) { *sw = 0; *sh = 0; return; }
+    if (n == 12) { *sw = 4; *sh = 3; return; }
+    if (n == 48) { *sw = 8; *sh = 6; return; }
+    if (n == SM_SEEN_MAX) { *sw = (int)SM_SEEN_COLS; *sh = (int)SM_SEEN_ROWS; return; }
+    *sw = (int)ceilf(sqrtf((float)n));
+    *sh = (n + *sw - 1) / *sw;
+}
+
+/* One sample of a source grid at a continuous coordinate, bilinear and
+ * clamped at the edges. When the source and the eye agree this is an exact
+ * pass-through; when a 4x3 frame meets a 16x12 eye it is a clean upsample. */
+static float sample_grid(const float *src, int sw, int sh, float fx, float fy) {
+    int x0, y0, x1, y1;
+    float tx, ty, a, b, c, d, top, bot;
+    if (sw <= 0 || sh <= 0) return 0.0f;
+    if (fx < 0.0f) fx = 0.0f;
+    if (fy < 0.0f) fy = 0.0f;
+    if (fx > (float)(sw - 1)) fx = (float)(sw - 1);
+    if (fy > (float)(sh - 1)) fy = (float)(sh - 1);
+    x0 = (int)fx;
+    y0 = (int)fy;
+    x1 = x0 + 1 < sw ? x0 + 1 : x0;
+    y1 = y0 + 1 < sh ? y0 + 1 : y0;
+    tx = fx - (float)x0;
+    ty = fy - (float)y0;
+    a = src[y0 * sw + x0];
+    b = src[y0 * sw + x1];
+    c = src[y1 * sw + x0];
+    d = src[y1 * sw + x1];
+    top = a + (b - a) * tx;
+    bot = c + (d - c) * tx;
+    return top + (bot - top) * ty;
+}
+
+/* A 16-nibble layout signature at any acuity: the grid is pooled into 4x4
+ * first, so the same scene reads the same at 4x3 and at 16x12. */
+static uint64_t layout_hash(const sm_seen *s) {
+    uint64_t h = 0;
+    int py, px;
+    for (py = 0; py < 4; py++) {
+        int y0 = py * (int)s->grid_h / 4, y1 = (py + 1) * (int)s->grid_h / 4;
+        if (y1 <= y0) y1 = y0 + 1;
+        if (y1 > (int)s->grid_h) y1 = (int)s->grid_h;
+        for (px = 0; px < 4; px++) {
+            int x0 = px * (int)s->grid_w / 4, x1 = (px + 1) * (int)s->grid_w / 4;
+            float sum = 0.0f;
+            int gx, gy, n = 0;
+            if (x1 <= x0) x1 = x0 + 1;
+            if (x1 > (int)s->grid_w) x1 = (int)s->grid_w;
+            for (gy = y0; gy < y1; gy++)
+                for (gx = x0; gx < x1; gx++) {
+                    sum += s->cell[gy * (int)s->grid_w + gx];
+                    n++;
+                }
+            h = (h << 4) | (uint64_t)((int)((n ? sum / (float)n : 0.0f) * 15.0f) & 15);
+        }
+    }
+    return h;
 }
 
 /* How different two layouts are, nibble by nibble (16 regions at most). */
@@ -156,17 +240,15 @@ void sm_see(sm_brain *b, const sm_frame *f) {
     float detail, mean = 0.0f, var = 0.0f, depth, novelty, edge_mean = 0.0f;
     uint64_t pattern = 0;
     uint32_t gw, gh;
-    int cells, i, contours = 0, glyph_id = 0;
+    int sw = 0, sh = 0, cells, src_n, i, contours = 0, glyph_id = 0;
 
     if (!b || !f) return;
     s = &b->seen;
     detail = adapt_detail(b, f);
-    adapt_grid(detail, &gw, &gh);
+    sm_vision_acuity(b->meta.params, &gw, &gh);
+    source_dims(f, &sw, &sh);
 
-    cells = f->cells;
-    if (cells < 0) cells = 0;
-    if (cells > SM_SEEN_MAX) cells = SM_SEEN_MAX;
-    if (cells > (int)(gw * gh)) cells = (int)(gw * gh);
+    cells = (int)(gw * gh);
 
     /* A camera or a screen also feeds the social/face organ. Imagination does
      * not: a synthesised shape must never become, or erode, the companion's
@@ -174,24 +256,39 @@ void sm_see(sm_brain *b, const sm_frame *f) {
     if (f->source != SM_SEEN_PRACTICE)
         sm_vision_ingest(b, f->motion, f->presence, f->salience, f->dx, f->dy, f->face);
 
+    /* Every frame is read at the eye's own acuity. A smaller grid is
+     * upsampled into it, a larger one is sampled down, so the client never
+     * has to know what the seed has grown into. */
     for (i = 0; i < cells; i++) {
-        s->cell[i] = clamp01(f->cell[i]);
-        s->edge[i] = clamp01(f->edge[i]);
-        mean += s->cell[i];
-        edge_mean += s->edge[i];
+        if (sw <= 0 || sh <= 0) {
+            s->cell[i] = 0.0f;
+            s->edge[i] = 0.0f;
+        } else {
+            float fx = ((float)(i % (int)gw) + 0.5f) * (float)sw / (float)gw - 0.5f;
+            float fy = ((float)(i / (int)gw) + 0.5f) * (float)sh / (float)gh - 0.5f;
+            s->cell[i] = clamp01(sample_grid(f->cell, sw, sh, fx, fy));
+            s->edge[i] = clamp01(sample_grid(f->edge, sw, sh, fx, fy));
+        }
     }
-    if (cells > 0) {
-        mean /= (float)cells;
-        edge_mean /= (float)cells;
+    /* Depth reads the scene's own spread, at whatever resolution it was drawn
+     * at: a room is equally deep whether the eye samples it twelve times or
+     * a hundred and ninety-two. Contours below are read at the eye's own
+     * acuity instead, so a grown seed genuinely finds more of them. */
+    src_n = sw > 0 && sh > 0 ? sw * sh : 0;
+    if (src_n > f->cells) src_n = f->cells;
+    for (i = 0; i < src_n; i++) {
+        mean += clamp01(f->cell[i]);
+        edge_mean += clamp01(f->edge[i]);
     }
-    for (i = 0; i < cells; i++) {
-        float d = s->cell[i] - mean;
+    if (src_n > 0) {
+        mean /= (float)src_n;
+        edge_mean /= (float)src_n;
+    }
+    for (i = 0; i < src_n; i++) {
+        float d = clamp01(f->cell[i]) - mean;
         var += d * d;
     }
-    if (cells > 1) var /= (float)(cells - 1);
-    /* Depth is read from how much the regions disagree, plus how much edge
-     * energy the layout carries: a flat wall reads shallow, a busy desktop
-     * with layered windows reads deep. */
+    if (src_n > 1) var /= (float)(src_n - 1);
     /* Spread of the regions plus how sharply they differ: a flat wall reads
      * shallow, a window beside a page reads deep. Scaled to use the range
      * instead of clipping at 1 for every busy frame. */
@@ -208,15 +305,14 @@ void sm_see(sm_brain *b, const sm_frame *f) {
         if (s->edge[i] > 0.30f) contours++;
     }
 
-    for (i = 0; i < cells && i < 16; i++)
-        pattern = (pattern << 4) | (uint64_t)((int)(s->cell[i] * 15.0f) & 15);
+    s->grid_w = gw;
+    s->grid_h = gh;
+    pattern = layout_hash(s);
     novelty = pattern_novelty(pattern, s->pattern);
     if (novelty > 0.20f) s->pattern = pattern;
 
     s->detail = detail;
     s->cells = (uint32_t)cells;
-    s->grid_w = gw;
-    s->grid_h = gh;
     s->depth = depth;
     s->novelty = novelty;
     s->rate = 2.0f + 26.0f * detail;
@@ -265,7 +361,8 @@ void sm_vision_practice(sm_brain *b) {
     struct timespec t0, t1;
     uint32_t seed;
     float phase;
-    int form, i, gw = 4, gh = 3, cells;
+    int form, i, cells;
+    uint32_t gw = 4, gh = 3;
 
     if (!b) return;
     /* The visual cortex is the thing being grown: it must be awake. */
@@ -279,19 +376,24 @@ void sm_vision_practice(sm_brain *b) {
     form = (int)(seed % 12u);
     phase = (float)(b->meta.ticks % 1024u) * 0.0613f + (float)(seed % 97u) * 0.011f;
 
-    cells = gw * gh;
+    /* It imagines at the acuity it has grown into, so practice sharpens the
+     * same eye the world comes through. */
+    sm_vision_acuity(b->meta.params, &gw, &gh);
+    cells = (int)(gw * gh);
     f.cells = cells;
+    f.cell_w = (int)gw;
+    f.cell_h = (int)gh;
     for (i = 0; i < cells; i++) {
-        float u = ((float)(i % gw) + 0.5f) / (float)gw * 2.0f - 1.0f;
-        float v = ((float)(i / gw) + 0.5f) / (float)gh * 2.0f - 1.0f;
+        float u = ((float)(i % (int)gw) + 0.5f) / (float)gw * 2.0f - 1.0f;
+        float v = ((float)(i / (int)gw) + 0.5f) / (float)gh * 2.0f - 1.0f;
         int inside = shape_inside(form, u, v);
         f.cell[i] = inside ? 0.78f + 0.16f * (float)((seed >> (i % 16)) & 1u) : 0.10f;
     }
     for (i = 0; i < cells; i++) {
-        int gx = i % gw, gy = i / gw;
+        int gx = i % (int)gw, gy = i / (int)gw;
         float e = 0.0f;
-        if (gx + 1 < gw) e = fmaxf(e, fabsf(f.cell[i] - f.cell[i + 1]));
-        if (gy + 1 < gh) e = fmaxf(e, fabsf(f.cell[i] - f.cell[i + gw]));
+        if (gx + 1 < (int)gw) e = fmaxf(e, fabsf(f.cell[i] - f.cell[i + 1]));
+        if (gy + 1 < (int)gh) e = fmaxf(e, fabsf(f.cell[i] - f.cell[i + (int)gw]));
         f.edge[i] = e;
     }
     f.motion = 0.22f + 0.18f * fabsf(sinf(phase));

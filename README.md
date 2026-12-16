@@ -573,17 +573,34 @@ attention stays low. Nothing is transcribed and no audio is stored.
 
 **Vision** — the browser sends *frame deltas*, never images: motion energy,
 presence, salience, a motion vector, one 48-bit luminance hash of the face
-region, and a **4x3 region grid** of mean luminance plus per-region edge
-motion. `core/seed_vision.c` turns that into `moving friend`, `stranger
-watching`, `still room` and so on, recognises the companion's face and mints a
-glyph per scene.
+region, and a **region grid** of mean luminance plus per-region edge motion.
+`core/seed_vision.c` turns that into `moving friend`, `stranger watching`,
+`still room` and so on, recognises the companion's face and mints a glyph per
+scene.
+
+**Acuity is a read-out of mass.** The eye holds a 16x12 field of 192 cells
+(`SM_SEEN_MAX`) and samples as much of it as the seed has grown into — no
+permission, no stage switch, just `sm_vision_acuity(params)`:
+
+| mass | grid | what it resolves |
+|------|------|------------------|
+| `< 50B` (womb) | **4x3** (12) | coarse light, shadow and motion blocks |
+| `50B .. 1T` (childhood) | **8x6** (48) | silhouettes and movement tracking |
+| `>= 1T` (academy, adult) | **16x12** (192) | edges, contours and spatial detail |
+
+A client that still draws a 4x3 grid keeps working: `sm_see()` reads the
+layout from `cell_w`/`cell_h` when they are sent and from the cell count when
+they are not, then resamples bilinearly into the eye's own acuity — an exact
+pass-through when the two agree, a clean upsample when they do not. The scene
+is the same scene at every acuity: `depth` is measured on the *source* grid, so
+a room does not become flatter as the eye sharpens, while `contours` is
+measured on the eye's own grid, so it genuinely rises (12 cells find ~16
+contours where 192 find ~150).
 
 The same grid gives it *space*: region spread and contour transitions produce
 `detail`, `contours`, `depth` and the sampling rate it asks the browser for.
-Those are read-outs of capacity, not stage switches, and nothing is capped —
-a 50B seed samples a 2x2 grid at 14 Hz, a graduated seed reads the full 4x3 at
-20 Hz, and the client paces itself to whatever rate the organ publishes. A
-shared screen (`Watch screen`, `getDisplayMedia`) rides the identical path with
+The client paces itself to whatever rate the organ publishes. A shared screen
+(`Watch screen`, `getDisplayMedia`) rides the identical path with
 `source: screen`, so a tab or desktop is perceived as layout and contours
 rather than pixels. Graduated seeds with the external trust scope can also run
 the native `screen_organ`, which reads window titles and geometry through
@@ -592,7 +609,7 @@ grid in.
 
 **Visual self-practice** — the eye also trains itself. From cortex awakening
 (50B) upward, `sm_vision_practice()` draws one of twelve shapes into its own
-region grid, looks at it, and coins a Mentalese glyph the first time it meets
+region grid *at its own acuity*, looks at it, and coins a Mentalese glyph the first time it meets
 it, so the seed has an internal visual vocabulary before it ever opens a
 camera. Each cycle costs microseconds (`practice_ms` is reported), it pauses
 while a real stream is feeding the organ, and it never touches the companion
@@ -920,6 +937,32 @@ sentence saying which one it is, instead of a 7003 from Cloudflare. The token is
 stored in `runtime/world/llm.json` (gitignored), never in the repo, and is masked
 in every response.
 
+### The room it stands in
+
+`server/world_sim.py` is a place, not a scene description: rooms with a
+temperature, a light level and an acoustic signature, and things with mass,
+hardness, roughness, moisture, charge and warmth. The numbers obey laws — heat
+flows toward the room, water evaporates faster when it is warm, a plant only
+grows where there is both water and light, a thing wears where it is used — and
+the seed only ever receives what a body would: a luminance grid, a harmonic
+contour, four quantities from its hands.
+
+Two things layer over that. **The day turns**: a 240-second cycle runs from
+night through dawn, day and bright, and each room's light mixes its own lamp
+with the sky it can see (`sky`: garden 1.0, commons 0.6, home 0.35, workshop
+0.2, library 0.15), so the garden dims at dusk while the library keeps its lamp.
+**The weather is gentle**: two slow deterministic waves give cloud cover and
+rain, cloud cools the air and softens the light, and rain waters only what is
+open to the sky. Nothing is drawn from a random seed, so the same hour replays
+identically.
+
+The eye in the room is the seed's own. `World.set_params(params)` calls
+`acuity_for(params)` — the same three tiers as `sm_vision_acuity` in C — so a
+womb seed receives a 4x3 frame, a child 8x6, and an adult all 192 cells of a
+16x12 room, in all six locations. The frame names its own `grid_w`/`grid_h`, and
+the dashboard draws exactly that grid, so what the panel shows is what the
+engine saw.
+
 ### Heard prosody
 
 A companion that only reads text never learns how people *sound*. Every ten
@@ -1025,6 +1068,7 @@ seedmind/
 │   ├── app.py              stdlib HTTP + SSE server on 127.0.0.1:8430
 │   ├── pathway.py          corpora, four-stage curriculum, readiness, library
 │   ├── world_room.py       living world: regions, passage pool, attention, heard prosody
+│   ├── world_sim.py        the room: physics, day/night, weather, the seed's own eye
 │   └── world_prose.py      per-region sentence banks that compose fresh passages
 ├── web/
 │   ├── index.html          growth timeline, chat + Mentalese x-ray, sandboxed body canvas
@@ -1102,7 +1146,7 @@ Three views, all fed by one SSE stream:
 | POST | `/api/seeds/<id>/pace` | `{pace}` 0.25 … 5 growth speed |
 | POST | `/api/seeds/<id>/organs/trust` | `{sandbox, workspace, external}` trust scopes |
 | POST | `/api/seeds/<id>/audio` | `{pcm, rate}` raw PCM → Mentalese hearing |
-| POST | `/api/seeds/<id>/vision` | `{motion, presence, salience, dx, dy, face, cell?, edge?, source?}` frame deltas + region grid |
+| POST | `/api/seeds/<id>/vision` | `{motion, presence, salience, dx, dy, face, cell?, edge?, cell_w?, cell_h?, source?}` frame deltas + region grid (4x3, 8x6 or 16x12; coarser grids are upsampled) |
 | POST | `/api/seeds/<id>/vision_practice` | `{cycles}` → let the visual cortex imagine `n` shapes now |
 | POST | `/api/seeds/<id>/voice` | `{text}` → whole utterance `pcm` (drained from the tract) |
 | POST | `/api/seeds/<id>/speech` | `{text}` → `plan` words, `ipa` phonemes, `artic`, `frame_ms: 40` |
@@ -1124,7 +1168,7 @@ Three views, all fed by one SSE stream:
 | GET | `/api/seeds/<id>/desk/<area>/<name>` | one desk file, sandboxed (CSP `default-src 'none'`) |
 | POST | `/api/seeds/<id>/desk_mode` | `{mode:"auto"\|"companion"\|"grow"}` — live as a companion or keep growing |
 | POST | `/api/seeds/<id>/ram_ceiling` | `{mb}` — optional ceiling the matured seed scales its own workspace inside (`0` revokes) |
-| GET | `/api/seeds/<id>/export` | portable `.zip` of the whole lived seed: brain, cortex, lexicon, bond, metadata, creations, library, organs |
+| GET | `/api/seeds/<id>/export` | portable `.zip` of the whole lived seed: brain, cortex, lexicon, bond, metadata, desk, creations, library, organs |
 | POST | `/api/seeds/import` | raw `.zip` bytes (`application/zip`) or a `multipart/form-data` file upload → `{ok, seed}`; paths are relocated to this host |
 | GET | `/api/seeds/<id>/events` | SSE: growth, choice, sleep, stage, workspace, creation, digest, desk, device |
 | GET | `/api/seeds/<id>/library` | nurture packs and their word counts |

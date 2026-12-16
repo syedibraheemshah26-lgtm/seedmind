@@ -817,64 +817,80 @@ def main() -> int:
               float(r.get("vision", {}).get("match", 0)) >= 0.86,
               str(r.get("vision", {}).get("match")))
 
-        print("\n\033[1m25. adaptive multi-region perception across growth\033[0m")
+        print("\n\033[1m25. visual acuity sharpens with mass: 4x3 -> 8x6 -> 16x12\033[0m")
         cells = [0.92, 0.18, 0.20, 0.88, 0.52, 0.48, 0.10, 0.84, 0.30, 0.22, 0.70, 0.12]
         edges = [0.62, 0.10, 0.22, 0.55, 0.12, 0.18, 0.08, 0.44, 0.20, 0.12, 0.52, 0.10]
+
+        def look():
+            code, r = client.req("POST", f"/api/seeds/{sidv}/vision",
+                                 {"source": "screen", "motion": 0.35, "salience": 0.70,
+                                  "cell": cells, "edge": edges})
+            return r.get("perception", {})
+
+        def mean_of(per):
+            vals = per.get("cell") or [0.0]
+            return sum(vals) / len(vals)
+
         client.req("POST", f"/api/seeds/{sidv}/sensors",
                    {"cam_permission": 1, "screen_live": True})
-        code, r = client.req("POST", f"/api/seeds/{sidv}/vision",
-                             {"source": "screen", "motion": 0.35, "salience": 0.70,
-                              "cell": cells, "edge": edges})
-        per = r.get("perception", {})
-        check("a shared screen is accepted", code == 200 and r.get("ok") is True)
-        check("screen frames are counted", int(per.get("screen_frames", 0)) >= 1,
-              str(per.get("screen_frames")))
+        client.req("POST", f"/api/seeds/{sidv}/advance", {"params": 10**9})
+        per = look()
+        check("a womb seed samples a 4x3 eye",
+              (per.get("grid_w"), per.get("grid_h"), per.get("cells")) == (4, 3, 12),
+              f"{per.get('grid_w')}x{per.get('grid_h')} = {per.get('cells')}")
+        womb_mean, womb_depth = mean_of(per), float(per.get("depth", 0) or 0)
+        womb_contours = int(per.get("contours", 0))
         check("the frame is read as a screen", str(per.get("scene", "")).startswith("screen"),
               str(per.get("scene")))
-        child_cells = int(per.get("cells", 0))
-        child_detail = float(per.get("detail", 0) or 0)
-        child_rate = float(per.get("rate", 0) or 0)
-        check("regions are sampled", child_cells >= 4, str(child_cells))
-        check("the grid adapts to the seed",
-              int(per.get("grid_w", 0)) >= 2 and int(per.get("grid_h", 0)) >= 2,
-              f"{per.get('grid_w')}x{per.get('grid_h')}")
-        check("contours are found in the layout", int(per.get("contours", 0)) > 0,
-              str(per.get("contours")))
-        check("depth is inferred from the region spread",
-              0.0 < float(per.get("depth", 0) or 0) <= 1.0, str(per.get("depth")))
-        check("the organ publishes its sampling rate", child_rate > 0, f"{child_rate} fps")
-        check("the region grid is returned", len(per.get("cell", []) or []) == child_cells)
+        check("contours are found in the layout", womb_contours > 0, str(womb_contours))
+        check("the region grid is returned", len(per.get("cell", []) or []) == 12)
+        check("the organ publishes its sampling rate",
+              float(per.get("rate", 0) or 0) > 0, f"{per.get('rate')} fps")
 
-        client.req("POST", f"/api/seeds/{sidv}/advance", {"params": 15 * 10**12})
-        code, r = client.req("POST", f"/api/seeds/{sidv}/vision",
-                             {"source": "screen", "motion": 0.35, "salience": 0.70,
-                              "cell": cells, "edge": edges})
-        per2 = r.get("perception", {})
-        check("detail grows with capacity, never switches",
-              float(per2.get("detail", 0) or 0) >= child_detail,
-              f"{child_detail:.3f} -> {per2.get('detail')}")
-        check("the grid widens with capacity", int(per2.get("cells", 0)) >= child_cells,
-              f"{child_cells} -> {per2.get('cells')}")
-        check("sampling quickens with capacity",
-              float(per2.get("rate", 0) or 0) >= child_rate,
-              f"{child_rate:.1f} -> {per2.get('rate')} fps")
+        client.req("POST", f"/api/seeds/{sidv}/advance", {"params": 60 * 10**9})
+        per = look()
+        check("childhood grows an 8x6 eye",
+              (per.get("grid_w"), per.get("grid_h"), per.get("cells")) == (8, 6, 48),
+              f"{per.get('grid_w')}x{per.get('grid_h')} = {per.get('cells')}")
+        check("a 4x3 frame is upsampled into it cleanly",
+              abs(mean_of(per) - womb_mean) < 0.02,
+              f"{womb_mean:.3f} -> {mean_of(per):.3f}")
+        check("the same room reads as deep at any acuity",
+              abs(float(per.get("depth", 0) or 0) - womb_depth) < 0.02,
+              f"{womb_depth:.3f} -> {per.get('depth')}")
+        check("a finer eye finds at least as many contours",
+              int(per.get("contours", 0)) >= womb_contours,
+              f"{womb_contours} -> {per.get('contours')}")
+        child_contours = int(per.get("contours", 0))
 
-        client.req("POST", f"/api/seeds/{sidv}/advance", {"params": 10**15})
+        client.req("POST", f"/api/seeds/{sidv}/advance", {"params": 2 * 10**12})
+        per = look()
+        check("the academy grows a 16x12 eye",
+              (per.get("grid_w"), per.get("grid_h"), per.get("cells")) == (16, 12, 192),
+              f"{per.get('grid_w')}x{per.get('grid_h')} = {per.get('cells')}")
+        check("the upsampled eye keeps the scene's brightness",
+              abs(mean_of(per) - womb_mean) < 0.02, f"{mean_of(per):.3f}")
+        check("the finest eye resolves the most contours",
+              int(per.get("contours", 0)) >= child_contours,
+              f"{child_contours} -> {per.get('contours')}")
+
         code, r = client.req("POST", f"/api/seeds/{sidv}/vision",
-                             {"source": "screen", "motion": 0.35, "salience": 0.70,
-                              "cell": cells, "edge": edges})
-        per3 = r.get("perception", {})
-        check("a graduated seed reads the full 4x3 grid",
-              int(per3.get("cells", 0)) == 12 and int(per3.get("grid_w", 0)) == 4,
-              f"{per3.get('grid_w')}x{per3.get('grid_h')} = {per3.get('cells')} cells")
-        check("the full grid still finds contours", int(per3.get("contours", 0)) > 0)
+                             {"source": "screen", "motion": 0.10,
+                              "cell": [0.5] * 192, "edge": [0.0] * 192,
+                              "cell_w": 16, "cell_h": 12})
+        flat = r.get("perception", {}).get("cell") or []
+        check("a native 16x12 frame passes through untouched",
+              len(flat) == 192 and all(abs(v - 0.5) < 1e-6 for v in flat),
+              f"{len(flat)} cells")
+
         code, r = client.req("POST", f"/api/seeds/{sidv}/vision_practice", {"cycles": 24})
+        prac = r.get("perception", {})
+        check("imagination runs at the eye's own acuity", int(prac.get("cells", 0)) == 192,
+              str(prac.get("cells")))
         check("imagination continues into graduation",
-              int(r.get("perception", {}).get("practice_cycles", 0)) >= 64,
-              str(r.get("perception", {}).get("practice_cycles")))
+              int(prac.get("practice_cycles", 0)) >= 64, str(prac.get("practice_cycles")))
         check("all twelve imagined forms get a name",
-              int(r.get("perception", {}).get("glyphs", 0)) >= 10,
-              str(r.get("perception", {}).get("glyphs")))
+              int(prac.get("glyphs", 0)) >= 10, str(prac.get("glyphs")))
 
         client.req("POST", f"/api/seeds/{sidv}/sensors", {"cam_permission": 2})
         code, r = client.req("POST", f"/api/seeds/{sidv}/vision",

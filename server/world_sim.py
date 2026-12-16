@@ -23,7 +23,28 @@ import time
 GRID_W = 4
 GRID_H = 3
 CELLS = GRID_W * GRID_H
+GRID_MAX_W = 16
+GRID_MAX_H = 12
 SAMPLE_RATE = 16000
+
+# One day of world time, and where a fresh world starts in it: mid-morning,
+# so the first frame is not a dark room.
+DAY_LENGTH = 240.0
+DAY_ORIGIN = 0.35
+
+
+def acuity_for(params: int) -> tuple[int, int]:
+    """The grid this seed's eyes have grown into.
+
+    The same read-out the engine makes (`sm_vision_acuity`): 4x3 in the womb,
+    8x6 in childhood, 16x12 from the academy on. Nothing here switches on a
+    stage flag; the grid is a function of mass.
+    """
+    if params >= 1_000_000_000_000:
+        return (16, 12)
+    if params >= 50_000_000_000:
+        return (8, 6)
+    return (4, 3)
 
 # Rooms unlock as the seed grows: a womb has no observatory.
 LOCATIONS = {
@@ -36,6 +57,7 @@ LOCATIONS = {
         "temp": 21.0,
         "echo": 0.25,
         "exits": ("garden", "workshop"),
+        "sky": 0.35,
     },
     "garden": {
         "name": "Garden",
@@ -46,6 +68,7 @@ LOCATIONS = {
         "temp": 16.0,
         "echo": 0.10,
         "exits": ("home", "commons"),
+        "sky": 1.0,
     },
     "workshop": {
         "name": "Workshop",
@@ -56,6 +79,7 @@ LOCATIONS = {
         "temp": 18.0,
         "echo": 0.35,
         "exits": ("home", "library"),
+        "sky": 0.2,
     },
     "library": {
         "name": "Library",
@@ -66,6 +90,7 @@ LOCATIONS = {
         "temp": 20.0,
         "echo": 0.55,
         "exits": ("workshop", "commons"),
+        "sky": 0.15,
     },
     "commons": {
         "name": "Commons",
@@ -76,6 +101,7 @@ LOCATIONS = {
         "temp": 22.0,
         "echo": 0.40,
         "exits": ("garden", "library"),
+        "sky": 0.6,
     },
     "observatory": {
         "name": "Observatory",
@@ -86,6 +112,7 @@ LOCATIONS = {
         "temp": 8.0,
         "echo": 0.70,
         "exits": ("library",),
+        "sky": 1.0,
     },
 }
 
@@ -287,6 +314,7 @@ class World:
         for loc, people in RESIDENTS.items():
             self.residents[loc] = [Resident(*p) for p in people]
         self.stage = 0
+        self.grid_w, self.grid_h = GRID_W, GRID_H
         self.last_grid: list[float] | None = None
         self.motion = 0.0
         self.activity = 0.25
@@ -330,16 +358,70 @@ class World:
             self.advance(min(step, 2.0))
 
     # -- physics ----------------------------------------------------------
+    def set_acuity(self, w: int, h: int) -> None:
+        """The eye the seed has grown into. A different eye is not a moved scene."""
+        with self.lock:
+            w = max(GRID_W, min(GRID_MAX_W, int(w)))
+            h = max(GRID_H, min(GRID_MAX_H, int(h)))
+            if (w, h) == (self.grid_w, self.grid_h):
+                return
+            self.grid_w, self.grid_h = w, h
+            self.last_grid = None
+            self.last_vision = {}
+
+    def set_params(self, params: int) -> None:
+        """Let mass decide the acuity, exactly as the engine does."""
+        self.set_acuity(*acuity_for(int(params or 0)))
+
+    def climate(self) -> dict:
+        """The day's rhythm and the weather over it, from the clock alone.
+
+        Deterministic on purpose: two slow waves, no dice, so a room is lit the
+        same way on every replay of the same hour.
+        """
+        day = ((self.now + DAY_ORIGIN * DAY_LENGTH) % DAY_LENGTH) / DAY_LENGTH
+        sun = math.sin(2.0 * math.pi * (day - 0.25))       # -1 at midnight, +1 at noon
+        daylight = _clamp(0.10 + 0.90 * (sun + 1.0) / 2.0)
+        # Two slow waves that never reach either extreme: weather, not a
+        # switch. The span is what keeps the sky gentle.
+        cloud = _clamp(0.45 + 0.22 * math.sin(self.now / 97.0)
+                       + 0.14 * math.sin(self.now / 31.0 + 1.7))
+        rain = _clamp((cloud - 0.62) * 2.6)
+        label = ("night" if daylight < 0.25 else "dawn" if daylight < 0.50
+                 else "day" if daylight < 0.80 else "bright")
+        return {"day": round(day, 4), "daylight": round(daylight, 3),
+                "cloud": round(cloud, 3), "rain": round(rain, 3), "label": label}
+
+    def room_light(self, loc: str | None = None) -> float:
+        """A room's light now: its own lamp, plus the sky it can see."""
+        room = LOCATIONS[loc or self.location]
+        cl = self.climate()
+        sky = float(room.get("sky", 0.3))
+        return _clamp(room["light"] * ((1.0 - sky) + sky * cl["daylight"])
+                      * (1.0 - 0.30 * cl["cloud"]))
+
+    def room_temp(self, loc: str | None = None) -> float:
+        """A room's air now: the day warms it, cloud cools it."""
+        room = LOCATIONS[loc or self.location]
+        cl = self.climate()
+        return room["temp"] + 2.5 * (cl["daylight"] - 0.5) - 1.2 * cl["cloud"]
+
     def advance(self, dt: float) -> None:
         """One step of the world's own time. Laws, not events."""
         with self.lock:
             self.now += dt
+            rain = self.climate()["rain"]
             for loc, things in self.things.items():
                 room = LOCATIONS[loc]
+                temp = self.room_temp(loc)
+                light = self.room_light(loc)
                 for t in things:
-                    t.thermal(room["temp"], dt)
+                    t.thermal(temp, dt)
                     t.evaporate(dt)
-                    t.photosynthesise(room["light"], dt)
+                    t.photosynthesise(light, dt)
+                    if rain > 0.0 and room.get("sky", 0.0) > 0.5:
+                        # Gentle weather waters what is open to it, never a flood.
+                        t.moisture = _clamp(t.moisture + 0.02 * rain * dt)
                     t.charge *= math.exp(-dt / 30.0)
             for people in self.residents.values():
                 for p in people:
@@ -471,27 +553,33 @@ class World:
         is not the truth: the room already has light, objects and edges.
         """
         with self.lock:
-            room = LOCATIONS[self.location]
-            light = room["light"] * (0.85 + 0.15 * math.sin(self.now / 40.0))
-            cell = [0.06 * light] * CELLS
-            edge = [0.0] * CELLS
+            gw, gh = self.grid_w, self.grid_h
+            cells = gw * gh
+            light = self.room_light()
+            cl = self.climate()
+            # A dark room is not a black frame: the eye still sees the faint
+            # shape of what is there, which is how the room reads at night.
+            cell = [0.05 + 0.04 * light] * cells
+            edge = [0.0] * cells
             for t in self.things[self.location]:
                 lum = t.luminance(light)
                 size = _clamp(0.28 + 0.30 * (1.0 - t.hardness))
-                gx = _clamp(t.x, 0.0, 0.999) * (GRID_W - 1)
-                gy = _clamp(t.y, 0.0, 0.999) * (GRID_H - 1)
-                for gyi in range(GRID_H):
-                    for gxi in range(GRID_W):
-                        d = math.hypot(gxi - gx, gyi - gy)
+                gx = _clamp(t.x, 0.0, 0.999) * (gw - 1)
+                gy = _clamp(t.y, 0.0, 0.999) * (gh - 1)
+                # The room is measured in room units, not cells, so the same
+                # thing lands in the same place on a finer eye.
+                for gyi in range(gh):
+                    for gxi in range(gw):
+                        d = math.hypot((gxi - gx) * (GRID_W / float(gw)),
+                                       (gyi - gy) * (GRID_H / float(gh)))
                         w = max(0.0, 1.0 - d / (1.4 + size))
                         if w > 0.0:
-                            i = gyi * GRID_W + gxi
-                            cell[i] = _clamp(cell[i] + lum * w * 0.75)
-            for gyi in range(GRID_H):
-                for gxi in range(GRID_W):
-                    i = gyi * GRID_W + gxi
-                    right = cell[gyi * GRID_W + min(GRID_W - 1, gxi + 1)]
-                    down = cell[min(GRID_H - 1, gyi + 1) * GRID_W + gxi]
+                            cell[gyi * gw + gxi] = _clamp(cell[gyi * gw + gxi] + lum * w * 0.75)
+            for gyi in range(gh):
+                for gxi in range(gw):
+                    i = gyi * gw + gxi
+                    right = cell[gyi * gw + min(gw - 1, gxi + 1)]
+                    down = cell[min(gh - 1, gyi + 1) * gw + gxi]
                     edge[i] = _clamp(0.5 * (abs(cell[i] - right) + abs(cell[i] - down)) * 2.0)
             present = self.residents[self.location]
             known = next((p for p in present if p.known), None)
@@ -500,26 +588,31 @@ class World:
                 "presence": 1.0 if present else 0.35,
                 "known": known.name if known else "",
                 "face": _face_id(known.name) if known else 0,
-                "salience": round(_clamp(0.55 * (sum(edge) / CELLS) + 0.45 * self.motion + 0.1), 4),
+                "salience": round(_clamp(0.55 * (sum(edge) / cells)
+                                         + 0.45 * self.motion + 0.1), 4),
                 "cell": [round(c, 4) for c in cell],
                 "edge": [round(e, 4) for e in edge],
                 "light": round(light, 3),
+                "grid_w": gw,
+                "grid_h": gh,
+                "climate": cl,
             }
 
     def vision(self) -> dict:
         """One look: the light field, plus what moved since the last look."""
         with self.lock:
             frame = self.light_field()
-            if self.last_grid is None:
-                # The first frame is not motion: nothing was there to move.
+            cells = len(frame["cell"])
+            if self.last_grid is None or len(self.last_grid) != cells:
+                # The first frame, or a different eye: nothing was there to move.
                 diff = 0.0
             else:
                 diff = sum(abs(frame["cell"][i] - self.last_grid[i])
-                           for i in range(CELLS)) / CELLS
+                           for i in range(cells)) / cells
             self.motion = _clamp(0.6 * self.motion + 0.4 * (diff * 6.0 + 0.05 * self.activity))
             self.last_grid = frame["cell"]
             frame["motion"] = round(self.motion, 4)
-            frame["salience"] = round(_clamp(0.55 * (sum(frame["edge"]) / CELLS)
+            frame["salience"] = round(_clamp(0.55 * (sum(frame["edge"]) / cells)
                                             + 0.45 * self.motion + 0.1), 4)
             self.last_vision = frame
             return frame
@@ -608,13 +701,16 @@ class World:
         with self.lock:
             room = LOCATIONS[self.location]
             open_rooms = self.unlocked(stage)
+            stale = (self.last_vision or {}).get("grid_w") != self.grid_w
             return {
                 "location": self.location,
                 "name": room["name"],
                 "blurb": room["blurb"],
                 "hz": room["hz"],
-                "light": room["light"],
-                "temp": room["temp"],
+                "light": round(self.room_light(), 3),
+                "temp": round(self.room_temp(), 1),
+                "climate": self.climate(),
+                "acuity": {"grid_w": self.grid_w, "grid_h": self.grid_h},
                 "echo": room["echo"],
                 "exits": [{"id": e, "name": LOCATIONS[e]["name"]} for e in room["exits"]
                           if e in open_rooms],
@@ -631,7 +727,8 @@ class World:
                                "busy": round(p.busy, 2), "line": p.last_line}
                               for p in self.residents[self.location]],
                 "activity": round(self.activity, 3),
-                "vision": self.last_vision or self.light_field(),
+                "vision": self.light_field() if (not self.last_vision or stale)
+                          else self.last_vision,
                 "voice": self.last_voice,
                 "touch": self.last_touch,
                 "action": self.last_action,
