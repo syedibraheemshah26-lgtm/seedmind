@@ -81,16 +81,15 @@
   }
   function forget(key) { S.seen.delete(key); }
 
-  /* The milestones are absolute; the arc is whatever the user chose. */
+  /* The milestones are absolute; the arc is whatever the user chose. Forging
+     is not on the row because it is never locked. */
   function renderMilestones(s) {
-    const h = s?.horizon || {};
     const p = Number(s?.params) || 0;
     const rows = [
-      ["#ms-cortex", h.cortex, "cortex"],
-      ["#ms-speech", h.speech, "fluent speech"],
-      ["#ms-web", h.web, "supervised web"],
-      ["#ms-forge", h.forge, "forging"],
-      ["#ms-grad", h.graduation, "graduation"],
+      ["#ms-cortex", 50e9, "cortex"],
+      ["#ms-speech", 250e9, "fluent speech"],
+      ["#ms-web", 5e12, "supervised web"],
+      ["#ms-grad", Number(s?.xy_params) || 15e12, "feed taper"],
     ];
     for (const [sel, value] of rows) {
       const el = $(sel);
@@ -326,10 +325,6 @@
       }
     } else if (kind === "desk" || kind === "device") {
       refreshState();
-    } else if (kind === "parent" && data) {
-      pushParent(data);
-      if (S.snap && S.snap.world) S.snap.world.parent = { ...(S.snap.world.parent || {}), last: data };
-      renderParent(S.snap && S.snap.world ? S.snap.world.parent : null);
     } else if (kind === "creation") {
       if (S.snap) S.snap.creations = (S.snap.creations || []).concat([data]).slice(-12);
       renderGallery();
@@ -483,17 +478,20 @@
       $("#pace-out").textContent = fmtPace(s.pace);
     }
 
-    const scaf = Math.round((s.scaffolding || 0) * 100);
-    $("#scaf-fill").style.width = scaf + "%";
-    $("#scaf-label").textContent = scaf + "%";
-    $("#scaf-note").textContent =
-      s.stage === 0 ? "Womb isolation: only trusted, warm material reaches the seed." :
-      s.stage === 1 ? (scaf > 60 ? "Strong value hints on tricky scenarios." :
-        scaf > 20 ? "Hints fading — the seed is starting to judge for itself." :
-        scaf > 0 ? "Nearly unsupervised; only a whisper of scaffolding remains." :
-        "Scaffolding gone. The seed's own values decide.") :
-      s.stage === 2 ? `Readiness gate at ${Math.round((s.readiness || 0) * 100)}%: material beyond it waits.` :
-      "Filter off. The seed accepts or declines on its own judgment.";
+    const st = s.stream || {};
+    const chip = $("#stream-chip");
+    if (chip) {
+      const q = st.queue_total || 0;
+      chip.textContent = q ? `${fmt(q)} waiting` : "open";
+      chip.classList.toggle("ok", !!st.online);
+    }
+    const streamNote = $("#stream-note");
+    if (streamNote) {
+      streamNote.textContent =
+        `${fmt(st.docs_in || 0)} documents in · ${fmt(st.docs_deduped || 0)} repeats dropped` +
+        ` · ${fmt(st.tokens_in || 0)} tokens (${Number(st.tokens_per_sec || 0).toFixed(1)}/s)` +
+        ` · fed ${fmt(st.fed_total || 0)} · declined ${fmt(st.declined_total || 0)}`;
+    }
 
     renderUpbringing(s);
     renderDigest(s);
@@ -501,7 +499,7 @@
     renderRam(s);
     renderWeb(s);
     renderTree(s.tree);
-    renderWorld(s);
+    renderEye();
 
     $("#stat-lex").textContent = s.lex_count;
     $("#stat-coined").textContent = s.coined_count;
@@ -582,75 +580,6 @@
   }
 
   /* ---------------------------------------------------- upbringing & RAM */
-  function renderWorld(s) {
-    const w = s?.world;
-    if (!w) return;
-    const chip = $("#world-chip");
-    const home = (w.regions || []).find((r) => r.id === w.home);
-    chip.textContent = home ? home.name : "nursery";
-    chip.className = "chip";
-    $("#world-entries").textContent = fmt(w.entries || 0);
-    $("#world-visited").textContent = fmt(w.visits || 0);
-    $("#world-focus").textContent = fmt(w.focused || 0);
-    $("#world-absorb").textContent = fmt(w.absorbed || 0);
-    $("#world-depth").textContent = Math.round((w.depth || 0) * 100) + "%";
-    $("#world-screen").textContent = Math.round((w.screening ?? 1) * 100) + "%";
-    $("#world-absorbed-docs").textContent = fmt(s.absorbed_docs || 0);
-    $("#world-numbers").textContent = fmt(s.numbers || 0);
-
-    const list = $("#world-regions");
-    const regions = w.regions || [];
-    if (changed("regions", [regions.map((r) => [r.id, r.unlocked, r.discovered, r.id === w.home]), S.region])) {
-      list.innerHTML = "";
-      for (const r of regions) {
-        const li = document.createElement("li");
-        li.className = "world-region" + (r.unlocked ? "" : " locked") +
-          (r.id === w.home ? " home" : "");
-        const name = document.createElement("b");
-        name.textContent = r.unlocked ? r.name : "🔒 " + r.name;
-        const meta = document.createElement("span");
-        meta.className = "muted small";
-        meta.textContent = r.unlocked
-          ? `${fmt(r.discovered)} passages · opens at ${fmt(r.unlock_at)} params`
-          : `opens at ${fmt(r.unlock_at)} params`;
-        li.append(name, meta);
-        if (r.unlocked) {
-          const b = document.createElement("button");
-          b.className = "btn small";
-          b.textContent = "visit";
-          b.addEventListener("click", (e) => { e.stopPropagation(); visitRegion(r.id); });
-          li.append(b);
-        }
-        li.addEventListener("click", () => openRegion(r.id));
-        list.append(li);
-      }
-    }
-
-    const next = w.next;
-    $("#world-note").textContent = next
-      ? `${next.name} opens at ${fmt(next.at)} params — ${fmt(next.need)} to go.`
-      : "Every region is open. The seed goes where its curiosity leads.";
-
-    const p = w.prosody || {};
-    const last = p.last || {};
-    const heard = (p.clips || 0) + (p.sketches || 0);
-    const learned = Number(s.general_pitch || 0) > 0
-      ? ` · its own ear: ${Math.round(s.general_pitch)} Hz, span ${s.general_span} st, ${s.general_cadence}/s`
-      : "";
-    $("#world-prosody").textContent = heard
-      ? `${heard} contour${heard === 1 ? "" : "s"} heard · last ${last.pitch || 0} Hz, span ${last.span || 0} st, ${last.cadence || 0}/s${learned}`
-      : "no voices heard yet";
-
-    const box = $("#world-online");
-    if (box) box.checked = !!w.online;
-    const btn = $("#world-visit");
-    btn.disabled = !(w.regions || []).some((r) => r.unlocked);
-    renderRoom(w);
-    renderPool(w.llm);
-    renderParent(w.parent);
-    renderSim(w.sim);
-  }
-
   /* ---------------------------------------------------------- one tree
    * The wedges are not seven separate dials. Three of them are the trunk the
    * seed stands on, three are bridges that carry one kind of traffic between
@@ -679,11 +608,19 @@
     }
   }
 
-  /* ------------------------------------------------- where it is standing
-   * The world the seed actually lives in: a room with temperature, a handful
-   * of things with mass and moisture, and three channels coming back in. The
-   * grid below is the whole of what its eyes receive.
+  /* ------------------------------------------------------------- its eye
+   * The engine writes the frame it perceived; the card shows that frame at
+   * the retina's own size, never a pooled thumbnail of it.
    */
+  function renderEye() {
+    const canvas = $("#sim-eyes");
+    if (!canvas) return;
+    const { w, h } = retinaShape(null);
+    const chip = $("#sim-chip");
+    if (chip) chip.textContent = w && h ? `retina ${w}x${h}` : "no frame yet";
+    refreshRetina(null);
+  }
+
   function bar(label, value, text) {
     const row = document.createElement("div");
     row.className = "sim-bar";
@@ -699,220 +636,10 @@
     return row;
   }
 
-  function renderSim(sim) {
-    if (!sim) return;
-    $("#sim-chip").textContent = sim.name || sim.location || "home";
-    const wx = sim.climate || {};
-    $("#sim-blurb").textContent = `${sim.blurb || ""} · ${Math.round(sim.temp)}°C`
-      + ` · light ${Math.round((sim.light || 0) * 100)}%`
-      + (wx.label ? ` · ${wx.label}` : "")
-      + (wx.rain > 0.05 ? ` · rain ${Math.round(wx.rain * 100)}%` : "")
-      + ` · echo ${Math.round((sim.echo || 0) * 100)}%`;
-
-    const rooms = $("#sim-rooms");
-    const key = (sim.locations || []).map((r) => [r.id, r.unlocked, r.current]).flat();
-    if (changed("sim-rooms", key)) {
-      rooms.innerHTML = "";
-      for (const r of sim.locations || []) {
-        const li = document.createElement("li");
-        li.className = "world-region" + (r.unlocked ? "" : " locked") + (r.current ? " home" : "");
-        const b = document.createElement("b");
-        b.textContent = r.unlocked ? r.name : "🔒 " + r.name;
-        const m = document.createElement("span");
-        m.className = "muted small";
-        m.textContent = r.unlocked ? r.blurb : `opens in stage ${r.stage + 1}`;
-        li.append(b, m);
-        rooms.append(li);
-      }
-    }
-
-    const things = $("#sim-things");
-    const tkey = (sim.things || []).map((t) => [t.kind, t.temp, t.moisture, t.wear, t.growth]);
-    if (changed("sim-things", tkey)) {
-      things.innerHTML = "";
-      for (const t of sim.things || []) {
-        const row = document.createElement("div");
-        row.className = "sim-thing";
-        const name = document.createElement("b");
-        name.textContent = t.kind;
-        const temp = document.createElement("span");
-        temp.className = "muted";
-        temp.textContent = `${Math.round(t.temp)}°C`;
-        const wet = document.createElement("span");
-        wet.className = "muted";
-        wet.textContent = `wet ${Math.round(t.moisture * 100)}%`;
-        const life = document.createElement("span");
-        life.className = "muted";
-        life.textContent = t.growth > 0.001 ? `grown ${Math.round(t.growth * 100)}%`
-          : t.built > 0.001 ? `made ${Math.round(t.built * 100)}%`
-          : t.wear > 0.001 ? `worn ${Math.round(t.wear * 100)}%` : `used ${t.uses}×`;
-        row.append(name, temp, wet, life);
-        things.append(row);
-      }
-    }
-
-    // The eye draws its own retina, at its own size. The dashboard used to
-    // show a 16x12 pool of a 256x192 eye, which threw away everything the
-    // seed had actually resolved; now the engine writes the pixels it
-    // perceived and the canvas draws them at native resolution.
-    refreshRetina(sim);
-
-    const ears = $("#sim-ears");
-    if (ears) {
-      ears.innerHTML = "";
-      const vo = sim.voice || {};
-      ears.append(
-        bar("room tone", Math.min(1, (vo.hz || sim.hz || 0) / 400), `${Math.round(vo.hz || sim.hz || 0)} Hz`),
-        bar("activity", sim.activity || 0, Math.round((sim.activity || 0) * 100) + "%"),
-        bar("echo", vo.echo ?? sim.echo ?? 0, Math.round((vo.echo ?? sim.echo ?? 0) * 100) + "%"),
-      );
-    }
-
-    const hands = $("#sim-hands");
-    if (hands) {
-      hands.innerHTML = "";
-      const t = sim.touch || {};
-      if (t.name) {
-        hands.append(
-          bar("resistance", t.resistance || 0, Math.round((t.resistance || 0) * 100) + "%"),
-          bar("roughness", t.roughness || 0, Math.round((t.roughness || 0) * 100) + "%"),
-          bar("warmth", t.warmth || 0, Math.round((t.warmth || 0) * 100) + "%"),
-          bar("load", t.load || 0, Math.round((t.load || 0) * 100) + "%"),
-        );
-      } else {
-        const d = document.createElement("span");
-        d.className = "muted small";
-        d.textContent = "nothing touched yet";
-        hands.append(d);
-      }
-    }
-
-    const a = sim.action || {};
-    const hasTarget = typeof a.target === "number" && a.target >= 0;
-    $("#sim-act").textContent = a.action
-      ? `${a.action}${hasTarget ? " #" + a.target : ""} · ${a.note || ""} · confidence ${Math.round((a.confidence || 0) * 100)}%`
-      : "no action yet";
-    const c = sim.counts || {};
-    // The room is written down beside the brain: say so, and name the last
-    // thing the seed's own hands changed for good.
-    const lastDelta = (sim.deltas || []).slice(-1)[0];
-    const kept = sim.persisted ? " · room kept" : "";
-    const moved = lastDelta
-      ? ` · ${lastDelta.kind} ${lastDelta.field} ${lastDelta.from}→${lastDelta.to}`
-      : "";
-    $("#sim-counts").textContent = `${fmt(c.actions || 0)} actions · ${fmt(c.moves || 0)} moves · ${fmt(c.touches || 0)} touches · ${fmt(c.spoken || 0)} words exchanged${kept}${moved}`;
-
-    const log = $("#sim-log");
-    const lkey = (sim.log || []).map((l) => [l.at, l.action, l.note]);
-    if (changed("sim-log", lkey)) {
-      log.innerHTML = "";
-      for (const l of (sim.log || []).slice().reverse()) {
-        const li = document.createElement("li");
-        const b = document.createElement("b");
-        b.textContent = l.action;
-        const span = document.createElement("span");
-        span.textContent = `${l.note || ""} · ${Math.round((l.confidence || 0) * 100)}% sure`;
-        li.append(b, span);
-        log.append(li);
-      }
-    }
-  }
-
-  async function liveMoment() {
-    if (!S.id) return;
-    const btn = $("#sim-step");
-    if (btn) btn.disabled = true;
-    try {
-      const r = await post(`/api/seeds/${S.id}/world_sim`, {});
-      if (r.ok) {
-        const lived = r.lived || {};
-        toast(lived.note ? `The seed chose to ${lived.note}.` : "One moment lived.");
-      }
-      await refreshState();
-    } catch (e) {
-      toast(String(e.message || e));
-    } finally {
-      if (btn) btn.disabled = false;
-    }
-  }
-
   /* ------------------------------------------------------------- the room
    * What is actually happening around the seed: the three streams running at
    * once, how much of the speech is aimed at it rather than overheard, and
    * the numbers behind its own choice of what to attend to. */
-  function renderRoom(w) {
-    const c = w.context || {};
-    $("#world-room").textContent = c.room_name || w.home || "nursery";
-    $("#world-blurb").textContent = c.stage_description || "";
-    const stats = $("#world-stats");
-    const rows = [
-      ["depth", Math.round((c.curriculum_depth || 0) * 100) + "%"],
-      ["aimed at it", Math.round(((c.direct_vs_overheard_ratio || [0.6])[0]) * 100) + "%"],
-      ["overheard", Math.round(((c.direct_vs_overheard_ratio || [0, 0.4])[1]) * 100) + "%"],
-      ["theme", c.active_intention_theme || "none yet"],
-      ["passages", fmt(w.entries || 0)],
-    ];
-    if (changed("room", rows)) {
-      stats.innerHTML = "";
-      for (const [label, value] of rows) {
-        const d = document.createElement("div");
-        d.className = "ws";
-        const b = document.createElement("b");
-        b.textContent = value;
-        const sp = document.createElement("span");
-        sp.textContent = label;
-        d.append(b, sp);
-        stats.append(d);
-      }
-    }
-    const latest = w.latest || {};
-    const chosen = (w.focus_arbitration || {}).stream || "";
-    const box = $("#world-streams");
-    const streams = w.streams || ["chatter", "story", "inquiry"];
-    if (changed("streams", [streams, latest, chosen])) {
-      box.innerHTML = "";
-      for (const name of streams) {
-        const card = document.createElement("div");
-        card.className = "stream" + (name === chosen ? " chosen" : "");
-        const h = document.createElement("h4");
-        h.textContent = name;
-        const p = document.createElement("p");
-        p.textContent = (latest[name] || {}).text || "nothing yet";
-        const tag = document.createElement("span");
-        tag.className = "tag";
-        const src = (latest[name] || {}).source;
-        tag.textContent = src ? `${src}${(latest[name] || {}).direct ? " · spoken to it" : ""}` : "";
-        card.append(h, p, tag);
-        box.append(card);
-      }
-    }
-    const fa = w.focus_arbitration || {};
-    $("#focus-why").textContent = fa.stream
-      ? `${fa.stream} · score ${fa.score ?? "—"} · mood ${fa.mood || "—"}`
-      : "nothing in the room yet";
-    const meter = $("#focus-meter");
-    const parts = [["novelty", fa.novelty], ["attention pull", fa.pull],
-                   ["preference", fa.preference], ["depth fit", fa.depth_fit]];
-    if (changed("focus", fa)) {
-      meter.innerHTML = "";
-      for (const [label, value] of parts) {
-        const row = document.createElement("div");
-        row.className = "focus-row";
-        const l = document.createElement("span");
-        l.textContent = label;
-        const bar = document.createElement("div");
-        bar.className = "focus-bar";
-        const fill = document.createElement("i");
-        fill.style.width = Math.round((Number(value) || 0) * 100) + "%";
-        bar.append(fill);
-        const v = document.createElement("span");
-        v.textContent = value == null ? "—" : Number(value).toFixed(2);
-        row.append(l, bar, v);
-        meter.append(row);
-      }
-    }
-  }
-
   /* --------------------------------------------------------- the model pool
    * Optional, and quiet about it: an empty pool is the normal state. */
   function renderPool(pool) {
@@ -957,7 +684,7 @@
 
   async function poolAction(action, body) {
     try {
-      const r = await post(`/api/world/llm/${action}`, body);
+      const r = await post(`/api/llm/${action}`, body);
       forget("pool");
       if (r.pool) renderPool(r.pool);
       toast("pool updated");
@@ -969,211 +696,6 @@
   /* ------------------------------------------------------- the caregiver
    * The prompt is the *model's* instructions, never the seed's. The seed has
    * no system prompt at all; it answers from what it has lived. */
-  let parentLoaded = false;
-
-  function renderParent(p) {
-    const box = $("#parent-prompt");
-    if (!box || !p) return;
-    if (!parentLoaded) {
-      parentLoaded = true;
-      // The prompt is fetched once, not on every state poll.
-      api("/api/world/parent").then((r) => {
-        if (r && typeof r.prompt === "string") box.value = r.prompt;
-      }).catch(() => {});
-    }
-    const on = $("#parent-enabled");
-    if (on) on.checked = !!p.enabled;
-    const status = $("#parent-status");
-    if (status) {
-      const pool = p.pool || {};
-      const last = p.last || {};
-      const bits = [];
-      bits.push(p.custom ? "custom prompt" : "General Upbringing (default)");
-      bits.push(`${p.turns || 0} turn${p.turns === 1 ? "" : "s"}`);
-      bits.push(pool.healthy ? `${pool.healthy} endpoint${pool.healthy === 1 ? "" : "s"} live`
-        : "no endpoint answering — offline room keeps the seed company");
-      if (last.text) bits.push(`last: “${String(last.text).slice(0, 90)}”`);
-      if (last.snapshot_tokens) bits.push(`${last.snapshot_tokens} snapshot tokens`);
-      status.textContent = bits.join(" · ");
-    }
-  }
-
-  async function parentAction(action, body) {
-    const note = $("#parent-note");
-    try {
-      const r = await post(`/api/world/parent/${action}`, body || {});
-      parentLoaded = false;
-      if (note) note.textContent = "saved";
-      refreshState().catch(() => {});
-      return r;
-    } catch (e) {
-      if (note) note.textContent = e.message;
-      return null;
-    }
-  }
-
-  function wireParent() {
-    const save = $("#parent-save");
-    if (save) save.onclick = async () => {
-      await parentAction("prompt", { prompt: $("#parent-prompt").value });
-    };
-    const reset = $("#parent-reset");
-    if (reset) reset.onclick = async () => {
-      const r = await parentAction("reset", {});
-      if (r && r.prompt) { $("#parent-prompt").value = r.prompt; parentLoaded = true; }
-    };
-    const on = $("#parent-enabled");
-    if (on) on.onchange = () => parentAction("enable", { enabled: on.checked });
-    const speak = $("#parent-speak");
-    if (speak) speak.onclick = async () => {
-      const note = $("#parent-note");
-      if (note) note.textContent = "asking the caregiver…";
-      try {
-        const r = await post(`/api/seeds/${S.id}/parent`, {});
-        if (note) note.textContent = r.ok ? "spoken" : (r.reason || "no caregiver connected");
-        if (r.ok) pushParent(r);
-      } catch (e) {
-        if (note) note.textContent = e.message;
-      }
-    };
-  }
-
-  function pushParent(ev) {
-    if (!ev || !ev.text) return;
-    pushCaregiverMessage(ev.text, ev.reply || "", ev.model || "");
-  }
-
-  /* ------------------------------------------------------ region explorer */
-  async function openRegion(region) {
-    if (!S.id) return;
-    S.region = region;
-    const drawer = $("#region-drawer");
-    $("#region-title").textContent = "opening…";
-    $("#region-icon").textContent = "🌍";
-    $("#region-blurb").textContent = "";
-    $("#region-meta").innerHTML = "";
-    $("#region-passages").innerHTML = "";
-    $("#region-recent").innerHTML = "";
-    drawer.classList.remove("hidden");
-    try {
-      const r = await api(`/api/seeds/${S.id}/world/regions/${encodeURIComponent(region)}?limit=24`);
-      renderRegion(r);
-    } catch (e) {
-      $("#region-title").textContent = "could not open region";
-      $("#region-blurb").textContent = e.message;
-    }
-  }
-
-  function closeRegion() {
-    S.region = null;
-    $("#region-drawer").classList.add("hidden");
-    forget("regions");
-  }
-
-  function renderRegion(r) {
-    if (!r || S.region !== r.id) return;
-    $("#region-icon").textContent = r.icon || "🌍";
-    $("#region-title").textContent = r.name + (r.home ? " · home" : "");
-    $("#region-blurb").textContent = r.blurb || "";
-    const meta = $("#region-meta");
-    meta.innerHTML = "";
-    const stat = (value, label) => {
-      const d = document.createElement("div");
-      d.className = "stat";
-      const v = document.createElement("span");
-      v.textContent = value;
-      const l = document.createElement("label");
-      l.textContent = label;
-      d.append(v, l);
-      meta.append(d);
-    };
-    stat(r.unlocked ? "open" : "locked", r.unlocked ? "for this seed" : `opens at ${fmt(r.unlock_at)}`);
-    stat(fmt(r.discovered || 0), "passages held");
-    stat(fmt(r.visited || 0), "met with attention");
-    stat(fmt(r.absorbed || 0), "heard in the background");
-    stat(Math.round((r.reading_depth || 0) * 100) + "%", "reading depth");
-    stat(`${Math.round((r.depth?.[0] ?? 0) * 100)}–${Math.round((r.depth?.[1] ?? 1) * 100)}%`, "depth band");
-
-    const ul = $("#region-passages");
-    ul.innerHTML = "";
-    const passages = r.passages || [];
-    if (!passages.length) {
-      ul.innerHTML = `<li class="muted small">Nothing has been discovered here yet.</li>`;
-    }
-    for (const p of passages) {
-      const li = document.createElement("li");
-      const head = document.createElement("div");
-      head.className = "r-head";
-      const title = document.createElement("span");
-      title.className = "r-title";
-      title.textContent = p.title || "(untitled)";
-      const depth = document.createElement("span");
-      depth.className = "muted small";
-      depth.textContent = `${p.kind} · ${Math.round((p.depth || 0) * 100)}%`;
-      head.append(title, depth);
-      const body = document.createElement("div");
-      body.className = "r-body";
-      const text = String(p.text || "");
-      body.textContent = text.length > 220 ? text.slice(0, 220) + "…" : text;
-      const tags = document.createElement("div");
-      tags.className = "r-tags";
-      tags.textContent = [p.dialogue ? "dialogue" : "", p.source || "", p.url ? "external" : ""]
-        .filter(Boolean).join(" · ");
-      li.append(head, body, tags);
-      ul.append(li);
-    }
-
-    const recent = $("#region-recent");
-    recent.innerHTML = "";
-    const items = r.recent || [];
-    if (!items.length) {
-      recent.innerHTML = `<li class="muted small">This seed has not met this region yet.</li>`;
-    }
-    for (const c of items) {
-      const li = document.createElement("li");
-      const mark = document.createElement("span");
-      mark.className = c.accepted ? "ok" : "no";
-      mark.textContent = c.mode === "focus" ? "◆" : "·";
-      const wrap = document.createElement("span");
-      const topic = document.createElement("span");
-      topic.textContent = (c.topic || "").slice(0, 120);
-      const why = document.createElement("div");
-      why.className = "why";
-      why.textContent = `${c.mode === "focus" ? "attended" : "background"} · ${c.reason || ""}`;
-      wrap.append(topic, why);
-      li.append(mark, wrap);
-      recent.append(li);
-    }
-  }
-
-  async function visitRegion(region) {
-    if (!S.id) return;
-    try {
-      const r = await post(`/api/seeds/${S.id}/world`, region ? { region } : {});
-      if (r.ok) {
-        toast(r.mode === "focus"
-          ? `Focused on: ${r.passage?.title || "a passage"}`
-          : `Heard in the background: ${r.passage?.title || "a passage"}`);
-      } else {
-        toast(r.reason || "nothing new there yet");
-      }
-      await refreshState();
-    } catch (e) {
-      toast("visit failed: " + e.message);
-    }
-  }
-
-  async function toggleWorldOnline(on) {
-    if (!S.id) return;
-    try {
-      await post(`/api/seeds/${S.id}/world_online`, { online: !!on });
-      toast(on ? "External sources on: the world reaches the network." : "External sources off: the world is composed locally.");
-      await refreshState();
-    } catch (e) {
-      toast("could not change the world: " + e.message);
-    }
-  }
-
   function renderUpbringing(s) {
     const u = s.upbringing || {};
     const set = (id, v) => { const el = $(id); if (el) el.style.width = Math.round((v || 0) * 100) + "%"; };
@@ -1232,22 +754,14 @@
     }
   }
 
-  /* The desk: two rooms the seed keeps once it is living as a companion. */
+  /* The desk: the two rooms the seed keeps from its first breath. */
   function renderDesk(s) {
     const desk = s.desk || {};
     const ready = !!desk.ready;
     const chip = $("#desk-chip");
     if (chip) {
-      chip.textContent = ready ? `${desk.count || 0} on the desk` : "opens at graduation";
+      chip.textContent = ready ? `${desk.count || 0} on the desk` : "open";
       chip.classList.toggle("on", ready);
-    }
-    const grow = (s.device_mode || "auto") === "grow";
-    const modeNote = $("#desk-mode-note");
-    if (modeNote) {
-      modeNote.textContent = ready
-        ? (grow ? "Held in growth: still fed, still climbing."
-                : `Living as a companion: ${Math.round((Number(s.synthetic_taper) || 0.25) * 100)}% of the old feed, the rest self-directed.`)
-        : "The desk opens on its own the moment the seed graduates.";
     }
     for (const [id, area] of [["#desk-work", "work"], ["#desk-play", "play"]]) {
       const ul = $(id);
@@ -1257,7 +771,7 @@
       if (!items.length) {
         const li = document.createElement("li");
         li.className = "empty";
-        li.textContent = ready ? "nothing here yet" : "closed";
+        li.textContent = "nothing here yet";
         ul.appendChild(li);
         continue;
       }
@@ -1267,7 +781,7 @@
         const b = document.createElement("b");
         b.textContent = f.name.replace(/^\d+-/, "");
         const span = document.createElement("span");
-        span.textContent = `${f.kind} · ${fmt(Math.max(1, Math.round((f.bytes || 0) / 1024)))}k`;
+        span.textContent = `${f.kind} · ${fmt(Math.max(1, Math.round((f.bytes || 0) / 1024)))}k · ${timeAgo(f.modified)}`;
         li.append(b, span);
         if (f.viewable) {
           li.onclick = () => {
@@ -1280,10 +794,6 @@
         ul.appendChild(li);
       }
     }
-    const auto = $("#desk-mode-auto");
-    const keep = $("#desk-mode-grow");
-    if (auto) auto.classList.toggle("on", !grow && ready);
-    if (keep) keep.classList.toggle("on", grow && ready);
   }
 
   const RAM_LO = Math.log(120);
@@ -1363,51 +873,50 @@
   }
 
   function renderWeb(s) {
-    const w = s?.web || {};
-    const mode = w.mode || "offline";
+    const st = (s && s.stream) || {};
     const chip = $("#web-mode");
-    chip.textContent = mode;
-    chip.className = "chip " + mode;
-    $("#web-count").textContent = String(w.count || 0);
-    $("#web-declined").textContent = String(w.declined || 0);
-    const params = Number(s?.params || 0);
-    const upper = Number(w.upper_academy || 5e12);
-    let note;
-    if (mode === "offline") {
-      note = params < upper
-        ? `Sealed until the upper academy (${fmt(upper)}). The seed learns from its own pathway until then.`
-        : "External trust is off, so the seed stays sealed in. Turn on the External scope to let it study.";
-    } else if (mode === "supervised") {
-      note = "Supervised study: the Academy's readiness filter and the Heart's value gate read every page first.";
-    } else {
-      note = "Graduated: the seed reads the open web on its own judgment. Only the external trust scope can close it.";
+    if (chip) {
+      chip.textContent = st.online ? "external" : "local";
+      chip.classList.toggle("ok", !!st.online);
     }
-    $("#web-note").textContent = note;
-    $("#web-last").textContent = w.last
-      ? `Last read: ${w.last}${w.source ? " · " + w.source : ""}${w.read ? " · " + w.read + " page(s)" : ""}`
-      : "Nothing read yet.";
-    $("#web-query").textContent = w.query ? `curious about: ${w.query}` : "";
-    const btn = $("#web-btn");
-    btn.disabled = mode === "offline";
-    btn.textContent = mode === "offline" ? "Sealed" : "Study now";
+    const count = $("#web-count");
+    if (count) count.textContent = fmt(st.pages || st.docs_in || 0);
+    const topics = $("#web-declined");
+    if (topics) topics.textContent = fmt((st.topics || []).length);
+    const last = $("#web-last");
+    if (last) {
+      const t = (st.topics || []).slice(0, 3).join(", ");
+      const u = (st.urls || []).slice(0, 2).join(", ");
+      last.textContent = t || u
+        ? `following: ${[t, u].filter(Boolean).join(" · ")}`
+        : "Nothing followed yet: the stream is reading its own corpora.";
+    }
+    const box = $("#web-online");
+    if (box && document.activeElement !== box) box.checked = !!st.online;
   }
 
-  async function studyNow() {
-    if (!S.id) return;
-    const btn = $("#web-btn");
-    btn.disabled = true;
-    btn.textContent = "Reading…";
+  async function streamDo(do_, value) {
+    if (!S.id) return null;
     try {
-      const r = await post(`/api/seeds/${S.id}/web`, {});
-      if (r.blocked) toast(`Sealed: ${r.reason}`);
-      else if (r.ok) toast(`Studied: ${r.title || r.query}`);
-      else toast(`Nothing read: ${r.reason || "no page found"}`);
-      await refreshState();
-    } catch (e) {
-      toast("study failed: " + e.message);
-    } finally {
+      const r = await post(`/api/seeds/${S.id}/stream`, { do: do_, value });
+      if (r.stream && S.snap) S.snap.stream = r.stream;
       renderWeb(S.snap);
+      renderGrowth(S.snap);
+      return r;
+    } catch (e) {
+      toast("stream: " + e.message);
+      return null;
     }
+  }
+
+  async function addToStream() {
+    const field = $("#web-topic");
+    if (!field) return;
+    const value = field.value.trim();
+    if (!value) return;
+    const isUrl = /^https?:\/\//i.test(value);
+    const r = await streamDo(isUrl ? "url" : "topic", value);
+    if (r && r.ok !== false) { field.value = ""; toast(isUrl ? "url added to the stream" : "topic added to the stream"); }
   }
 
   async function loadHost() {
@@ -1719,12 +1228,12 @@
       drawRetinaImage(canvas, w, h, url, true);
     }
     const note = $("#sim-eyes-note");
-    const v = (sim && sim.vision) || {};
-    const cl = v.climate || (sim && sim.climate) || {};
+    const per = (S.snap && S.snap.perception) || {};
     if (note) {
-      note.textContent =
-        `motion ${Math.round((v.motion || 0) * 100)}% · salience ${Math.round((v.salience || 0) * 100)}%`
-        + (cl.label ? ` · ${cl.label}` : "");
+      note.textContent = per.frames
+        ? `detail ${Number(per.detail || 0).toFixed(2)} · contours ${per.contours || 0}`
+          + ` · depth ${Number(per.depth || 0).toFixed(2)} · ${Number(per.rate || 0).toFixed(1)} fps`
+        : "no frame yet";
     }
     const full = $("#retina-full");
     if (full && !$("#retina-modal").hidden) drawRetinaImage(full, w, h, url, true);
@@ -1734,7 +1243,7 @@
     const modal = $("#retina-modal");
     const canvas = $("#retina-full");
     if (!modal || !canvas) return;
-    const { w, h, url } = retinaShape(S.snap && S.snap.world && S.snap.world.sim);
+    const { w, h, url } = retinaShape(null);
     const label = $("#retina-modal-label");
     if (label) {
       label.textContent = w && h
@@ -2330,15 +1839,11 @@
   function renderOrgans() {
     const s = S.snap;
     const o = s?.organs || {};
-    const tier = o.tier || "locked";
-    $("#org-tier").textContent = tier;
-    $("#org-tier").classList.toggle("ok", tier !== "locked");
+    $("#org-tier").textContent = o.tier || "open";
+    $("#org-tier").classList.add("ok");
     $("#org-note").textContent =
-      tier === "locked"
-        ? "All external organs are locked during the Womb. Pure nurture."
-        : tier === "sandbox"
-        ? "Sandbox and read-only learning organs only. Forging is disabled until Z."
-        : "Matured: the seed may author, test and register its own organs.";
+      "Every organ is available from the first breath. Each call passes the value "
+      + "gate and the sandbox, and the seed may author, test and register its own.";
     const ul = $("#org-list");
     ul.innerHTML = "";
     for (const org of o.organs || []) {
@@ -2359,13 +1864,9 @@
     for (const k of ["sandbox", "workspace", "external"]) {
       const el = $("#trust-" + k);
       if (el && document.activeElement !== el) el.checked = !!trust[k];
-      if (el) el.disabled = tier === "locked";
     }
     $("#forge-btn").disabled = !o.forging;
     $("#forge-purpose").disabled = !o.forging;
-    const z = $("#z-slider");
-    if (z && document.activeElement !== z) z.value = String(paramsToSlider(o.z_params || s?.xy_params || 1e12));
-    setNum("#z-num", o.z_params || s?.xy_params || 1e12);
   }
 
   async function runOrgan(name) {
@@ -2640,15 +2141,6 @@
     renderChat();
   }
 
-  /* The caregiver is a third voice in the room: what it said, and what the
-   * seed answered. The seed's answer is its own - the parent's prompt never
-   * reaches the engine. */
-  function pushCaregiverMessage(text, reply, model) {
-    S.chat.push({ role: "parent", text, meta: { model }, t: Date.now() });
-    if (reply) S.chat.push({ role: "seed", text: reply, meta: null, t: Date.now() });
-    renderChat();
-  }
-
   /* The log grows by appending, never by rebuilding: wiping innerHTML on every
    * tick reset the scroll position and yanked the reader back to the bottom.
    * Appending also keeps the DOM cheap on low-end devices. */
@@ -2660,8 +2152,7 @@
   function chatMessageNode(m) {
     const div = document.createElement("div");
     div.className = "msg " + m.role + (m.meta && m.meta.accepted === 0 ? " declined" : "");
-    const who = m.role === "seed" ? (S.snap ? S.snap.name : "seed")
-      : m.role === "parent" ? "caregiver" : "you";
+    const who = m.role === "seed" ? (S.snap ? S.snap.name : "seed") : "you";
     div.innerHTML = `<div class="who">${esc(who)}</div><div class="text">${esc(m.text)}</div>`;
     if (m.meta && m.meta.invention && m.meta.invention.file) {
       const a = document.createElement("a");
@@ -2877,7 +2368,11 @@
       btn.disabled = false;
     };
 
-    $("#web-btn").onclick = () => studyNow();
+    $("#web-btn").onclick = () => addToStream();
+    const topic = $("#web-topic");
+    if (topic) topic.addEventListener("keydown", (e) => { if (e.key === "Enter") addToStream(); });
+    const online = $("#web-online");
+    if (online) online.onchange = () => streamDo("online", online.checked);
 
     $("#choices-more").onclick = () => {
       S.choiceLimit = Math.min(40, S.choiceLimit + 8);
@@ -2892,19 +2387,11 @@
     $("#controls-btn").onclick = () => setDrawer(!drawerOpen());
     $("#drawer-close").onclick = () => setDrawer(false);
     $("#sidebar-backdrop").onclick = () => setDrawer(false);
-    $("#region-close").onclick = closeRegion;
-    $("#region-drawer").addEventListener("click", (e) => {
-      if (e.target === $("#region-drawer")) closeRegion();
-    });
     document.addEventListener("keydown", (e) => {
       if (e.key !== "Escape") return;
-      if (S.region) closeRegion();
-      else if (drawerOpen()) setDrawer(false);
+      if (drawerOpen()) setDrawer(false);
     });
 
-    $("#world-visit").onclick = () => visitRegion(null);
-    $("#sim-step").onclick = () => liveMoment();
-    $("#world-online").onchange = (e) => toggleWorldOnline(e.target.checked);
     // The fields follow the provider: cloudflare names an account and a token,
     // everything else names a base url. The gateway path is composed by the
     // server, never typed here.
@@ -2940,8 +2427,6 @@
     $("#llm-provider").onchange = syncLlmFields;
     syncLlmFields();
 
-    wireParent();
-
     $("#llm-add-btn").onclick = () => {
       const provider = $("#llm-provider").value;
       const body = {
@@ -2973,13 +2458,13 @@
     };
     $("#llm-discover-btn").onclick = async () => {
       try {
-        const r = await api("/api/world/llm/discover");
+        const r = await api("/api/llm/discover");
         const found = r.found || [];
         $("#llm-note").textContent = found.length
           ? `found ${found.length}: ` + found.map((f) => `${f.kind} on ${f.port}`).join(", ")
           : "no local model answered on the usual ports";
         for (const f of found) {
-          await post("/api/world/llm/add", {
+          await post("/api/llm/add", {
             provider: "local", label: f.kind, base_url: f.base_url, model: f.model,
           });
         }
@@ -2991,7 +2476,7 @@
     $("#llm-test-btn").onclick = async () => {
       $("#llm-note").textContent = "testing…";
       try {
-        const r = await api("/api/world/llm/test");
+        const r = await api("/api/llm/test");
         const rows = r.results || [];
         $("#llm-note").textContent = rows.length
           ? rows.map((x) => `${x.label}: ${x.ok ? "ok" : "no"} ${Math.round(x.ms)}ms`).join(" · ")
@@ -3075,27 +2560,6 @@
         toast("Cortex consolidated");
         await refreshState();
       } catch (e) { toast("cortex sleep failed: " + e.message); }
-    };
-
-    const commitZ = debounce(async () => {
-      if (!S.id) return;
-      try {
-        await post(`/api/seeds/${S.id}/config`, { z_params: sliderToParams($("#z-slider").value) });
-        await refreshState();
-        toast("Maturity lock Z: " + fmt(sliderToParams($("#z-slider").value)));
-      } catch (e) { toast("Z update failed: " + e.message); }
-    }, 450);
-    $("#z-slider").oninput = () => { setNum("#z-num", sliderToParams($("#z-slider").value)); };
-    $("#z-slider").onchange = commitZ;
-    $("#z-num").onchange = () => {
-      const p = parseCount($("#z-num").value);
-      if (!isFinite(p) || p < ARC_MIN || p > ARC_MAX) {
-        toast("Type 1M … 10Q, e.g. 50T or 1Q");
-        refreshState();
-        return;
-      }
-      $("#z-slider").value = String(paramsToSlider(p));
-      commitZ();
     };
 
     ["sandbox", "workspace", "external"].forEach((scope) => {
@@ -3239,21 +2703,6 @@
           await refreshState();
         } catch (e) { toast("Ceiling failed: " + e.message); }
       }, 300);
-    }
-
-    for (const [id, mode] of [["#desk-mode-auto", "auto"], ["#desk-mode-grow", "grow"]]) {
-      const btn = $(id);
-      if (!btn) continue;
-      btn.onclick = async () => {
-        if (!S.id) return;
-        try {
-          await post(`/api/seeds/${S.id}/desk_mode`, { mode });
-          toast(mode === "grow"
-            ? "Back to growth: it keeps climbing and keeps being fed."
-            : "Living as a companion: it reads what it is drawn to.");
-          await refreshState();
-        } catch (e) { toast("Mode failed: " + e.message); }
-      };
     }
 
     const ramAuto = $("#ram-auto");

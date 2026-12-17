@@ -1,0 +1,759 @@
+"""The pre-training stream: real text from the world, deduplicated and mixed.
+
+A frontier run does not read one book in order. It reads a firehose of
+documents from many sources at once, drops what it has already seen, and keeps
+the domain mix balanced so no single source skews what the model knows. This
+module is that firehose for SeedMind, and it feeds the C11 engine directly.
+
+Sources, in the order they are drained:
+
+* **web**   - a crawler over a small allowlist of open knowledge hosts
+              (Wikipedia/Wikimedia, arXiv, GitHub raw, MDN, language docs).
+              It follows links it finds, retries with backoff, and stops
+              cleanly when the network does.
+* **local** - any directory or file the companion points at, walked once and
+              chunked, with code kept as code.
+* **packs** - text pasted or uploaded into the library.
+
+Nothing here invents a passage. If every source is empty the stream is empty
+and the seed rests; it never learns from prose a script made up to fill a gap.
+
+Two invariants matter and are tested:
+
+* **A document is read once.** Every passage is fingerprinted by content, and
+  a fingerprint already seen is dropped before it reaches the queue.
+* **The mix is balanced.** Domains are drawn by deficit against a target mix,
+  with the seed's own weak domains getting a bonus, so a flood of one source
+  cannot drown the rest.
+"""
+from __future__ import annotations
+
+import collections
+import hashlib
+import json
+import os
+import re
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+import fsutil
+import pathway
+
+DOMAINS = ("language", "code", "math", "science", "dialogue")
+
+TARGET_MIX = {
+    "language": 0.30,
+    "code": 0.22,
+    "science": 0.22,
+    "math": 0.14,
+    "dialogue": 0.12,
+}
+
+QUEUE_PER_DOMAIN = 900          # passages held in RAM per domain bucket
+REPLAY_SIZE = 400               # high-value passages kept for anti-forgetting
+REPLAY_SHARE = 0.10             # share of every batch that is replay
+SEEN_MEMORY = 600_000           # fingerprints kept in RAM (8 bytes each)
+CRAWL_INTERVAL = 1.2            # seconds between polite fetches
+MAX_BACKOFF = 90.0
+WEB_TIMEOUT = 6.0
+WEB_MAX_BYTES = 900_000
+UA = "SeedMind/1.0 (local developmental seed; +https://github.com/syedibraheemshah26-lgtm/seedmind)"
+
+WEB_HOSTS = (
+    "en.wikipedia.org",
+    "simple.wikipedia.org",
+    "en.wikibooks.org",
+    "en.wikisource.org",
+    "en.wiktionary.org",
+    "export.arxiv.org",
+    "arxiv.org",
+    "raw.githubusercontent.com",
+    "api.github.com",
+    "developer.mozilla.org",
+    "docs.python.org",
+    "doc.rust-lang.org",
+    "go.dev",
+    "man7.org",
+)
+
+TEXT_SUFFIXES = {
+    ".txt", ".md", ".markdown", ".rst", ".c", ".h", ".cc", ".cpp", ".hpp", ".py",
+    ".js", ".mjs", ".ts", ".tsx", ".rs", ".go", ".java", ".rb", ".sh", ".sql",
+    ".json", ".jsonl", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".csv", ".tex",
+}
+SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build",
+             ".mypy_cache", ".pytest_cache", "target", ".idea", ".vscode"}
+MAX_FILE_BYTES = 4_000_000
+
+# A tiny deterministic "web" for tests and for a laptop with no network. These
+# are real definitions, not stories: the crawler is exercised end to end
+# without inventing fiction.
+FIXTURE_PAGES = {
+    "https://en.wikipedia.org/wiki/Hash_table": {
+        "title": "Hash table",
+        "links": ["https://en.wikipedia.org/wiki/Linear_probing",
+                  "https://en.wikipedia.org/wiki/Bloom_filter"],
+        "text": (
+            "A hash table is a data structure that maps keys to values using a hash "
+            "function to compute an index into an array of buckets. A good hash "
+            "function distributes keys uniformly, so lookup takes constant time on "
+            "average. Collisions, where two keys share an index, are resolved by "
+            "chaining or by open addressing such as linear probing.\n\n"
+            "The load factor is the ratio of stored entries to buckets. When it "
+            "grows past a threshold the table is resized and every key is rehashed. "
+            "Resizing costs linear time, but it happens rarely, so the amortised "
+            "cost of an insertion stays constant."
+        ),
+    },
+    "https://en.wikipedia.org/wiki/Linear_probing": {
+        "title": "Linear probing",
+        "links": ["https://en.wikipedia.org/wiki/Hash_table"],
+        "text": (
+            "Linear probing resolves hash collisions by scanning forward from the "
+            "computed index until an empty slot is found. It has good cache "
+            "behaviour because it touches adjacent memory, but long runs of "
+            "occupied slots make both search and insertion slower.\n\n"
+            "Deletion in an open-addressed table needs tombstones: a slot marked "
+            "as deleted keeps probe sequences intact, and a later resize clears "
+            "them."
+        ),
+    },
+    "https://en.wikipedia.org/wiki/Bloom_filter": {
+        "title": "Bloom filter",
+        "links": [],
+        "text": (
+            "A Bloom filter is a probabilistic data structure that answers set "
+            "membership using a bit array and several hash functions. It can say "
+            "that an item is definitely absent, or that it is probably present; "
+            "false positives are possible and false negatives are not.\n\n"
+            "The false positive rate falls as the bit array grows relative to the "
+            "number of stored items, and rises as more hash functions are used "
+            "beyond the optimum."
+        ),
+    },
+    "https://en.wikipedia.org/wiki/Entropy": {
+        "title": "Entropy",
+        "links": ["https://en.wikipedia.org/wiki/Information_theory"],
+        "text": (
+            "Entropy is a measure of the number of ways a system can be arranged "
+            "while looking the same from outside. In thermodynamics it counts "
+            "microstates; in information theory it measures the average surprise "
+            "of a message, written H = -sum p log p.\n\n"
+            "A system left alone moves toward higher entropy because there are "
+            "more ways to be disordered than ordered. Work must be done to hold "
+            "order in place."
+        ),
+    },
+    "https://en.wikipedia.org/wiki/Information_theory": {
+        "title": "Information theory",
+        "links": [],
+        "text": (
+            "Information theory studies the quantification of information. The "
+            "central result is that a source can be compressed no further than its "
+            "entropy, and a noisy channel can carry no more than its capacity.\n\n"
+            "Error-correcting codes add redundancy so that a receiver can recover "
+            "the original message despite noise. The trade-off is between the rate "
+            "of transmission and the probability of error."
+        ),
+    },
+    "https://docs.python.org/3/tutorial/datastructures.html": {
+        "title": "Python data structures",
+        "links": ["https://docs.python.org/3/library/stdtypes.html"],
+        "text": (
+            "A list in Python is a mutable sequence that supports indexing, "
+            "slicing and appending. Appending to the end is amortised constant "
+            "time, while inserting at the front shifts every later element.\n\n"
+            "A dictionary maps hashable keys to values and preserves insertion "
+            "order. Lookup, insertion and deletion are expected constant time, "
+            "and the dictionary grows by rehashing when it becomes too full."
+        ),
+    },
+    "https://docs.python.org/3/library/stdtypes.html": {
+        "title": "Built-in types",
+        "links": [],
+        "text": (
+            "Python's built-in types include int, float, bool, str, bytes, list, "
+            "tuple, set and dict. Integers have arbitrary precision, so arithmetic "
+            "does not overflow; floating point follows IEEE 754 and rounds.\n\n"
+            "Strings are immutable sequences of Unicode code points. Concatenating "
+            "many strings in a loop is quadratic, so joining a list of pieces is "
+            "the usual fix."
+        ),
+    },
+    "https://en.wikipedia.org/wiki/Linear_regression": {
+        "title": "Linear regression",
+        "links": [],
+        "text": (
+            "Linear regression fits a line y = a + b x by choosing the slope and "
+            "intercept that minimise the sum of squared residuals. The least "
+            "squares solution has a closed form, and it is the maximum likelihood "
+            "estimate when the errors are independent and normally distributed.\n\n"
+            "The coefficient of determination R squared reports the fraction of "
+            "variance explained, but a high R squared does not prove that the "
+            "model is causal or correct."
+        ),
+    },
+    "https://raw.githubusercontent.com/example/seedmind/HEAD/README.md": {
+        "title": "seedmind/README",
+        "links": [],
+        "text": (
+            "A small system is easier to understand than a large one. Keep each "
+            "part honest about what it does, test it, and let the whole grow from "
+            "parts that already work.\n\n"
+            "Measure before optimising. A benchmark that runs the real code path "
+            "is worth more than an argument about what should be fast."
+        ),
+    },
+    "https://en.wikipedia.org/wiki/Quicksort": {
+        "title": "Quicksort",
+        "links": [],
+        "text": (
+            "Quicksort sorts by choosing a pivot, partitioning the array into "
+            "elements below and above it, and sorting each part recursively. The "
+            "average running time is n log n, while the worst case is quadratic "
+            "when the pivot is always the smallest or largest element.\n\n"
+            "Randomising the pivot makes the worst case unlikely. A three-way "
+            "partition handles arrays with many equal keys efficiently."
+        ),
+    },
+}
+
+TOPIC_SEEDS = (
+    "data structure", "algorithm", "linear algebra", "probability", "operating system",
+    "computer network", "compiler", "database", "machine learning", "thermodynamics",
+    "cell biology", "linguistics", "history of science", "cryptography", "graph theory",
+)
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _clean(text: str) -> str:
+    return re.sub(r"\s+", " ", str(text or "")).strip()
+
+
+def strip_html(raw: str) -> str:
+    import html as _html
+    raw = re.sub(r"(?is)<(script|style|noscript|nav|footer|header)[^>]*>.*?</\1>", " ", raw)
+    raw = re.sub(r"(?s)<!--.*?-->", " ", raw)
+    raw = re.sub(r"(?is)<br\s*/?>|</p>|</div>|</li>|</h[1-6]>", "\n\n", raw)
+    raw = re.sub(r"(?s)<[^>]+>", " ", raw)
+    return re.sub(r"\n{3,}", "\n\n", _html.unescape(raw)).strip()
+
+
+class Crawler:
+    """A polite crawler over an allowlist, with link discovery and backoff."""
+
+    def __init__(self, fixtures: bool = False) -> None:
+        self.fixtures = fixtures or bool(os.environ.get("SEEDMIND_WEB_FIXTURES", ""))
+        self.urls: collections.deque[str] = collections.deque()
+        self.topics: collections.deque[str] = collections.deque()
+        self.visited: set[str] = set()
+        self.backoff = 0.0
+        self.failures = 0
+        self.pages = 0
+        self.bytes = 0
+        self.last_error = ""
+        self.last_fetch = 0.0
+        self._rotor = 0
+        self._lock = threading.Lock()
+
+    # -- queue -----------------------------------------------------------
+    def add_url(self, url: str) -> bool:
+        url = str(url or "").strip()
+        if not url:
+            return False
+        if not url.startswith("https://"):
+            url = "https://" + url
+        if urllib.parse.urlsplit(url).netloc not in WEB_HOSTS:
+            return False
+        with self._lock:
+            if url in self.visited or url in self.urls:
+                return False
+            self.urls.append(url)
+        return True
+
+    def add_topic(self, topic: str) -> bool:
+        topic = _clean(topic)[:80]
+        if not topic:
+            return False
+        with self._lock:
+            if topic in self.topics:
+                return False
+            self.topics.append(topic)
+        return True
+
+    def drop_topic(self, topic: str) -> bool:
+        with self._lock:
+            before = len(self.topics)
+            self.topics = collections.deque(t for t in self.topics if t != topic)
+            return len(self.topics) != before
+
+    def next_target(self) -> str:
+        """A URL to fetch: a queued link first, else a search built from a topic."""
+        with self._lock:
+            while self.urls:
+                url = self.urls.popleft()
+                if url not in self.visited:
+                    return url
+            if not self.topics:
+                return ""
+            topic = self.topics[0]
+            self.topics.rotate(-1)
+        if self.fixtures:
+            for url in FIXTURE_PAGES:
+                if url not in self.visited:
+                    return url
+            return ""
+        kind = self._rotor % 3
+        self._rotor += 1
+        if kind == 0:
+            return ("https://en.wikipedia.org/w/api.php?action=query&format=json"
+                    "&generator=search&gsrlimit=3&prop=extracts|info&inprop=url"
+                    "&explaintext=1&exlimit=3&redirects=1&gsrsearch="
+                    + urllib.parse.quote(topic))
+        if kind == 1:
+            return ("https://en.wikibooks.org/w/api.php?action=query&format=json"
+                    "&generator=search&gsrlimit=2&prop=extracts|info&inprop=url"
+                    "&explaintext=1&exlimit=2&redirects=1&gsrsearch="
+                    + urllib.parse.quote(topic))
+        return ("https://export.arxiv.org/api/query?search_query=all:"
+                + urllib.parse.quote(topic) + "&max_results=2")
+
+    # -- fetching --------------------------------------------------------
+    @staticmethod
+    def _allowed(url: str) -> bool:
+        parts = urllib.parse.urlsplit(url)
+        return parts.scheme == "https" and parts.netloc in WEB_HOSTS
+
+    def _get(self, url: str) -> str:
+        if self.fixtures:
+            return ""
+        req = urllib.request.Request(url, headers={"User-Agent": UA,
+                                                   "Accept": "text/html,application/json,"
+                                                             "application/atom+xml,text/plain"})
+        with urllib.request.urlopen(req, timeout=WEB_TIMEOUT) as res:
+            raw = res.read(WEB_MAX_BYTES)
+        self.bytes += len(raw)
+        return raw.decode("utf-8", "replace")
+
+    def _fixture_docs(self, url: str) -> list[dict]:
+        page = FIXTURE_PAGES.get(url)
+        if not page:
+            return []
+        with self._lock:
+            for link in page.get("links") or []:
+                if link not in self.visited and link not in self.urls:
+                    self.urls.append(link)
+        self.pages += 1
+        return [{"title": page["title"], "url": url, "text": page["text"],
+                 "source": "web"}]
+
+    def _wiki_docs(self, url: str, raw: str) -> list[dict]:
+        data = json.loads(raw)
+        pages = (data.get("query") or {}).get("pages") or {}
+        out = []
+        for page in pages.values():
+            text = strip_html(str(page.get("extract") or ""))
+            if len(text) < 160:
+                continue
+            title = str(page.get("title") or "wikipedia")
+            link = str(page.get("fullurl") or
+                       "https://en.wikipedia.org/wiki/" + urllib.parse.quote(title.replace(" ", "_")))
+            out.append({"title": title, "url": link, "text": text, "source": "wikipedia"})
+            # Discovery: the article's own related pages keep the queue fed.
+            for back in re.findall(r"https://en\.wikipedia\.org/wiki/[A-Za-z0-9_()%.,-]+", text)[:2]:
+                self.add_url(back)
+        return out
+
+    def _arxiv_docs(self, raw: str) -> list[dict]:
+        out = []
+        for entry in re.findall(r"(?s)<entry>(.*?)</entry>", raw)[:2]:
+            title = re.search(r"(?s)<title>(.*?)</title>", entry)
+            summary = re.search(r"(?s)<summary>(.*?)</summary>", entry)
+            text = strip_html(summary.group(1)) if summary else ""
+            if len(text) < 160:
+                continue
+            out.append({"title": strip_html(title.group(1)) if title else "arxiv",
+                        "url": "", "text": text, "source": "arxiv"})
+        return out
+
+    def fetch_once(self) -> list[dict]:
+        """Fetch one target. Never raises: an empty list is a valid night."""
+        url = self.next_target()
+        if not url:
+            return []
+        with self._lock:
+            self.visited.add(url)
+            self.visited = set(list(self.visited)[-4000:])
+        if self.fixtures:
+            self.last_fetch = _now()
+            return self._fixture_docs(url)
+        try:
+            raw = self._get(url)
+        except (urllib.error.URLError, urllib.error.HTTPError, OSError, ValueError) as exc:
+            self.failures += 1
+            self.last_error = f"{type(exc).__name__}: {exc}"[:160]
+            self.backoff = min(MAX_BACKOFF, max(2.0, self.backoff * 2 or 2.0))
+            return []
+        self.backoff = 0.0
+        self.failures = 0
+        self.last_fetch = _now()
+        try:
+            if "api.php" in url:
+                docs = self._wiki_docs(url, raw)
+            elif "arxiv.org/api" in url:
+                docs = self._arxiv_docs(raw)
+            elif url.endswith((".md", ".txt", ".rst")):
+                docs = [{"title": url.rsplit("/", 1)[-1], "url": url,
+                         "text": strip_html(raw), "source": "raw"}]
+            else:
+                text = strip_html(raw)
+                title = re.search(r"(?is)<title[^>]*>(.*?)</title>", raw)
+                docs = ([{"title": _clean(title.group(1)) if title else url,
+                          "url": url, "text": text, "source": "web"}]
+                        if len(text) > 400 else [])
+                for link in re.findall(r'href="(/wiki/[A-Za-z0-9_()%.,-]+)"', raw)[:2]:
+                    self.add_url("https://" + urllib.parse.urlsplit(url).netloc + link)
+        except (ValueError, TypeError) as exc:
+            self.last_error = f"parse: {type(exc).__name__}: {exc}"[:160]
+            return []
+        self.pages += len(docs)
+        return docs
+
+
+class Stream:
+    """The training stream: crawl, dedup, mix, hand to the engine."""
+
+    def __init__(self, directory: Path, library: pathway.Library | None = None,
+                 online: bool = True) -> None:
+        self.dir = Path(directory)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.state_path = self.dir / "stream.json"
+        self.seen_path = self.dir / "seen.bin"
+        self.library = library
+        self.lock = threading.RLock()
+        self.crawler = Crawler()
+        self.queues: dict[str, collections.deque] = {d: collections.deque() for d in DOMAINS}
+        self.replay: collections.deque = collections.deque(maxlen=REPLAY_SIZE)
+        self.paths: list[str] = []
+        self.online = bool(online)
+        self.local_busy = False
+        self._seen: set[int] = set()
+        self._seen_order: collections.deque = collections.deque()
+        self._dirty = 0
+        # counters
+        self.docs_in = 0
+        self.docs_deduped = 0
+        self.pages = 0
+        self.files = 0
+        self.tokens_in = 0
+        self.clauses_in = 0
+        self.batches = 0
+        self._rate = collections.deque(maxlen=24)   # (t, tokens)
+        self._load()
+
+    # -- persistence -----------------------------------------------------
+    def _load(self) -> None:
+        try:
+            data = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        for t in data.get("topics") or []:
+            self.crawler.add_topic(t)
+        for u in data.get("urls") or []:
+            self.crawler.add_url(u)
+        self.paths = [str(p) for p in (data.get("paths") or []) if str(p).strip()]
+        self.online = bool(data.get("online", self.online))
+        for key in ("docs_in", "docs_deduped", "pages", "files", "tokens_in", "clauses_in"):
+            setattr(self, key, int(data.get(key, 0) or 0))
+        if not self.crawler.topics and not self.crawler.urls:
+            for t in TOPIC_SEEDS[:8]:
+                self.crawler.add_topic(t)
+        try:
+            blob = self.seen_path.read_bytes()
+        except OSError:
+            blob = b""
+        for i in range(0, len(blob) - 7, 8):
+            self._remember(int.from_bytes(blob[i:i + 8], "big"), persist=False)
+
+    def save(self) -> None:
+        with self.lock:
+            fsutil.atomic_write_json(self.state_path, {
+                "topics": list(self.crawler.topics),
+                "urls": list(self.crawler.urls)[:200],
+                "paths": self.paths,
+                "online": self.online,
+                "docs_in": self.docs_in,
+                "docs_deduped": self.docs_deduped,
+                "pages": self.pages,
+                "files": self.files,
+                "tokens_in": self.tokens_in,
+                "clauses_in": self.clauses_in,
+            })
+            if self._dirty:
+                with self.seen_path.open("ab") as fh:
+                    fh.write(self._dirty_bytes)
+                self._dirty = 0
+                self._dirty_bytes = b""
+
+    _dirty_bytes = b""
+
+    def _remember(self, key: int, persist: bool = True) -> None:
+        if key in self._seen:
+            return
+        self._seen.add(key)
+        self._seen_order.append(key)
+        while len(self._seen_order) > SEEN_MEMORY:
+            self._seen.discard(self._seen_order.popleft())
+        if persist:
+            self._dirty_bytes += key.to_bytes(8, "big")
+            self._dirty += 1
+            if self._dirty >= 64:
+                with self.seen_path.open("ab") as fh:
+                    fh.write(self._dirty_bytes)
+                self._dirty = 0
+                self._dirty_bytes = b""
+
+    @staticmethod
+    def _key(text: str) -> int:
+        body = " ".join(str(text or "").lower().split())
+        return int.from_bytes(hashlib.blake2b(body.encode("utf-8", "replace"),
+                                              digest_size=8).digest(), "big")
+
+    # -- intake ----------------------------------------------------------
+    def push_doc(self, doc: dict) -> bool:
+        """Fingerprint, split and enqueue one document. False if already seen."""
+        text = str(doc.get("text") or "")
+        ok, _ = pathway.sanitize(text[:pathway.SANITY_MAX_CHARS])
+        if not ok:
+            return False
+        key = self._key(text)
+        with self.lock:
+            if key in self._seen:
+                self.docs_deduped += 1
+                return False
+        domain = doc.get("domain") or pathway.classify(text)
+        if domain not in self.queues:
+            domain = "language"
+        pieces = pathway.chunks(text)
+        if not pieces:
+            return False
+        with self.lock:
+            bucket = self.queues[domain]
+            for piece in pieces:
+                pkey = self._key(piece)
+                if pkey in self._seen:
+                    self.docs_deduped += 1
+                    continue
+                self._remember(pkey)
+                bucket.append({
+                    "text": piece, "title": str(doc.get("title") or "")[:120],
+                    "url": str(doc.get("url") or ""), "source": str(doc.get("source") or "web"),
+                    "domain": domain, "words": len(piece.split()),
+                    "clauses": max(1, piece.count(".") + piece.count("?") + piece.count("!")),
+                    "at": _now(),
+                })
+            while len(bucket) > QUEUE_PER_DOMAIN:
+                bucket.popleft()
+        with self.lock:
+            self.docs_in += 1
+            self.tokens_in += len(text.split())
+            self.clauses_in += max(1, text.count(".") + text.count("?") + text.count("!"))
+            self._rate.append((_now(), len(text.split())))
+        return True
+
+    def ingest_text(self, text: str, title: str = "pasted", domain: str = "",
+                    source: str = "pack") -> dict:
+        """A pasted or uploaded document enters the stream immediately."""
+        ok, reason = pathway.sanitize(str(text or "")[:pathway.SANITY_MAX_CHARS * 4])
+        if not ok:
+            return {"ok": False, "reason": reason}
+        added = self.push_doc({"text": text, "title": title,
+                               "domain": domain or pathway.classify(text), "source": source})
+        return {"ok": True, "queued": bool(added),
+                "reason": "" if added else "already seen (content hash match)",
+                "domain": domain or pathway.classify(text)}
+
+    # -- sources ---------------------------------------------------------
+    def add_topic(self, topic: str) -> dict:
+        ok = self.crawler.add_topic(topic)
+        return {"ok": ok, "topics": list(self.crawler.topics)}
+
+    def add_url(self, url: str) -> dict:
+        ok = self.crawler.add_url(url)
+        return {"ok": ok, "urls": list(self.crawler.urls)[:50],
+                "reason": "" if ok else "host not in the allowlist, or already queued"}
+
+    def drop_topic(self, topic: str) -> dict:
+        return {"ok": self.crawler.drop_topic(topic), "topics": list(self.crawler.topics)}
+
+    def add_path(self, path: str) -> dict:
+        raw = str(path or "").strip()
+        if not raw:
+            return {"ok": False, "reason": "a path is required"}
+        p = Path(os.path.expanduser(raw))
+        if not p.exists():
+            return {"ok": False, "reason": f"not found: {p}"}
+        if not p.is_dir() and p.suffix.lower() not in TEXT_SUFFIXES:
+            return {"ok": False, "reason": f"not a text or code file: {p.name}"}
+        with self.lock:
+            if str(p) not in self.paths:
+                self.paths.append(str(p))
+        return {"ok": True, "paths": list(self.paths), "queued": self.ingest_path(p)}
+
+    def drop_path(self, path: str) -> dict:
+        with self.lock:
+            self.paths = [p for p in self.paths if p != str(path)]
+        return {"ok": True, "paths": list(self.paths)}
+
+    def ingest_path(self, root: Path, budget: int = 400) -> int:
+        """Walk a directory (or read one file) into the stream. Returns files read."""
+        root = Path(root)
+        files: list[Path] = []
+        if root.is_file():
+            files = [root]
+        else:
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
+                for name in filenames:
+                    if Path(name).suffix.lower() in TEXT_SUFFIXES:
+                        files.append(Path(dirpath) / name)
+                    if len(files) >= budget:
+                        break
+                if len(files) >= budget:
+                    break
+        read = 0
+        for f in files:
+            try:
+                if f.stat().st_size > MAX_FILE_BYTES:
+                    continue
+                raw = f.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if len(raw.strip()) < 80:
+                continue
+            if self.push_doc({"text": raw, "title": f.name, "source": "local",
+                              "domain": pathway.classify(raw)}):
+                read += 1
+                self.files += 1
+        return read
+
+    def drain_paths(self, budget: int = 200) -> int:
+        if not self.paths:
+            return 0
+        read = 0
+        for path in list(self.paths):
+            try:
+                read += self.ingest_path(Path(path), budget=budget)
+            except OSError:
+                continue
+        return read
+
+    def poll_web(self, rounds: int = 2) -> int:
+        """One crawler pass: fetch up to `rounds` targets and queue what they hold."""
+        if not self.online:
+            return 0
+        if self.crawler.backoff and _now() - self.crawler.last_fetch < self.crawler.backoff:
+            return 0
+        queued = 0
+        for _ in range(max(1, rounds)):
+            for doc in self.crawler.fetch_once():
+                if self.push_doc(doc):
+                    queued += 1
+            if self.crawler.backoff:
+                break
+        self.pages = self.crawler.pages
+        return queued
+
+    # -- output ----------------------------------------------------------
+    def _pick_domain(self, counts: dict, total: int, weak: set[str]) -> str:
+        best, best_gap = "", -1e9
+        for d in DOMAINS:
+            target = TARGET_MIX[d] + (0.06 if d in weak else 0.0)
+            have = counts.get(d, 0) / float(total) if total else 0.0
+            gap = target - have
+            if self.queues[d] and gap > best_gap:
+                best, best_gap = d, gap
+        return best
+
+    def take(self, n: int, weak: set[str] | None = None) -> list[dict]:
+        """Take `n` passages honouring the domain mix, with a replay share."""
+        weak = weak or set()
+        out: list[dict] = []
+        with self.lock:
+            counts: dict[str, int] = {}
+            replay_n = int(round(n * REPLAY_SHARE)) if self.replay else 0
+            for _ in range(n - replay_n):
+                d = self._pick_domain(counts, len(out) + 1, weak)
+                if not d:
+                    break
+                out.append(self.queues[d].popleft())
+                counts[d] = counts.get(d, 0) + 1
+            if replay_n:
+                for _ in range(replay_n):
+                    doc = self.replay.popleft() if self.replay else None
+                    if doc:
+                        out.append(dict(doc, replay=True))
+            # Keep the most surprising recent passages for anti-forgetting.
+            for doc in out[-max(2, n // 6):]:
+                if not doc.get("replay"):
+                    self.replay.append(doc)
+            self.batches += 1
+        return out
+
+    def weak_domains(self, limit: int = 2) -> list[str]:
+        """The domains with the fewest passages read so far."""
+        totals = {d: 0 for d in DOMAINS}
+        for d in DOMAINS:
+            totals[d] = len(self.queues[d])
+        return [d for d, _ in sorted(totals.items(), key=lambda kv: kv[1])][:limit]
+
+    def rate(self) -> tuple[float, float]:
+        """(tokens/sec, clauses/sec) over the last few seconds of intake."""
+        now = _now()
+        while self._rate and now - self._rate[0][0] > 10.0:
+            self._rate.popleft()
+        if len(self._rate) < 2:
+            return 0.0, 0.0
+        span = max(1e-3, self._rate[-1][0] - self._rate[0][0])
+        tokens = sum(t for _, t in self._rate)
+        return round(tokens / span, 1), round(tokens / 22.0 / span, 1)
+
+    def stats(self) -> dict:
+        with self.lock:
+            queued = {d: len(self.queues[d]) for d in DOMAINS}
+            total_q = sum(queued.values())
+            mix = {d: round(queued[d] / total_q, 3) if total_q else 0.0 for d in DOMAINS}
+            tps, cps = self.rate()
+            return {
+                "online": self.online,
+                "queued": queued,
+                "queue_total": total_q,
+                "mix": mix,
+                "target_mix": dict(TARGET_MIX),
+                "replay": len(self.replay),
+                "topics": list(self.crawler.topics),
+                "urls": list(self.crawler.urls)[:40],
+                "paths": list(self.paths),
+                "pages": self.crawler.pages or self.pages,
+                "files": self.files,
+                "docs_in": self.docs_in,
+                "docs_deduped": self.docs_deduped,
+                "dedup_ratio": round(self.docs_deduped / max(1, self.docs_in + self.docs_deduped), 3),
+                "tokens_in": self.tokens_in,
+                "clauses_in": self.clauses_in,
+                "tokens_per_sec": tps,
+                "clauses_per_sec": cps,
+                "seen": len(self._seen),
+                "backoff": round(self.crawler.backoff, 1),
+                "last_error": self.crawler.last_error,
+                "batches": self.batches,
+                "fixtures": self.crawler.fixtures,
+                "paused_web": not self.online,
+            }

@@ -72,7 +72,9 @@ enum {
 
 /* Cognitive milestones are absolute parameter counts, so stretching the
  * user's thresholds never delays the cortex or fluent speech. */
-#define SM_CORTEX_AWAKE_PARAMS (50ull * 1000000000ull)
+/* The cortex is awake from the first word. There is no size at which a mind
+ * becomes allowed to organise what it has already read. */
+#define SM_CORTEX_AWAKE_PARAMS 0ull
 
 /* Elastic workspace. The floor keeps the engine usable on a weak laptop; the
  * ceiling is whatever RAM the host has, so extra memory buys speed and depth

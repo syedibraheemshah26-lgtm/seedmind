@@ -1,9 +1,0 @@
-A test passes alone and fails in the suite. The cause is a shared cache. The fix is to give each test its own state, not to run them in a lucky order.
-
-A function grows to two hundred lines. The author splits it, keeps the tests green, and deletes more than was added.
-
-A retry loop has no cap. The service melts down during an outage. The loop gets a limit and a delay, and the outage becomes a slow afternoon.
-
-An off-by-one error hides in a loop bound for months. The fix is one character. The lesson is to write the test that would have caught it.
-
-A team argues about tabs and spaces for a week. The formatter settles it in a minute, and the week is spent on the actual bug.

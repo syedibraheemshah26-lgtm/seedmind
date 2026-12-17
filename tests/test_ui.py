@@ -125,7 +125,7 @@ process.exit(bad === 0 ? 0 : 1);
     html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
     check("the change helper fingerprints values", "function changed(key, value)" in src
           and "S.seen" in src)
-    for fn in ("renderChoices", "loadLexicon", "renderGallery", "renderWorld"):
+    for fn in ("renderChoices", "loadLexicon", "renderGallery"):
         body = function_body(src, fn)
         check(f"{fn} is guarded by a fingerprint", "changed(" in body, fn)
     check("the lexicon is not re-fetched on every tick",
@@ -140,20 +140,13 @@ process.exit(bad === 0 ? 0 : 1);
     check("telemetry is patched with textContent, not rebuilt",
           "textContent" in body and 'innerHTML = ""' not in body.split("renderChoices()")[0])
 
-    print("\n\033[1m6. the living world region explorer\033[0m")
-    check("the drawer markup exists", 'id="region-drawer"' in html
-          and 'id="region-passages"' in html and 'id="region-recent"' in html)
-    body = function_body(src, "openRegion")
-    check("opening a region asks the server for its passages",
-          "/world/regions/" in body and "limit=" in body, body.strip()[:60])
-    body = function_body(src, "renderRegion")
-    check("passages are rendered with their text", "p.text" in body and "p.title" in body)
-    check("visits and background hearing are told apart",
-          "attended" in body and "background" in body)
-    check("regions are clickable", "openRegion(r.id)" in src)
-    check("the drawer closes on Escape and on the backdrop",
-          "Escape" in src and "region-drawer" in src)
-    check("the drawer styles exist", ".drawer-card" in css and ".region-passages" in css)
+    print("\n\033[1m6. every helper the page calls is defined\033[0m")
+    defined = set(re.findall(r"function\s+([A-Za-z_$][\w$]*)\s*\(", src))
+    defined |= set(re.findall(r"(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:function|\()", src))
+    called = set(re.findall(r"(?<![.\w$])([A-Za-z_$][\w$]*)\s*\(", src))
+    helpers = {n for n in called if re.match(r"(wire|render|load|draw|push|fmt|refresh|ensure|stop|open|close)[A-Z]", n)}
+    missing = sorted(helpers - defined)
+    check("no helper is called without a definition", not missing, ", ".join(missing) or "none")
 
     print("\n\033[1m7. the cloudflare fields ask for an account, not a url\033[0m")
     check("the form has its own account field", 'id="llm-account"' in html)

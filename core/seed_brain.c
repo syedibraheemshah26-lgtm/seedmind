@@ -1462,10 +1462,10 @@ void sm_update_stage(sm_brain *b) {
     /* Every milestone crossed leaves a debt to be digested, whether or not a
      * night was due: the seed earned a new capacity and must absorb it. */
     sm_debt_mark_milestones(b);
-    /* The cortex wakes on real maturity, not on the user's womb-exit slider:
-     * a seed with a very long womb still gains its clustering brain at 50B. */
-    if (b->meta.stage >= SM_STAGE_CHILD || b->meta.params >= SM_CORTEX_AWAKE_PARAMS) {
-        if (!b->cortex && b->cortex_path[0])
+    /* The cortex organ is part of the mind from the first word: it opens with
+     * the brain and grows with it. */
+    if (b->cortex_path[0]) {
+        if (!b->cortex)
             b->cortex = sm_cortex_open(b->cortex_path, b->meta.seed,
                                        b->cortex_max ? b->cortex_max : (10ull * 1000000000ull), 1);
         if (b->cortex && !sm_cortex_awake((sm_cortex *)b->cortex)) {
@@ -4394,7 +4394,6 @@ static double sm_now_s(void) {
 /* ------------------------------------------------------------ cerebellum */
 void sm_cerebellum_note_organ(sm_brain *b, int ok, float err) {
     sm_cerebellum *cb = &b->cerebellum;
-    if (b->meta.params < SM_CORTEX_AWAKE_PARAMS) return;
     if (err < 0.0f) err = 0.0f;
     if (err > 1.0f) err = 1.0f;
     if (!ok && err < 0.30f) err = 0.30f; /* a failure is at least a surprise */
@@ -4438,7 +4437,6 @@ static sm_bind_edge *bind_slot(sm_brain *b, int kind, uint64_t code, uint32_t wo
 
 void sm_bind_note(sm_brain *b, int kind, uint64_t code, const char *tag, const sm_point *pt) {
     sm_bind_pending *p;
-    if (b->meta.params < SM_CORTEX_AWAKE_PARAMS) return;
     if (kind != SM_BIND_VISION && kind != SM_BIND_AUDIO) return;
     p = &b->pend[kind];
     p->live = 1;
@@ -4453,7 +4451,6 @@ void sm_bind_note(sm_brain *b, int kind, uint64_t code, const char *tag, const s
 void sm_bind_note_word(sm_brain *b, uint32_t word) {
     double now;
     int k;
-    if (b->meta.params < SM_CORTEX_AWAKE_PARAMS) return;
     if (word == 0 || word >= b->meta.lex_count) return;
     if (!b->lex[word].alive || b->lex[word].coined) return;
     if (sm_stopword(b->lex[word].gloss)) return; /* a sense binds to a concept */

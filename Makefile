@@ -44,9 +44,6 @@ test: $(BIN)
 	$(PYTHON) tests/test_cortex.py
 	$(PYTHON) tests/test_syntax.py
 	$(PYTHON) tests/test_sensors.py
-	$(PYTHON) tests/test_world.py
-	$(PYTHON) tests/test_world_env.py
-	$(PYTHON) tests/test_parent.py
 	$(PYTHON) tests/test_voice.py
 	$(PYTHON) tests/test_sleep_biphasic.py
 	$(PYTHON) tests/test_ui.py

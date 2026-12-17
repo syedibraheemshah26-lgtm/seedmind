@@ -1,0 +1,76 @@
+Mathematics is the study of patterns that can be stated exactly. A definition
+fixes the objects under discussion, an axiom fixes what is assumed without
+proof, and a theorem states what follows from them. A proof is a finite chain
+of steps in which each step is an axiom, a definition, or a result already
+proved. If a step cannot be justified, the theorem is not proved, however
+plausible it looks.
+
+A set is a collection of distinct objects. The union of two sets contains every
+element in either; the intersection contains only elements in both; the
+difference contains elements of the first that are not in the second. The empty
+set has no elements and is a subset of every set. Two sets are equal when each
+is a subset of the other.
+
+A function maps each element of its domain to exactly one element of its
+codomain. It is injective when different inputs give different outputs,
+surjective when every element of the codomain is hit, and bijective when both
+hold. A bijection pairs the two sets element for element, which is what it
+means for them to have the same size, even when both are infinite.
+
+An equation states that two expressions are equal. Solving it means finding
+every value of the variable that makes the statement true. Adding the same
+quantity to both sides preserves the truth of an equation; multiplying both
+sides by a non-zero quantity does too. Multiplying by zero does not, because it
+destroys information.
+
+A derivative measures how fast a quantity changes with respect to another. For
+a function f, the derivative at x is the limit of the change in f divided by
+the change in x as that change goes to zero. The derivative of a sum is the sum
+of the derivatives. The derivative of a product follows the product rule, and
+the derivative of a composition follows the chain rule.
+
+An integral accumulates a quantity over an interval. The fundamental theorem of
+calculus says that differentiation and integration are inverse operations: the
+integral of a rate of change over an interval gives the total change. This is
+why the area under a speed curve is a distance.
+
+A matrix is a rectangular array of numbers. Multiplying a matrix by a vector
+produces a linear combination of the matrix columns. The determinant is a
+single number that is non-zero exactly when the matrix is invertible. An
+eigenvector is a vector whose direction is unchanged by the matrix, and its
+eigenvalue is the factor by which its length changes.
+
+Probability assigns a number between zero and one to each outcome of an
+experiment, with the total equal to one. Two events are independent when the
+probability of both is the product of their probabilities. Conditional
+probability is the probability of one event given that another has happened,
+and Bayes' theorem relates it to the reverse conditional probability.
+
+A random variable is a function from outcomes to numbers. Its expected value is
+the probability-weighted average of those numbers. Its variance measures how
+far values typically lie from the expected value. A large variance means the
+average is a poor summary of any single observation.
+
+A graph is a set of vertices together with a set of edges joining pairs of
+them. A path is a sequence of edges that connects a sequence of vertices. A
+cycle is a path that returns to its starting vertex. A tree is a connected
+graph with no cycles, and it always has one fewer edge than vertices.
+
+A proof by induction has two parts. The base case proves the statement for the
+smallest value. The inductive step proves that if the statement holds for one
+value then it holds for the next. Together they cover every value, because any
+value can be reached from the base case in finitely many steps.
+
+An algorithm is a finite procedure that takes an input and produces an output.
+Its running time is usually counted in the number of elementary operations as a
+function of the input size. Big-O notation describes an upper bound that holds
+for all sufficiently large inputs, ignoring constant factors. An algorithm that
+takes time proportional to n log n is faster than one that takes time
+proportional to n squared once n is large.
+
+A hash function maps data of arbitrary size to a fixed-size value. A good hash
+function spreads its outputs evenly and changes completely when the input
+changes by one bit. Hash functions are used to look up data quickly and to
+detect accidental corruption. They are not encryption: they cannot be reversed,
+and a cryptographic hash is designed so that finding two inputs with the same
+output is impractical.

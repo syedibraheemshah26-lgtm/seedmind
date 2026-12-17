@@ -352,9 +352,6 @@ main { display: flex; flex-direction: column; min-width: 0; overflow: hidden; }
 /* ---------------------------------------------------------------- radar */
 #radar { width: 100%; height: auto; display: block; border: 1px solid var(--line-soft); border-radius: var(--r-ctl); background: var(--sunken); }
 
-/* ------------------------------------------------------------ scaffolding */
-.scaf-bar { height: 8px; background: var(--sunken); border: 1px solid var(--line); border-radius: var(--r-bar); overflow: hidden; }
-.scaf-bar div { height: 100%; width: 100%; background: var(--warm); transition: width .4s linear; }
 
 .stat-row { display: flex; gap: 18px; margin-top: 14px; flex-wrap: wrap; }
 .stat { display: grid; gap: 1px; min-width: 0; }
@@ -910,64 +907,10 @@ body.seed-asleep #radar {
 
 [hidden] { display: none !important; }
 
-/* ---------------------------------------------------------- living world */
-.world-meta {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(84px, 1fr));
-  gap: 8px;
-  margin: 10px 0 12px;
-  min-width: 0;
-}
-.world-regions { list-style: none; margin: 0 0 10px; padding: 0; display: flex; flex-direction: column; gap: 4px; }
-.world-region {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 8px 10px;
-  border: 1px solid var(--line);
-  border-radius: var(--r-card);
-  background: var(--panel-2);
-  min-width: 0;
-}
-.world-region:hover { border-color: var(--line-strong); }
-.world-region.locked { opacity: 0.45; }
-.world-region.home { border-left: 2px solid var(--live); }
-.world-region b { flex: 0 0 auto; font-size: 12px; }
-.world-region .small { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.world-foot { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
-.world-foot .switch { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); }
-#world-prosody { min-width: 0; overflow-wrap: anywhere; }
-
-/* ------------------------------------------------------ region explorer */
-.world-regions li { cursor: pointer; }
-.world-regions li.locked { cursor: default; }
-
-.drawer {
-  position: fixed; inset: 0; z-index: 70;
-  background: rgba(4, 6, 10, .74);
-  display: flex; align-items: center; justify-content: center;
-  padding: 16px;
-}
-.drawer.hidden { display: none; }
-.drawer-card {
-  width: min(880px, 100%); max-height: 86vh; overflow-y: auto; overflow-x: hidden;
-  background: var(--panel);
-  border: 1px solid var(--line-strong);
-  border-radius: var(--r-card);
-  padding: 14px 16px;
-  min-width: 0;
-}
-.region-cols { display: grid; grid-template-columns: 1.4fr 1fr; gap: 14px; min-width: 0; }
 .small-head {
   font-size: 10px; letter-spacing: .1em; text-transform: uppercase;
   color: var(--muted); margin: 10px 0 6px; font-weight: 600;
 }
-.region-passages { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; max-height: 52vh; overflow-y: auto; }
-.region-passages li { border: 1px solid var(--line); border-radius: var(--r-card); padding: 8px 10px; background: var(--panel-2); }
-.region-passages .r-head { display: flex; gap: 8px; align-items: baseline; justify-content: space-between; flex-wrap: wrap; }
-.region-passages .r-title { font-size: 12px; font-weight: 600; }
-.region-passages .r-body { font-size: 11px; color: var(--muted); margin-top: 4px; line-height: 1.45; overflow-wrap: anywhere; }
-.region-passages .r-tags { font-size: 10px; color: var(--faint); margin-top: 4px; font-family: var(--font-mono); overflow-wrap: anywhere; }
 
 /* ---- mind systems: the five learned organs, read live ------------------ */
 .mind-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; min-width: 0; }
@@ -1008,7 +951,6 @@ body.seed-asleep #radar {
   .span2 { grid-column: span 1; }
   .meters { grid-template-columns: 1fr 1fr; }
   .sense-grid { grid-template-columns: 1fr; }
-  .region-cols { grid-template-columns: 1fr; }
 }
 
 /* ------------------------------------------------ phone: 360px and up */
@@ -1157,7 +1099,6 @@ body.seed-asleep #radar {
   .toggle input { width: 18px; height: 18px; }
   .seed-actions .btn { min-height: 40px; }
   .menu-panel button { min-height: 44px; font-size: 13px; }
-  .world-region { min-height: 44px; }
 
   /* 16px fields so Android never zooms on focus */
   input[type="text"],
@@ -1194,12 +1135,8 @@ body.seed-asleep #radar {
   .stat-row { gap: 12px; }
   .stat span { font-size: 16px; }
   .meters { grid-template-columns: 1fr; }
-  .world-meta { grid-template-columns: repeat(auto-fit, minmax(72px, 1fr)); }
   .gallery { grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); }
   iframe { height: 260px; }
-  .drawer { padding: 10px; }
-  .drawer-card { max-height: 90dvh; padding: 12px; }
-  .region-passages { max-height: 44dvh; }
   .toast { bottom: calc(var(--bottom-h) + env(safe-area-inset-bottom) + 10px); }
   .reflection { font-size: 14px; }
 }
@@ -1217,7 +1154,6 @@ body.seed-asleep #radar {
   .seed-params { font-size: 9px; padding: 1px 4px; }
   .controls-btn { padding: 0 8px; gap: 5px; }
   .stat-row { gap: 10px; }
-  .world-region { gap: 7px; padding: 7px 8px; }
   .mind-grid { grid-template-columns: 1fr; }
 }
 
@@ -1232,10 +1168,6 @@ body.seed-asleep #radar {
    The world panel is a reading surface, not a control panel: three streams of
    what is happening in the room, one meter for what the seed chose to attend
    to, and a quiet list of the optional model endpoints behind it all. */
-.world-stats { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 8px 0 10px; }
-.world-stats .ws { display: flex; flex-direction: column; gap: 1px; min-width: 84px; }
-.world-stats .ws b { font-size: 13px; font-weight: 600; }
-.world-stats .ws span { font-size: 9.5px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
 
 .streams { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
 .stream { border: 1px solid var(--line); border-radius: 10px; padding: 8px 9px; background: var(--panel-2); min-height: 96px; }
@@ -1278,22 +1210,6 @@ body.seed-asleep #radar {
 .anchors li.hot .dot { box-shadow: 0 0 0 3px rgba(90, 209, 200, .18); }
 
 /* ------------------------------------------------- where it is standing */
-.sim-body { display: grid; grid-template-columns: 1.1fr 1fr; gap: 14px; min-width: 0; }
-.sim-map, .sim-senses { min-width: 0; }
-.sim-things { display: flex; flex-direction: column; gap: 3px; }
-.sim-thing {
-  display: grid;
-  grid-template-columns: 1fr repeat(3, auto);
-  gap: 8px;
-  align-items: center;
-  padding: 4px 8px;
-  border: 1px solid var(--line);
-  border-radius: var(--r-card);
-  background: var(--panel-2);
-  font-size: 11px;
-}
-.sim-thing b { font-size: 12px; font-weight: 600; }
-.sim-thing .muted { font-variant-numeric: tabular-nums; }
 .sim-senses { display: flex; flex-direction: column; gap: 8px; }
 .sim-sense { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .sim-sense > label {
@@ -1337,13 +1253,7 @@ body.seed-asleep #radar {
 .sim-bar i { display: block; height: 5px; border-radius: 3px; background: var(--panel-3, #1b2130); overflow: hidden; }
 .sim-bar i b { display: block; height: 100%; background: var(--live); border-radius: 3px; }
 .sim-bar em { font-size: 10px; font-style: normal; color: var(--text); text-align: right; font-variant-numeric: tabular-nums; }
-.sim-act { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 8px; }
-.sim-log { list-style: none; margin: 6px 0 8px; padding: 0; display: flex; flex-direction: column; gap: 2px; max-height: 108px; overflow-y: auto; }
-.sim-log li { font-size: 11px; color: var(--muted); display: flex; gap: 8px; min-width: 0; }
-.sim-log li b { color: var(--text); font-weight: 600; }
-.sim-log li span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (max-width: 720px) {
-  .sim-body { grid-template-columns: 1fr; }
 }
 .tree-strip { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line); }
 .tree-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }

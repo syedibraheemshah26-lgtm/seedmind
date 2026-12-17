@@ -5,19 +5,18 @@
 SeedMind does not train a static bucket of tokens. It grows a tiny seed
 (~1M parameters, one ~42 MB memory-mapped arena) that invents its own internal
 language, builds hyperbolic value attractors, consolidates memories while it
-sleeps, and eventually speaks to you as a graduated companion with its own
-judgment. Its ontogenetic arc runs from **50B (womb exit) through 1T (academy
-entry) to 15T (graduation)** of virtual capacity, carried by compact hyperbolic
-branches rather than dense weight matrices — so the arena and RAM stay small
-even at trillion-scale. The academy is a long adolescence, not a formality:
-between **5T and 15T** the seed studies the open web under supervision, with the
-Academy filtering every page before it reaches the seed.
+sleeps, and eventually speaks to you as a companion with its own judgment. Its
+ontogenetic arc is a **continuous curve** — 50B, 1T, 15T are names you can put
+on parts of it, carried by compact hyperbolic branches rather than dense weight
+matrices — so the arena and RAM stay small even at trillion-scale. There are no
+stage gates: the cortex is open from the first day, the organs are never
+locked, and text arrives as a **stream** that is ingested as it comes.
 
-The seed also has a **developmental body plan**. A dormant Heart runs alone
-inside the womb; at 50B a **cortex of neuron clusters** wakes, and only at full
-maturity (15T) may the seed forge and run its own organs. Its **upbringing is a
-continuous wave** — warmth, exploration and grit mixed by its own free energy,
-with a grit slider for you — not a switch. And its **workspace is elastic**: a
+The seed also has a **developmental body plan**. The Heart (`brain.mmap`) and
+the cortex of neuron clusters (`cortex.mmap`) run together from birth, and the
+seed may forge and run its own sandboxed organs whenever its judgment accepts
+them. Its **upbringing is a continuous wave** — warmth, exploration and grit
+mixed by its own free energy, with a grit slider for you — not a switch. And its **workspace is elastic**: a
 RAM slider widens the tensor superposition and deepens each sleep, because RAM
 is a speed and depth control, never a ceiling on what it can learn. Speech is never
 templated: every sentence is composed at runtime from the seed's learned
@@ -178,17 +177,17 @@ memory-mapped state.
 
 | Stage | Name | Range | Behaviour |
 |-------|------|-------|-----------|
-| 0 | 🥚 Womb | `0 … X` (default **50B**) | Isolated. Only `data/womb/*.txt` and your own womb-tagged library packs are fed: warm, constructive, trusted material. Late womb blends 80/20 with gentle curiosity so leaving is smooth. Cortex is dormant; organs locked. |
-| 1 | 🌱 Childhood | `X … Y` (default **1T**) | The seed chooses from `data/pathway/*.txt` plus your child-tagged packs, simplest puzzles first. Scaffolding decays continuously from `100%` toward `50%`. Cortex awakens; read-only sandbox organs only. |
-| 2 | 🏛️ Academy | `Y … XY` (default **15T**) | Scaffolding keeps sliding `50% → 0%`. Nothing is withheld: difficult passages are read now, and risky ones carry a value *hint* the seed weighs against its own free energy. There is no readiness gate and no held shelf — only the seed's judgment. From **5T** it may study the open web. |
-| 3 | ✨ Graduated | `≥ XY` | The filter is off. The seed evaluates new material itself and can candidly decline, reads the web on its own judgment, greets you, shares sleep thoughts, writes its own body and mini-apps, and may forge its own organs. |
+| 0 | 🥚 Womb | `0 … X` (default **50B**) | Nurture, not isolation. The stream starts on `data/corpus/*.txt` and `data/code/*.txt`, the warm constructive material first. The cortex, organs, invention loop and chat are all open; the label only describes where the growth curve is. |
+| 1 | 🌱 Childhood | `X … Y` (default **1T**) | The stream widens: every corpus file, your own packs, and the topics it follows on its own. Nothing is withheld and nothing is filtered: every passage is met by the seed's own judgment. |
+| 2 | 🏛️ Academy | `Y … XY` (default **15T**) | The stream widens to the web crawler and the whole library. Difficult and risky material is read now; the seed weighs it against its own free energy and can decline. |
+| 3 | ✨ Graduated | `≥ XY` | The label is the only difference: the seed already greets you, shares sleep thoughts, writes its own body and mini-apps, and forges organs. |
 
 The three thresholds are sliders **and typed boxes** in the UI, and
 `POST /api/seeds/<id>/config` fields (`x_params`, `y_params`, `xy_params`,
 `z_params`). Type `50B`, `1T`, `100T`, `1Q` or a raw count: any horizon from
 `1M` to `10Q` is accepted, so an Academy can be stretched across a quadrillion
-parameters without touching a single milestone. Nothing about the stages is
-hard-coded into behaviour: they are read-outs of one continuous growth curve.
+parameters without touching a single milestone. Stages are read-outs of one continuous growth curve; they do not switch
+anything on or off.
 
 ### Milestones follow maturity, not the slider
 
@@ -198,11 +197,11 @@ returned as `/state.horizon`:
 
 | Milestone | Params | What it means |
 |-----------|--------|---------------|
-| Cortex | **50B** | the clustering brain wakes and attaches (`cortex.mmap`) |
+| Cortex | **birth** | the clustering brain is created and attached on the first open (`cortex.mmap`) |
 | Fluent speech | **250B** | multi-clause English with causal chains |
 | Adult speech | **5T** | wider clauses, a second causal chain, a longer closing question |
 | Supervised web study | **5T** | `web_explorer` opens under the Academy's eye |
-| Organ forging | **XY** | `Z` is pushed up to at least the graduation you chose |
+| Organ forging | **birth** | sandboxed organs are forged whenever the Heart accepts the purpose |
 
 So a `1Q` academy is a seed that talks fluently at 250B, speaks like an adult
 and studies the web from 5T, and spends the remaining nine hundred trillion
@@ -219,7 +218,7 @@ in proportion, syntax induction every 256 clauses inside the engine, and a
 night that runs all of its age-scaled passes before feeding resumes. Nothing is
 skipped, so the think-to-read ratio is the same at 20× as at 1×.
 
-| Pace | Passages/tick | Womb exit (50B) | Academy (1T) | Graduation (15T) |
+| Pace | Passages/tick | Stage 1 (50B) | Stage 2 (1T) | Stage 3 (15T) |
 |------|---------------|-----------------|--------------|------------------|
 | 0.25× gentle | ~1 | ~66 min | ~252 min | ~800 min |
 | 1× (default) | 10 | ~16 min | ~63 min | ~200 min |
@@ -354,7 +353,7 @@ concludes*.
 
 ### The nurture library
 
-`data/womb` and `data/pathway` are the built-in corpora. The **nurture library**
+`data/corpus` and `data/code` are the built-in corpora. The **nurture library**
 lets you add your own packs — stories, seerah and faith, ethical teachings,
 technical curricula — tagged with the stage where they first become available
 (`POST /api/seeds/<id>/library`, `GET` to list, `{"remove": id}` to drop). A
@@ -399,7 +398,7 @@ the dashboard shows `off — floor only`.
 
 The seed reads from two sources:
 
-* the **authored corpora** in `data/womb/` and `data/pathway/` (184 hand-written
+* the **authored corpora** in `data/corpus/` and `data/code/` (184 hand-written
   passages, including `code_foundations.txt`: clean code patterns, memory
   ownership, locks, tests and API design, available from childhood), and
 * the **Weaver** (`pathway.Weaver`), which composes fresh passages from
@@ -474,8 +473,8 @@ clause may wander twice that spread and no further, which is what stops
 into `"Friend has no shade the council plants."`
 
 `status.syntax` reports the induced grammar (`clauses`, `hubs`, `entities`,
-`verbs`, `objects`, `coherence`), the dashboard shows it under the scaffolding
-filter, and every reply carries `coherence` (0–1) and `repeats` (always 0: a
+`verbs`, `objects`, `coherence`), the dashboard shows it beside the reading
+stream, and every reply carries `coherence` (0–1) and `repeats` (always 0: a
 stutter is collapsed before the reply leaves the engine).
 
 The last three ranges are absolute parameter counts, not fractions of `XY`: a
@@ -486,16 +485,15 @@ a repeat guard prevents verbatim duplication.
 
 ### Infantile amnesia
 
-Womb sleep behaves like infantile amnesia. Raw womb episodes are consolidated
+Early sleep behaves like infantile amnesia. Raw episodes are consolidated
 (phrases, rules, value basins, branches), then the episodic table is dissolved
 and `amnesia_cycles` increments. What survives is the seed's *character*: its
-Mentalese lexicon, causal rules, value basins and voice. After womb exit,
-episodic memory persists.
+Mentalese lexicon, causal rules, value basins and voice. The dissolution rate
+falls as the seed grows, so a grown seed keeps its episodes.
 
-### Cortex awakening
+### The cortex
 
-Before 50B the Heart (`brain.mmap`) runs alone and no `cortex.mmap` exists.
-Crossing 50B creates the cortex file and attaches it: six domain clusters
+The cortex (`cortex.mmap`) is created and attached on the first open: six domain clusters
 (code, language, social, world, self, abstract) with hyperbolic centroids.
 Perception streams nodes into cortex.mmap; sleep consolidates them, merges
 near-duplicates and prunes low-salience nodes.
@@ -572,7 +570,7 @@ mapping, and the residual is the prediction error. The same organ models the
 outcome of its own actions: the server sends `{"cmd":"outcome","ok":1}` after a
 sandboxed invention lands and `ok:0` when it does not, so a seed that keeps
 missing acts more carefully. That bias lives in `sm_judge` and is earned, never
-written down. The organ channel opens with the cortex at 50B.
+written down. The organ channel is open from birth: the cortex attaches on first open.
 
 **Cross-modal binding** — a sense and a word that co-occur within 2.5 s fuse
 into one edge, with saturating Hebbian growth. The night fades what did not
@@ -625,7 +623,7 @@ four anchors and is capped only by the workspace ceiling the owner granted.
 | mass | retina | what it resolves |
 |------|--------|------------------|
 | `1M` (a newborn) | **4x3** | coarse light, shadow and motion blocks |
-| `50B` (womb exit) | **64x48** | silhouettes and movement tracking |
+| newborn | **64x48** | silhouettes and movement tracking |
 | `2T` (academy) | **256x192** | edges, contours and spatial detail |
 | `100T` and up | **1024x768 … 1600x1200** | a true photographic frame |
 
@@ -709,8 +707,9 @@ articulator state, resonator memories and glottal phase between frames, so
 pitch and breath flow across syllable boundaries instead of restarting per
 chunk.
 
-**Age-gated clarity** — `sm_tract_articulation()` scales the whole motor map.
-Under 20B parameters the seed coos: 430–560 Hz, wide formant bandwidths, soft
+**A continuous clarity curve** — `sm_tract_articulation()` scales the whole
+motor map from the seed's own practice and size, never from a stage switch.
+Early on the seed coos: 430–560 Hz, wide formant bandwidths, soft
 consonants (fricative noise at 0.18) and closures that leak a voiced murmur, so
 words blur together and the same sentence takes 66 frames. Grown past 50B and
 practised it articulates at 220–280 Hz, closes stops completely, bursts sharply
@@ -810,13 +809,12 @@ anywhere in the payload.
 
 ### Autonomous dream & invention
 
-A maturity-gated loop conceives original artefacts without a prompt:
-
-| Level | Range | What it builds |
-|-------|-------|----------------|
-| locked | `< X` | nothing — the loop is dormant in the womb |
-| guided | `X … XY` | during sleep and idle play: visual avatars, SVG/Canvas art and small widgets sparked by its own coined glyphs |
-| studio | `≥ XY` | plus a small algorithm: it writes the code, runs it in the organ sandbox, repairs it if the run fails, and saves only what passes both the sandbox self-test and the Heart's value gate |
+An open loop conceives original artefacts without a prompt. There is no
+maturity gate: during sleep and idle play the seed picks a spark from its own
+coined glyphs and Cortex domains, and builds visual avatars, SVG/Canvas art,
+small widgets and a small algorithm — writing the code, running it in the organ
+sandbox, repairing it if the run fails, and keeping only what passes both the
+sandbox self-test and the Heart's value gate.
 
 Each invention is a self-contained sandboxed page saved under `creations/` and
 listed in the **Autonomous Inventions** panel. When the seed finishes one while
@@ -834,28 +832,30 @@ after a gap (`sessions` increments) and its warmth/trust move with how
 conversations and projects actually go. It is stored in `bond_state.json`
 alongside the brain and survives restarts.
 
-### Maturity-gated organs
+### Organs: no tiers, no locks
 
-Organs are the seed's tools, unlocked by developmental maturity rather than a
-prompt:
+Organs are the seed's tools, and it has the whole set from the first breath -
+nothing is withheld until it is old enough. `tier_for()` returns `open` for
+every seed and exists only to name that fact in the manifest, so there is no
+range table to consult.
 
-| Tier | Range | Organs |
-|------|-------|--------|
-| locked | `< X` | none — pure nurture |
-| sandbox | `X … Z` | `code_sandbox` (isolated process, 5s timeout) and `workspace_reader` (read-only) |
-| open | `≥ Z` (default 15T) | plus organ forging: the seed writes a script, runs its automated tests, passes the Heart's value gate, then registers it |
+What protects you is not a gate but the two judges every call passes through:
 
-Every organ call goes through the Heart's free-energy judge and a sandbox
-policy, so harmful commands are refused. All decisions land in the Autonomous
-Choices log.
+* the Heart's free-energy judge, which refuses what the seed's own values read
+  as dissonant, and
+* the sandbox policy - `code_sandbox` runs in an isolated process with a 5 s
+  timeout, `workspace_reader` is read-only, and dangerous patterns are scanned
+  before anything runs.
 
-`X`, `XY` and the maturity lock `Z` are adjustable from the UI sliders or the
-typed boxes beside them (`1M … 10Q`, log scale; type `100T` or `1Q` directly), or
-`POST /api/seeds/<id>/config`, which also accepts the suffixed strings. `Z` is
-never allowed below `XY`: a seed does not forge tools while it is still being
-taught. In the UI a lock that was sitting exactly on graduation follows it, so
-shortening the Academy also brings forging back in; type into the `Z` box to
-pin it somewhere else. Parameter growth is an
+Forging works the same way: the seed writes a script, runs its own automated
+tests, passes the Heart's value gate, then registers the organ. All decisions
+land in the Autonomous Choices log.
+
+`X` and `XY` are adjustable from the UI sliders or the typed boxes beside them
+(`1M … 10Q`, log scale; type `100T` or `1Q` directly), or
+`POST /api/seeds/<id>/config`, which also accepts the suffixed strings. They set
+the pace of the curve and the point where the synthetic feed tapers - they never
+unlock a room, an organ or a stream. Parameter growth is an
 ontogenetic proxy: every perceived token, interned glyph, distilled rule,
 coined symbol and consolidated branch adds capacity, with a proportional term
 so growth compounds as the seed's structure grows.
@@ -904,7 +904,7 @@ meet what it finds with attention or simply let it pass.
 Each passage carries a *depth* inside its region's band, and the seed's band
 widens with growth, so it never meets text far above or below where it is.
 Passages come from three sources, in this order: fetched snippets when external
-sources are on, the shipped corpora in `data/womb` and `data/pathway`, and a
+sources are on, the shipped corpora in `data/corpus` and `data/code`, and a
 composer that writes fresh prose from per-region sentence banks.
 
 **Attention or background.** The engine scores each passage on novelty (the
@@ -954,7 +954,7 @@ A curious seed leans to inquiry, a playful one to chatter, and a dissonant one
 is pulled toward calm rather than novelty — the same active-inference logic that
 governs attention, applied one level up.
 
-**Corpus bands.** `data/womb` and `data/pathway` are sorted by their own words
+**Corpus bands.** `data/corpus` and `data/code` are sorted by their own words
 (`pathway.doc_band`: everyday, math, code, open), so a room that is working on
 counting is offered counting material first. `pathway.corpus_stats()` reports the
 band counts; a band with nothing in it is a bug, not a preference.
@@ -1139,36 +1139,34 @@ against its threshold, and what the last digest paid down. `SEEDMIND_DIGEST_THRE
 (a lab override) can only ask for the rhythm *sooner*; it can never make a seed
 more patient than it is.
 
-### Graduation: the companion desk and the taper
+### The desk, the taper and the phase label
 
-At `XY` the seed stops being trained and starts living. Three things happen on
-their own, with nothing clicked:
+Nothing opens at `XY`. The desk exists from the first breath and the stream
+never narrows; what changes at `XY` is only how much of the shipped feed the
+seed still needs.
 
-* **The desk opens.** `runtime/seeds/<id>/desk/{work,play}` is created the
-  moment it graduates. `work` holds what it builds (forged organs, the code
-  behind an invention), `play` holds what it made out of curiosity. Both are
-  served sandboxed (`GET /api/seeds/<id>/desk/<area>/<name>`, CSP
+* **The desk is body, not reward.** `runtime/seeds/<id>/desk/{work,play}` is
+  created with the seed itself. `work` holds what it builds (forged organs, the
+  code behind an invention), `play` holds what it made out of curiosity. Both
+  are served sandboxed (`GET /api/seeds/<id>/desk/<area>/<name>`, CSP
   `default-src 'none'`), and the path guard refuses anything that walks out of
   the two rooms.
 * **The synthetic feed tapers.** From a quarter of the old feed down to a tenth
-  over forty ticks: a companion is not fed, it reads what it is drawn to. The
+  over forty ticks: a grown seed is not fed, it reads what it is drawn to. The
   taper never reaches zero, and never rises again.
-* **It chooses.** `device_mode` is `auto` (live as a companion), `companion`
-  (same, explicitly) or `grow` (an owner asking it to keep climbing, which
-  restores the full feed). `POST /api/seeds/<id>/desk_mode` switches between
-  them; the dashboard shows **Companion** / **Keep growing** on the desk card.
+* **`device_mode` names a phase; it gates nothing.** `auto` and `companion` are
+  the same thing said twice, and `grow` restores the full feed for an owner who
+  wants it climbing again. `POST /api/seeds/<id>/desk_mode` sets it. The
+  dashboard shows the phase in the header instead of a switch on the desk card,
+  because there is nothing behind the switch to unlock.
 
-### Scaffolding
+### Judgment instead of a filter
 
-`server/pathway.py` computes the filter level from growth progress:
-
-* `100%` — strong value hints, high-risk material blocked.
-* `50%` — hints on tricky scenarios, only extreme material blocked.
-* `10%` — a whisper of guidance; the seed decides almost everything.
-* `0%` — the seed's own values decide.
-
-Hints are logged next to every autonomous choice so you can see what was
-scaffolded and what was independent.
+There is no external filter to fade. Every passage in the stream is met by the
+seed's own judgment: the Heart scores its free energy, aligned material lowers
+it and strengthens the value basins it touches, and material that raises it is
+declined. Each decision is logged next to the choice that followed it, so you
+can read what the seed took and what it turned away.
 
 ---
 
@@ -1196,16 +1194,19 @@ seedmind/
 │   ├── style.css           dark, high-contrast, low-end-device friendly
 │   └── app.js              SSE mind radar, thought stream viewer, sandboxed iframe renderer
 ├── data/
-│   ├── womb/               warm foundational corpora (womb)
-│   └── pathway/            real-world topics and moral scenarios (childhood → academy)
+│   ├── corpus/             the shipped reading: language, science, maths, dialogue
+│   └── code/               clean code patterns for the code domain
 ├── docs/                   dashboard screenshots
 └── tests/
     ├── smoke_test.py       womb → childhood → academy → graduation → body canvas
     ├── test_cortex.py      body plan, curriculum blending, organs, RAM ceiling
     ├── test_syntax.py      intent, grammar, mood and coherence
     ├── test_sensors.py     hearing, vision, voiceprint, restraint
-    ├── test_world.py       regions, attention vs background, heard prosody
     ├── test_cognition.py   cerebellum, binding, procedures, monologue, intentions
+    ├── test_sleep_biphasic.py  two-phase sleep over real corpus chunks
+    ├── test_ui.py          dashboard wiring: panels, ids, renderers
+    ├── test_persistence.py seed_meta.json schema, migration, defaults
+    ├── test_scale.py       growth curve at speed, arena size, RAM
     └── test_portability.py export → import on another device, paths relocated
 ```
 
@@ -1217,7 +1218,7 @@ Three views, all fed by one SSE stream:
 
 1. **Growth & Pathway** — four-stop timeline with `X`/`Y`/`XY` sliders, the
    upbringing wave, the RAM workspace meter, the nurture library, wake/sleep
-   indicator, scaffolding filter %, Mentalese lexicon counter, invented-symbol
+   indicator, reading-stream counters, Mentalese lexicon counter, invented-symbol
    list, value-basin mind radar, free energy / harmony / curiosity / energy
    meters, and a live log of autonomous choices (topics chosen vs. inputs
    rejected on its own).
@@ -1236,7 +1237,8 @@ Three views, all fed by one SSE stream:
    palette, curiosity-driven eyes, invented glyph runes) and a small interactive
    mini-app. Both render inside `<iframe sandbox="allow-scripts">`; they cannot
    touch OS files, the parent page, or the network. Past creations are kept in a
-   gallery.
+   gallery. The **Its eye** panel draws the frame the visual organ actually
+   received, at the retina's own size.
 
 ---
 
@@ -1286,9 +1288,9 @@ Three views, all fed by one SSE stream:
 | POST | `/api/seeds/<id>/world_online` | `{online}` turn external sources on or off |
 | GET | `/api/seeds/<id>/lexicon` | Mentalese lexicon |
 | GET | `/api/seeds/<id>/creations` | creation gallery |
-| GET | `/api/seeds/<id>/desk` | the companion desk: `work` and `play` files |
+| GET | `/api/seeds/<id>/desk` | the seed's own desk: `work` and `play` files |
 | GET | `/api/seeds/<id>/desk/<area>/<name>` | one desk file, sandboxed (CSP `default-src 'none'`) |
-| POST | `/api/seeds/<id>/desk_mode` | `{mode:"auto"\|"companion"\|"grow"}` — live as a companion or keep growing |
+| POST | `/api/seeds/<id>/desk_mode` | `{mode:"auto"\|"companion"\|"grow"}` — names the phase; `grow` restores the full feed |
 | POST | `/api/seeds/<id>/ram_ceiling` | `{mb}` — optional ceiling the matured seed scales its own workspace inside (`0` revokes) |
 | GET | `/api/seeds/<id>/export` | portable `.zip` of the whole lived seed: brain, cortex, lexicon, bond, metadata, desk, creations, library, organs |
 | POST | `/api/seeds/import` | raw `.zip` bytes (`application/zip`) or a `multipart/form-data` file upload → `{ok, seed}`; paths are relocated to this host |
@@ -1343,8 +1345,8 @@ automatically on Termux.
 |----------|---------|---------|
 | `SEEDMIND_PORT` | `8430` | HTTP port |
 | `SEEDMIND_HOST` | `127.0.0.1` | bind address |
-| `SEEDMIND_X_PARAMS` | `50000000000` | default womb exit threshold (50B) |
-| `SEEDMIND_Z_PARAMS` | `15000000000000` | maturity lock for organ forging (15T) |
+| `SEEDMIND_X_PARAMS` | `50000000000` | default Stage 1 label boundary (50B) |
+| `SEEDMIND_Z_PARAMS` | `15000000000000` | legacy lock name; organs are never locked, kept so old configs load |
 | `SEEDMIND_ARC_CEILING` | `10000000000000000` | highest threshold the API accepts (10Q) |
 | `SEEDMIND_TEST_MODE` | `0` | enables `/advance` and `/tick` for tests and demos |
 | `SEEDMIND_Y_PARAMS` | `1000000000000` | default academy entry threshold (1T) |
@@ -1370,7 +1372,7 @@ make test
 `tests/smoke_test.py` drives the real server and the real engine:
 
 curriculum maths (stages, readiness, upbringing) → womb nurture → childhood →
-academy → graduation with scaffolding decaying to zero → a custom nurture pack
+academy → graduation, labels only → a custom nurture pack
 actually being read → the grit slider tilting the wave → the RAM workspace
 widening the superposition and minting more symbols per sleep → Mentalese
 coinage in sleep → spontaneous greeting → sandboxed body and mini-app canvas →
@@ -1390,7 +1392,7 @@ import through `multipart/form-data` → both dashboard controls.
 `tests/test_cognition.py` covers the five systems: the cerebellum learning its
 own voice (error falling, best remembered, corrections counted) and its organ
 outcomes (a miss raising the error, clean outcomes bringing it down, nothing
-counted before the cortex wakes) → cross-modal binding created only after 50B,
+counted before the first open) → cross-modal binding created once the cortex is up,
 tagged, never on function words, strengthened by recurrence, faded and pruned by
 sleep with the strong ones surviving and priming focus → the monologue deepening
 2 → 3 → 5 → 6 with the brain and every chain lowering free energy → procedures
@@ -1401,20 +1403,10 @@ panel.
 
 `tests/test_cortex.py` covers the developmental body plan:
 
-age-gated speech (infant → toddler → child → fluent) → smooth curriculum
-blending across all four stages → infantile amnesia → cortex dormancy below 50B
-and awakening at 50B → maturity-gated organs (locked → sandbox → open) →
+a continuous voice curve (coo → toddler → child → fluent, no switch) → smooth curriculum
+blending across all four stages → infantile amnesia → a cortex awake from the
+first open → always-open organs (sandbox tier → open tier, never locked) →
 value-gated organ runs → the 120 MB RAM ceiling.
-
-`tests/test_world.py` covers the living world: region unlocks following
-`X`/`Y`/`XY` → screening fading to zero → composed passages all distinct and
-inside their depth bands → the shipped corpora feeding the world → a passage
-taken once never offered again inside the dedup window → synthesised contours
-measured for pitch, span and cadence → the engine choosing attention for a novel
-passage and background for the same one twice → absorbed docs and tokens
-accruing → numbers read as magnitude → heard contours reaching the general
-stream without touching the bond → the server stocking, visiting and toggling
-the world, and the seed hearing a contour while it lives.
 
 `tests/test_sensors.py` covers the sensory organs: hardware probe with no
 devices → permission overrides and `409 muted` → candid self-knowledge about

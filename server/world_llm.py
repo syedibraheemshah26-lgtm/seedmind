@@ -537,3 +537,19 @@ class WorldLLM:
                 continue
         return {"ok": True, "found": found, "count": len(found),
                 "probed": [p for p, _ in DISCOVER_PORTS]}
+
+
+_POOL = None
+_POOL_TRIED = False
+
+
+def pool():
+    """The process-wide endpoint pool, created once and shared."""
+    global _POOL, _POOL_TRIED
+    if not _POOL_TRIED:
+        _POOL_TRIED = True
+        try:
+            _POOL = WorldLLM()
+        except Exception:
+            _POOL = None
+    return _POOL

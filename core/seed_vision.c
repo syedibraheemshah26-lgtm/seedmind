@@ -627,7 +627,6 @@ void sm_vision_practice(sm_brain *b) {
 
     if (!b) return;
     /* The visual cortex is the thing being grown: it must be awake. */
-    if (b->meta.params < SM_CORTEX_AWAKE_PARAMS) return;
     if (b->cortex && !sm_cortex_awake((sm_cortex *)b->cortex)) return;
 
     clock_gettime(CLOCK_MONOTONIC, &t0);

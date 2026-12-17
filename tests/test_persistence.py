@@ -236,7 +236,7 @@ def older_folders_still_open(dash: Dashboard) -> None:
           str(shelf.get("a1a1a1a1a1", {}).get("name")))
     lifted = json.loads((elder / "seed_meta.json").read_text())
     check("its metadata was lifted onto the current schema",
-          {"x_params", "xy_params", "scaffolding", "creations"} <= set(lifted),
+          {"x_params", "xy_params", "creations"} <= set(lifted),
           str(sorted(lifted))[:60])
     check("its mass was repaired, not zeroed", lifted["params"] == 4_200_000_000,
           str(lifted["params"]))

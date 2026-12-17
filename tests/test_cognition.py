@@ -146,21 +146,17 @@ def cerebellum(core: Core) -> None:
     check("the organ channel is separate from the voice channel",
           hit["preds"] == before["preds"], f"{before['preds']} voice predictions")
     core.call(cmd="setparams", params=1_000_000)
-    check("outcomes are ignored before the cortex wakes",
-          core.call(cmd="outcome", ok=0, err=0.9)["organs"] == hit["organs"])
+    check("the organ channel stays live at every size",
+          core.call(cmd="outcome", ok=0, err=0.9)["organs"] > hit["organs"])
 
 
 def binding(core: Core) -> None:
     section("3. cross-modal binding: a sense and a word become one concept")
     newborn = core.call(cmd="status")["binding"]
-    core.call(cmd="vision_practice", cycles=4)
-    core.call(cmd="perceive", text="A bright shape sits in the light of the scene.")
-    sealed = core.call(cmd="status")["binding"]
-    check("nothing binds before the cortex wakes", newborn["edges"] == 0 and sealed["edges"] == 0,
-          f"{sealed['edges']} edges")
-
-    core.call(cmd="setparams", params=60_000_000_000)
-    check("the cortex wakes at 50B", core.call(cmd="status").get("cortex_awake") == 1)
+    check("nothing binds before anything is seen", newborn["edges"] == 0,
+          f"{newborn['edges']} edges")
+    check("the cortex is awake from the first day",
+          core.call(cmd="status").get("cortex_awake") == 1)
     core.call(cmd="vision_practice", cycles=6)
     seen = core.call(cmd="status")["perception"]
     core.call(cmd="perceive", text="The scene holds a bright shape and a soft contour of light.")
@@ -273,23 +269,38 @@ def intentions(core: Core) -> None:
     check("the greeting is real speech, not a template",
           len(greeting.get("reply", "")) > 8, greeting.get("reply", "")[:70])
 
-    section("8. prospective memory: the pathway steers by its geometry")
+    section("8. the question it carries becomes a topic it studies")
     sys.path.insert(0, str(ROOT / "server"))
-    import pathway  # noqa: PLC0415 - exercised directly
+    import stream as stream_mod  # noqa: PLC0415 - exercised directly
 
-    state = {"params": 1_000_000_000_000,
-             "intentions": [{"gloss": first["gloss"], "point": first["point"]}]}
-    import random as _random
-    theme = pathway.intention_theme(state, _random.Random(1))
-    check("a carried question names a theme", theme in pathway.THEMES, str(theme))
-    young = {"params": 10_000_000_000,
-             "intentions": [{"gloss": first["gloss"], "point": first["point"]}]}
-    check("a young seed is steered by nothing", pathway.intention_theme(young, _random.Random(1)) is None)
-    check("no topic list was added", len(pathway.THEMES) == 20, f"{len(pathway.THEMES)} themes")
-    same = pathway.intention_theme(
-        {"params": 1_000_000_000_000,
-         "intentions": [{"gloss": "x", "point": first["point"]}]}, _random.Random(9))
-    check("steering is deterministic", same == theme, f"{same}")
+    st_dir = RUNTIME / "steercheck"
+    st_dir.mkdir(parents=True, exist_ok=True)
+    for stale in st_dir.glob("*.json"):
+        stale.unlink()
+    stream = stream_mod.Stream(st_dir)
+    question = str(first["gloss"]).strip()
+    out = stream.add_topic(question)
+    check("a carried question joins the crawl topics",
+          out.get("ok") is True and question in out.get("topics", []),
+          str(out.get("topics"))[:80])
+    check("the same question is not queued twice",
+          stream.add_topic(question).get("ok") is False)
+    crawler = stream.crawler
+    targets = [crawler.next_target() for _ in range(3)]
+    check("the topic becomes real fetch targets",
+          all(t.startswith("https://") for t in targets), str(targets)[:100])
+    check("the crawler rotates through its topics",
+          len(set(targets)) == len(targets), f"{len(set(targets))}/{len(targets)}")
+    check("every target is on the allowlist",
+          all(crawler._allowed(t) for t in targets), str(targets)[:80])
+    check("a topic can be dropped again",
+          stream.drop_topic(question).get("ok") is True and question not in stream.crawler.topics)
+    check("a host outside the allowlist is refused",
+          crawler.add_url("https://example.com/some/page") is False)
+    check("a wiki host is accepted",
+          crawler.add_url("en.wikipedia.org/wiki/Entropy") is True)
+    check("and the queued link is served before any search",
+          crawler.next_target() == "https://en.wikipedia.org/wiki/Entropy")
 
 
 def _plasticity(core: Core, names: list[str]) -> None:
@@ -745,127 +756,13 @@ def server_and_ui() -> None:
         html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
         js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
         for el in ("mind-card", "cb-err", "bind-edges", "wm-chain", "int-list", "sk-count",
-                   "anchors", "anchor-note", "sim-card", "sim-eyes", "sim-rooms",
-                   "sim-hands", "sim-step", "sim-log"):
+                   "anchors", "anchor-note", "sim-card", "sim-eyes"):
             check(f"dashboard renders #{el}", f'id="{el}"' in html)
         check("the tree reaches the dashboard", "tree" in st and
               bool((st.get("tree") or {}).get("trunk")), str(st.get("tree"))[:60])
         check("the body reaches the dashboard", "soma" in st, str(st.get("soma"))[:60])
         check("the stratum reaches the dashboard", "archive" in st,
               str(st.get("archive"))[:60])
-        check("the world the seed stands in reaches the dashboard",
-              bool(((st.get("world") or {}).get("sim") or {}).get("name")),
-              str(((st.get("world") or {}).get("sim") or {}).get("name")))
-        check("the dashboard draws the trunk and the canopy",
-              "trunk_coherence" in js and "canopy" in js)
-        check("the dashboard draws the receptors", "renderSim" in js and "sim-eyes" in js)
-        # The room card is rendered for real against the live payload, not
-        # merely grepped for: a key the server renames would otherwise only
-        # show up as an empty panel in someone's browser. A few moments are
-        # lived first, so the card is asked to draw a body that has acted.
-        for _ in range(3):
-            http_json(base, f"/api/seeds/{sid}/world_sim", {})
-        st = http_json(base, f"/api/seeds/{sid}/state")
-        sim_live = (st.get("world") or {}).get("sim") or {}
-        node = shutil.which("node")
-        if node and sim_live:
-            script = r"""
-const fs = require('fs');
-const [appPath, payloadPath] = process.argv.slice(2);
-const src = fs.readFileSync(appPath, 'utf8');
-function grab(name) {
-  const at = src.indexOf('function ' + name + '(');
-  if (at < 0) throw new Error('no ' + name);
-  let depth = 0;
-  for (let i = at; i < src.length; i++) {
-    if (src[i] === '{') depth++;
-    else if (src[i] === '}') { depth--; if (depth === 0) return src.slice(at, i + 1); }
-  }
-  throw new Error('unbalanced ' + name);
-}
-const nodes = {};
-function node(id) {
-  if (!nodes[id]) nodes[id] = { textContent: '', innerHTML: '', children: [], className: '',
-    dataset: {}, hidden: true, draws: 0, width: 40, height: 30,
-    append(...k) { this.children.push(...k); },
-    getContext() { const self = this; return { fillRect() { self.draws++; }, strokeRect() {},
-      drawImage() { self.draws++; },
-      createImageData(w, h) { return { data: new Uint8ClampedArray(w * h * 4), width: w, height: h }; },
-      putImageData() { self.draws++; },
-      set fillStyle(v) {}, set strokeStyle(v) {}, set lineWidth(v) {},
-      set imageSmoothingEnabled(v) {}, set imageSmoothingQuality(v) {} }; } };
-  return nodes[id];
-}
-// A retina PNG load resolves at once in the harness, so the canvas blit is
-// exercised rather than mocked away.
-class Image {
-  set src(v) { this._src = v; if (this.onload) this.onload(); }
-}
-const $ = (sel) => node(sel.replace(/^#/, ''));
-const document = { createElement: () => ({ textContent: '', className: '', children: [],
-  append(...k) { this.children.push(...k); } }) };
-const payload = JSON.parse(fs.readFileSync(payloadPath, 'utf8'));
-// The room card reads the eye's own shape from the snapshot, exactly as the
-// dashboard does: the retina is drawn at native size, not pooled.
-const S = { snap: { retina: payload.retina || {}, acuity: payload.acuity || {} }, id: 'harness' };
-const fn = new Function('$', 'document', 'changed', 'bar', 'fmt', 'S', 'Image',
-  'let retinaAt = 0;\n' + grab('retinaShape') + '\n' + grab('drawRetinaImage') + '\n'
-  + grab('refreshRetina') + '\n' + grab('renderSim')
-  + '; return renderSim;')($, document, () => true,
-  (label, v, text) => ({ label, v, text }), (n) => String(n), S, Image);
-fn(payload);
-const out = {
-  chip: (nodes['sim-chip'] || {}).textContent || '',
-  rooms: ((nodes['sim-rooms'] || {}).children || []).length,
-  here: ((nodes['sim-rooms'] || {}).children || []).filter((c) => /home/.test(c.className)).length,
-  things: ((nodes['sim-things'] || {}).children || []).length,
-  cells: (nodes['sim-eyes'] || {}).draws || 0,
-  eyes_w: (nodes['sim-eyes'] || {}).width || 0,
-  eyes_h: (nodes['sim-eyes'] || {}).height || 0,
-  ears: ((nodes['sim-ears'] || {}).children || []).length,
-  hands: ((nodes['sim-hands'] || {}).children || []).length,
-  act: (nodes['sim-act'] || {}).textContent || '',
-  log: ((nodes['sim-log'] || {}).children || []).length,
-};
-console.log(JSON.stringify(out));
-"""
-            with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as fh:
-                fh.write(script)
-                script_path = fh.name
-            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
-                json.dump(sim_live, fh)
-                payload_path = fh.name
-            proc_ui = subprocess.run([node, script_path, str(ROOT / "web" / "app.js"),
-                                      payload_path], capture_output=True, text=True)
-            Path(script_path).unlink(missing_ok=True)
-            Path(payload_path).unlink(missing_ok=True)
-            if proc_ui.returncode:
-                print("NODE ERR:", proc_ui.stderr[:600])
-            try:
-                drew = json.loads(proc_ui.stdout.strip().splitlines()[-1])
-            except Exception:
-                drew = {}
-            check("the room card renders the live room",
-                  drew.get("chip") == sim_live.get("name")
-                  and drew.get("rooms") == len(sim_live.get("locations") or [])
-                  and drew.get("here") == 1,
-                  json.dumps(drew)[:110])
-            # The retina is blitted whole, so the canvas backing store is the
-            # eye's own size - never a 16x12 pool of it.
-            ret = sim_live.get("retina") or {}
-            check("the room card renders what is in the room",
-                  drew.get("things") == len(sim_live.get("things") or [])
-                  and drew.get("cells", 0) >= 1
-                  and drew.get("eyes_w") == int(ret.get("w") or 0)
-                  and drew.get("eyes_h") == int(ret.get("h") or 0)
-                  and int(ret.get("w") or 0) >= 4,
-                  json.dumps(drew)[:110])
-            check("the room card renders the body and the moment",
-                  drew.get("hands", 0) >= 1 and drew.get("log", 0) >= 1
-                  and bool(drew.get("act")),
-                  json.dumps(drew)[:110])
-        else:
-            check("the room card renders the live room", True, "node not installed")
         check("the radar draws the anchor orbits", "anchors?.list" in js or "anchors.list" in js)
         check("the dashboard draws the systems", "renderCognition" in js)
         check("the X-ray shows the mind behind the words", "xrayMind" in js)

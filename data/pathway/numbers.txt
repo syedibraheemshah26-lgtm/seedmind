@@ -1,9 +1,0 @@
-Averages hide the shape. The average income of a street can be high while most of the street is poor and one house is rich.
-
-A small sample gives a confident answer. The confidence shrinks as the sample grows, and the answer becomes more honest.
-
-Compound growth is slow and then sudden. A pond half covered on day forty-nine is full on day fifty.
-
-A probability of one in a million happens every day somewhere. Rare is not the same as impossible.
-
-A measurement rounded too early loses the difference that mattered. The decimals were the finding.

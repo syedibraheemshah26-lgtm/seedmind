@@ -1,0 +1,67 @@
+A data structure is a way of organising values in memory so that the operations
+that matter are cheap. Choosing one is a statement about which operations will
+be frequent. An array gives constant-time access by index and is compact, but
+inserting in the middle moves every later element. A linked list makes
+insertion cheap once the position is known, but reaching that position costs
+time proportional to its distance from the head.
+
+A stack adds and removes at one end, so the last item added is the first
+removed. A queue adds at one end and removes at the other, so the first item
+added is the first removed. Both can be built on an array with an index, and
+both take constant time per operation when used that way.
+
+A hash table maps keys to values by computing an index from the key. When two
+keys produce the same index, the collision is resolved by chaining the entries
+or by probing for another slot. The table is resized when it becomes too full,
+which requires rehashing every key. On average, lookup, insertion and deletion
+take constant time.
+
+A binary search tree stores keys so that every key in a left subtree is smaller
+than the root and every key in a right subtree is larger. Search follows one
+path from the root, so its cost is the height of the tree. A balanced tree keeps
+that height logarithmic; an unbalanced one can degrade into a linked list.
+
+Sorting arranges values in order. Comparison sorts cannot do better than n log n
+comparisons in the worst case, because there are n factorial possible orders.
+Quicksort partitions around a pivot and recurses; mergesort splits, sorts and
+merges; heapsort builds a heap and repeatedly removes the maximum. Counting sort
+avoids comparisons entirely when the keys are small integers.
+
+A cache stores the results of expensive work so that repeated requests are
+cheap. It is useful only when the same request recurs. A cache that is full must
+evict something: least-recently-used eviction discards the entry that has gone
+longest without being touched, which suits workloads where recent use predicts
+future use.
+
+Concurrency lets several tasks make progress in overlapping time. Two tasks that
+share mutable state must be ordered, or the result depends on timing. A lock
+enforces that order by allowing one holder at a time. A deadlock happens when
+each of two tasks holds a lock the other needs, and neither can proceed.
+
+A database transaction groups operations so that they either all take effect or
+none do. The usual guarantees are atomicity, consistency, isolation and
+durability. Isolation levels trade correctness against concurrency: a weaker
+level allows more overlap but admits anomalies such as reading a value that
+another transaction later changes.
+
+An index speeds up reads by storing a sorted structure over one or more columns.
+Without an index, a query that filters on a column must scan every row. With
+one, the database can seek directly to matching entries. Every index also costs
+space and slows writes, because each insert must update it.
+
+A network protocol is an agreed format and order for messages. A connection is
+identified by addresses and ports at both ends. Reliable delivery over an
+unreliable medium requires acknowledgements, retransmission of lost data, and a
+way to detect duplicates, which is what a transport protocol provides.
+
+A compiler translates a program from one language to another in stages. The
+lexer turns characters into tokens, the parser turns tokens into a syntax tree,
+the type checker rejects programs that break the language's rules, and the code
+generator emits the target. Each stage can report an error with a location,
+which is why a compiler is easier to debug than a single opaque pass.
+
+Memory management decides when storage is reused. Manual management frees
+storage when the program asks, and a mistake causes a leak or a dangling
+reference. A garbage collector finds storage that can no longer be reached and
+reclaims it, which removes those mistakes at the cost of work at unpredictable
+times.

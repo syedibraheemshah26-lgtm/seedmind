@@ -267,6 +267,12 @@ def main() -> int:
     sys.path.insert(0, str(ROOT / "server"))
     import pathway  # noqa: E402  (the real corpora, no mocks)
 
+    passages: list[str] = []
+    for corpus in sorted((ROOT / "data" / "corpus").glob("*.txt")):
+        passages.extend(pathway.chunks(corpus.read_text(encoding="utf-8")))
+    check("the shipped corpora supply real passages", len(passages) >= 20,
+          f"{len(passages)} passages")
+
     for params, label in ((1_000_000, "1M fed"), (10_000_000, "10M fed")):
         core = Core(RUNTIME / f"fed-{params}.mmap")
         try:
@@ -279,9 +285,9 @@ def main() -> int:
             first_night_at = None
             for tick in range(int(30 * TICK_HZ)):
                 for i in range(10):
-                    doc = pathway.choose(st, window, rng_seed=tick * 10 + i, library=None)
-                    pathway.remember(window, pathway.fingerprint(doc["text"]))
-                    r = core.call(cmd="ingest", text=doc["text"], bias=-0.3)
+                    text = passages[(tick * 10 + i) % len(passages)]
+                    window = (window + [text])[-64:]
+                    r = core.call(cmd="ingest", text=text, bias=-0.3)
                     st["params"] = int(r.get("params", st["params"]))
                 core.call(cmd="contemplate")
                 snap = core.call(cmd="status")

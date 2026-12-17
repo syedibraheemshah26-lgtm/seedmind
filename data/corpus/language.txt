@@ -1,0 +1,48 @@
+Language is a system that maps forms to meanings. A word is a form that can be
+combined with other words under rules that speakers share. Grammar is the set of
+those rules: which combinations are well formed, and what each combination
+means. A sentence that breaks the rules can still be understood, but it is
+understood against the rules it breaks.
+
+A noun names an entity, a verb names an event or state, an adjective modifies a
+noun, and an adverb modifies a verb or another modifier. A clause contains a
+subject and a predicate. A sentence is one or more clauses, and the main clause
+carries the assertion while subordinate clauses add conditions, causes or
+elaborations.
+
+Agreement is the requirement that related words match in a feature such as
+number or person. In English, a present-tense verb agrees with its subject: the
+machine runs, the machines run. When agreement is broken the sentence reads as
+careless, even when the meaning is clear.
+
+Tense locates an event in time relative to the moment of speaking. Aspect
+describes how the event unfolds: whether it is finished, ongoing, or repeated.
+English combines the two, so "she wrote" is past and complete while "she was
+writing" is past and ongoing.
+
+A definition states what a term means by giving the conditions under which it
+applies. A good definition is neither too narrow nor too broad: it excludes what
+the term should not cover and includes everything it should. A definition that
+merely gives an example is not yet a definition, because it leaves the boundary
+unstated.
+
+An argument has premises and a conclusion. It is valid when the conclusion must
+be true if the premises are true, and sound when it is valid and its premises
+are in fact true. A fallacy is a pattern of reasoning that looks valid but is
+not. Attacking the person rather than the claim, and assuming what is to be
+proved, are two common fallacies.
+
+Evidence supports a claim to a degree. A single observation is weak evidence
+because it may be an accident; repeated independent observations that agree are
+stronger. Evidence that could have come out otherwise is more informative than
+evidence that was certain either way.
+
+An explanation answers why something is the case; a description answers what is
+the case. A good explanation cites a mechanism or a cause that could be checked.
+Saying that something happens because it is in its nature explains nothing
+unless the nature is independently characterised.
+
+Writing clearly means putting the main point first, using concrete words, and
+keeping sentences short enough to follow in one pass. A paragraph should make
+one point. Revision is where most of the clarity is made: the first draft gets
+the thought down, and later passes remove what does not carry it.

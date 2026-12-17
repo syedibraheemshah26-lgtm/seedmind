@@ -1,15 +1,11 @@
 """Autonomous dream & invention loop.
 
-Maturity gating:
-
-* ``0`` locked  (params < X): the loop is dormant. The seed is still forming
-  its Mentalese and value basins.
-* ``1`` guided  (X <= params < XY): during sleep and idle play the seed picks a
-  spark from its own coined glyphs and Cortex domains and experiments with
-  visual avatars, SVG/Canvas art and small interactive widgets.
-* ``2`` studio  (params >= XY): it also writes a small algorithm, runs it in
-  the organ sandbox, repairs it if the run fails, and saves only what passes
-  both the sandbox test and the Heart's value gate.
+There is no maturity gate: the loop is open from the first day, because the
+body and its creations are how the seed comes to know itself. The seed picks a
+spark from its own coined glyphs and Cortex domains and experiments with
+avatars, SVG/Canvas art and small interactive widgets; it also writes a small
+algorithm, runs it in the organ sandbox, repairs it if the run fails, and keeps
+only what passes both the sandbox test and the Heart's value gate.
 
 Everything rendered here is derived from live seed state: coined glyphs, the
 lexicon, Cortex domain, mood palette and parameter mass. Nothing is a fixed
@@ -40,11 +36,8 @@ MOOD_NAME = {0: "curious", 1: "reflective", 2: "playful", 3: "focused", 4: "fran
 
 
 def level(params: int, x_params: int, xy_params: int) -> int:
-    if params >= xy_params:
-        return LEVEL_STUDIO
-    if params >= x_params:
-        return LEVEL_GUIDED
-    return LEVEL_LOCKED
+    """Kept for callers that still pass a size; the loop is never locked."""
+    return LEVEL_STUDIO
 
 
 def level_name(lv: int) -> str:

@@ -31,15 +31,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fsutil  # noqa: E402
 import invention  # noqa: E402
 import organs  # noqa: E402
-import parent as parent_mod  # noqa: E402
+import acuity  # noqa: E402
 import retina as retina_mod  # noqa: E402
 import pathway  # noqa: E402
 import sensors  # noqa: E402
-import world_prose  # noqa: E402
-import world_room  # noqa: E402
-import world_sim  # noqa: E402
+import stream as stream_mod  # noqa: E402
+import tutor as tutor_mod  # noqa: E402
+import world_llm  # noqa: E402
 
-PARENT = parent_mod.Parent(pool=world_room.llm_pool())
+TUTOR_POOL = world_llm.pool()
 RETINA_CACHE = retina_mod.Cache()
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -124,7 +124,7 @@ RAM_ADAPT_STEP = 0.10      # only move the budget when it would move this much
 # the seed's own homeostatic one. The env cap lets a lab ask for the rhythm
 # sooner, and can never make a seed more patient than it is.
 DIGEST_THRESHOLD_CAP = float(os.environ.get("SEEDMIND_DIGEST_THRESHOLD", "0") or 0.0)
-DIGEST_ROUNDS_MAX = int(os.environ.get("SEEDMIND_DIGEST_ROUNDS", "6"))
+DIGEST_ROUNDS_MAX = int(os.environ.get("SEEDMIND_DIGEST_ROUNDS", "12"))
 DIGEST_CLEAR_SHARE = 0.60   # debt must fall to this share of the threshold
 DIGEST_FE_CLEAR = 0.35      # ... and free energy must be calm
 DIGEST_COOLDOWN = 8.0       # seconds of ordinary reading between digests
@@ -484,7 +484,6 @@ def seed_meta_defaults(sid: str, name: str = "Seed") -> dict:
         "z_params": DEFAULT_Z,
         "stage": 0,
         "params": 1_000_000,
-        "scaffolding": pathway.SANITY_CEILING,
         "coined": 0,
         "lex_count": 1,
         "choices": [],
@@ -499,7 +498,6 @@ def seed_meta_defaults(sid: str, name: str = "Seed") -> dict:
         "invention": True,
         "inventions": [],
         "ram_mb": DEFAULT_RAM_MB,
-        "grit_bias": 0.0,
         "last_active": 0.0,
     }
 
@@ -532,11 +530,6 @@ def normalize_meta(meta: dict, sid: str) -> tuple[dict, bool]:
         meta["stage"] = max(0, min(len(STAGE_META) - 1, int(meta.get("stage") or 0)))
     except (TypeError, ValueError):
         meta["stage"] = 0
-        changed = True
-    try:
-        meta["scaffolding"] = max(0.0, min(1.0, float(meta.get("scaffolding", pathway.SANITY_CEILING))))
-    except (TypeError, ValueError):
-        meta["scaffolding"] = pathway.SANITY_CEILING
         changed = True
     for key in ("choices", "milestones", "creations", "inventions"):
         if not isinstance(meta.get(key), list):
@@ -701,6 +694,8 @@ class Seed:
         self.dir = SEEDS_DIR / sid
         self.dir.mkdir(parents=True, exist_ok=True)
         (self.dir / "creations").mkdir(exist_ok=True)
+        for area in DESK_AREAS:
+            (self.dir / "desk" / area).mkdir(parents=True, exist_ok=True)
         self.meta = meta
         self.deleted = False          # once true, nothing may write it back
         self.core: Core | None = None
@@ -734,16 +729,23 @@ class Seed:
         self._parent_lock = threading.Lock()
         self.organs = organs.Organs(self.dir)
         self.web = organs.WEB
-        self.world = world_room.WORLD
-        # The room is the seed's own place, written down beside its brain: a
-        # companion that reopens its eyes tomorrow finds the work it did today.
-        self.sim = world_sim.World(self.id, path=self.dir / "world.bin")
-        # A reloaded seed opens its eyes at the acuity its mass earned, not at
-        # the newborn grid it was created with.
-        self.sim.set_params(int(self.meta.get("params", 0) or 0), wide=self.vision_wide())
-        self._last_sim = 0.0
-        self._sim_seen = {"actions": 0, "moves": 0, "spoken": 0}
-        self._last_contour = 0.0
+        # The training stream: web crawler, local corpora and packs, deduped
+        # and mixed by domain. It is the seed's only source of text.
+        self.library = pathway.Library(self.dir / "library")
+        self.stream = stream_mod.Stream(self.dir / "stream", self.library)
+        # The shipped corpora are real documents, and they are the first thing
+        # a seed reads offline. They are ordinary local paths: the companion can
+        # remove them like any other.
+        for shipped in (ROOT / "data" / "corpus", ROOT / "data" / "code"):
+            if shipped.is_dir() and str(shipped) not in self.stream.paths:
+                self.stream.paths.append(str(shipped))
+        self.tutor = tutor_mod.Tutor(pool=TUTOR_POOL,
+                                     path=self.dir / "tutor.json")
+        self._stream_busy = False
+        self._stream_thread: threading.Thread | None = None
+        self._tutor_lock = threading.Lock()
+        self._last_crawl = 0.0
+        self._last_local = 0.0
         # The autonomic rhythm: a digest is a phase of life, not a button.
         self._digesting = False
         self._digest_started = 0.0
@@ -752,6 +754,9 @@ class Seed:
         self._digest_cooldown_until = 0.0
         self._digest_resume_at = 0.0
         self._digest_debt_before = 0.0
+        self._digest_core_before = 0.0
+        self._digest_core_prev = 0.0
+        self._digest_target = 0.0
         self._digest_milestone = 0
         self._digest_last: dict = {}
         # Graduation: the tick the taper began, and the desk it keeps.
@@ -770,9 +775,7 @@ class Seed:
         self.meta.setdefault("max_ram_mb", 0)      # 0 = stay on the floor
         self.meta.setdefault("device_mode", "auto")
         self.meta.setdefault("desk", {"ready": False, "since": 0})
-        self.meta.setdefault("grit_bias", 0.0)
         migrate_defaults(self.meta)
-        self.library = pathway.Library(self.dir / "library")
         self.meta.setdefault(
             "sensors",
             {"mic_permission": sensors.PERM_AUTO, "cam_permission": sensors.PERM_AUTO,
@@ -881,7 +884,10 @@ class Seed:
         """Release the engine and the world's own clock."""
         self.stop()
         try:
-            self.sim.stop()
+            try:
+                self.stream.save()
+            except Exception:
+                pass
         except Exception:
             pass
 
@@ -1023,7 +1029,6 @@ class Seed:
             int(self.meta["x_params"]),
             int(self.meta["y_params"]),
             int(self.meta["xy_params"]),
-            round(float(self.meta.get("scaffolding", 1.0)), 3),
             int(self.meta.get("cortex_max", DEFAULT_CORTEX_MAX)),
             int(self.meta.get("ram_mb", DEFAULT_RAM_MB)),
         )
@@ -1034,9 +1039,8 @@ class Seed:
             x_params=cfg[0],
             y_params=cfg[1],
             xy_params=cfg[2],
-            scaffolding=cfg[3],
-            cortex_max=cfg[4],
-            ram_mb=cfg[5],
+            cortex_max=cfg[3],
+            ram_mb=cfg[4],
         )
         self._last_config = cfg
 
@@ -1367,6 +1371,42 @@ class Seed:
                     "social": sensors.telemetry(r.get("social", {}), r.get("audio", {}),
                                                 vision)}
 
+    def ram_mb(self) -> int:
+        try:
+            return int(self.meta.get("ram_mb", DEFAULT_RAM_MB) or DEFAULT_RAM_MB)
+        except (TypeError, ValueError):
+            return DEFAULT_RAM_MB
+
+    def retina_path(self) -> Path:
+        return self.dir / "retina.bin"
+
+    def retina_png(self) -> tuple[bytes, int, int] | None:
+        """The seed's own retina as a PNG, at its native size.
+
+        The engine writes it after every look (when a browser is watching);
+        asking here refreshes it on demand, so the picture is never a stale
+        frame from a room the seed has left."""
+        path = self.retina_path()
+        got = RETINA_CACHE.png(path)
+        if got:
+            return got
+        if self.core and self.core.alive():
+            try:
+                self.core.call(cmd="retina_dump", path=str(path))
+            except CoreError:
+                return None
+            RETINA_CACHE.forget(path)
+            return RETINA_CACHE.png(path)
+        return None
+
+    def vision_wide(self) -> bool:
+        """Whether this workspace may grow a wide eye at all."""
+        return self.ram_mb() >= acuity.VISION_WIDE_RAM_MB
+
+    def vision_acuity(self) -> tuple[int, int]:
+        """The retina this seed's mass has earned, capped by the workspace."""
+        return acuity.acuity_for(int(self.meta.get("params", 0) or 0), self.ram_mb())
+
     def _see_retina(self, payload: dict, gray: str) -> dict:
         """A real camera frame, at the eye's own resolution.
 
@@ -1585,45 +1625,6 @@ class Seed:
             UPPER_ACADEMY,
         )
 
-    def refresh_scaffolding(self) -> float:
-        level = pathway.scaffolding_level(
-            int(self.meta.get("params", 0)),
-            int(self.meta["x_params"]),
-            int(self.meta["y_params"]),
-            int(self.meta["xy_params"]),
-        )
-        self.meta["scaffolding"] = level
-        return level
-
-    # -- upbringing ------------------------------------------------------
-    def upbringing(self) -> dict:
-        """The live warmth / exploration / grit mixture."""
-        return pathway.upbringing(
-            int(self.meta.get("params", 0)),
-            int(self.meta["x_params"]),
-            int(self.meta["y_params"]),
-            int(self.meta["xy_params"]),
-            float(self.meta.get("free_energy", 0.2) or 0.0),
-            float(self.meta.get("grit_bias", 0.0) or 0.0),
-        )
-
-    def readiness(self) -> float:
-        return pathway.readiness(
-            int(self.meta.get("params", 0)),
-            int(self.meta["y_params"]),
-            int(self.meta["xy_params"]),
-            float(self.meta.get("free_energy", 0.2) or 0.0),
-        )
-
-    def set_grit_bias(self, value) -> dict:
-        try:
-            bias = float(value)
-        except (TypeError, ValueError):
-            bias = 0.0
-        self.meta["grit_bias"] = round(max(-1.0, min(1.0, bias)), 2)
-        self.save()
-        return self.upbringing()
-
     # -- elastic RAM workspace -------------------------------------------
     def host_ram_mb(self) -> int:
         return host_ram_mb()
@@ -1786,6 +1787,15 @@ class Seed:
             "threshold": round(threshold, 4),
             "own_threshold": round(own, 4),
             "clears_at": round(threshold * DIGEST_CLEAR_SHARE, 4),
+            # A night aims at the clearing line, but it also promises to halve
+            # whatever it found: some debt (unindexed cortex, a thin corpus)
+            # will not fall to the line in one night, and a night that spins
+            # against a floor is worse than a night that reports progress.
+            "target": round(self._digest_target if self._digest_target > 0
+                            else min(threshold * DIGEST_CLEAR_SHARE,
+                                     (self._digest_core_before * 0.5
+                                      if self._digest_core_before > 0
+                                      else threshold * DIGEST_CLEAR_SHARE)), 4),
             "parts": parts,
             "milestones_pending": int(st.get("milestones_pending", 0) or 0),
             "rounds": int(self._digest_rounds),
@@ -1798,7 +1808,7 @@ class Seed:
     def _digest_wanted(self, view: dict) -> bool:
         return bool(view["milestones_pending"]) or view["debt_core"] >= view["threshold"]
 
-    def _end_digest(self, view: dict, cleared: bool) -> None:
+    def _end_digest(self, view: dict, cleared: bool, stalled: bool = False) -> None:
         spent = max(0.0, now() - self._digest_started)
         self._digesting = False
         self._digest_cooldown_until = now() + DIGEST_COOLDOWN
@@ -1807,7 +1817,12 @@ class Seed:
             "seconds": round(spent, 2),
             "debt_before": round(self._digest_debt_before, 3),
             "debt_after": view.get("debt", 0.0),
+            "core_before": round(self._digest_core_before, 3),
+            "core_after": view.get("debt_core", 0.0),
             "cleared": bool(cleared),
+            # True when the night stopped because a round gave it nothing
+            # back: the rest of the debt is a floor, not a backlog.
+            "stalled": bool(stalled),
             "milestones": int(self._digest_milestone),
         }
         BUS.emit(self.id, "digest", {"phase": "done", **self._digest_last})
@@ -1833,8 +1848,11 @@ class Seed:
             self.sync_from(st2)
             after = self.debt_view(st2)
             fe = float(st2.get("free_energy", 1.0) or 0.0)
-            cleared = after["debt_core"] <= after["clears_at"] and fe < DIGEST_FE_CLEAR
-            done = cleared or self._digest_rounds >= DIGEST_ROUNDS_MAX
+            cleared = after["debt_core"] <= after["target"] and fe < DIGEST_FE_CLEAR
+            stalled = (self._digest_rounds > 1
+                       and self._digest_core_prev - after["debt_core"] < 0.002)
+            self._digest_core_prev = after["debt_core"]
+            done = cleared or stalled or self._digest_rounds >= DIGEST_ROUNDS_MAX
             BUS.emit(self.id, "digest", {"phase": "round", "round": self._digest_rounds,
                                          "debt": after["debt"], "threshold": after["threshold"],
                                          "free_energy": round(fe, 3)})
@@ -1845,7 +1863,7 @@ class Seed:
                     after = self.debt_view(st3)
                 except CoreError:
                     pass
-                self._end_digest(after, cleared)
+                self._end_digest(after, cleared, stalled)
             return True
         # A milestone is absorbed at once; ordinary backlog waits out the
         # refractory window so a fast reader is not digesting every second.
@@ -1858,6 +1876,9 @@ class Seed:
         self._digest_rounds = 0
         self._digest_count += 1
         self._digest_debt_before = view["debt"]
+        self._digest_core_before = view["debt_core"]
+        self._digest_core_prev = view["debt_core"]
+        self._digest_target = min(view["clears_at"], view["debt_core"] * 0.5)
         self._digest_milestone = view["milestones_pending"]
         BUS.emit(self.id, "digest", {"phase": "start", **view})
         return True
@@ -1868,7 +1889,7 @@ class Seed:
         return (base / area) if area else base
 
     def init_desk(self) -> dict:
-        """Open the desk a graduated seed keeps for itself.
+        """Open the two rooms the seed keeps for itself.
 
         Two rooms, because a mind needs both: work for what it is building,
         play for what it is only curious about. The server makes the rooms;
@@ -1884,17 +1905,19 @@ class Seed:
         return self.meta["desk"]
 
     def desk_ready(self) -> bool:
+        """The desk is body, not reward: the rooms exist from the first open."""
         if self._desk_ready:
             return True
-        if bool((self.meta.get("desk") or {}).get("ready")):
-            self._desk_ready = all(self.desk_dir(a).is_dir() for a in DESK_AREAS)
-            return self._desk_ready
-        return False
+        if all(self.desk_dir(a).is_dir() for a in DESK_AREAS):
+            self._desk_ready = True
+            if not (self.meta.get("desk") or {}).get("ready"):
+                self.meta["desk"] = {"ready": True, "since": now(),
+                                     "params": int(self.meta.get("params", 0))}
+                self.save()
+        return self._desk_ready
 
     def desk_route(self, src: Path, area: str) -> dict | None:
-        """File what a graduated seed made where it lives: work or play."""
-        if not self.auto_graduated_mode():
-            return None
+        """File what the seed made where it lives: work or play."""
         if not self.desk_ready():
             self.init_desk()
         try:
@@ -1958,10 +1981,10 @@ class Seed:
         return mode if mode in ("auto", "companion", "grow") else "auto"
 
     def auto_graduated_mode(self) -> bool:
-        """Graduated, and not held back by an owner who asked for growth."""
-        if int(self.meta.get("params", 0)) < int(self.meta["xy_params"]):
-            return False
-        return self.device_mode() != "grow"
+        """Names the phase on screen. It gates nothing: no room, organ or
+        stream depends on it.
+        """
+        return int(self.meta.get("params", 0)) >= int(self.meta["xy_params"])
 
     def set_device_mode(self, mode) -> dict:
         want = str(mode or "auto").lower()
@@ -1969,28 +1992,10 @@ class Seed:
             want = "auto"
         self.meta["device_mode"] = want
         self.save()
-        return {"ok": True, "device_mode": want,
-                "auto_graduated_mode": self.auto_graduated_mode(),
-                "taper": round(self.synthetic_taper(), 3)}
-
-    def synthetic_taper(self) -> float:
-        """How much of the synthetic feed still runs, once graduated.
-
-        A companion does not stop reading; it stops being fed. The taper walks
-        from a quarter of the old feed down to a tenth over forty ticks, so the
-        shift is a settling, not a switch."""
-        if not self.auto_graduated_mode():
-            return 1.0
-        if not self._graduated_tick:
-            self._graduated_tick = max(1, self._tick)
-        age = max(0, self._tick - self._graduated_tick)
-        u = min(1.0, age / float(max(1, GRADUATE_TAPER_TICKS)))
-        return GRADUATE_TAPER_FROM + (GRADUATE_TAPER_TO - GRADUATE_TAPER_FROM) * u
+        return {"ok": True, "device_mode": want}
 
     def graduation_step(self, st: dict) -> None:
-        """Open the desk and start the taper the moment the seed graduates."""
-        if not self.auto_graduated_mode():
-            return
+        """Keep the desk open. It is part of the body, not a graduation gift."""
         if not self.desk_ready():
             self.init_desk()
 
@@ -1998,7 +2003,6 @@ class Seed:
     def status(self) -> dict:
         with self.lock:
             self.start()
-            self.refresh_scaffolding()
             self._apply_config()
             st = self.core.call(cmd="status")  # type: ignore[union-attr]
             self.sync_from(st)
@@ -2029,7 +2033,6 @@ class Seed:
         self.wake_for_companion()
         with self.lock:
             self.start()
-            self.refresh_scaffolding()
             self._apply_config()
             self.sync_proprio()
             self.sync_bond()
@@ -2306,18 +2309,17 @@ class Seed:
                 code_name = f"{stamp}-invention.py"
                 (self.dir / "creations" / code_name).write_text(art["code"], encoding="utf-8")
                 entry["code_file"] = code_name
-            # A graduated seed keeps its own desk: the art it made goes to
-            # play, the code it wrote to work.
-            if self.auto_graduated_mode():
-                desk = {"work": [], "play": []}
-                routed = self.desk_route(self.dir / "creations" / name, "play")
+            # The seed keeps its own desk: the art it made goes to play, the
+            # code it wrote to work.
+            desk = {"work": [], "play": []}
+            routed = self.desk_route(self.dir / "creations" / name, "play")
+            if routed:
+                desk["play"].append(routed["name"])
+            if entry.get("code_file"):
+                routed = self.desk_route(self.dir / "creations" / entry["code_file"], "work")
                 if routed:
-                    desk["play"].append(routed["name"])
-                if entry.get("code_file"):
-                    routed = self.desk_route(self.dir / "creations" / entry["code_file"], "work")
-                    if routed:
-                        desk["work"].append(routed["name"])
-                entry["desk"] = desk
+                    desk["work"].append(routed["name"])
+            entry["desk"] = desk
             self.meta.setdefault("creations", []).append(entry)
             self.meta["creations"] = self.meta["creations"][-40:]
             self.meta.setdefault("inventions", []).append(entry)
@@ -2333,626 +2335,222 @@ class Seed:
             return {"ok": True, "invention": entry, "sequence": art.get("sequence", [])}
 
     # -- supervised web study ---------------------------------------------
-    def web_mode(self) -> str:
-        """offline | supervised | open. Offline is the default, not an error."""
-        params = int(self.meta.get("params", 0))
-        if params < UPPER_ACADEMY:
-            return "offline"
-        if not self.organs.data["trust"].get("external"):
-            return "offline"
-        # Freedom tracks graduation, not the organ lock: a seed whose Z sits
-        # above its XY graduates into open study on time.
-        xy = int(self.meta.get("xy_params", DEFAULT_XY))
-        return "open" if params >= xy else "supervised"
-
-    def _web_query(self) -> str:
-        """A topic from the seed's own mind: the symbols it uses most."""
-        try:
-            lex = self.lexicon(limit=400).get("lexicon", [])
-        except CoreError:
-            lex = []
-        coined = [e for e in lex
-                  if e.get("coined") and 2 < len(str(e.get("gloss", ""))) <= 32]
-        coined.sort(key=lambda e: (-int(e.get("uses", 0) or 0), str(e.get("gloss", ""))))
-        words = [str(e["gloss"]).strip() for e in coined[:2]]
-        if not words:
-            focus = list(self.meta.get("last_focus") or [])
-            words = [str(w) for w in focus[:2] if str(w).strip()]
-        return " ".join(w for w in words if w)[:80]
-
-    def web_view(self) -> dict:
-        last = self.meta.get("web_study") or {}
-        mode = self.web_mode()
-        return {
-            "mode": mode,
-            "query": last.get("query", ""),
-            "last": last.get("title", ""),
-            "source": last.get("source", ""),
-            "url": last.get("url", ""),
-            "read": int(last.get("read", 0) or 0),
-            "declined": int(last.get("declined", 0) or 0),
-            "t": last.get("t", 0),
-            "count": int(self.meta.get("web_count", 0) or 0),
-            "offline_fixtures": bool(self.web.offline),
-            "external_trust": bool(self.organs.data["trust"].get("external")),
-            "upper_academy": UPPER_ACADEMY,
-            "error": self.web.last_error if mode != "offline" else "",
-        }
-
-    def web_study(self, query: str | None = None) -> dict:
-        """One supervised read: fetch, filter, judge, feed, log.
-
-        Below the upper academy nothing is fetched at all. Between the upper
-        academy and graduation every snippet must pass the Academy's readiness
-        filter and the Heart's value gate before it becomes experience.
-        """
-        with self.lock:
-            mode = self.web_mode()
-            if mode == "offline":
-                params = int(self.meta.get("params", 0))
-                reason = (f"web study begins at the upper academy ({UPPER_ACADEMY} params)"
-                          if params < UPPER_ACADEMY else "external trust scope is off")
-                return {"ok": False, "blocked": True, "mode": mode, "reason": reason,
-                        "web": self.web_view()}
-            self.start()
-            query = (query or "").strip()[:120] or self._web_query()
-            snippets = self.web.fetch(query, limit=2)
-            if not snippets:
-                return {"ok": False, "mode": mode, "reason": self.web.last_error or "nothing fetched",
-                        "query": query, "web": self.web_view()}
-            read = declined = 0
-            accepted_title = accepted_source = accepted_url = ""
-            for snip in snippets:
-                text = str(snip.get("text", ""))[:2000]
-                if not text.strip():
-                    continue
-                stage = int(self.meta.get("stage", 0))
-                scaf = self.refresh_scaffolding()
-                judged = self.judge(text)
-                if not judged.get("accepted", False):
-                    declined += 1
-                    self.log_choice(f"{snip['title']}: {text}", False, "web",
-                                    "value gate: free energy too high")
-                    continue
-                r = self.core.call(cmd="nurture", text=text)  # type: ignore[union-attr]
-                self.sync_from(r)
-                read += 1
-                if not accepted_title:
-                    accepted_title = str(snip.get("title", ""))
-                    accepted_source = str(snip.get("source", ""))
-                    accepted_url = str(snip.get("url", ""))
-                self.log_choice(f"{snip.get('title', '')}: {text}", bool(r["accepted"]), "web",
-                                "own judgment" if mode == "open" else "supervised study")
-            self.meta["web_study"] = {
-                "t": now(), "query": query, "title": accepted_title,
-                "source": accepted_source, "url": accepted_url,
-                "read": read, "declined": declined, "mode": mode,
-            }
-            self.meta["web_count"] = int(self.meta.get("web_count", 0) or 0) + read
-            self.save()
-            BUS.emit(self.id, "web", self.web_view())
-            return {"ok": read > 0, "mode": mode, "query": query, "read": read,
-                    "declined": declined, "title": accepted_title,
-                    "source": accepted_source, "url": accepted_url,
-                    "web": self.web_view()}
-
-    def _remember_talk(self, you: str, seed: str, who: str = "parent") -> None:
-        """Keep the last few exchanges for the parent's snapshot."""
-        rows = self.meta.setdefault("talk", [])
+    def _remember_talk(self, you: str, seed: str, who: str = "tutor") -> None:
+        """Keep the last few exchanges for the tutor's snapshot."""
+        rows = self.meta.setdefault("tutor_talk", [])
         rows.append({"t": now(), "you": str(you or "")[:240],
                      "seed": str(seed or "")[:240], "who": who})
         del rows[:-8]
 
-    def parent_turn(self, force: bool = False, st: dict | None = None) -> dict | None:
-        """One turn from the caregiver, if one is connected and the seed is awake.
+    # -------------------------------------------------------------- tutor
+    def tutor_turn(self, force: bool = False, st: dict | None = None) -> dict | None:
+        """One Socratic turn: the tutor asks, the seed answers in its own voice.
 
-        The reply is an experience like any other: it is ingested as a passage
-        spoken to the seed, judged by the seed's own free energy, and answered
-        in the seed's own voice. No prompt of the parent's ever reaches the
-        engine's mouth."""
+        The tutor's text is never ingested as training data - a model talking
+        to a model would teach it its own reflection. It is a question put to
+        the seed, answered by the engine from what the seed has actually read.
+        """
         st = dict(st or self.status())
-        # The caregiver sees the body's room too: what is in reach, who is
-        # there, and what the seed's own hands have changed in it.
-        try:
-            st["room"] = self.room_brief()
-        except Exception:
-            st.setdefault("room", {})
-        if not force and not PARENT.due(st, self.meta):
+        if not force and not self.tutor.due(st, self.meta):
             return None
-        # One turn at a time per seed, and never while the seed's own lock is
-        # held: a slow socket is the parent's problem, not the child's.
-        if not self._parent_lock.acquire(blocking=False):
+        if not self._tutor_lock.acquire(blocking=False):
             return None
         try:
-            turn = PARENT.turn(st, self.meta)
+            stream_stats = self.stream.stats()
+            turn = self.tutor.turn(st, self.meta, stream_stats)
+            if not turn:
+                turn = self.tutor.local_prompt(stream_stats,
+                                               self.meta.get("weak_domains") or [])
+                if not turn:
+                    return None
         finally:
-            self._parent_lock.release()
-        if not turn:
+            self._tutor_lock.release()
+        text = str(turn.get("text", "")).strip()
+        if len(text) < 12:
             return None
-        text = str(turn.get("text", ""))
         with self.lock:
-            ok, why = pathway.sanitize(text)
-            if not ok:
-                self.meta["parent_last"] = {"t": now(), "text": text, "error": why}
-                return None
-            r = self.core.call(cmd="ingest", text=text, bias=0.18, salience=1.0)  # type: ignore[union-attr]
+            self.start()
+            r = self.core.call(cmd="chat", text=text[:1200])  # type: ignore[union-attr]
             self.sync_from(r)
             reply = spoken_reply(str(r.get("reply", "") or ""))
-            self._remember_talk(text, reply, "parent")
-            self.log_choice(text, bool(r.get("accepted")), "parent",
-                            "own judgment" if r.get("accepted") else "declined")
+            self._remember_talk(text, reply, "tutor")
             event = {"t": now(), "text": text, "reply": reply,
-                     "model": turn.get("model", ""),
-                     "snapshot_tokens": turn.get("snapshot_tokens", 0)}
-            self.meta["parent_last"] = event
+                     "kind": turn.get("kind", "question"),
+                     "local": bool(turn.get("local")),
+                     "model": turn.get("model", "")}
+            self.meta["tutor_last"] = event
             self.save()
-            BUS.emit(self.id, "parent", event)
+            BUS.emit(self.id, "tutor", event)
             return event
 
-    def _parent_step_async(self, st: dict | None = None) -> None:
-        """Ask the caregiver off the tick path: a slow socket must not stall growth."""
-        if not PARENT.enabled() or self._parent_lock.locked():
+    def _tutor_step_async(self, st: dict | None = None) -> None:
+        """Ask the tutor off the tick path: a slow socket must not stall growth."""
+        if not self.tutor.enabled() or self.tutor.paused() or self._tutor_lock.locked():
             return
-        if not PARENT.due(st or {}, self.meta):
+        if not self.tutor.due(st or {}, self.meta):
             return
 
         def run() -> None:
             try:
-                self.parent_turn(force=True, st=st)
-            except Exception as exc:  # a parent that fails is a quiet evening
-                self.meta["parent_error"] = f"{type(exc).__name__}: {exc}"[:160]
+                self.tutor_turn(force=True, st=st)
+            except Exception as exc:  # a tutor who fails is a quiet evening
+                self.meta["tutor_error"] = f"{type(exc).__name__}: {exc}"[:160]
 
-        threading.Thread(target=run, daemon=True, name=f"parent-{self.id}").start()
+        threading.Thread(target=run, daemon=True, name=f"tutor-{self.id}").start()
 
-    def _web_step_async(self, st: dict | None = None) -> None:
-        """Study off the tick path: a slow fetch must never stall development."""
-        if self._web_busy or self.web_mode() == "offline":
-            return
-        # Curiosity comes from the live core status, not from meta: the seed
-        # only opens a book when its own mind is leaning forward.
-        if float((st or {}).get("curiosity", 0.0) or 0.0) < 0.20:
-            return
-        self._web_busy = True
-
-        def run() -> None:
-            try:
-                self.web_study()
-            except Exception as exc:  # a failed read is a quiet night, never a crash
-                self.meta["web_error"] = f"{type(exc).__name__}: {exc}"[:160]
-            finally:
-                self._web_busy = False
-
-        threading.Thread(target=run, daemon=True, name=f"web-{self.id}").start()
-
-    # ------------------------------------------------------------- world
-    def world_state(self, st: dict | None = None) -> dict:
-        st = st or {}
-        return {
-            "params": int(self.meta.get("params", 0)),
-            "x_params": int(self.meta["x_params"]),
-            "y_params": int(self.meta["y_params"]),
-            "xy_params": int(self.meta["xy_params"]),
-            "lex_count": int(self.meta.get("lex_count", 0)),
-            "curiosity": float(st.get("curiosity", self.meta.get("curiosity", 0.5)) or 0.0),
-            "free_energy": float(st.get("free_energy", self.meta.get("free_energy", 0.2)) or 0.0),
-            "focus": list(st.get("focus") or []),
-        }
-
-    def world_view(self, st: dict | None = None) -> dict:
-        state = self.world_state(st)
-        view = self.world.view(state)
-        view["visits"] = int(self.meta.get("world_visits", 0))
-        view["focused"] = int(self.meta.get("world_focus", 0))
-        view["absorbed"] = int(self.meta.get("world_absorb", 0))
-        view["home"] = self.meta.get("world_home", "nursery")
-        view["context"] = world_prose.room_context(
-            view["home"], state["params"], state["x_params"],
-            state["y_params"], state["xy_params"],
-            self.meta.get("intention_theme"), int(self.meta.get("stage", 0)))
-        view["llm"] = world_room.llm_pool().stats()
-        view["parent"] = {**PARENT.brief(),
-                          "pool": world_room.llm_pool().stats(),
-                          "last": self.meta.get("parent_last") or PARENT.last}
-        view["streams"] = list(world_prose.STREAMS)
-        view["latest"] = self.world.latest_by_stream()
-        view["sim"] = self.sim_view(st)
-        view["focus_arbitration"] = self.world.last_focus
+    def tutor_view(self) -> dict:
+        view = self.tutor.view()
+        view["last"] = self.meta.get("tutor_last") or self.tutor.last
+        view["talk"] = (self.meta.get("tutor_talk") or [])[-6:]
+        view["pool"] = world_llm.pool().stats() if TUTOR_POOL else {}
         return view
 
-    def world_region(self, region: str, limit: int = 24) -> dict:
-        """One region's interior: what it holds, and how this seed met it.
+    def tutor_apply(self, action: str, payload: dict | None = None) -> dict:
+        out = self.tutor.apply(action, payload or {})
+        self.save()
+        return {**out, "tutor": self.tutor_view()}
 
-        The explorer shows the passages themselves, not a count, and separates
-        the ones the seed walked to on purpose from the ones that went past it
-        in the background.
-        """
-        with self.lock:
-            self.start()
-            st = self.core.call(cmd="status") if self.core else {}  # type: ignore[union-attr]
-            if st:
-                self.sync_from(st)
-            state = self.world_state(st or {})
-            view = self.world.region_entries(region, limit, state)
-            if view["unlocked"] and view["discovered"] < 3:
-                # Opening a region should show the region, not an empty room:
-                # the world composes from the shipped corpora, never the net.
-                self.world.harvest(view["id"], 6)
-                view = self.world.region_entries(region, limit, state)
-            recent, focused, absorbed = [], 0, 0
-            for c in self.meta.get("choices", []):
-                if str(c.get("source") or "") != "world:" + view["id"]:
-                    continue
-                is_focus = "focus" in str(c.get("reason") or "")
-                focused += 1 if is_focus else 0
-                absorbed += 0 if is_focus else 1
-                recent.append({"topic": c.get("topic", ""), "t": c.get("t", 0.0),
-                               "accepted": bool(c.get("accepted")),
-                               "reason": c.get("reason", ""),
-                               "mode": "focus" if is_focus else "absorb"})
-            view["recent"] = list(reversed(recent))[:12]
-            view["visited"] = focused
-            view["absorbed"] = absorbed
-            view["home"] = self.meta.get("world_home", "nursery") == view["id"]
-            return view
+    # ------------------------------------------------------------- stream
+    def stream_view(self) -> dict:
+        stats = self.stream.stats()
+        stats["library"] = self.library.stats()
+        stats["weak_domains"] = self.meta.get("weak_domains") or self.stream.weak_domains()
+        stats["fed_total"] = int(self.meta.get("fed_total", 0) or 0)
+        stats["declined_total"] = int(self.meta.get("declined_total", 0) or 0)
+        stats["steered"] = list(self.meta.get("steered_topics") or [])
+        return stats
 
-    def world_online(self, value=None) -> dict:
-        if value is not None:
-            self.world.set_online(bool(value))
-            self.meta["world_online"] = bool(value)
-            self.save()
-        return self.world_view()
+    def stream_topic(self, topic: str) -> dict:
+        out = self.stream.add_topic(topic)
+        self.save()
+        return {**out, "stream": self.stream_view()}
 
-    def world_visit(self, region: str | None = None) -> dict:
-        """Walk to one region on purpose and take one passage from it.
+    def stream_url(self, url: str) -> dict:
+        out = self.stream.add_url(url)
+        self.save()
+        return {**out, "stream": self.stream_view()}
 
-        The region must already be open; the passage still passes the same
-        filter and the same judgment as anything else the seed meets.
-        """
-        with self.lock:
-            self.start()
-            st = self.core.call(cmd="status")  # type: ignore[union-attr]
-            self.sync_from(st)
-            state = self.world_state(st)
-            open_ids = world_room.unlocked_ids(state["params"], state["x_params"],
-                                               state["y_params"], state["xy_params"])
-            region = region if region in open_ids else (open_ids[-1] if open_ids else None)
-            if not region:
-                return {"ok": False, "reason": "no region is open yet", "world": self.world_view(st)}
-            doc = None
-            for _ in range(3):
-                doc = self.world.take({**state, "curiosity": 0.9}, self.meta.get("feed_window", []))
-                if doc and doc["region"] == region:
-                    break
-                doc = None
-                self.world.harvest(region, 3)
-            if doc is None:
-                return {"ok": False, "reason": "nothing new in that region yet",
-                        "world": self.world_view(st)}
-            pathway.remember(self.meta.setdefault("feed_window", []),
-                             pathway.fingerprint(doc["text"]))
-            verdict = pathway.filter_doc(doc["text"], int(self.meta.get("stage", 0)),
-                                         self.refresh_scaffolding(), custom=True)
-            if verdict["verdict"] == "blocked":
-                self.log_choice(doc["text"], False, "world:" + region,
-                                verdict["hint"] or "not language")
-                self.save()
-                return {"ok": False, "reason": verdict["hint"] or "not language",
-                        "world": self.world_view(st)}
-            r = self._ingest(doc, "world:" + region, bias=0.10)
-            self.save()
-            return {"ok": True, "passage": {k: doc[k] for k in ("title", "region", "kind", "depth")},
-                    "mode": r.get("mode"), "reply": r.get("reply", ""),
-                    "world": self.world_view(st)}
+    def stream_drop_topic(self, topic: str) -> dict:
+        out = self.stream.drop_topic(topic)
+        self.save()
+        return {**out, "stream": self.stream_view()}
+
+    def stream_path(self, path: str) -> dict:
+        out = self.stream.add_path(path)
+        self.save()
+        return {**out, "stream": self.stream_view()}
+
+    def stream_drop_path(self, path: str) -> dict:
+        out = self.stream.drop_path(path)
+        self.save()
+        return {**out, "stream": self.stream_view()}
+
+    def stream_online(self, value=None) -> dict:
+        with self.stream.lock:
+            self.stream.online = (not self.stream.online) if value is None else bool(value)
+        self.save()
+        return {"ok": True, "stream": self.stream_view()}
+
+    def ingest_paste(self, title: str, text: str, domain: str = "") -> dict:
+        """A pasted or uploaded document enters the training stream at once."""
+        entry = None
+        try:
+            entry = self.library.add(title, text, domain)
+        except ValueError as exc:
+            return {"ok": False, "reason": str(exc)}
+        out = self.stream.ingest_text(text, title=title,
+                                      domain=domain or entry.get("domain", ""),
+                                      source="pack")
+        self.save()
+        return {"ok": bool(out.get("ok")), "reason": out.get("reason", ""),
+                "pack": entry, "stream": self.stream_view()}
+
+    def ingest_file(self, name: str, raw: bytes) -> dict:
+        try:
+            text = raw.decode("utf-8", "replace")
+        except Exception:
+            return {"ok": False, "reason": "that file is not text"}
+        return self.ingest_paste(name, text, pathway.classify(text))
+
+    def _crawl_async(self) -> None:
+        """Crawl one page off the tick path. A slow socket never stalls growth."""
+        if self._stream_busy or not self.stream.online:
+            return
+        self._stream_busy = True
+
+        def run() -> None:
+            try:
+                self.stream.poll_web(rounds=2)
+            except Exception as exc:  # a failed fetch is a quiet night, never a crash
+                self.meta["stream_error"] = f"{type(exc).__name__}: {exc}"[:160]
+            finally:
+                self._stream_busy = False
+                self._last_crawl = now()
+
+        threading.Thread(target=run, daemon=True, name=f"crawl-{self.id}").start()
+
+    def _local_async(self) -> None:
+        """Walk the local corpora off the tick path, a slice at a time."""
+        if self._stream_busy or not self.stream.paths:
+            return
+        self._stream_busy = True
+
+        def run() -> None:
+            try:
+                self.stream.drain_paths(budget=80)
+            except Exception as exc:
+                self.meta["stream_error"] = f"{type(exc).__name__}: {exc}"[:160]
+            finally:
+                self._stream_busy = False
+                self._last_local = now()
+
+        threading.Thread(target=run, daemon=True, name=f"local-{self.id}").start()
 
     def _salience(self, doc: dict, source: str) -> float:
-        """How strongly the seed chose this passage, 0..1.
+        """How much the passage deserves attention: source and freshness, not topic."""
+        score = 0.55
+        if doc.get("replay"):
+            score += 0.10
+        if doc.get("source") in ("wikipedia", "arxiv"):
+            score += 0.12
+        elif doc.get("source") in ("local", "pack"):
+            score += 0.08
+        if float(doc.get("words", 0) or 0) > 90:
+            score += 0.06
+        return round(min(1.0, score), 3)
 
-        A passage the seed picked out of the world carries the foreground score
-        that won it; a passage the companion handed over is the strongest
-        foreground there is; anything else arrived with no claim on attention.
-        """
-        if source == "feed" or doc.get("direct"):
-            return 1.0
-        focus = doc.get("focus") or {}
-        try:
-            score = float(focus.get("score"))
-        except (TypeError, ValueError):
-            return 0.5
-        return max(0.05, min(1.0, (score - 0.35) / 0.45))
+    def train(self, count: int) -> dict:
+        """Read `count` passages from the stream into the engine.
 
-    def _ingest(self, doc: dict, source: str, bias: float = 0.0) -> dict:
-        """Read one passage; the engine decides focus vs background."""
-        text = doc["text"]
-        r = self.core.call(cmd="ingest", text=text, bias=bias,
-                           salience=self._salience(doc, source))  # type: ignore[union-attr]
-        self.sync_from(r)
-        if r.get("mode") == "focus":
-            self.meta["world_focus"] = int(self.meta.get("world_focus", 0)) + 1
-        else:
-            self.meta["world_absorb"] = int(self.meta.get("world_absorb", 0)) + 1
-        self.meta["world_visits"] = int(self.meta.get("world_visits", 0)) + 1
-        self.meta["world_home"] = doc.get("region", self.meta.get("world_home", "nursery"))
-        self.log_choice(text, bool(r.get("accepted", r.get("mode") == "absorb")), source,
-                        "conscious focus" if r.get("mode") == "focus" else "background absorption")
-        return r
-
-    # -- the physical world ------------------------------------------------
-    def vision_wide(self) -> bool:
-        """Does this machine run the wide eye?
-
-        The workspace budget is the only input: 512 MB or more grows the
-        256x192 retina, a phone-sized budget keeps 128x96. Capacity, never a
-        stage and never the graduation slider."""
-        try:
-            mb = int(self.meta.get("ram_mb", DEFAULT_RAM_MB))
-        except (TypeError, ValueError):
-            mb = DEFAULT_RAM_MB
-        return mb >= world_sim.VISION_WIDE_RAM_MB
-
-    def ram_mb(self) -> int:
-        try:
-            return int(self.meta.get("ram_mb", DEFAULT_RAM_MB) or DEFAULT_RAM_MB)
-        except (TypeError, ValueError):
-            return DEFAULT_RAM_MB
-
-    def vision_acuity(self) -> tuple[int, int]:
-        """The eye this seed has grown into right now: a read-out of mass,
-        capped only by the workspace ceiling. The engine computes the same
-        numbers from the same two inputs, so the two cannot disagree."""
-        return world_sim.acuity_for(int(self.meta.get("params", 0) or 0), self.ram_mb())
-
-    def retina_path(self) -> Path:
-        return self.dir / "retina.bin"
-
-    def retina_png(self) -> tuple[bytes, int, int] | None:
-        """The seed's own retina as a PNG, at its native size.
-
-        The engine writes it after every look (when a browser is watching);
-        asking here refreshes it on demand, so the picture is never a stale
-        frame from a room the seed has left."""
-        path = self.retina_path()
-        got = RETINA_CACHE.png(path)
-        if got:
-            return got
-        if self.core and self.core.alive():
-            try:
-                self.core.call(cmd="retina_dump", path=str(path))
-            except CoreError:
-                return None
-            RETINA_CACHE.forget(path)
-            return RETINA_CACHE.png(path)
-        return None
-
-    def sim_step(self, st: dict | None = None, force: bool = False) -> dict:
-        """One lived moment in the world, off the feeding path.
-
-        The seed is shown what its eyes would receive, hears the room and its
-        people, decides what to do with its own agency, and then feels the
-        consequences of what it chose. The world never tells it what to do.
-        """
-        if not self.sim:
-            return {}
-        if not force and now() - self._last_sim < SIM_EVERY:
-            return {}
-        self._last_sim = now()
-        if not self.core or not self.core.alive() or self.meta.get("paused"):
-            return {}
-        stage = int(self.meta.get("stage", 0))
-        self.sim.stage = stage
-        self.sim.set_params(int(self.meta.get("params", 0)), ram_mb=self.ram_mb())
-        # The room as the eye needs it: numbers, not a picture. The engine
-        # rasterises its own retina at whatever size it has grown into, and
-        # writes it out only while a browser is watching.
-        scene = self.sim.scene()
-        # A household face is a known face. Without this the seed reads the
-        # people it lives beside as intruders and grows wary of its own room.
-        self.core.call(cmd="scene", source="camera",
-                       trust=1 if scene.get("known") else 0,
-                       dump=str(self.retina_path()) if self._watching_retina() else "",
-                       **scene)
-        # The room tone is a steady state, not news: re-hearing the same hum
-        # every step would keep the liquid state stirred for no information.
-        # The ear samples the room now and then and listens to a person when
-        # one is actually speaking.
-        self._sim_hear = (getattr(self, "_sim_hear", 0) + 1)
-        if self._sim_hear % 5 == 1:
-            heard = self.sim.hear()
-            r = self.core.call(cmd="audio", pcm=heard["pcm"], rate=world_sim.SAMPLE_RATE,
-                               source="general")
-            self.sync_from(r)
-            voice = heard.get("voice")
-            if voice and self._sim_hear % 2 == 1:
-                r = self.core.call(cmd="audio", pcm=voice["pcm"],
-                                   rate=world_sim.SAMPLE_RATE, source="general")
-                self.sync_from(r)
-        nobj, nexits = self.sim.available()
-        choice = self.core.call(cmd="world_action", objects=nobj, exits=nexits)
-        action = str(choice.get("action", "rest"))
-        target = choice.get("target", -1)
-        try:
-            conf = float(choice.get("confidence", 0.0) or 0.0)
-        except (TypeError, ValueError):
-            conf = 0.0
-        out = self.sim.apply(action, int(target if target is not None else -1), conf)
-        if out.get("felt") and int(out["felt"].get("kind", 0) or 0) > 0:
-            felt = dict(out["felt"])
-            r = self.core.call(cmd="touch", **felt)
-            self.sync_from(r)
-            self.sim.last_touch = {k: v for k, v in felt.items() if k != "kind"}
-        if out.get("speech"):
-            # Overheard speech is background, not a lesson: it goes in below
-            # the focus threshold unless the seed itself leans toward it.
-            r = self.core.call(cmd="ingest", text=str(out["speech"])[:600],
-                               bias=-0.15, salience=0.35)
-            self.sync_from(r)
-        self._sim_seen = dict(self.sim.view(stage).get("counts", {}))
-        return out
-
-    def sim_view(self, st: dict | None = None) -> dict:
-        stage = int(self.meta.get("stage", 0))
-        self.sim.stage = stage
-        self.sim.set_params(int(self.meta.get("params", 0)))
-        view = self.sim.view(stage)
-        view["seen"] = dict(self._sim_seen)
-        return view
-
-    def room_brief(self) -> dict:
-        """The room, small enough to sit in a caregiver's snapshot."""
-        view = self.sim_view()
-        return {"name": view.get("name", ""), "location": view.get("location", ""),
-                "things": len(view.get("things") or []),
-                "people": len(view.get("residents") or []),
-                "deltas": list(view.get("deltas") or [])[-3:],
-                "persisted": bool(view.get("persisted"))}
-
-    def world_step(self, st: dict) -> None:
-        """Keep the world rolling and let the seed hear one contour, off-tick."""
-        state = self.world_state(st)
-        self.world.refresh(state)
-        heard = self.world.prosody.get("clips", 0) + self.world.prosody.get("sketches", 0)
-        if now() - self._last_contour >= CONTOUR_EVERY and heard < 4000:
-            self._last_contour = now()
-            self.world.listen_async(self._feed_general_audio)
-        # The room the seed is standing in, on its own clock.
-        try:
-            self.sim_step(st)
-        except Exception:
-            pass
-
-    def _feed_general_audio(self, pcm: bytes, rate: int) -> dict:
-        """Hand a clip's PCM to the general audio stream (never the bond).
-
-        The JSONL bridge reads one line at a time, so a long clip is sent as
-        one-second frames; a single oversized line would be truncated and the
-        protocol would lose its place.
-        """
-        chunk = 2 * rate
-        out = {"prosody_rich": 0.0, "general_frames": 0}
-        r: dict = {}
-        for i in range(0, len(pcm), chunk):
-            piece = pcm[i:i + chunk]
-            b64 = base64.b64encode(piece).decode("ascii")
-            r = self.core.call(cmd="audio", pcm=b64, rate=rate, source="general")  # type: ignore[union-attr]
-            audio = r.get("audio") or {}
-            out["prosody_rich"] = float(audio.get("prosody_rich", 0.0) or 0.0)
-            out["general_frames"] = int(audio.get("general_frames", 0) or 0)
-        self.sync_from(r)
-        return out
-
-    def feed(self, kind: str, count: int) -> dict:
-        docs = pathway.WOMB_DOCS if kind == "womb" else pathway.PATHWAY_DOCS
-        if not docs:
-            return {"fed": 0}
-        fed = 0
-        blocked = 0
-        declined = 0
-        with self.lock:
-            self.start()
-            for _ in range(count):
-                key = "cursor_" + kind
-                idx = int(self.meta.get(key, 0)) % len(docs)
-                self.meta[key] = idx + 1
-                doc = docs[idx]
-                stage = int(self.meta.get("stage", 0))
-                scaf = self.refresh_scaffolding()
-                verdict = pathway.filter_doc(doc["text"], stage, scaf)
-                if verdict["verdict"] == "blocked":
-                    blocked += 1
-                    self.log_choice(doc["text"], False, kind, verdict["hint"] or "blocked")
-                    continue
-                r = self.core.call(cmd="nurture", text=doc["text"])  # type: ignore[union-attr]
-                fed += 1
-                self.sync_from(r)
-                reason = verdict["hint"] or (
-                    "own judgment" if stage >= 3 else ("scaffolded" if scaf > 0 else "")
-                )
-                if not r["accepted"]:
-                    declined += 1
-                self.log_choice(doc["text"], bool(r["accepted"]), kind, reason)
-            self.save()
-        return {"fed": fed, "blocked": blocked, "declined": declined}
-
-    def feed_auto(self, count: int) -> dict:
-        """Read whatever the seed is drawn to next.
-
-        The passage comes from its own live state - free energy, curiosity and
-        the glyphs it is holding in focus (pathway.choose). Nothing here steers
-        it toward a topic, and the 250-passage window guarantees it never
-        rereads the same experience back to back.
+        This is the pre-training loop. The stream decides *what* to read - it
+        is already deduplicated and mixed by domain - and the engine decides
+        what to keep. Nothing is blocked here except text that is not language.
         """
         fed = blocked = declined = 0
         with self.lock:
             self.start()
             st = self.core.call(cmd="status")  # type: ignore[union-attr]
             self.sync_from(st)
-            window = self.meta.setdefault("feed_window", [])
             state = {
-                "params": int(self.meta.get("params", 0)),
-                "x_params": int(self.meta["x_params"]),
-                "y_params": int(self.meta["y_params"]),
-                "xy_params": int(self.meta["xy_params"]),
-                "lex_count": int(self.meta.get("lex_count", 0)),
-                "curiosity": float(st.get("curiosity", 0.5)),
                 "free_energy": float(st.get("free_energy", 0.2)),
-                "focus": list(st.get("focus") or []),
-                # The questions it is carrying, with where each one lives in
-                # the ball, so the pathway can steer by its own geometry.
-                "intentions": [
-                    it for it in ((st.get("intentions") or {}).get("list") or [])
-                    if not it.get("resolved")
-                ],
+                "params": int(self.meta.get("params", 0)),
             }
-            for i in range(count):
-                # The upbringing wave sets how far this passage reaches and the
-                # readiness gate caps what the academy will carry today.
-                wave = self.upbringing()
-                state["stage"] = int(self.meta.get("stage", 0))
-                # A fresh seed per passage: a fixed one would replay the same
-                # candidate sequence every call and defeat the dedup window.
-                guided = pathway.choose(state, window,
-                                        rng_seed=(int(self.meta.get("seed_value") or 0)
-                                                  ^ (self._tick << 16) ^ (i << 8)
-                                                  ^ int(now() * 1e6)),
-                                        level_shift=wave["level_shift"],
-                                        library=self.library)
-                # A pack the companion wrote is read as written, and before
-                # anything the world would offer instead.
-                if guided.get("custom"):
-                    doc = guided
-                else:
-                    # The living world supplies most of what the seed meets, and
-                    # the guided pathway keeps every third passage. Composed room
-                    # prose reuses its banks; without the corpus in the mix the
-                    # seed meets no word it has not already interned.
-                    doc = None
-                    if self.meta.get("world", True) and (i % 3) != 2:
-                        doc = self.world.take(state, window)
-                    doc = doc or guided
-                pathway.remember(window, pathway.fingerprint(doc["text"]))
-                stage = int(self.meta.get("stage", 0))
-                scaf = self.refresh_scaffolding()
-                verdict = pathway.filter_doc(doc["text"], stage, scaf,
-                                             custom=bool(doc.get("custom")))
-                source = ("world:" + doc["region"]) if doc.get("region") else doc.get("source", "auto")
+            docs = self.stream.take(count, weak=set(self.stream.weak_domains()))
+            if not docs and self.stream.paths:
+                # The queue is empty but the companion pointed at real files:
+                # read them now rather than reporting an empty batch.
+                self.stream.drain_paths(budget=120)
+                docs = self.stream.take(count, weak=set(self.stream.weak_domains()))
+            if not docs:
+                return {"fed": 0, "blocked": 0, "declined": 0, "empty": True}
+            for i, doc in enumerate(docs):
+                verdict = pathway.filter_doc(doc["text"])
                 if verdict["verdict"] == "blocked":
                     blocked += 1
-                    self.log_choice(doc["text"], False, source, verdict["hint"] or "not language")
+                    self.log_choice(doc["text"], False, doc.get("source", "stream"),
+                                    verdict["hint"] or "not language")
                     continue
-                # The engine decides whether this passage deserves a spike or
-                # only the background stream; a dialogue inside the seed's depth
-                # band leans it toward attention, never forces it.
-                bias = 0.0
-                if doc.get("dialogue"):
-                    bias += 0.06
-                carry = world_room.depth_for(state["params"], state["x_params"],
-                                             state["y_params"], state["xy_params"])
-                if abs(float(doc.get("depth", 0.0)) - carry) < 0.15:
-                    bias += 0.04
-                # Leave room for the passage about to be read. Free energy
-                # only reveals itself after the fact, so a governor that waits
-                # for the crossing always overshoots it by one step; stopping a
-                # step early keeps the peak under the ceiling instead of just
-                # past it.
+                bias = 0.06 if doc.get("source") in ("pack", "local") else 0.03
                 if (not self._fe_guard and self.feeding_pace() > 1.0 and fed
                         and state["free_energy"] + FE_GOVERNOR_MARGIN > FE_GOVERNOR_HIGH):
                     self._fe_guard = True
@@ -2962,54 +2560,73 @@ class Seed:
                               "after": fed, "predicted": True})
                     break
                 r = self.core.call(cmd="ingest", text=doc["text"], bias=bias,
-                                   salience=self._salience(doc, source))  # type: ignore[union-attr]
+                                   salience=self._salience(doc, doc.get("source", "")))  # type: ignore[union-attr]
                 fed += 1
-                # One write per batch, not per passage: at 20x a tick reads a
-                # few hundred passages, and fsyncing meta each time cost more
-                # than the whole engine put together.
                 self.sync_from(r, save=False)
-                state.update(params=int(r.get("params", state["params"])),
-                             lex_count=int(r.get("lex_count", state["lex_count"])),
-                             curiosity=float(r.get("curiosity", state["curiosity"])),
-                             free_energy=float(r.get("free_energy", state["free_energy"])))
-                if i % 10 == 9:
-                    state["focus"] = list(self.core.call(cmd="status").get("focus") or [])
-                if r.get("mode") == "focus":
-                    self.meta["world_focus"] = int(self.meta.get("world_focus", 0)) + 1
-                else:
-                    self.meta["world_absorb"] = int(self.meta.get("world_absorb", 0)) + 1
-                self.meta["world_visits"] = int(self.meta.get("world_visits", 0)) + 1
-                if doc.get("region"):
-                    self.meta["world_home"] = doc["region"]
-                reason = verdict["hint"] or (
-                    "own judgment" if stage >= 3 else ("scaffolded" if scaf > 0 else "")
-                )
-                if r.get("mode") != "focus":
-                    reason = (reason + " / background absorption").strip(" /")
-                elif not r.get("accepted", True):
+                state["free_energy"] = float(r.get("free_energy", state["free_energy"]))
+                if not r.get("accepted", True):
                     declined += 1
-                self.log_choice(doc["text"], bool(r.get("accepted", r.get("mode") == "absorb")),
-                                source, reason)
-                # Entropy governor. The moment free energy crosses its ceiling
-                # the rest of the batch waits: a wide tick must never outrun
-                # what consolidation can carry. The next tick runs at 1x until
-                # a night brings free energy back down.
-                if (not self._fe_guard and self.pace() > 1.0 and i + 1 < count
+                reason = verdict["hint"] or "own judgment"
+                self.log_choice(doc["text"], bool(r.get("accepted", True)),
+                                doc.get("source", "stream"), reason)
+                if (not self._fe_guard and self.pace() > 1.0 and i + 1 < len(docs)
                         and float(r.get("free_energy", 0.0) or 0.0) > FE_GOVERNOR_HIGH):
                     self._fe_guard = True
                     self._fe_guard_since = now()
                     BUS.emit(self.id, "governor",
-                             {"active": True, "free_energy": round(float(r["free_energy"]), 3),
+                             {"active": True,
+                              "free_energy": round(float(r["free_energy"]), 3),
                               "after": fed})
                     break
+            self.meta["fed_total"] = int(self.meta.get("fed_total", 0) or 0) + fed
+            self.meta["declined_total"] = int(self.meta.get("declined_total", 0) or 0) + declined
+            self.meta["weak_domains"] = self.stream.weak_domains()
             self.save()
-        return {"fed": fed, "blocked": blocked, "declined": declined,
-                "level": pathway.curriculum_level(state["params"], state["x_params"],
-                                                  state["y_params"], state["xy_params"],
-                                                  state["lex_count"]),
-                "readiness": round(self.readiness(), 3),
-                "upbringing": self.upbringing(),
-                "source": doc.get("source", "auto") if fed else None}
+        return {"fed": fed, "blocked": blocked, "declined": declined}
+
+    def steer_from_questions(self, st: dict | None = None) -> str | None:
+        """Let the seed's own open question become a topic it studies.
+
+        The crawler already has a standing topic list. This is the part that
+        belongs to the seed: whatever it is still wondering about, phrased in
+        its own words, joins the list. Rate-limited so one question cannot
+        flood the queue with near-duplicate pages."""
+        if now() - float(self.meta.get("steer_at", 0) or 0) < 120:
+            return None
+        if st is None:
+            with self.lock:
+                st = self.core.call(cmd="status") if self.core else {}  # type: ignore[union-attr]
+        open_q = [q for q in ((st or {}).get("intentions") or {}).get("list") or []
+                  if str(q.get("gloss", "")).strip()]
+        if not open_q:
+            return None
+        pick = open_q[int(now()) % len(open_q)]
+        gloss = " ".join(str(pick.get("gloss", "")).split())[:60]
+        if len(gloss) < 3:
+            return None
+        out = self.stream.add_topic(gloss)
+        self.meta["steer_at"] = now()
+        if out.get("ok"):
+            seen = list(self.meta.get("steered_topics") or [])
+            self.meta["steered_topics"] = (seen + [gloss])[-20:]
+            BUS.emit(self.id, "steered", {"topic": gloss})
+            return gloss
+        return None
+
+    def train_auto(self, count: int) -> dict:
+        """A training tick: keep the queue full, then read from it."""
+        if not self.stream.online and not self.stream.paths:
+            return {"fed": 0}
+        self.steer_from_questions()
+        queued = sum(len(q) for q in self.stream.queues.values())
+        if queued < count * 3:
+            # The queue is running dry: refill it before reading, so a tick
+            # never halves its own batch because a fetch was slow.
+            if self.stream.paths and now() - self._last_local > 1.0:
+                self._local_async()
+            if self.stream.online and now() - self._last_crawl > 0.5:
+                self._crawl_async()
+        return self.train(count)
 
     def create_body(self) -> dict:
         with self.lock:
@@ -3140,32 +2757,23 @@ class Seed:
             st = self.core.call(cmd="status")
             self.sync_from(st)
             self._governor(st)
-            self.refresh_scaffolding()
             self._apply_config()
-            stage = int(self.meta.get("stage", 0))
             self._tick += 1
             if self._tick % 4 == 0:
                 self.sync_proprio()
-            # Graduation opens the desk and starts the taper on its own, the
-            # moment the seed crosses XY: nothing here waits for a click.
+            # Graduation opens the desk the first time the seed crosses XY.
             self.graduation_step(st)
             # The autonomic rhythm reads the debt the engine just measured. A
-            # digesting tick reads no corpus, but the room and the open web
-            # keep living: only feeding stops, and only until the debt is paid.
+            # digesting tick reads no new passage, but the crawler keeps
+            # filling the queue: only feeding stops, and only until the debt
+            # is paid.
             if self.digest_tick(st):
-                self.world_step(st)
                 if self._tick % 40 == 20:
-                    self._web_step_async(st)
+                    self._crawl_async()
                 if self._tick % 3 == 0:
                     BUS.emit(self.id, "growth", self.snapshot(st))
                 return
-            if self.auto_graduated_mode():
-                # A companion is not fed; it reads what it is drawn to. The
-                # taper walks the synthetic feed down to a quiet trickle.
-                docs = max(1, int(round(docs * self.synthetic_taper())))
-            elif stage >= 3:
-                docs = max(1, docs // 4)
-            fed = self.feed_auto(docs)
+            fed = self.train_auto(docs)
             self._fed_last = int(fed.get("fed", 0) or 0)
             # Between passages the mind keeps moving on its own. One wave per
             # ten passages read, however wide the batch: at 10x a tick reads a
@@ -3203,17 +2811,12 @@ class Seed:
                 BUS.emit(self.id, "growth", self.snapshot(st))
             if self._tick % 96 == 0:
                 self._dream_invent()
-            # The upper academy studies the open web on its own curiosity, one
-            # filtered read at a time, never on the tick path.
-            if self._tick % 40 == 20:
-                self._web_step_async(st)
-            # The caregiver speaks on its own clock, off the tick path, and
-            # only while the seed is awake: a sleeping child is not tutored.
+            # The crawler and the local walker run off the tick path, and the
+            # tutor asks on its own clock while the seed is awake.
+            if self._tick % 20 == 10:
+                self._crawl_async()
             if self._tick % 2 == 0:
-                self._parent_step_async(st)
-            # The living world keeps rolling in the background and the seed
-            # hears one prosody contour now and then: both off the tick path.
-            self.world_step(st)
+                self._tutor_step_async(st)
             # A granted ceiling lets a matured mind widen and narrow its own
             # workspace. Without one, the floor is where it stays.
             self.adapt_workspace(st)
@@ -3238,10 +2841,11 @@ class Seed:
         y = max(x + 1, int(self.meta["y_params"]))
         xy = max(y + 1, int(self.meta["xy_params"]))
         params = int(self.meta.get("params", 0))
-        progress = max(0.0, min(1.0, (params - 0) / float(xy)))
+        progress = max(0.0, min(1.0, params / float(xy)))
         _per = st.get("perception") or {}
         ret_w = int(_per.get("retina_w") or 0) or self.vision_acuity()[0]
         ret_h = int(_per.get("retina_h") or 0) or self.vision_acuity()[1]
+        stream_view = self.stream_view()
         return {
             "id": self.id,
             "name": self.meta.get("name", "seed"),
@@ -3254,11 +2858,6 @@ class Seed:
             "y_params": int(self.meta["y_params"]),
             "xy_params": xy,
             "progress": progress,
-            "x_progress": max(0.0, min(1.0, params / float(x))),
-            "scaffolding": float(self.meta.get("scaffolding", pathway.SANITY_CEILING)),
-            "readiness": round(self.readiness(), 3),
-            "upbringing": self.upbringing(),
-            "grit_bias": float(self.meta.get("grit_bias", 0.0)),
             "ram_mb": int(self.meta.get("ram_mb", DEFAULT_RAM_MB)),
             "ram_ceiling_mb": self.available_ram_mb(),
             "workspace": st.get("workspace", {}),
@@ -3268,6 +2867,7 @@ class Seed:
             "reflections": int(self._reflections),
             "settle_waves": int(self._settles),
             "fed_last_tick": int(self._fed_last),
+            "docs_per_tick": max(1, int(round(BATCH * self.pace_gain(self.pace())))),
             "governor": {"active": bool(self._fe_guard),
                          "free_energy": round(float(st.get("free_energy", 0.0) or 0.0), 3),
                          "since": round(self._fe_guard_since, 1),
@@ -3322,16 +2922,9 @@ class Seed:
             "auto_grow": AUTO_GROW,
             "paused": bool(self.meta.get("paused", False)),
             "running": bool(AUTO_GROW and not self.meta.get("paused", False)),
-            "pathway": pathway.corpus_stats(),
-            "web": self.web_view(),
-            "world": self.world_view(st),
-            "horizon": {
-                "cortex": MILESTONE_CORTEX,
-                "speech": MILESTONE_SPEECH,
-                "web": MILESTONE_WEB,
-                "forge": int(self.meta.get("z_params", DEFAULT_Z)),
-                "graduation": xy,
-            },
+            # The training pipeline: throughput, domain mix, sources, dedup.
+            "stream": stream_view,
+            "tutor": self.tutor_view(),
             "age": int(st.get("age", 0)),
             "age_name": st.get("age_name", "infant"),
             "phrase_count": int(st.get("phrase_count", 0)),
@@ -3340,8 +2933,7 @@ class Seed:
             "amnesia_cycles": int(st.get("amnesia_cycles", 0)),
             "cortex": self._cortex_view(st),
             "cortex_awake": bool(st.get("cortex_awake", 0)),
-            # The five systems the engine runs on top of the liquid mind. They
-            # are reported exactly as the engine measured them.
+            # The five systems the engine runs on top of the liquid mind.
             "cognition": {
                 "cerebellum": st.get("cerebellum", {}),
                 "binding": st.get("binding", {}),
@@ -3351,9 +2943,6 @@ class Seed:
             },
             "proprio": st.get("proprio", {}),
             "senses": st.get("senses", {}),
-            # What the ear decided about the last sounds it heard: a coo in the
-            # 420-560 Hz register is not adult speech, and the dashboard shows
-            # the difference rather than folding one into the other.
             "hearing": {
                 "infant": round(float(st.get("infant", 0) or 0), 3),
                 "infant_frames": int(st.get("infant_frames", 0) or 0),
@@ -3362,28 +2951,22 @@ class Seed:
                 "protest": bool(st.get("protest", 0)),
             },
             "perception": st.get("perception", {}),
-            # The eye, at its true size, and where the browser can fetch the
-            # pixels it is made of. `preview_*` is the radar only; the retina
-            # itself is never downsampled for the dashboard.
             "acuity": {"grid_w": ret_w, "grid_h": ret_h, "wide": self.vision_wide(),
                        "cells": ret_w * ret_h, "ram_mb": self.ram_mb(),
-                       "cap_w": world_sim.acuity_cap(self.ram_mb())},
+                       "cap_w": acuity.acuity_cap(self.ram_mb())},
             "retina": {"w": ret_w, "h": ret_h, "url": f"/api/seeds/{self.id}/retina",
-                       "full": True, "preview_w": min(ret_w, world_sim.PREVIEW_MAX_W),
-                       "preview_h": min(ret_h, world_sim.PREVIEW_MAX_H)},
+                       "full": True, "preview_w": min(ret_w, acuity.PREVIEW_MAX_W),
+                       "preview_h": min(ret_h, acuity.PREVIEW_MAX_H)},
             "voice": self.voice_view(),
             "practice": self.meta.get("practice", {}),
             "sensors": self.sensor_view(),
             "social": self.social_view(st.get("senses") or {}),
             "bond": self.bond_view(),
-            # The autonomic rhythm, the desk it keeps, and how much of the
-            # synthetic feed is still running now that it is a companion.
             "digest": self.debt_view(st),
             "desk": self.desk_view(),
             "desk_ready": self.desk_ready(),
             "device_mode": self.device_mode(),
             "auto_graduated_mode": self.auto_graduated_mode(),
-            "synthetic_taper": round(self.synthetic_taper(), 3),
             "max_ram_mb": self.max_ram_mb(),
             "adaptive_ram": self.max_ram_mb() > RAM_FLOOR_MB,
             "invention": {
@@ -3398,12 +2981,6 @@ class Seed:
             "organs": self.organ_view(),
             "z_params": int(self.meta.get("z_params", DEFAULT_Z)),
             "pace": self.pace(),
-            "curriculum_level": pathway.curriculum_level(
-                int(self.meta.get("params", 0)), x, int(self.meta["y_params"]), xy,
-                int(self.meta.get("lex_count", 0))),
-            "feed_window": len(self.meta.get("feed_window", [])),
-            "feed_window_unique": len(set(self.meta.get("feed_window", []))),
-            "dedup_window": pathway.DEDUP_WINDOW,
         }
 
 
@@ -3738,7 +3315,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"ok": True, "core": str(CORE), "core_built": CORE.is_file(),
                              "port": PORT, "auto_grow": AUTO_GROW,
                              "test_mode": TEST_MODE,
-                             "pathway": pathway.corpus_stats()})
+                             "stream": {"domains": list(stream_mod.DOMAINS),
+                                        "target_mix": dict(stream_mod.TARGET_MIX)}})
             return
         if path == "/api/host":
             self._json(200, {"ok": True, "ram_ceiling_mb": available_ram_mb(),
@@ -3787,44 +3365,30 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"ok": True, "packs": seed.library.entries(),
                              "stats": seed.library.stats()})
             return
-        m = re.fullmatch(r"/api/seeds/([0-9a-f]+)/world/sim", path)
+        m = re.fullmatch(r"/api/seeds/([0-9a-f]+)/stream", path)
         if m:
             seed = MANAGER.get(m.group(1))
             if not seed:
                 self._json(404, {"error": "no such seed"})
                 return
-            self._json(200, {"ok": True, "sim": seed.sim_view()})
+            self._json(200, {"ok": True, "stream": seed.stream_view()})
             return
-        m = re.fullmatch(r"/api/seeds/([0-9a-f]+)/world/regions/([a-z_]+)", path)
+        m = re.fullmatch(r"/api/seeds/([0-9a-f]+)/tutor", path)
         if m:
             seed = MANAGER.get(m.group(1))
             if not seed:
                 self._json(404, {"error": "no such seed"})
                 return
-            self._json(200, seed.world_region(m.group(2), int(query.get("limit", ["24"])[0])))
+            self._json(200, {"ok": True, "tutor": seed.tutor_view()})
             return
-        if path == "/api/world/parent":
-            self._json(200, {"ok": True, **PARENT.view(),
-                             "pool": world_room.llm_pool().stats()})
+        if path == "/api/llm":
+            self._json(200, {"ok": True, **world_llm.pool().pool()})
             return
-        if path == "/api/world/llm":
-            self._json(200, {"ok": True, **world_room.llm_pool().pool()})
+        if path == "/api/llm/discover":
+            self._json(200, world_llm.pool().discover())
             return
-        if path == "/api/world/llm/discover":
-            self._json(200, world_room.llm_pool().discover())
-            return
-        if path == "/api/world/llm/test":
-            self._json(200, {"ok": True, **world_room.llm_pool().test()})
-            return
-        m = re.fullmatch(r"/api/world/regions/([a-z_]+)", path)
-        if m:
-            seeds = MANAGER.all()
-            want = (query.get("seed", [""])[0] or "").strip()
-            seed = MANAGER.get(want) if want else (seeds[0] if seeds else None)
-            if not seed:
-                self._json(404, {"error": "no seed yet"})
-                return
-            self._json(200, seed.world_region(m.group(1), int(query.get("limit", ["24"])[0])))
+        if path == "/api/llm/test":
+            self._json(200, {"ok": True, **world_llm.pool().test()})
             return
         m = re.fullmatch(r"/api/seeds/([0-9a-f]+)/desk(?:/([a-z]+)/([^/]+))?", path)
         if m:
@@ -3974,15 +3538,22 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, {"ok": True, "seed": snap})
 
     def _api_post(self, path: str, body: dict) -> None:
-        if path.startswith("/api/world/parent"):
-            action = path.rsplit("/", 1)[-1]
-            if action == "parent":
-                action = "prompt"
-            result = PARENT.apply(action, body)
+        m = re.fullmatch(r"/api/seeds/([0-9a-f]+)/tutor/(enable|pause|prompt|reset|turn)", path)
+        if m:
+            seed = MANAGER.get(m.group(1))
+            if not seed:
+                self._json(404, {"error": "no such seed"})
+                return
+            if m.group(2) == "turn":
+                event = seed.tutor_turn(force=True)
+                self._json(200 if event else 409,
+                           {"ok": bool(event), **(event or {"reason": "no tutor turn"})})
+                return
+            result = seed.tutor_apply(m.group(2), body)
             self._json(200 if result.get("ok") else 400, result)
             return
-        if path.startswith("/api/world/llm"):
-            pool = world_room.llm_pool()
+        if path.startswith("/api/llm"):
+            pool = world_llm.pool()
             action = path.rsplit("/", 1)[-1]
             if action == "llm":
                 action = "pool"
@@ -3996,11 +3567,11 @@ class Handler(BaseHTTPRequestHandler):
         m = re.fullmatch(
             r"/api/seeds/([0-9a-f]+)/"
             r"(chat|sleep|config|nurture|body|rename|greet|pause|resume|cortexcap|advance|tick|pace|"
-            r"rambudget|preset|upbringing|library|contemplate|web|"
+            r"rambudget|preset|library|contemplate|stream|"
             r"bond|invention|invent|organs/forge|organs/run|organs/trust|"
             r"sensors|audio|vision|vision_practice|voice|practice|bond_voice|speech|"
-            r"speech_frame|speech_stop|world|world_online|world_sim|"
-            r"desk_mode|ram_ceiling|select|parent)",
+            r"speech_frame|speech_stop|"
+            r"desk_mode|ram_ceiling|select)",
             path,
         )
         if not m:
@@ -4010,14 +3581,6 @@ class Handler(BaseHTTPRequestHandler):
         seed = MANAGER.get(sid)
         if not seed:
             self._json(404, {"error": "no such seed"})
-            return
-        if action == "parent":
-            event = seed.parent_turn(force=True)
-            if not event:
-                self._json(200, {"ok": False, "reason": "no caregiver is connected",
-                                 "parent": PARENT.view()})
-                return
-            self._json(200, {"ok": True, **event})
             return
         if action == "select":
             # Opening a seed is living with it: the shelf reopens this one
@@ -4048,19 +3611,31 @@ class Handler(BaseHTTPRequestHandler):
         if action == "greet":
             self._json(200, seed.greet())
             return
-        if action == "world":
-            self._json(200, seed.world_visit(body.get("region")))
-            return
-        if action == "world_sim":
-            lived = seed.sim_step(force=True)
-            view = seed.sim_view()
-            BUS.emit(sid, "world", {"sim": view})
-            self._json(200, {"ok": True, "lived": lived, "sim": view})
-            return
-        if action == "world_online":
-            view = seed.world_online(body.get("online"))
-            BUS.emit(sid, "world", view)
-            self._json(200, {"ok": True, "world": view})
+        if action == "stream":
+            # One control surface for the pipeline: topics, urls, paths,
+            # online, and pasted text.
+            what = str(body.get("do", "") or "")
+            if what == "topic":
+                result = seed.stream_topic(str(body.get("value", "")))
+            elif what == "url":
+                result = seed.stream_url(str(body.get("value", "")))
+            elif what == "drop_topic":
+                result = seed.stream_drop_topic(str(body.get("value", "")))
+            elif what == "path":
+                result = seed.stream_path(str(body.get("value", "")))
+            elif what == "drop_path":
+                result = seed.stream_drop_path(str(body.get("value", "")))
+            elif what == "online":
+                result = seed.stream_online(body.get("value"))
+            elif what == "paste":
+                result = seed.ingest_paste(str(body.get("title", "pasted")),
+                                           str(body.get("text", "")),
+                                           str(body.get("domain", "") or ""))
+            else:
+                self._json(400, {"error": f"unknown stream action: {what}"})
+                return
+            BUS.emit(sid, "stream", result.get("stream", seed.stream_view()))
+            self._json(200, {"ok": bool(result.get("ok", True)), **result})
             return
         if action == "config":
             x = body.get("x_params")
@@ -4078,14 +3653,11 @@ class Handler(BaseHTTPRequestHandler):
             repair_thresholds(seed.meta)
             seed._last_config = None
             seed.save()
-            seed.refresh_scaffolding()
             seed._apply_config()
             self._json(200, {"ok": True, "x_params": seed.meta["x_params"],
                              "y_params": seed.meta["y_params"],
                              "xy_params": seed.meta["xy_params"],
-                             "z_params": seed.meta.get("z_params", DEFAULT_Z),
-                             "scaffolding": seed.meta["scaffolding"],
-                             "upbringing": seed.upbringing()})
+                             "z_params": seed.meta.get("z_params", DEFAULT_Z)})
             return
         if action == "rambudget":
             result = seed.set_ram(body.get("mb", DEFAULT_RAM_MB),
@@ -4117,34 +3689,28 @@ class Handler(BaseHTTPRequestHandler):
             BUS.emit(sid, "pace", {"pace": result["preset"]["pace"]})
             self._json(200, result)
             return
-        if action == "upbringing":
-            view = seed.set_grit_bias(body.get("bias", 0.0))
-            self._json(200, {"ok": True, "upbringing": view,
-                             "grit_bias": seed.meta["grit_bias"]})
-            return
         if action == "library":
+            # A pack is pasted text or a dataset. It enters the training
+            # stream the moment it is added; there is no stage tag to set.
             try:
                 if body.get("remove"):
                     ok = seed.library.remove(str(body["remove"]))
                     self._json(200 if ok else 404, {"ok": ok,
                                                     "stats": seed.library.stats()})
                     return
-                entry = seed.library.add(str(body.get("title", "")),
-                                         str(body.get("text", "")),
-                                         int(body.get("stage", 0)))
+                result = seed.ingest_paste(str(body.get("title", "untitled")),
+                                           str(body.get("text", "")),
+                                           str(body.get("domain", "") or ""))
             except (TypeError, ValueError) as exc:
                 self._json(400, {"error": str(exc)})
                 return
-            seed.save()
-            self._json(200, {"ok": True, "pack": entry, "stats": seed.library.stats()})
+            self._json(200 if result.get("ok") else 400, result)
             return
         if action == "nurture":
-            kind = str(body.get("source", "womb"))
-            count = max(1, min(int(body.get("docs", 1)), 64))
-            if kind == "auto":
-                self._json(200, seed.feed_auto(count))
-            else:
-                self._json(200, seed.feed(kind, count))
+            # A tick of training, on demand: the same path the background loop
+            # takes, so a test and the live seed read identically.
+            count = max(1, min(int(body.get("docs", 1)), 256))
+            self._json(200, seed.train(count))
             return
         if action == "cortexcap":
             try:
@@ -4236,10 +3802,6 @@ class Handler(BaseHTTPRequestHandler):
                 "count": len(seed.meta.get("inventions", [])),
             }})
             return
-        if action == "web":
-            r = seed.web_study(str(body.get("query") or ""))
-            self._json(200 if r.get("ok") else 409, r)
-            return
         if action == "contemplate":
             r = seed.contemplate()
             self._json(200 if r else 409, r or {"ok": False, "error": "core not running"})
@@ -4257,7 +3819,6 @@ class Handler(BaseHTTPRequestHandler):
             st = seed.core.call(cmd="setparams", params=target)  # type: ignore[union-attr]
             seed.sync_from(st)
             seed.meta["params"] = target
-            seed.refresh_scaffolding()
             seed._apply_config()
             seed.save()
             seed.graduation_step(st)
@@ -4412,8 +3973,6 @@ class Handler(BaseHTTPRequestHandler):
             hello = {"kind": "hello", "data": {"seed": sid}, "t": now()}
             self.wfile.write(f"data: {json.dumps(hello)}\n\n".encode("utf-8"))
             self.wfile.flush()
-            if seed:
-                seed.refresh_scaffolding()
             while True:
                 try:
                     item = q.get(timeout=12)

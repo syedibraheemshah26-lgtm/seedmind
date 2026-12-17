@@ -7,8 +7,9 @@ Python-stdlib server, and a vanilla-JS dashboard on 127.0.0.1:8430.
 
 ```bash
 make                 # -O3 -Wall -Wextra -std=c11, no external deps
-make test            # every suite: smoke, cognition, cortex, sensors, world,
-                     # world-env, parent, syntax, voice, sleep, ui, persistence
+make test            # every suite: smoke, cortex, syntax, sensors, voice,
+                     # sleep_biphasic, ui, cognition, persistence, portability,
+                     # scale
 make selftest        # C-level womb -> coinage -> graduation check
 make bench           # speed + peak RSS
 bash install.sh      # builds, installs the global `seedmind` launcher
@@ -122,7 +123,7 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   about a wall is answered about a wall. Keep the subject clause first for
   `direct` questions; a mood clause ahead of it buries the subject.
 
-## The autonomic rhythm and the companion desk
+## The autonomic rhythm and the desk
 
 * Debt is **measured, never stored**: `sm_consolidation_debt()` (episodic +
   rules + cortex + milestone) is computed from live state in
@@ -140,23 +141,22 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
 * A conversation holds the phase (`wake_for_companion` sets
   `_digest_resume_at`); it never cancels it. `DIGEST_COOLDOWN` (8 s) applies to
   ordinary backlog only - a pending milestone bypasses it.
-* Graduation is observed, not switched: `auto_graduated_mode()` (params >= xy
-  and `device_mode != "grow"`) gates the desk, the taper and the adaptive
-  workspace. `graduation_step()` is called from `step()` and from `advance`.
-* The desk (`runtime/seeds/<id>/desk/{work,play}`) is the seed's room. The
-  server creates the two directories and nothing else - no README, no starter
-  files, no templates. `desk_file()` rejects `/`, `..` and dotfiles, and the
-  handler serves `.html`/`.svg` with `default-src 'none'`.
+* `auto_graduated_mode()` (params >= xy and `device_mode != "grow"`) names a
+  phase on screen and nothing else. Do not hang a capability off it: the desk,
+  the organs, the cortex and the stream are all open from the first breath.
+  `graduation_step()` runs from `step()` and from `advance`; all it does is
+  keep the desk open.
+* The desk (`runtime/seeds/<id>/desk/{work,play}`) is the seed's room and it is
+  created with the seed, not at graduation. The server creates the two
+  directories and nothing else - no README, no starter files, no templates.
+  `desk_file()` rejects `/`, `..` and dotfiles, and the handler serves
+  `.html`/`.svg` with `default-src 'none'`.
 * `max_ram_mb` is permission, not a setting: 0 (default) keeps the floor.
   Revoking it calls `set_ram(RAM_FLOOR_MB)` immediately, and `adapt_workspace`
   never runs below graduation.
 
 ## The living world (regions, attention, heard prosody)
 
-* `server/world_room.py` owns the world: four regions (`nursery`, `backyard`,
-  `open_world`, `unbounded`) unlocked by `X`/`Y`/`XY`, each with a depth band.
-  `unlocked_ids()`, `screening()`, `depth_for()` and `next_unlock()` are the
-  single source of truth; never duplicate the thresholds elsewhere.
 * Passages come from three sources in this order: fetched snippets (only when
   `world.online`), the shipped corpora in `data/womb` + `data/pathway`
   (`_corpus_docs`, cached, cursor per region), then `world_prose.compose()`.
@@ -213,12 +213,6 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
 
 ### The room is a place that persists
 
-* `server/world_sim.py` keeps the room in `runtime/seeds/<id>/world.bin` beside
-  the brain: `"SMWD" | version | location | counts | n | record* | JSON deltas`.
-  `record = "<B11fI"` (kind, x, y, mass, hardness, roughness, temp, moisture,
-  charge, wear, growth, built, uses). Adding a `Thing` field means bumping
-  `WORLD_VERSION` and changing `_ROW`, `save()`, `load()` and `as_dict()`
-  together, or the pack will raise and the world will silently stop persisting.
 * Written **after every action, never on a timer**, atomically (tmp + replace),
   about a kilobyte. A file this build cannot read is replaced, not fatal: the
   seed wakes into a fresh room. A world that has never been written writes
@@ -273,12 +267,6 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   cortex nodes, floor 1.0, no cap). Growth must stay earned: a blank newborn
   still grows at its old pace, and a mind that learned compounds faster
   (`tests/test_cognition.py` 9c).
-* Foreground salience flows `world_room.foreground() -> app._salience() ->
-  cmd="ingest" salience= -> field.pending_salience -> episode_salience[]`, and
-  sleep replays the heaviest `(0.25 + 0.75*salience) * (0.5 + 0.5*surprise)`
-  first. `cmd="anchors"` reports the field in full; `/state.anchors` carries the
-  compact view the radar draws.
-
 ## The syntactic planner (fluent and adult)
 
 * Grammar is **induced, never declared**. `sm_syntax_observe()` runs on every
@@ -649,7 +637,7 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   (`sm_acuity_cap(ram_mb)`: 320 at the 120 MB floor, 512 at 256 MB, ... 1600
   at 4 GB). Do not reintroduce stage switches, `if (params > X)` ladders or a
   UI slider: growth must read as the eye opening a little at a time. Keep
-  `world_sim.acuity_for()` and `sm_vision_acuity()` in lockstep — a test
+  `acuity.for_ram()` and `sm_vision_acuity()` in lockstep — a test
   asserts the same numbers on both sides.
 * **The retina lives outside the arena.** `sm_brain.retina` is a pointer
   (`sm_retina`, appended last so a v21 file lifts by extending the file:
@@ -682,7 +670,7 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
 * `core/seed_scene.c` rasterises the physical room (luminance + contours from
   the world's own lamps, daylight and geometry) into a grid of any size; the
   camera path feeds it through `cmd="scene"` and the radar gets a 64x48
-  preview from `world_sim.light_field(w, h)`. Keep the scene independent of
+  preview from the imagined scene the engine reports. Keep it independent of
   acuity: the same room must read the same at 4x3 and at 1600x1200.
 * `depth` is `sqrt(var) * 1.9 + 0.28 * edge_mean`, deliberately not clipped
   for ordinary layouts; a 2.6 scale saturated every busy frame at 1.0.
@@ -750,19 +738,22 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
 * Forged organs and the cortex are per-seed files (`organs/`, `cortex.mmap`);
   they must be included in export and removed on delete.
 
-## The caregiver's live header
+## The stream is the mind's only input
 
-* `server/parent.py` `Parent.telemetry(state, meta)` builds the five-line
-  `[LIVE]` header that leads every snapshot (~130 tokens): size, stage and
-  growth since the last turn; the cortex organ; all seven faculties as
-  `captured/coupling`; what the mind knows; the room and its last changes.
-  `snapshot()` must start with it, and `SNAPSHOT_CHARS` must fit both.
-* It is a read-out, not prose: numbers only, five lines, no sentences. Growth is
-  measured (`_last_params`/`_last_seen`), never estimated. Coupling is a bridge's
-  cortex side, a trunk tip's depth, or the canopy's coherence for integration.
-* It must degrade gracefully: a newborn has no cortex nodes and no captures, and
-  the header still has to name the stage (`STAGE_WORDS` from `meta["stage"]`) and
-  show the organ asleep rather than drop the line.
+* There are no stage gates. The cortex (`cortex.mmap`) attaches on the first
+  open, organs forge whenever the Heart accepts the purpose, and the invention
+  loop runs from birth (`invention.level()` always returns studio).
+* `server/stream.py` is the single ingestion pipeline: shipped corpora
+  (`data/corpus`, `data/code`), owner packs, followed topics and URLs, and
+  pasted text. Everything reaches the engine as passages in order; the Heart
+  judges each one and the refusal is logged as a choice, not filtered upstream.
+* One control surface: `POST /api/seeds/<id>/stream` with
+  `{"do": "topic"|"url"|"drop_topic"|"path"|"drop_path"|"online"|"paste",
+  "value": ...}`. `/state.stream` (`seed.stream_view()`) carries `docs_in`,
+  `queue_total`, `mix`, `online`, `declined_total`, `topics`, `urls`.
+* The dashboard has no scaffolding bar, no world/region explorer and no parent
+  panel. The sources card (`#web-card`) writes to the stream; the "Its eye"
+  card (`#sim-card`) draws `/api/seeds/<id>/retina` at the retina's native size.
 
 ## The dashboard
 

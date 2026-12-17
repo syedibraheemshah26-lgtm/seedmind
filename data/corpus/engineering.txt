@@ -1,0 +1,50 @@
+An engineering design starts from a requirement: what the thing must do, under
+what conditions, and at what cost. A requirement that cannot be tested is not
+yet a requirement. Every design is a set of trade-offs, and a design document
+that claims to have none has not looked hard enough.
+
+Safety margins exist because real materials and real loads vary. A margin is the
+ratio between the load at which something fails and the load it is expected to
+carry. A larger margin costs weight and money; a smaller one costs the ability
+to absorb the unexpected. The choice is a judgement, and it should be written
+down.
+
+Redundancy keeps a system working when a part fails. A duplicated component can
+be switched in, or several components can vote and the majority decision taken.
+Redundancy only helps if failures are independent; two copies that share a
+power supply fail together.
+
+Feedback compares what a system produces with what it should produce and acts on
+the difference. Negative feedback reduces the difference and stabilises the
+system. Too much gain makes it oscillate, because the correction arrives late
+and overshoots. Stability is a property of the loop, not of any single part.
+
+A measurement is only as good as its calibration. Calibration compares an
+instrument against a known standard and records the difference. An uncalibrated
+instrument can be precise, meaning it gives the same reading every time, while
+being inaccurate, meaning that reading is wrong.
+
+Testing shows the presence of defects, not their absence. A test that passes
+tells you that one specified behaviour held in one specified situation. The
+value of a test suite comes from the cases it covers and the failures it would
+catch, so a suite of tests that cannot fail is worth nothing.
+
+Version control records the history of a body of work as a sequence of changes.
+Each change has an author, a time, and a description of why it was made. The
+description is for the person who reads it later, which is usually the author
+after enough time has passed to forget.
+
+A queue of work with a fixed capacity must either slow its producers or drop
+work. Dropping the oldest work keeps the system current; dropping the newest
+keeps the beginning of a sequence intact. Which is correct depends on whether
+the consumer needs freshness or completeness.
+
+An interface is a promise about behaviour. A function that returns a sorted list
+promises order; one that returns a list promises nothing about order. Breaking a
+promise breaks every caller that relied on it, so an interface changes only
+when the cost of not changing it is higher.
+
+Engineers build a prototype, measure where it fails, and build again. The first
+version teaches the team what the problem really is, so the second version solves
+the right problem. A prototype that is never thrown away is a prototype that was
+never honest about its purpose.

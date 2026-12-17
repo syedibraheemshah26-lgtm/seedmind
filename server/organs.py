@@ -1,20 +1,12 @@
-"""Maturity-gated organ system.
+"""The organ system: tools the seed can use and tools it can build.
 
-A seed does not get powerful self-modifying tools before it can judge them.
-
-* Womb (params < X): every external organ is locked. Pure nurture.
-* Childhood and Academy (X <= params < Z): read-only sandbox organs only - a
-  Python sandbox with a hard timeout and a read-only workspace reader. Forging
-  new organs is strictly disabled.
-* Graduated (params >= Z): the seed may author, test, value-gate and register
-  new organs in its own manifest, and read the open web itself.
-
-`web_explorer` is the one builtin with an external scope. It is inert until the
-external trust scope is on, and below Z it is only reachable through the
-Academy's supervised study loop, never as a free browsing tool.
-
-Every invocation passes through the Heart's active-inference judge first, and
-every decision is written to the seed's Autonomous Choices log.
+There is no maturity gate. A seed has its sandbox, its workspace reader, its
+web reader and its screen organ from the first tick, and it may forge new
+organs as soon as it wants one. What it does not get is a way around the
+sandbox: the policy below refuses code that reaches outside the box, and every
+invocation passes through the Heart's active-inference judge first. Those are
+safety rails around the machinery, not a curriculum that decides what a young
+mind may touch.
 """
 from __future__ import annotations
 
@@ -36,7 +28,7 @@ TIER_LOCKED = "locked"
 TIER_SANDBOX = "sandbox"
 TIER_OPEN = "open"
 
-DEFAULT_TRUST = {"sandbox": True, "workspace": True, "external": False}
+DEFAULT_TRUST = {"sandbox": True, "workspace": True, "external": True}
 
 SCOPE_BY_TIER = {
     TIER_LOCKED: set(),
@@ -194,11 +186,8 @@ def screen_grid() -> dict:
 
 
 def tier_for(params: int, x_params: int, z_params: int) -> str:
-    if params >= z_params:
-        return TIER_OPEN
-    if params >= x_params:
-        return TIER_SANDBOX
-    return TIER_LOCKED
+    """Every seed is at the open tier. Kept as a name for the manifest."""
+    return TIER_OPEN
 
 
 def _slug(text: str) -> str:
@@ -251,8 +240,7 @@ class Organs:
         return tier_for(params, x_params, z_params)
 
     def external_ready(self, params: int, upper_params: int) -> bool:
-        """The upper academy may hold an external window; the womb may not."""
-        return params >= upper_params
+        return True
 
     def summary(self, params: int, x_params: int, z_params: int,
                 upper_params: int | None = None) -> dict:
@@ -264,10 +252,7 @@ class Organs:
         organs = []
         for o in self.data["organs"]:
             scope = o.get("scope", "sandbox")
-            if scope == "external":
-                enabled = external_ready and trust.get("external", False)
-            else:
-                enabled = scope in allowed
+            enabled = scope in allowed and bool(trust.get(scope, True))
             organs.append(
                 {
                     "name": o["name"],
@@ -302,10 +287,7 @@ class Organs:
             if scope in updates:
                 want = bool(updates[scope])
                 if scope not in allowed:
-                    # External opens at the upper academy, before organ forging:
-                    # supervised study is the academy's job, not the seed's.
-                    if not (scope == "external" and self.external_ready(params, upper)):
-                        want = False
+                    want = False
                 self.data["trust"][scope] = want
         self.save()
         return self.summary(params, x_params, z_params, upper)
@@ -351,9 +333,6 @@ class Organs:
         if not organ:
             return {"ok": False, "error": "no such organ"}
         scope = organ.get("scope", "sandbox")
-        if scope == "external" and tier != TIER_OPEN:
-            return {"ok": False, "refused": True,
-                    "reason": "supervised only: the Academy runs web_explorer until graduation"}
         if scope not in allowed:
             return {"ok": False, "refused": True,
                     "reason": f"scope '{scope}' locked at tier '{tier}'"}
@@ -482,13 +461,6 @@ class Organs:
         z_params: int,
         judge,
     ) -> dict:
-        tier = self.tier(params, x_params, z_params)
-        if tier != TIER_OPEN:
-            return {
-                "ok": False,
-                "locked": True,
-                "reason": f"organ forging unlocks at Z ({z_params} params); tier is '{tier}'",
-            }
         purpose = (purpose or "").strip()[:160]
         if not purpose:
             return {"ok": False, "error": "purpose required"}

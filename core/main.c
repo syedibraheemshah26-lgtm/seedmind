@@ -1923,7 +1923,7 @@ static int selftest(void) {
     {
         uint64_t anchor = b->vision.known;
         uint64_t grown = b->meta.params;
-        b->meta.params = SM_CORTEX_AWAKE_PARAMS;   /* practice begins at cortex awakening */
+        b->meta.params = 0;   /* a newborn already practises seeing */
         for (i = 0; i < 12; i++) sm_vision_practice(b);
         b->meta.params = grown;
         if (b->seen.practice_cycles < 12) {
@@ -2101,14 +2101,9 @@ int main(int argc, char **argv) {
     }
     snprintf(b->cortex_path, sizeof(b->cortex_path), "%s", cortex_path);
     b->cortex_max = cortex_max;
-    if (b->meta.stage >= SM_STAGE_CHILD) {
-        b->cortex = sm_cortex_open(b->cortex_path, seed, cortex_max, 1);
-        if (b->cortex && !sm_cortex_awake((sm_cortex *)b->cortex)) {
-            if (sm_cortex_activate((sm_cortex *)b->cortex) == 0) b->meta.cortex_awake = 1;
-        }
-    } else {
-        /* Dormant in the womb: attach only if a cortex already exists. */
-        b->cortex = sm_cortex_open(b->cortex_path, seed, cortex_max, 0);
+    b->cortex = sm_cortex_open(b->cortex_path, seed, cortex_max, 1);
+    if (b->cortex && !sm_cortex_awake((sm_cortex *)b->cortex)) {
+        if (sm_cortex_activate((sm_cortex *)b->cortex) == 0) b->meta.cortex_awake = 1;
     }
     if (do_body) {
         static char html[16384];

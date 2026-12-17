@@ -1,0 +1,55 @@
+Energy is conserved: it changes form but is never created or destroyed. Kinetic
+energy is the energy of motion, potential energy is stored by position or
+configuration, and heat is the transfer of energy driven by a temperature
+difference. In every real process some energy spreads into the surroundings and
+becomes unavailable for further work.
+
+The second law of thermodynamics says that the total entropy of an isolated
+system never decreases. Entropy counts the number of microscopic arrangements
+consistent with what we can observe. A system moves toward the arrangement with
+the most such states because there are more ways to be disordered than ordered.
+
+A cell is the smallest unit that can carry out the processes of life. It is
+bounded by a membrane that controls what enters and leaves, contains genetic
+material that encodes proteins, and uses energy to maintain itself far from
+equilibrium. Cells divide, and the genetic material is copied before division
+so that each daughter cell receives a full set.
+
+DNA encodes information in a sequence of four bases. A gene is a stretch of that
+sequence that is transcribed into RNA and usually translated into a protein.
+Proteins fold into shapes that determine what they do, and a change in the
+sequence can change the shape and therefore the function.
+
+Natural selection acts on variation that is inherited and that affects how many
+offspring survive. Variants that help in a given environment become more common
+over generations, and variants that harm become rarer. Selection has no plan: it
+is the consequence of differential reproduction, not a goal.
+
+An ecosystem is a community of organisms together with the physical environment
+they exchange matter and energy with. Producers capture energy from sunlight,
+consumers obtain it by eating, and decomposers return nutrients to the soil.
+Removing one species can change the abundance of others through competition and
+predation.
+
+The Earth's climate is driven by sunlight and shaped by the atmosphere. Certain
+gases absorb outgoing infrared radiation, so a change in their concentration
+changes the balance between incoming and outgoing energy. The response is slow
+because the oceans store a large amount of heat, which is why the climate
+continues to change after emissions change.
+
+An electric current is the flow of charge. A voltage difference drives the flow,
+and resistance opposes it, in the relation that current equals voltage divided
+by resistance. Power dissipated in a resistor is the product of current and
+voltage. Circuits are analysed by applying conservation of charge at each node
+and conservation of energy around each loop.
+
+Light travels as an electromagnetic wave and interacts as a stream of photons.
+Its energy is proportional to frequency, which is why ultraviolet light can
+break chemical bonds while radio waves cannot. Lenses and mirrors redirect light
+by refraction and reflection, forming images at positions that geometry predicts.
+
+An atom consists of a nucleus of protons and neutrons surrounded by electrons.
+The number of protons fixes the element; the number of neutrons fixes the
+isotope. Chemical bonds form when atoms share or transfer electrons to reach a
+lower energy configuration. A reaction rearranges bonds, and the total number of
+atoms of each element is unchanged.

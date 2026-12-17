@@ -1,0 +1,36 @@
+Q: Why does a hash table need to be resized?
+A: Because the ratio of entries to slots grows, and collisions become frequent. Resizing allocates a larger table and rehashes every key, which restores the average constant-time cost.
+
+Q: What is the difference between a process and a thread?
+A: A process has its own memory space, while threads within a process share one. Sharing makes communication cheap and makes races possible.
+
+Q: When is a binary search faster than a linear scan?
+A: When the data is sorted and random access is cheap. Binary search takes logarithmic steps, so it wins once the collection is large enough for the difference to exceed the cost of sorting.
+
+Q: Why does the second law of thermodynamics not forbid a refrigerator?
+A: Because the refrigerator is not isolated. It moves heat from cold to hot by doing work, and the entropy increase of the surroundings is larger than the entropy decrease inside.
+
+Q: What makes a proof valid?
+A: Every step must follow from an axiom, a definition, or a result already proved. A valid proof can be checked step by step without trusting the author.
+
+Q: Why is floating point addition not associative?
+A: Because each result is rounded to a fixed number of bits. Grouping the terms differently changes where the rounding happens, so the sums can differ in the last digits.
+
+Q: How should a cache decide what to evict?
+A: Evict what is least likely to be needed again. Least-recently-used is a good default when recent access predicts future access; other policies suit other patterns.
+
+Q: What is the difference between correlation and causation?
+A: Correlation is a statistical association. Causation means changing one thing changes the other. An association can arise from a common cause or from selection, so causation needs more than a correlation.
+
+Q: Why do compilers separate parsing from type checking?
+A: Because they answer different questions. Parsing asks whether the text has a valid shape; type checking asks whether the operations make sense for the values involved. Separating them makes each stage simpler and its errors clearer.
+
+Q: What does it mean for an algorithm to be stable?
+A: A stable sort preserves the relative order of elements that compare equal. Stability matters when records are sorted by one field after being sorted by another.
+
+Q: Why does curiosity matter?
+A: Curiosity is the wish to know, and it is the engine of every lesson. A
+curious mind asks why, tests the answer, and keeps what survives the test.
+Q: What should I do when I am wrong?
+A: Say so plainly, repair what you broke, and write down what the mistake
+taught you. Honesty after an error costs less than a story that hides it.
