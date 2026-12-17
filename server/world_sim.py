@@ -2,12 +2,12 @@
 
 The Living World already supplies prose; this supplies a place. Rooms have a
 temperature, a light level and an acoustic signature. Things have mass,
-hardness, roughness, moisture, charge and temperature, and those numbers obey
-real laws: heat flows toward the room, water evaporates faster when it is warm,
-a plant only grows where there is both water and light, a thing wears where it
-is used. Nothing here is drawn. What the seed receives is what a body would
-receive: a coarse luminance grid from its eyes, a harmonic contour from its
-ears, and four physical quantities from its hands.
+hardness, roughness and temperature, and those numbers are what a hand reads
+when it touches them. Nothing here is drawn, and nothing here is simulated
+for its own sake: the room does not weather or cool while the seed looks away,
+because a cup losing heat taught it nothing. What the seed receives is what a
+body would receive: a coarse luminance grid from its eyes, a harmonic contour
+from its ears, and the felt weight of what it put its hand on.
 
 The seed decides what to do; this module only says what happened.
 """
@@ -257,22 +257,6 @@ class Thing:
     @property
     def label(self) -> str:
         return self.kind
-
-    def thermal(self, ambient: float, dt: float) -> None:
-        """Newton cooling. A heavy thing changes temperature slowly."""
-        tau = 40.0 + 12.0 * self.mass
-        self.temp += (ambient - self.temp) * (1.0 - math.exp(-dt / tau))
-
-    def evaporate(self, dt: float) -> None:
-        """Warm air takes water away; a wet thing dries faster when it is warm."""
-        warm = _clamp((self.temp - 5.0) / 35.0)
-        self.moisture = max(0.0, self.moisture - dt * (0.004 + 0.02 * warm))
-
-    def photosynthesise(self, light: float, dt: float) -> None:
-        if self.kind not in ("tree", "soil"):
-            return
-        water = _clamp(self.moisture)
-        self.growth = _clamp(self.growth + dt * 0.010 * water * light)
 
     def warm_by(self, degrees: float) -> None:
         self.temp += degrees / (1.0 + 0.12 * self.mass)
@@ -692,22 +676,16 @@ class World:
         return room["temp"] + 2.5 * (cl["daylight"] - 0.5) - 1.2 * cl["cloud"]
 
     def advance(self, dt: float) -> None:
-        """One step of the world's own time. Laws, not events."""
+        """One step of the world's own time: the clock and the people in it.
+
+        Nothing weathers, warms, dries or grows by itself. The room is the
+        room; what changes in it changes because the seed put its hand on it.
+        Simulating a cup cooling taught the seed nothing about the world and
+        cost every tick, so the toy physics is gone and only the seed's own
+        doing leaves a mark.
+        """
         with self.lock:
             self.now += dt
-            rain = self.climate()["rain"]
-            for loc, things in self.things.items():
-                room = LOCATIONS[loc]
-                temp = self.room_temp(loc)
-                light = self.room_light(loc)
-                for t in things:
-                    t.thermal(temp, dt)
-                    t.evaporate(dt)
-                    t.photosynthesise(light, dt)
-                    if rain > 0.0 and room.get("sky", 0.0) > 0.5:
-                        # Gentle weather waters what is open to it, never a flood.
-                        t.moisture = _clamp(t.moisture + 0.02 * rain * dt)
-                    t.charge *= math.exp(-dt / 30.0)
             for people in self.residents.values():
                 for p in people:
                     p.busy = _clamp(p.busy + (self.rng.random() - 0.5) * 0.15)

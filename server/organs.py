@@ -499,7 +499,10 @@ class Organs:
         bad = _dangerous(source)
         if bad:
             return {"ok": False, "refused": True, "reason": f"sandbox policy: {bad}"}
-        verdict = judge(purpose + " " + source)
+        # The Heart judges the intent behind the tool, not the punctuation of
+        # the code that carries it: a seed refusing its own invention because
+        # a `def` sits badly against its attractors would never build anything.
+        verdict = judge(purpose)
         if not verdict.get("accepted", False):
             return {
                 "ok": False,

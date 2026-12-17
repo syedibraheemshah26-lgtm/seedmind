@@ -2174,6 +2174,12 @@ class Seed:
                 r["social"] = self.social_view()
                 return r
             r["reply"] = spoken_reply(r.get("reply", ""))
+            # A greeting that is one bare word is a door opened an inch. If
+            # the night left the seed with a thought, it says that too.
+            thought = spoken_reply(r.get("thought", ""))
+            if (len(r["reply"].split()) < 3 and thought
+                    and any(len(w) > 2 and w.isalpha() for w in thought.split())):
+                r["reply"] = (r["reply"].rstrip() + " " + thought).strip()
             self.sync_from(r)
             self.meta["last_greeting"] = r.get("reply", "")
             pending = self.meta.pop("pending_invention", None)

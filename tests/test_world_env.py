@@ -482,9 +482,10 @@ def main() -> int:
         before = tree.growth
         for _ in range(120):
             w.advance(1.0)
-        check("heat flows toward the room", lamp.temp < 60.0, f"{lamp.temp:.1f}°C")
-        check("water evaporates on its own", soil.moisture < 0.95, f"{soil.moisture:.3f}")
-        check("a plant only grows with water and light", tree.growth > before,
+        check("the room does not weather while the seed looks away",
+              lamp.temp == 90.0 and soil.moisture == 0.95,
+              f"{lamp.temp:.1f}°C, {soil.moisture:.3f}")
+        check("nothing grows without the seed's own care", tree.growth == before,
               f"{tree.growth:.3f}")
 
         print("\n\033[1m8b. the eye sharpens with the seed, in every room\033[0m")
@@ -578,9 +579,8 @@ def main() -> int:
         eye.now = 40.0
         for _ in range(60):
             eye.advance(1.0)
-        check("weather and warmth move the world's own water",
-              abs(soil.moisture - before_wet) > 1e-6 or soil.moisture > 0.0,
-              f"{before_wet:.3f} -> {soil.moisture:.3f}")
+        check("the world keeps its own water until a hand moves it",
+              soil.moisture == before_wet, f"{before_wet:.3f} -> {soil.moisture:.3f}")
 
         frame = w.vision()
         check("the eye receives a 4x3 luminance field", len(frame["cell"]) == 12,
