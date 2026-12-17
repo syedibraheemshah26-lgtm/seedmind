@@ -709,11 +709,52 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   with instead of scattering pages across a sparse map.
 * Seven domain seeds specialise in parallel (`CX_DOMAINS`), and sub-cluster
   counts come from the parent slot a child carries, never from a fixed grid.
+* **The shape is self-evolving.** `sm_cortex_evolve()` runs after every sleep:
+  a trunk that has spread into many neighbourhoods (`CX_SPAWN_SUBTREE` words,
+  `CX_SPAWN_BRANCHES` sub-clusters) hands its busiest neighbourhood its own
+  top-level anchor, named from the words the seed actually filed there
+  (`cx_child_name`); an anchor that never earned a branch or a word is folded
+  into its nearest neighbour in hyperbolic space, and an empty anchor whose
+  strength has faded is released. The seven innate anchors are never dropped.
+  Every reshape is counted in the header (`spawned`, `merged`, `pruned_roots`,
+  `reshapes`) and drawn in the dashboard's anchor list.
+* The split threshold is a **curve, not a constant** (`cx_split_at`): 256 words
+  in an empty organ, ~48 in a million-node one, raised again when the cluster
+  index is nearly exhausted. A night that grows or folds anchors is visible in
+  `sm_cortex_stats` (`split_at`, `trunk_map[].words/subtree`).
 * `CX_VERSION` is 5; a v4 file is migrated in place by `cx4_*` (recreate each
   cluster by label, carry its nodes and beliefs), so an old organ opens word
-  for word.
-* Measure both promises with `--cortexbench N [--cortex-max BYTES]` and
-  `tests/test_scale.py` (1.7M nodes at ~140k sentences/s, 145 MB on disk).
+  for word. Evolve-only header fields were appended after the v5 block, so an
+  older cortex reads them as zeros and needs no migration.
+* Measure both promises with `--cortexbench N [--cortex-nights K]
+  [--cortex-max BYTES]` and `tests/test_scale.py` + `tests/test_evolution.py`.
+  The bench feeds topic-shaped passages (a topic vocabulary plus a few markers
+  per passage) so wedges can genuinely densify; a 1.2M-passage run indexes
+  ~3.4M words at ~77k passages/s inside the 10 GB grant.
+
+## Pausing when there is nothing to do
+
+* `Seed.offline_idle()` is the seed's own rest: no network (`online_now()`,
+  cached for 15 s, forceable with `SEEDMIND_OFFLINE=1`/`SEEDMIND_ONLINE=1`), no
+  consolidation owed (`sleep_pending`/`digesting`/`sleep_until` clear), an empty
+  stream queue and no unread local material (`stream.drain_paths`, probed at
+  most every 6 s while paused). `auto_step()` then skips the tick instead of
+  burning RAM and CPU; the pause flips back the moment the network returns or
+  new material is queued. It is a rest, not a gate: nothing is refused and no
+  learning is lost, and the UI shows `🌙 Paused — offline and idle`.
+* `auto_pause_offline` is per seed (default on) and settable from the dashboard
+  or `POST /api/seeds/<id>/config`; `GET/POST .../offline` reports `idle`,
+  `online`, `queue` and the digest debt.
+
+## The body grows itself while it sleeps
+
+* `server/organogenesis.py` decides whether an organ is due: one every
+  `NIGHTS_PER_ORGAN` completed nights (`meta["organogenesis_nights"]`, bumped
+  only when a night finishes), capped at `MAX_ORGANS`. `Seed.grow_organ()`
+  synthesises the code, judges it with the Heart and keeps it only if it passes
+  its own sandboxed tests; `POST .../grow_organ` forces one attempt, which
+  returns `{"ok": false, "waiting": true}` until the next night when the last
+  attempt already happened.
 
 ## No external gate on what the seed may learn
 

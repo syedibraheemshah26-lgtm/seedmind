@@ -493,10 +493,22 @@ falls as the seed grows, so a grown seed keeps its episodes.
 
 ### The cortex
 
-The cortex (`cortex.mmap`) is created and attached on the first open: six domain clusters
-(code, language, social, world, self, abstract) with hyperbolic centroids.
-Perception streams nodes into cortex.mmap; sleep consolidates them, merges
-near-duplicates and prunes low-salience nodes.
+The cortex (`cortex.mmap`) is created and attached on the first open with seven
+innate anchors (language, values, code, logic, facts, systems, world) and a
+hyperbolic centroid each. Perception streams nodes into cortex.mmap; sleep
+consolidates them, merges near-duplicates and prunes low-salience nodes.
+
+**The map is self-evolving.** After every night the organ reshapes its own
+topology: a trunk that has spread into many neighbourhoods hands its busiest
+one a top-level anchor of its own, named from the words the seed actually filed
+there; an anchor that never earned a word is folded into its nearest neighbour
+in the Poincaré ball; an empty anchor whose strength has faded is released. The
+seven innate anchors are never dropped, and the split threshold is a curve
+(256 words in an empty organ, ~48 in a million-node one), so a young cortex
+keeps fat neighbourhoods while a mature one buds every few dozen words. The
+dashboard's anchor list shows the live map, the reshape counts and each
+anchor's own vocabulary. `GET /api/seeds/<id>/state` carries the same counters;
+`--cortexbench N --cortex-nights K` replays it from the CLI.
 
 **Disk budget.** The cortex starts with a **10 GB** budget. The slider in the
 Cortex Brain card (256 MB … 500 GB) or the typed field accepts any size — e.g.
@@ -1096,6 +1108,16 @@ rising or falling cadence), so a seed on a plane still hears human shape. The
 learned pitch centre, span and cadence are reported in `/state` and shown in the
 Living world card, and the articulatory tract borrows that shape when the seed
 speaks.
+
+### Rest when there is nothing to do
+
+Offline, with its consolidation debt paid and nothing left to read, a tick
+would only repeat what the seed already knows. SeedMind notices and **pauses
+itself**: no ticks, no RAM churn, a `🌙 Paused — offline and idle` badge, and a
+resume the moment the network returns or new material is queued. It is a rest,
+not a gate — nothing is refused and nothing is lost. The switch is per seed
+(`auto_pause_offline`, on by default) in the Living state card, and
+`GET/POST /api/seeds/<id>/offline` reports the probe.
 
 ### Pause / resume growth
 

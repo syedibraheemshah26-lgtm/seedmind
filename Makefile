@@ -51,6 +51,7 @@ test: $(BIN)
 	$(PYTHON) tests/test_persistence.py
 	$(PYTHON) tests/test_portability.py
 	$(PYTHON) tests/test_scale.py
+	$(PYTHON) tests/test_evolution.py
 
 selftest: $(BIN)
 	./$(BIN) --selftest

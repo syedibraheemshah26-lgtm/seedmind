@@ -1277,3 +1277,36 @@ body.seed-asleep #radar {
   resize: vertical;
 }
 .parent-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+
+/* ------------------------------------------------- the seed's own topology */
+.anchor-head {
+  display: flex; justify-content: space-between; gap: 10px; align-items: baseline;
+  margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--line-soft);
+}
+.anchor-list {
+  list-style: none; margin: 8px 0 0; padding: 0;
+  display: flex; flex-wrap: wrap; gap: 5px;
+  max-height: 118px; overflow-y: auto;
+}
+.anchor-list li {
+  display: inline-flex; align-items: baseline; gap: 5px;
+  padding: 3px 8px; border-radius: 999px;
+  font-size: 11px; line-height: 1.5;
+  background: var(--panel-2); border: 1px solid var(--line);
+  color: var(--fg);
+}
+.anchor-list li.innate { border-color: var(--line-soft); color: var(--muted); }
+.anchor-list li.evolved {
+  border-color: #2f5d4a; color: #9fe0c0; background: #10201a;
+}
+.anchor-list li.new { animation: anchor-pop 1.2s ease-out; }
+.anchor-list li span { font-size: 10px; color: var(--muted); }
+@keyframes anchor-pop {
+  0% { transform: scale(0.82); box-shadow: 0 0 0 0 rgba(120, 220, 170, 0.55); }
+  100% { transform: scale(1); box-shadow: 0 0 0 8px rgba(120, 220, 170, 0); }
+}
+.mini-toggle {
+  display: inline-flex; align-items: center; gap: 5px;
+  font-size: 10px; color: var(--muted); white-space: nowrap; cursor: pointer;
+}
+.mini-toggle input { width: 12px; height: 12px; accent-color: #4fbf8f; cursor: pointer; }

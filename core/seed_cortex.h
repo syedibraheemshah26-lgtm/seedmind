@@ -48,13 +48,45 @@ int sm_cortex_skill_best(sm_cortex *cx, uint32_t seed, uint32_t *out, int max);
 int sm_cortex_skill_count(const sm_cortex *cx);
 void sm_cortex_skill_stats(const sm_cortex *cx, char *out, size_t cap);
 
+/* ---- trunk anchors: the organ's own top-level topology -------------------
+ * The seed is born with seven anchors and grows or drops the rest itself, so
+ * this is a read-out of live structure, never a fixed roster. */
+#define SM_CX_MAX_TRUNKS 256
+
+typedef struct {
+    char label[24];   /* the anchor's name: innate, or coined from its own words */
+    uint32_t slot;    /* cluster slot it lives in */
+    uint32_t nodes;   /* words filed directly in it */
+    uint32_t branches;/* direct sub-clusters */
+    uint32_t subtree; /* every sub-cluster beneath it */
+    uint32_t words;   /* words filed anywhere in the subtree */
+    float strength;
+    uint8_t alive;
+    uint8_t pad[3];
+} sm_cx_trunk;
+
+/* What one night's reshaping did. */
+typedef struct {
+    int spawned;   /* wedges promoted into new anchors */
+    int merged;    /* stagnant anchors folded into a neighbour */
+    int pruned;    /* empty anchors released */
+    int split_at;  /* the adaptive split threshold after the night */
+} sm_cx_evolve;
+
+/* The anchors the seed currently holds, in index order. Returns how many were
+ * written (at most `max`). */
+int sm_cortex_trunks(const sm_cortex *cx, sm_cx_trunk *out, int max);
+/* Reshape the topology: promote dense wedges, merge and prune stagnant
+ * anchors. Called from every sleep; safe to call directly. */
+int sm_cortex_evolve(sm_cortex *cx, sm_cx_evolve *out);
+
 /* Advise the kernel that the mapped clusters are about to be read: the pages
  * become resident now instead of faulting in one at a time during a lookup. */
+uint64_t sm_cortex_pin(sm_cortex *cx, uint64_t bytes);
+
 /* Record how a dormant memory felt when it last surfaced, and that it did. */
 int sm_cortex_dormant_touch(sm_cortex *cx, int slot, float valence);
 /* Distance from a point to the nearest dormant memory, -1 when there is none. */
 float sm_cortex_dormant_distance(const sm_cortex *cx, const sm_point *p);
-
-uint64_t sm_cortex_pin(sm_cortex *cx, uint64_t bytes);
 
 #endif /* SEED_CORTEX_H */

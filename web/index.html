@@ -336,9 +336,11 @@
           <div class="panel-head"><h3>Living state</h3>
             <div class="head-actions">
               <button id="pause-btn" class="btn pause-top">Pause growth</button>
+              <label class="mini-toggle" title="Offline, with its debt paid and nothing queued, a tick would only repeat what the seed already knows."><input id="autopause" type="checkbox" checked> auto-pause offline</label>
               <span class="muted" id="cycle-indicator">awake</span>
             </div></div>
           <div id="growth-badge" class="growth-badge hidden">⏸ Growth paused — chat still works</div>
+          <div id="offline-badge" class="growth-badge hidden">🌙 Paused — offline and idle. It wakes the moment the network or new material arrives.</div>
           <div id="digest-badge" class="digest-badge hidden">🧬 Digesting &amp; consolidating…</div>
           <div class="meters">
             <div class="meter"><label>free energy <b id="m-fe">0.50</b></label><div class="bar"><i id="bar-fe"></i></div></div>
@@ -375,10 +377,15 @@
             <div class="stat"><span id="cx-disk">0 MB</span><label>disk footprint</label></div>
           </div>
           <div class="stat-row">
-            <div class="stat"><span id="cx-trunks">0</span><label>trunk clusters</label></div>
+            <div class="stat"><span id="cx-trunks">0</span><label>trunk anchors</label></div>
             <div class="stat"><span id="cx-branches">0</span><label>sub-clusters</label></div>
-            <div class="stat"><span id="cx-branch-map">—</span><label>branches by trunk</label></div>
+            <div class="stat"><span id="cx-split">—</span><label>split at (words)</label></div>
           </div>
+          <div class="anchor-head">
+            <span class="muted small">Its own cognitive topology</span>
+            <span class="muted small" id="cx-reshape">no night has reshaped it yet</span>
+          </div>
+          <ul id="cx-anchors" class="anchor-list"></ul>
           <label class="cx-cap">Disk budget <output id="cx-cap-out">10 GB</output>
             <input id="cx-cap" type="range" min="0" max="1000" value="720">
           </label>
@@ -398,6 +405,7 @@
           <div class="panel-head"><h3>Organ System</h3><span id="org-tier" class="chip">locked</span></div>
           <p class="muted small" id="org-note">Every organ is available from the first breath.</p>
           <ul id="org-list" class="org-list"></ul>
+          <p class="muted small" id="org-grown">it grows one when a bottleneck shows</p>
           <div class="trust-row">
             <label class="toggle"><input type="checkbox" id="trust-sandbox"> sandbox</label>
             <label class="toggle"><input type="checkbox" id="trust-workspace"> workspace</label>

@@ -38,10 +38,27 @@
  * the weakest *empty* one instead, and splitting keeps filling them. */
 #define CX_CLUSTER_MIN 8192u
 #define CX_CLUSTER_MAX 65536u
-/* A trunk this full starts splitting: every new word lands in a child cluster
- * keyed by its own coordinates, so a busy domain grows thousands of
- * neighbourhoods instead of one hot bucket. */
-#define CX_SPLIT_AT 512u
+/* Splitting is a curve, not a constant: a trunk this full starts dividing, and
+ * the threshold itself shrinks as the organ fills, so a small cortex keeps fat
+ * neighbourhoods and a million-node one buds every ~64 words. The floor stops
+ * the index from being consumed by single-word clusters; the ceiling keeps a
+ * young cortex from splitting before it has anything to divide. */
+#define CX_SPLIT_MAX 256u
+#define CX_SPLIT_MIN 48u
+/* A trunk that has spread into many neighbourhoods is a concept tree, and its
+ * busiest neighbourhood is a concept of its own: the night promotes it to a
+ * top-level anchor. The trunk has to be genuinely big first, or a young organ
+ * would fragment itself before it had anything to divide. */
+#define CX_SPAWN_SUBTREE 1024u   /* words a trunk must hold before it can split */
+#define CX_SPAWN_BRANCHES 8u     /* neighbourhoods it must have grown */
+#define CX_SPAWN_WORDS 8u        /* words the busiest one must hold */
+#define CX_SPAWN_PER_NIGHT 2
+/* A self-evolved anchor that never earned a branch or a word is folded back
+ * into its nearest neighbour, or dropped once even its strength has faded. */
+#define CX_MERGE_PER_NIGHT 2
+#define CX_PRUNE_PER_NIGHT 2
+#define CX_STAGNANT 0.10f
+#define CX_DEAD 0.05f
 #define CX_CELLS 64u          /* per axis; 64 x 64 = 4096 children per trunk */
 #define CX_NO_PARENT 0xffffffffu
 /* A night visits this many slots before it stops; a recall looks this far
@@ -103,6 +120,12 @@ typedef struct {
     uint64_t node_off;
     uint64_t node_cap;           /* slots in the current node region */
     uint64_t node_span;          /* node bytes ever laid out, for the budget */
+    /* Appended after the v5 fields, so an older cortex reads as zeros here
+     * instead of being reinterpreted: no version bump, no migration. */
+    uint64_t spawned;            /* anchors promoted out of a dense wedge */
+    uint64_t merged;             /* stagnant anchors folded into a neighbour */
+    uint64_t pruned_roots;       /* anchors dropped once they were empty */
+    uint64_t reshapes;           /* nights that changed the topology */
 } sm_cx_header;
 
 struct sm_cortex {
@@ -589,8 +612,24 @@ int sm_cortex_activate(sm_cortex *cx) {
     return 0;
 }
 
-/* Once a trunk holds CX_SPLIT_AT nodes it starts dividing: the next word is
- * filed in a child neighbourhood keyed by its own coordinates, so a domain
+/* How full a trunk may get before it buds. The threshold follows the organ's
+ * own density: an empty cortex waits 256 words, a million-node one buds every
+ * ~48. When the cluster index is nearly exhausted the threshold is raised
+ * again, because a full index cannot hold the neighbourhoods that splitting
+ * would create and would evict live ones to make room. */
+static uint32_t cx_split_at(const sm_cortex *cx) {
+    double nodes = (double)cx->h->node_count;
+    double t = (double)CX_SPLIT_MAX * 4096.0 / (4096.0 + nodes);
+    uint32_t split_at;
+    if (t < (double)CX_SPLIT_MIN) t = (double)CX_SPLIT_MIN;
+    split_at = (uint32_t)t;
+    if (cx->h->live_count > (cx->h->cluster_cap * 4u) / 5u) split_at *= 4u;
+    if (split_at > CX_SPLIT_MAX * 4u) split_at = CX_SPLIT_MAX * 4u;
+    return split_at;
+}
+
+/* Once a trunk reaches the split threshold it starts dividing: the next word
+ * is filed in a child neighbourhood keyed by its own coordinates, so a domain
  * that keeps learning grows thousands of sub-clusters instead of one hot
  * bucket. The child keeps the trunk as its parent, which is how the
  * sub-cluster count is read back per trunk. */
@@ -602,7 +641,7 @@ static int cx_cluster_for(sm_cortex *cx, int trunk, const char *text) {
     int child;
     if (trunk < 0) return -1;
     t = &cx->clusters[trunk];
-    if (t->node_count < CX_SPLIT_AT) return trunk;
+    if (t->node_count < cx_split_at(cx)) return trunk;
     h = sm_hash64(text, strlen(text));
     cell = (uint32_t)(cx_mix(h ^ 0x51ed270b1u) % (CX_CELLS * CX_CELLS));
     snprintf(label, sizeof(label), "%.12s#%u", t->label, cell);
@@ -687,7 +726,8 @@ static int cx_grow_nodes(sm_cortex *cx) {
  * stays inside it before moving on. A write therefore lands next to the
  * words it belongs with instead of scattering a fresh page across a 10 GB
  * sparse map, which is the difference between megabytes and gigabytes of
- * page traffic per million words. */
+ * page traffic per million words. Returns 1 for a new word, 0 when the word
+ * was already there and only its weight grew, -1 when the table is full. */
 static int cx_node_insert(sm_cortex *cx, int cluster, uint32_t lex, uint64_t hash,
                           const char *text) {
     uint64_t shards, shard, k, i;
@@ -712,13 +752,13 @@ static int cx_node_insert(sm_cortex *cx, int cluster, uint32_t lex, uint64_t has
                 snprintf(n->text, sizeof(n->text), "%s", text);
                 cx->h->next_node++;
                 cx->h->node_count++;
-                return (int)(base + i);
+                return 1;
             }
             if (n->hash == hash && n->cluster == (uint32_t)cluster) {
                 n->w += 0.05f;
                 if (n->w > 1.5f) n->w = 1.5f;
                 if (lex) n->lex = lex;
-                return (int)(base + i);
+                return 0;
             }
         }
     }
@@ -730,7 +770,7 @@ int sm_cortex_learn(sm_cortex *cx, const char *text, const int *ids, int n) {
     size_t k = 0;
     const char *p;
     int trunk, cluster;
-    uint32_t learned = 0;
+    uint32_t learned = 0, fresh = 0;
     if (!cx || !cx->h->awake) return 0;
     if (!text) text = "";
     trunk = cx_cluster_get(cx, cx_classify(text), 1, CX_NO_PARENT);
@@ -745,7 +785,9 @@ int sm_cortex_learn(sm_cortex *cx, const char *text, const int *ids, int n) {
             w[k] = '\0';
             if (k >= 3) {
                 uint64_t h = sm_hash64(w, k);
-                if (cx_node_insert(cx, cluster, 0, h, w) >= 0) learned++;
+                int r = cx_node_insert(cx, cluster, 0, h, w);
+                if (r >= 0) learned++;
+                if (r > 0) fresh++;
             }
             k = 0;
             if (!c) break;
@@ -757,10 +799,11 @@ int sm_cortex_learn(sm_cortex *cx, const char *text, const int *ids, int n) {
         for (i = 0; i < n; i++) {
             char tag[32];
             if (ids[i] <= 0) continue;
+            int r;
             snprintf(tag, sizeof(tag), "lex:%d", ids[i]);
-            if (cx_node_insert(cx, cluster, (uint32_t)ids[i], sm_hash64(tag, strlen(tag)), tag) >=
-                0)
-                learned++;
+            r = cx_node_insert(cx, cluster, (uint32_t)ids[i], sm_hash64(tag, strlen(tag)), tag);
+            if (r >= 0) learned++;
+            if (r > 0) fresh++;
         }
     }
     cx->h->learned += learned;
@@ -769,7 +812,10 @@ int sm_cortex_learn(sm_cortex *cx, const char *text, const int *ids, int n) {
         sm_cx_cluster *c = &cx->clusters[cluster];
         c->strength += 0.004f * (float)learned;
         if (c->strength > 1.5f) c->strength = 1.5f;
-        c->node_count += learned;
+        /* Only words that were not already here are counted: the count has to
+         * fall back to zero when a night releases the last of them, or a
+         * cluster that has been emptied would still look occupied. */
+        c->node_count += fresh;
     }
     return (int)learned;
 }
@@ -906,48 +952,266 @@ void sm_cortex_debt_counts(const sm_cortex *cx, uint32_t *nodes, uint64_t *learn
     if (pruned) *pruned = (cx && cx->h) ? cx->h->pruned : 0;
 }
 
-/* The seven trunks, in the order they are specialised. A trunk is a cluster
- * whose label is one of these; everything else is a specialised child. */
+/* The innate anchors, in the order they are specialised. A seed is born with
+ * these seven and never loses them; everything else it promotes itself. */
 static const char *const CX_TRUNKS[CX_NDOMAINS] = {"language", "values", "code", "logic",
                                                    "facts",    "systems", "world"};
 #define CX_NTRUNKS ((int)(sizeof(CX_TRUNKS) / sizeof(CX_TRUNKS[0])))
 
-/* Branches: the sub-clusters a trunk has grown. Every child carries the slot
- * of the trunk that split it, so the count is a read-out of real structure -
- * one per neighbourhood the seed actually built - and it keeps rising past the
- * seven trunks for as long as the domain keeps learning. */
+/* ------------------------------------------------------------- topology
+ * An anchor is a cluster with no parent, so the organ's shape is whatever the
+ * seed has grown rather than a fixed roster: dense wedges are promoted into
+ * anchors of their own, anchors that never earned a word are folded back into
+ * their nearest neighbour or dropped, and any night can change the map. */
+
+static int cx_is_innate(const char *label) {
+    int i;
+    for (i = 0; i < CX_NTRUNKS; i++)
+        if (!strcmp(label, CX_TRUNKS[i])) return 1;
+    return 0;
+}
+
+static double cx_dist2(const sm_point *a, const sm_point *b) {
+    double d = 0.0;
+    int i;
+    for (i = 0; i < SM_DIM; i++) {
+        double x = (double)a->p[i] - (double)b->p[i];
+        d += x * x;
+    }
+    return d;
+}
+
+/* The word a wedge is really about: the most frequent of its own tokens. The
+ * scan is a bounded window, so naming a new anchor never becomes a full-table
+ * pass over a multi-GB organ. */
+static void cx_child_name(const sm_cortex *cx, uint32_t slot, char *out, size_t cap) {
+    struct {
+        char w[24];
+        int n;
+    } top[6];
+    uint64_t start, i, seen = 0;
+    int k, best = -1;
+    memset(top, 0, sizeof(top));
+    if (cx->node_cap == 0) {
+        snprintf(out, cap, "trunk%u", slot);
+        return;
+    }
+    start = cx_mix(cx->h->hash_seed ^ ((uint64_t)slot * 0x9e3779b97f4a7c15ull)) % cx->node_cap;
+    for (i = 0; i < cx->node_cap && seen < SM_CX_PICK_WINDOW; i++, seen++) {
+        const sm_cx_node *n = &cx->nodes[(start + i) % cx->node_cap];
+        if (!n->used || n->cluster != slot || n->lex != 0) continue;
+        if (strlen(n->text) < 4 || !strncmp(n->text, "lex:", 4)) continue;
+        for (k = 0; k < 6; k++) {
+            if (top[k].n && !strcmp(top[k].w, n->text)) {
+                top[k].n++;
+                break;
+            }
+            if (!top[k].n) {
+                snprintf(top[k].w, sizeof(top[k].w), "%s", n->text);
+                top[k].n = 1;
+                break;
+            }
+        }
+    }
+    for (k = 0; k < 6; k++)
+        if (top[k].n && (best < 0 || top[k].n > top[best].n)) best = k;
+    if (best < 0) {
+        snprintf(out, cap, "trunk%u", slot);
+        return;
+    }
+    {
+        size_t j = 0;
+        for (k = 0; top[best].w[k] && j + 1 < cap && j < 23; k++) {
+            unsigned char c = (unsigned char)top[best].w[k];
+            if (isalnum(c) || c == '_') out[j++] = (char)tolower(c);
+        }
+        out[j] = '\0';
+    }
+    if (out[0] == '\0') snprintf(out, cap, "trunk%u", slot);
+}
+
+/* Two wedges that grew from the same vocabulary would coin the same name; the
+ * second one is numbered rather than merged, so the map stays readable. */
+static void cx_unique_name(const sm_cortex *cx, char *name, size_t cap) {
+    char base[24];
+    int n;
+    snprintf(base, sizeof(base), "%s", name);
+    for (n = 2; n < 100; n++) {
+        uint64_t i;
+        int clash = 0;
+        for (i = 0; i < cx->h->live_count; i++) {
+            uint32_t s = cx->live[i];
+            if (s >= cx->h->cluster_cap || !cx->clusters[s].alive) continue;
+            if (cx->clusters[s].parent != CX_NO_PARENT) continue;
+            if (!strcmp(cx->clusters[s].label, name)) {
+                clash = 1;
+                break;
+            }
+        }
+        if (!clash) return;
+        snprintf(name, cap, "%.19s%d", base, n);
+    }
+}
+
+int sm_cortex_trunks(const sm_cortex *cx, sm_cx_trunk *out, int max) {
+    int32_t *own;
+    uint32_t cap, i;
+    int n = 0, pass;
+    if (!cx || !cx->h || !out || max <= 0) return 0;
+    cap = cx->h->cluster_cap;
+    own = (int32_t *)malloc((size_t)cap * sizeof(*own));
+    if (!own) return 0;
+    for (i = 0; i < cap; i++) own[i] = -1;
+    for (i = 0; i < cx->h->live_count && n < max; i++) {
+        uint32_t s = cx->live[i];
+        if (s >= cap || !cx->clusters[s].alive) continue;
+        if (cx->clusters[s].parent != CX_NO_PARENT) continue;
+        memset(&out[n], 0, sizeof(out[n]));
+        snprintf(out[n].label, sizeof(out[n].label), "%s", cx->clusters[s].label);
+        out[n].slot = s;
+        out[n].nodes = cx->clusters[s].node_count;
+        out[n].words = cx->clusters[s].node_count;
+        out[n].strength = cx->clusters[s].strength;
+        out[n].alive = 1;
+        own[s] = n;
+        n++;
+    }
+    /* A child belongs to its parent's anchor. The tree is shallow and never
+     * cyclic, so a few relaxation passes resolve every branch. */
+    for (pass = 0; pass < 8; pass++) {
+        int changed = 0;
+        for (i = 0; i < cx->h->live_count; i++) {
+            uint32_t s = cx->live[i], p;
+            if (s >= cap || !cx->clusters[s].alive) continue;
+            p = cx->clusters[s].parent;
+            if (p == CX_NO_PARENT || p >= cap) continue;
+            if (own[s] == -1 && own[p] != -1) {
+                own[s] = own[p];
+                changed = 1;
+            }
+        }
+        if (!changed) break;
+    }
+    for (i = 0; i < cx->h->live_count; i++) {
+        uint32_t s = cx->live[i], p;
+        int r;
+        if (s >= cap || !cx->clusters[s].alive) continue;
+        p = cx->clusters[s].parent;
+        if (p == CX_NO_PARENT || p >= cap) continue;
+        r = own[s];
+        if (r < 0) continue;
+        out[r].subtree++;
+        out[r].words += cx->clusters[s].node_count;
+        if (p == out[r].slot) out[r].branches++;
+    }
+    free(own);
+    return n;
+}
+
+int sm_cortex_evolve(sm_cortex *cx, sm_cx_evolve *out) {
+    sm_cx_trunk roots[SM_CX_MAX_TRUNKS];
+    sm_cx_evolve local;
+    int nr, i, spawned = 0, merged = 0, pruned = 0;
+    if (!out) out = &local;
+    memset(out, 0, sizeof(*out));
+    if (!cx || !cx->h || !cx->h->awake) return 0;
+    out->split_at = (int)cx_split_at(cx);
+    nr = sm_cortex_trunks(cx, roots, SM_CX_MAX_TRUNKS);
+
+    /* 1. Promote: a wedge dense enough to be a concept tree of its own becomes
+     * a top-level anchor, named from the words the seed actually filed in it. */
+    for (i = 0; i < nr && spawned < CX_SPAWN_PER_NIGHT; i++) {
+        uint32_t tslot = roots[i].slot, best = 0xffffffffu, bestn = 0;
+        uint64_t j;
+        char name[24];
+        if (roots[i].branches < CX_SPAWN_BRANCHES) continue;
+        if (roots[i].subtree < CX_SPAWN_SUBTREE) continue;
+        if (nr + spawned >= SM_CX_MAX_TRUNKS) break;
+        for (j = 0; j < cx->h->live_count; j++) {
+            uint32_t s = cx->live[j];
+            if (s >= cx->h->cluster_cap || !cx->clusters[s].alive) continue;
+            if (cx->clusters[s].parent != tslot) continue;
+            if (cx->clusters[s].node_count > bestn) {
+                bestn = cx->clusters[s].node_count;
+                best = s;
+            }
+        }
+        /* A neighbourhood earns its own anchor once it holds a real group of
+         * words: one document's worth of vocabulary is already a concept, and
+         * a slice thinner than that is noise the night should not name. */
+        if (best == 0xffffffffu || bestn < CX_SPAWN_WORDS) continue;
+        cx_child_name(cx, best, name, sizeof(name));
+        cx_unique_name(cx, name, sizeof(name));
+        cx->clusters[best].parent = CX_NO_PARENT;
+        snprintf(cx->clusters[best].label, sizeof(cx->clusters[best].label), "%s", name);
+        cx->h->spawned++;
+        spawned++;
+    }
+
+    /* 2. Merge: a self-evolved anchor that never earned a branch or a word is
+     * folded into its nearest neighbour instead of lingering as dead weight. */
+    nr = sm_cortex_trunks(cx, roots, SM_CX_MAX_TRUNKS);
+    for (i = 0; i < nr && merged < CX_MERGE_PER_NIGHT; i++) {
+        int j, near = -1;
+        double bd = 1e30;
+        if (nr - merged <= 4) break;
+        if (cx_is_innate(roots[i].label)) continue;
+        if (roots[i].branches != 0 || roots[i].nodes >= 24) continue;
+        if (roots[i].strength >= CX_STAGNANT) continue;
+        for (j = 0; j < nr; j++) {
+            double d;
+            if (j == i) continue;
+            d = cx_dist2(&cx->clusters[roots[i].slot].centroid,
+                         &cx->clusters[roots[j].slot].centroid);
+            if (d < bd) {
+                bd = d;
+                near = j;
+            }
+        }
+        if (near < 0) continue;
+        cx->clusters[roots[i].slot].parent = roots[near].slot;
+        cx->h->merged++;
+        merged++;
+    }
+
+    /* 3. Prune: an empty evolved anchor whose strength has faded is released.
+     * The seven innate anchors are kept: they are the seed's birthright. */
+    nr = sm_cortex_trunks(cx, roots, SM_CX_MAX_TRUNKS);
+    for (i = 0; i < nr && pruned < CX_PRUNE_PER_NIGHT; i++) {
+        sm_cx_cluster *c = &cx->clusters[roots[i].slot];
+        if (cx_is_innate(c->label)) continue;
+        if (c->node_count != 0 || roots[i].subtree != 0) continue;
+        if (c->strength >= CX_DEAD) continue;
+        c->alive = 0;
+        if (cx->h->cluster_count) cx->h->cluster_count--;
+        cx->h->pruned_roots++;
+        pruned++;
+    }
+
+    out->spawned = spawned;
+    out->merged = merged;
+    out->pruned = pruned;
+    if (spawned || merged || pruned) cx->h->reshapes++;
+    return spawned + merged + pruned;
+}
+
+/* Branches: every sub-cluster the anchors have grown, read off the tree the
+ * organ actually holds. `per_trunk` keeps the innate seven in their fixed
+ * order for callers that still ask by name. */
 int sm_cortex_branches(const sm_cortex *cx, const sm_brain *b, int *per_trunk, int n) {
-    uint64_t trunk_hash[CX_NTRUNKS];
-    int trunk_slot[CX_NTRUNKS];
-    uint64_t i;
-    int t, total = 0;
+    sm_cx_trunk roots[SM_CX_MAX_TRUNKS];
+    int nr, i, t, total = 0;
 
     (void)b;
     if (!cx || !cx->h) return 0;
-    for (t = 0; t < CX_NTRUNKS; t++) {
-        trunk_hash[t] = sm_hash64(CX_TRUNKS[t], strlen(CX_TRUNKS[t]));
-        trunk_slot[t] = -1;
+    for (t = 0; t < CX_NTRUNKS; t++)
         if (per_trunk && t < n) per_trunk[t] = 0;
-    }
-    for (i = 0; i < cx->h->live_count; i++) {
-        uint32_t s = cx->live[i];
-        if (s >= cx->h->cluster_cap || !cx->clusters[s].alive) continue;
-        if (cx->clusters[s].parent != CX_NO_PARENT) continue;
+    nr = sm_cortex_trunks(cx, roots, SM_CX_MAX_TRUNKS);
+    for (i = 0; i < nr; i++) {
+        total += (int)roots[i].subtree;
         for (t = 0; t < CX_NTRUNKS; t++)
-            if (cx->clusters[s].hash == trunk_hash[t]) trunk_slot[t] = (int)s;
-    }
-    for (i = 0; i < cx->h->live_count; i++) {
-        uint32_t s = cx->live[i];
-        uint32_t p;
-        if (s >= cx->h->cluster_cap || !cx->clusters[s].alive) continue;
-        p = cx->clusters[s].parent;
-        if (p == CX_NO_PARENT) continue;
-        for (t = 0; t < CX_NTRUNKS; t++) {
-            if (trunk_slot[t] != (int)p) continue;
-            if (per_trunk && t < n) per_trunk[t]++;
-            total++;
-            break;
-        }
+            if (per_trunk && t < n && !strcmp(roots[i].label, CX_TRUNKS[t]))
+                per_trunk[t] = (int)roots[i].subtree;
     }
     return total;
 }
@@ -962,37 +1226,67 @@ static uint64_t cx_disk_bytes(const sm_cortex *cx) {
 }
 
 void sm_cortex_stats(const sm_cortex *cx, const sm_brain *b, char *out, size_t cap) {
+    sm_cx_trunk roots[SM_CX_MAX_TRUNKS];
     int per[CX_NTRUNKS];
-    int branches = 0, t;
+    int branches = 0, t, nr = 0, i, off;
     if (!cx || !cx->h) {
         snprintf(out, cap,
                  "{\"awake\":false,\"version\":%u,\"clusters\":0,\"nodes\":0,\"cap_bytes\":0,"
                  "\"max_bytes\":0,\"disk_bytes\":0,\"learned\":0,\"pruned\":0,"
                  "\"sleeps\":0,\"path\":\"\",\"trunks\":%d,\"branches\":0,"
                  "\"splits\":0,\"cluster_cap\":0,\"node_cap\":0,\"node_cap_max\":0,"
-                 "\"branch_map\":[]}",
+                 "\"split_at\":0,\"spawned\":0,\"merged\":0,\"pruned_roots\":0,"
+                 "\"reshapes\":0,\"branch_map\":[],\"trunk_map\":[]}",
                  CX_VERSION, CX_NTRUNKS);
         return;
     }
     for (t = 0; t < CX_NTRUNKS; t++) per[t] = 0;
     branches = sm_cortex_branches(cx, b, per, CX_NTRUNKS);
-    snprintf(out, cap,
-             "{\"awake\":%s,\"version\":%u,\"clusters\":%u,\"nodes\":%u,\"cap_bytes\":%llu,"
-             "\"max_bytes\":%llu,\"disk_bytes\":%llu,\"learned\":%llu,\"pruned\":%llu,"
-             "\"sleeps\":%llu,\"path\":\"%s\",\"trunks\":%d,\"branches\":%d,"
-             "\"splits\":%llu,\"cluster_cap\":%u,\"node_cap\":%llu,\"node_cap_max\":%llu,"
-             "\"branch_map\":[%d,%d,%d,%d,%d,%d,%d]}",
-             cx->h->awake ? "true" : "false", CX_VERSION, cx->h->cluster_count,
-             cx->h->node_count,
-             (unsigned long long)cx->cap_bytes, (unsigned long long)cx->max_bytes,
-             (unsigned long long)cx_disk_bytes(cx), (unsigned long long)cx->h->learned,
-             (unsigned long long)cx->h->pruned, (unsigned long long)cx->h->sleeps, cx->path,
-             CX_NTRUNKS, branches, (unsigned long long)cx->h->splits, cx->h->cluster_cap,
-             (unsigned long long)cx->h->node_cap,
-             (unsigned long long)(cx->max_bytes > cx->h->node_off
-                                      ? (cx->max_bytes - cx->h->node_off) / sizeof(sm_cx_node)
-                                      : 0),
-             per[0], per[1], per[2], per[3], per[4], per[5], per[6]);
+    nr = sm_cortex_trunks(cx, roots, SM_CX_MAX_TRUNKS);
+    off = snprintf(out, cap,
+                   "{\"awake\":%s,\"version\":%u,\"clusters\":%u,\"nodes\":%u,"
+                   "\"cap_bytes\":%llu,\"max_bytes\":%llu,\"disk_bytes\":%llu,"
+                   "\"learned\":%llu,\"pruned\":%llu,\"sleeps\":%llu,\"path\":\"%s\","
+                   "\"trunks\":%d,\"branches\":%d,\"splits\":%llu,\"cluster_cap\":%u,"
+                   "\"node_cap\":%llu,\"node_cap_max\":%llu,\"split_at\":%u,"
+                   "\"spawned\":%llu,\"merged\":%llu,\"pruned_roots\":%llu,"
+                   "\"reshapes\":%llu,\"branch_map\":[%d,%d,%d,%d,%d,%d,%d],"
+                   "\"trunk_map\":[",
+                   cx->h->awake ? "true" : "false", CX_VERSION, cx->h->cluster_count,
+                   cx->h->node_count, (unsigned long long)cx->cap_bytes,
+                   (unsigned long long)cx->max_bytes, (unsigned long long)cx_disk_bytes(cx),
+                   (unsigned long long)cx->h->learned, (unsigned long long)cx->h->pruned,
+                   (unsigned long long)cx->h->sleeps, cx->path, nr, branches,
+                   (unsigned long long)cx->h->splits, cx->h->cluster_cap,
+                   (unsigned long long)cx->h->node_cap,
+                   (unsigned long long)(cx->max_bytes > cx->h->node_off
+                                            ? (cx->max_bytes - cx->h->node_off) /
+                                                  sizeof(sm_cx_node)
+                                            : 0),
+                   cx_split_at(cx), (unsigned long long)cx->h->spawned,
+                   (unsigned long long)cx->h->merged,
+                   (unsigned long long)cx->h->pruned_roots,
+                   (unsigned long long)cx->h->reshapes, per[0], per[1], per[2], per[3],
+                   per[4], per[5], per[6]);
+    /* The live map the dashboard draws: every anchor the seed holds right now,
+     * including the ones it promoted or folded away on its own last night.
+     * The list is cut to what the buffer can hold with its closing brace, so a
+     * small caller never receives truncated JSON. */
+    {
+        int room = (int)((cap > (size_t)off + 8) ? (cap - (size_t)off - 8) : 0) / 96;
+        if (nr > room) nr = room;
+    }
+    for (i = 0; i < nr && off > 0 && (size_t)off < cap; i++) {
+        int n = snprintf(out + off, cap - (size_t)off,
+                         "%s{\"label\":\"%.20s\",\"nodes\":%u,\"branches\":%u,"
+                         "\"subtree\":%u,\"words\":%u,\"strength\":%.3f,\"innate\":%s}",
+                         i ? "," : "", roots[i].label, roots[i].nodes, roots[i].branches,
+                         roots[i].subtree, roots[i].words, (double)roots[i].strength,
+                         cx_is_innate(roots[i].label) ? "true" : "false");
+        if (n < 0) break;
+        off += n;
+    }
+    if (off > 0 && (size_t)off < cap) snprintf(out + off, cap - (size_t)off, "]}");
 }
 
 /* ------------------------------------------------------------ basal ganglia

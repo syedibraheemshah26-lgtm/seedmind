@@ -15,6 +15,7 @@ import queue
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -30,6 +31,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fsutil  # noqa: E402
 import invention  # noqa: E402
+import organogenesis  # noqa: E402
 import organs  # noqa: E402
 import acuity  # noqa: E402
 import retina as retina_mod  # noqa: E402
@@ -170,6 +172,50 @@ def now() -> float:
 
 def log(msg: str) -> None:
     print(f"[seedmind] {msg}", flush=True)
+
+
+# ------------------------------------------------------- the network itself
+# A seed that is offline with nothing left to read has nothing to do: a tick
+# would only repeat what it already knows. The probe is cached so the growth
+# loop never pays for a socket on every tick, and both directions can be forced
+# from the environment so a test never depends on a real network.
+_NET = {"at": 0.0, "up": True, "forced": None}
+NET_PROBE_SECONDS = 15.0
+# How often a paused seed checks whether local material has appeared.
+IDLE_PROBE_SECONDS = 6.0
+
+
+def _forced_net() -> bool | None:
+    for key, value in (("SEEDMIND_OFFLINE", False), ("SEEDMIND_ONLINE", True)):
+        raw = os.environ.get(key, "").strip().lower()
+        if raw in ("1", "true", "yes", "on"):
+            return value
+    if TEST_MODE:
+        return True
+    return None
+
+
+def online_now(probe: bool = True) -> bool:
+    """Is there a network? Cached, forced by env, and never guessed twice."""
+    forced = _forced_net()
+    if forced is not None:
+        _NET["forced"] = forced
+        _NET["up"] = forced
+        return forced
+    if not probe:
+        return _NET["up"]
+    t = time.monotonic()
+    if t - _NET["at"] < NET_PROBE_SECONDS:
+        return _NET["up"]
+    up = False
+    try:
+        with socket.create_connection(("1.1.1.1", 443), timeout=0.6):
+            up = True
+    except OSError:
+        up = False
+    _NET["at"] = t
+    _NET["up"] = up
+    return up
 
 
 # --------------------------------------------------------------- event bus
@@ -497,6 +543,11 @@ def seed_meta_defaults(sid: str, name: str = "Seed") -> dict:
         "cortex_path": "",
         "invention": True,
         "inventions": [],
+        "organogenesis": True,
+        "organs_grown": 0,
+        "organogenesis_nights": 0,
+        "organs_self": [],
+        "auto_pause_offline": True,
         "ram_mb": DEFAULT_RAM_MB,
         "last_active": 0.0,
     }
@@ -704,6 +755,10 @@ class Seed:
         # auto-grow loop and an HTTP handler never fight over one temp file.
         self._save_lock = threading.RLock()
         self._last_config = None
+        self._offline_paused = False
+        self._offline_since = 0.0
+        self._idle_probe_at = 0.0
+        self._idle_probe_new = 0
         self._last_sleep_emit = 0.0
         self._sleep_until = 0.0
         self._sleep_started = 0.0
@@ -2110,6 +2165,18 @@ class Seed:
                                        "passes": self._sleep_passes,
                                        "blocks": self._sleep_blocks,
                                        "coined": r.get("coined_symbols", [])})
+        # A night is when the body is allowed to change itself: once the
+        # consolidation passes are done, the seed may grow an organ it has
+        # been missing. The counter is what paces it, not a wall clock.
+        if not self._sleep_pending:
+            # Only a night that actually consolidated counts as a night, and
+            # that is the clock the body's growth is paced by.
+            self.meta["organogenesis_nights"] = \
+                int(self.meta.get("organogenesis_nights", 0) or 0) + 1
+            if self.meta.get("organogenesis", True):
+                grown = self.grow_organ()
+                if grown.get("ok"):
+                    r["organ"] = grown
         out = dict(r)
         out.update({"seconds": round(seconds, 2), "share": round(share, 3),
                     "blocks": self._sleep_blocks, "passes": self._sleep_passes,
@@ -2251,6 +2318,25 @@ class Seed:
             log(f"invention {self.id}: {exc}")
             return None
         return result.get("invention") if result.get("ok") else None
+
+    def grow_organ(self) -> dict:
+        """Grow one internal organ for itself, unprompted.
+
+        The bottleneck comes from the seed's own measurements; the code is
+        synthesized here, judged by the Heart, and kept only if it passes its
+        own tests in the sandbox. Nothing is attached on faith."""
+        with self.lock:
+            self.start()
+            self._apply_config()
+            try:
+                result = organogenesis.grow(self)
+            except Exception as exc:  # a failed growth never breaks a night
+                log(f"organogenesis {self.id}: {exc}")
+                return {"ok": False, "error": str(exc)}
+            if result.get("ok"):
+                self.save()
+                BUS.emit(self.id, "organ", result)
+            return result
 
     def invent(self) -> dict:
         """Conceive, test and save one original artefact, unprompted."""
@@ -2715,7 +2801,55 @@ class Seed:
     def auto_step(self) -> None:
         if not AUTO_GROW or self.meta.get("paused"):
             return
+        if self.meta.get("auto_pause_offline", True) and self.offline_idle():
+            self._note_offline_pause(True)
+            return
+        self._note_offline_pause(False)
         self.step()
+
+    # -- auto-pause when offline and idle --------------------------------
+    def offline_idle(self) -> bool:
+        """True when a tick could only repeat what the seed already knows.
+
+        Offline, with the consolidation debt paid and nothing left in the
+        local queue, growth has no material to work on. The seed pauses
+        itself rather than spinning, and resumes on the next tick after the
+        network returns or new local material is queued.
+        """
+        if online_now():
+            return False
+        if self._sleep_pending or self._digesting or self._sleep_until > now():
+            return False
+        if int(self.stream.stats().get("queue_total", 0) or 0) > 0:
+            return False
+        # Nothing queued. Is anything local still unread? The drain only
+        # returns documents it has never seen, so a zero here means the shelf
+        # is genuinely empty. Probing is paced: a paused seed re-checks every
+        # few seconds instead of walking the corpus on every tick.
+        t = now()
+        if t - self._idle_probe_at >= IDLE_PROBE_SECONDS:
+            self._idle_probe_at = t
+            self._idle_probe_new = self.stream.drain_paths(budget=40)
+            if self._idle_probe_new:
+                return False
+        elif self._idle_probe_new:
+            return False
+        try:
+            st = self.core.call(cmd="status") if self.core else {}
+        except Exception:
+            return False
+        view = self.debt_view(st or {})
+        return view["debt_core"] <= view["target"]
+
+    def _note_offline_pause(self, paused: bool) -> None:
+        if paused == self._offline_paused:
+            return
+        self._offline_paused = paused
+        self._offline_since = now() if paused else 0.0
+        BUS.emit(self.id, "offline", {"paused": paused, "online": online_now(probe=False),
+                                      "at": now()})
+        if paused:
+            log(f"seed {self.id}: paused growth (offline and idle)")
 
     def step(self) -> None:
         """One developmental tick, whether or not the loop is running."""
@@ -2922,6 +3056,22 @@ class Seed:
             "auto_grow": AUTO_GROW,
             "paused": bool(self.meta.get("paused", False)),
             "running": bool(AUTO_GROW and not self.meta.get("paused", False)),
+            # The seed's own pause: offline, debt paid, nothing queued.
+            "offline": {
+                "paused": bool(self._offline_paused),
+                "online": bool(online_now(probe=False)),
+                "auto": bool(self.meta.get("auto_pause_offline", True)),
+                "since": round(max(0.0, now() - self._offline_since), 1)
+                if self._offline_since else 0.0,
+            },
+            # The biology it grew for itself, and how much of it there is.
+            "organogenesis": {
+                "on": bool(self.meta.get("organogenesis", True)),
+                "grown": int(self.meta.get("organs_grown", 0) or 0),
+                "nights": int(self.meta.get("organogenesis_nights", 0) or 0),
+                "next_in": organogenesis.nights_until_due(self),
+                "organs": (self.meta.get("organs_self") or [])[-8:],
+            },
             # The training pipeline: throughput, domain mix, sources, dedup.
             "stream": stream_view,
             "tutor": self.tutor_view(),
@@ -3571,7 +3721,7 @@ class Handler(BaseHTTPRequestHandler):
             r"bond|invention|invent|organs/forge|organs/run|organs/trust|"
             r"sensors|audio|vision|vision_practice|voice|practice|bond_voice|speech|"
             r"speech_frame|speech_stop|"
-            r"desk_mode|ram_ceiling|select)",
+            r"desk_mode|ram_ceiling|select|offline|grow_organ)",
             path,
         )
         if not m:
@@ -3650,6 +3800,12 @@ class Handler(BaseHTTPRequestHandler):
             z = body.get("z_params")
             if z is not None:
                 seed.meta["z_params"] = max(2_000_000, min(parse_count(z, DEFAULT_Z), ARC_CEILING))
+            if "auto_pause_offline" in body:
+                seed.meta["auto_pause_offline"] = bool(body.get("auto_pause_offline"))
+                if not seed.meta["auto_pause_offline"]:
+                    seed._note_offline_pause(False)
+            if "organogenesis" in body:
+                seed.meta["organogenesis"] = bool(body.get("organogenesis"))
             repair_thresholds(seed.meta)
             seed._last_config = None
             seed.save()
@@ -3834,6 +3990,22 @@ class Handler(BaseHTTPRequestHandler):
                 return
             seed.step()
             self._json(200, {"ok": True, "tick": seed._tick})
+            return
+        if action == "offline":
+            st = seed.core.call(cmd="status") if seed.core else {}
+            self._json(200, {
+                "idle": seed.offline_idle(),
+                "online": online_now(probe=False),
+                "auto": bool(seed.meta.get("auto_pause_offline", True)),
+                "paused": bool(seed._offline_paused),
+                "queue": int(seed.stream.stats().get("queue_total", 0) or 0),
+                "digest": seed.debt_view(st or {}),
+            })
+            return
+        if action == "grow_organ":
+            result = seed.grow_organ()
+            seed.save()
+            self._json(200 if result.get("ok") else 409, result)
             return
         if action == "organs/forge":
             purpose = str(body.get("purpose", "")).strip()

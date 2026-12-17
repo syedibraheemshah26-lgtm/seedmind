@@ -563,6 +563,17 @@
     }
     const badge = $("#growth-badge");
     if (badge) badge.classList.toggle("hidden", !paused);
+    const off = s.offline || {};
+    const offBadge = $("#offline-badge");
+    if (offBadge) {
+      offBadge.classList.toggle("hidden", !(off.paused && !paused));
+      if (off.paused) {
+        const secs = Number(off.since || 0);
+        offBadge.textContent = `🌙 Paused — offline and idle for ${secs < 60 ? Math.round(secs) + "s" : Math.round(secs / 60) + " min"}. It wakes the moment the network or new material arrives.`;
+      }
+    }
+    const auto = $("#autopause");
+    if (auto && document.activeElement !== auto) auto.checked = off.auto !== false;
     $("#dream").textContent = s.dream || s.last_thought || "";
     $("#nurture-btn").textContent = s.stage === 0 ? "Feed womb batch"
       : s.stage === 1 ? "Feed childhood batch"
@@ -1683,6 +1694,24 @@
   }
 
   /* --------------------------------------------------------------- cortex */
+  const SEEN_ANCHORS = new Set();
+  function renderAnchors(map) {
+    const ul = $("#cx-anchors");
+    if (!ul) return;
+    const known = new Set(map.map((t) => t.label));
+    if (!map.length) {
+      ul.innerHTML = `<li class="innate">no anchors grown yet</li>`;
+      return;
+    }
+    ul.innerHTML = map.map((t) => {
+      const fresh = !SEEN_ANCHORS.has(t.label);
+      return `<li class="${t.innate ? "innate" : "evolved"}${fresh ? " new" : ""}" title="${t.innate ? "innate anchor" : "grown by the seed"}: ${t.words || 0} words filed, ${t.subtree || 0} sub-clusters">`
+        + `<b>${esc(t.label)}</b><span>${t.words || 0}</span></li>`;
+    }).join("");
+    for (const label of known) SEEN_ANCHORS.add(label);
+    for (const label of [...SEEN_ANCHORS]) if (!known.has(label)) SEEN_ANCHORS.delete(label);
+  }
+
   function renderCortex() {
     const s = S.snap;
     const c = s?.cortex || {};
@@ -1690,23 +1719,33 @@
     $("#cx-status").textContent = awake ? "awake" : "dormant";
     $("#cx-status").classList.toggle("ok", awake);
     $("#cx-note").textContent = awake
-      ? `Attached at womb exit. ${c.clusters || 0} clusters, ${c.trunks || 7} trunks and ${c.branches || 0} sub-clusters stream from cortex.mmap.`
+      ? `${c.clusters || 0} clusters, ${c.trunks || 0} anchors and ${c.branches || 0} sub-clusters stream from cortex.mmap. It grows and folds its own anchors every night.`
       : `Dormant until Womb Exit (${fmt(s?.x_params || 0)}). Only the Heart runs before that.`;
     $("#cx-clusters").textContent = c.clusters || 0;
     $("#cx-nodes").textContent = c.nodes || 0;
-    /* Trunks are the seven domains; sub-clusters are the neighbourhoods that
-     * have grown inside them, read off where their concepts sit in the ball. */
-    const trunks = Number(c.trunks || 7);
+    /* The anchors are whatever the seed holds right now, not a fixed seven:
+     * it promotes dense wedges into anchors of its own and folds away the
+     * ones it stopped using. */
+    const trunks = Number(c.trunks || 0);
     const branches = Number(c.branches || 0);
-    const map = Array.isArray(c.branch_map) ? c.branch_map : [];
     $("#cx-trunks").textContent = trunks;
     $("#cx-branches").textContent = branches;
-    const mapEl = $("#cx-branch-map");
-    if (mapEl) mapEl.textContent = map.length ? map.join("·") : "—";
-    if (mapEl) mapEl.title = map.length
-      ? ["language", "values", "code", "logic", "facts", "systems", "world"]
-          .map((n, i) => `${n} ${map[i] || 0}`).join(" · ")
-      : "no branches grown yet";
+    const splitEl = $("#cx-split");
+    if (splitEl) {
+      splitEl.textContent = c.split_at || "—";
+      splitEl.title = "Adaptive: the organ buds a new sub-cluster sooner as it fills.";
+    }
+    const reshape = $("#cx-reshape");
+    if (reshape) {
+      const spawned = Number(c.spawned || 0);
+      const merged = Number(c.merged || 0);
+      const pruned = Number(c.pruned_roots || 0);
+      const nights = Number(c.reshapes || 0);
+      reshape.textContent = nights
+        ? `${nights} night(s) reshaped · +${spawned} grown · ${merged} folded · ${pruned} pruned`
+        : "no night has reshaped it yet";
+    }
+    renderAnchors(Array.isArray(c.trunk_map) ? c.trunk_map : []);
     $("#cx-disk").textContent = fmtBytes(c.disk_bytes || 0);
     $("#cx-learned").textContent = `${c.learned || 0} learned · ${c.pruned || 0} pruned · ${c.sleeps || 0} sleeps`;
     const budget = Number(c.budget_bytes || c.max_bytes || 10e9);
@@ -1860,6 +1899,16 @@
     $$("#org-list button[data-run]").forEach((b) => {
       b.onclick = () => runOrgan(b.dataset.run);
     });
+    const og = s?.organogenesis || {};
+    const grown = $("#org-grown");
+    if (grown) {
+      const list = og.organs || [];
+      grown.textContent = og.grown
+        ? `${og.grown} organ(s) grown by itself during sleep` + (list.length
+          ? " · " + list.map((x) => x.kind || x.name).join(", ") : "")
+        : (og.on === false ? "growing its own organs is switched off"
+          : `it grows one when a bottleneck shows, every ${og.next_in || 3} night(s)`);
+    }
     const trust = o.trust || {};
     for (const k of ["sandbox", "workspace", "external"]) {
       const el = $("#trust-" + k);
@@ -2486,6 +2535,20 @@
         $("#llm-note").textContent = "test failed: " + e.message;
       }
     };
+
+    const autoPause = $("#autopause");
+    if (autoPause) {
+      autoPause.onchange = async () => {
+        if (!S.id) return;
+        try {
+          await post(`/api/seeds/${S.id}/config`, { auto_pause_offline: autoPause.checked });
+          toast(autoPause.checked
+            ? "It will pause itself when offline and idle."
+            : "It will keep ticking even offline and idle.");
+          await refreshState();
+        } catch (e) { toast("could not change that: " + e.message); }
+      };
+    }
 
     $("#pause-btn").onclick = async () => {
       if (!S.id) return;

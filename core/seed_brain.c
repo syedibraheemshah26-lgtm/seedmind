@@ -3251,6 +3251,25 @@ static int sm_say_room(const sm_buf *sb, int limit) {
     return sm_marks_so_far(sb) < limit;
 }
 
+/* Keep the first `cap` words of the segment, cutting at a word boundary so a
+ * multi-word gloss is shortened rather than dropped. */
+static void sm_cap_words(sm_buf *sb, size_t start, int cap) {
+    size_t i, cut = sb->len;
+    int seen = 0, inside = 0;
+    for (i = start; i < sb->len; i++) {
+        if (sb->buf[i] == ' ') { inside = 0; continue; }
+        if (!inside) {
+            inside = 1;
+            if (++seen > cap) { cut = i; break; }
+        }
+    }
+    if (cut < sb->len) {
+        while (cut > start && sb->buf[cut - 1] == ' ') cut--;
+        sb->len = cut;
+        sb->buf[cut] = '\0';
+    }
+}
+
 /* Count the words in [seg, sb->len). */
 static int sm_words_in(const sm_buf *sb, size_t seg) {
     size_t i;
@@ -3849,13 +3868,15 @@ static void sm_compose_age(sm_brain *b, const int *ids, int n, int accepted, flo
             if (nused < 12) used[nused++] = cand[idx];
         }
         /* A coined symbol may gloss as a whole phrase: the infant still says
-         * at most eight words, so the babble is cut at a word boundary. */
-        while (sm_words_in(sb, start) > 8) {
-            size_t e = sb->len;
-            while (e > start && sb->buf[e - 1] == ' ') e--;
-            while (e > start && sb->buf[e - 1] != ' ') e--;
-            sb->len = e > start ? e - 1 : start;
-            sb->buf[sb->len] = '\0';
+         * at most eight words. The cut keeps the opening words, because a
+         * single long gloss would otherwise be trimmed down to one. */
+        sm_cap_words(sb, start, 8);
+        /* An infant never offers a single word: if the cap left one, it adds
+         * the next symbol it is holding. */
+        if (sm_words_in(sb, start) < 2 && nc > 0) {
+            uint32_t idx = (sm_variant(b, salt + 91u, (uint32_t)nc) + 1u) % (uint32_t)nc;
+            sm_buf_putc(sb, ' ');
+            sm_emit_word(b, cand[idx], 1, sb);
         }
         sm_punct(b, sb, start, 1);
         return;
@@ -5258,7 +5279,21 @@ void sm_sleep(sm_brain *b, sm_result *out) {
         sm_trunk_preserve(b);
     }
 
-    if (b->cortex && sm_cortex_awake((sm_cortex *)b->cortex)) sm_cortex_sleep((sm_cortex *)b->cortex);
+    if (b->cortex && sm_cortex_awake((sm_cortex *)b->cortex)) {
+        /* The night is also when the organ may change its own shape: dense
+         * wedges become anchors, stagnant ones are folded away. The counts go
+         * into the dream report, because a reshaping is worth remembering. */
+        sm_cx_evolve ev;
+        sm_cortex_sleep((sm_cortex *)b->cortex);
+        sm_cortex_evolve((sm_cortex *)b->cortex, &ev);
+        if (ev.spawned || ev.merged || ev.pruned) {
+            char line[160];
+            snprintf(line, sizeof(line),
+                     "Reshaped its own map: %d new anchor%s, %d folded, %d released. ",
+                     ev.spawned, ev.spawned == 1 ? "" : "s", ev.merged, ev.pruned);
+            sm_buf_printf(&dream, "%s", line);
+        }
+    }
 
     /* 5b. The night's own work on the faculty field: rest deepens grounding in
      * proportion to how calm the night was, unused wedges relax very gently,

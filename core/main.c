@@ -324,7 +324,7 @@ static void put_state_fields(sm_buf *sb, const sm_brain *b) {
                   (unsigned)b->meta.sleep_blocks, (unsigned)b->meta.sleep_gap_waves);
     json_escape(sb, b->meta.dream);
     {
-        char cstats[512];
+        char cstats[16384];
         if (b->cortex)
             sm_cortex_stats((sm_cortex *)b->cortex, b, cstats, sizeof(cstats));
         else
@@ -1997,7 +1997,7 @@ static void usage(void) {
            "usage: seedmind-core [--state PATH] [--seed N] [--serve]\n"
            "                     [--cortex PATH] [--cortex-max BYTES]\n"
            "                     [--selftest] [--bench N [--scale PARAMS]] [--body]\n"
-           "                     [--cortexbench N [--cortex-max BYTES]]\n");
+           "                     [--cortexbench N [--cortex-nights K] [--cortex-max BYTES]]\n");
 }
 
 static void derive_cortex_path(const char *state, char *out, size_t cap) {
@@ -2011,14 +2011,14 @@ static void derive_cortex_path(const char *state, char *out, size_t cap) {
 /* A scale probe for the organ alone: feed N synthetic sentences straight into
  * the cortex and report what it built, so a multi-GB budget can be exercised
  * without a server, a browser or a corpus on disk. */
-static int cortexbench(int rounds, uint64_t budget) {
+static int cortexbench(int rounds, uint64_t budget, int nights) {
     static const char *const words[] = {
         "system", "memory", "thread", "server", "kernel", "cache", "stream", "buffer",
         "def", "class", "return", "loop", "array", "pointer", "struct", "import",
         "because", "therefore", "proof", "implies", "logic", "valid", "premise",
         "measured", "evidence", "fact", "observed", "experiment", "result", "data",
         "care", "kind", "honest", "gentle", "trust", "curious"};
-    char path[512], text[256], stats[2048];
+    char path[512], text[4096], stats[32768];
     sm_cortex *cx;
     struct timespec t0, t1;
     double secs;
@@ -2032,23 +2032,36 @@ static int cortexbench(int rounds, uint64_t budget) {
     }
     sm_cortex_activate(cx);
     clock_gettime(CLOCK_MONOTONIC, &t0);
+    /* The probe writes the shape of a real corpus, not a word salad: every
+     * passage belongs to a topic (which gives a trunk's wedge a shared
+     * vocabulary, so a wedge can become genuinely dense) and carries its own
+     * marker (so passages hash into different neighbourhoods). A bowl of 36
+     * recycled words would never concentrate enough for either. */
     for (i = 0; i < rounds; i++) {
-        int k, n = 10 + (i % 7), pos = 0;
-        for (k = 0; k < n && pos < (int)sizeof(text) - 32; k++)
+        int k, topic = i % 32, pos = 0;
+        for (k = 0; k < 8 && pos < (int)sizeof(text) - 64; k++)
             pos += snprintf(text + pos, sizeof(text) - (size_t)pos, "%s%s",
                             k ? " " : "",
                             words[(i * 13 + k * 7) % (int)(sizeof(words) / sizeof(*words))]);
-        snprintf(text + pos, sizeof(text) - (size_t)pos, " w%d", i);
+        for (k = 0; k < 6 && pos < (int)sizeof(text) - 64; k++)
+            pos += snprintf(text + pos, sizeof(text) - (size_t)pos, " t%dv%d", topic, k);
+        snprintf(text + pos, sizeof(text) - (size_t)pos, " d%d", i);
         r = sm_cortex_learn(cx, text, NULL, 0);
         if (r <= 0) break;
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
     secs = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+    /* Nights are what reshape the topology: a bench that never sleeps only
+     * ever shows the seven innate anchors. */
+    for (r = 0; r < nights; r++) {
+        sm_cortex_sleep(cx);
+        sm_cortex_evolve(cx, NULL);
+    }
     sm_cortex_stats(cx, NULL, stats, sizeof(stats));
-    printf("{\"ok\":true,\"rounds\":%d,\"secs\":%.3f,\"per_sec\":%.0f,\"rss_kb\":%ld,"
-           "\"peak_rss_kb\":%ld,\"cortex\":%s}\n",
-           i, secs, secs > 0 ? (double)i / secs : 0.0, rss_kb("VmRSS:"), rss_kb("VmHWM:"),
-           stats);
+    printf("{\"ok\":true,\"rounds\":%d,\"nights\":%d,\"secs\":%.3f,\"per_sec\":%.0f,"
+           "\"rss_kb\":%ld,\"peak_rss_kb\":%ld,\"cortex\":%s}\n",
+           i, nights, secs, secs > 0 ? (double)i / secs : 0.0, rss_kb("VmRSS:"),
+           rss_kb("VmHWM:"), stats);
     sm_cortex_close(cx);
     unlink(path);
     return 0;
@@ -2058,6 +2071,7 @@ int main(int argc, char **argv) {
     const char *state = "runtime/state/brain.mmap";
     uint64_t seed = 1;
     int do_serve = 0, do_self = 0, do_body = 0, do_bench = 0, do_cortexbench = 0;
+    int cortex_nights = 0;
     uint64_t scale = 0;
     const char *cortex_path = NULL;
     uint64_t cortex_max = 10ull * 1000000000ull;
@@ -2076,6 +2090,8 @@ int main(int argc, char **argv) {
             do_bench = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--cortexbench") && i + 1 < argc) {
             do_cortexbench = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--cortex-nights") && i + 1 < argc) {
+            cortex_nights = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--scale") && i + 1 < argc) {
             scale = strtoull(argv[++i], NULL, 10);
         } else if (!strcmp(argv[i], "--cortex") && i + 1 < argc) {
@@ -2089,7 +2105,7 @@ int main(int argc, char **argv) {
     }
     if (do_self) return selftest();
     if (do_bench) return bench(do_bench, scale);
-    if (do_cortexbench) return cortexbench(do_cortexbench, cortex_max);
+    if (do_cortexbench) return cortexbench(do_cortexbench, cortex_max, cortex_nights);
 
     if (sm_brain_open(&b, state, seed, 1) != 0) {
         fprintf(stderr, "seedmind-core: cannot open state '%s': %s\n", state, strerror(errno));
