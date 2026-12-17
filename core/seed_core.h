@@ -385,6 +385,7 @@ typedef struct {
     int repeats;         /* consecutive duplicate words in the reply */
     char age_name[16];
     char thought[256];
+    char reply_src[12]; /* "predict" when the predictive core spoke */
 } sm_result;
 
 /* Direct hearing: raw PCM is analysed into harmonic bands, a pitch contour,
@@ -1194,6 +1195,9 @@ void sm_bond_apply(sm_brain *b, const char *name, float warmth, float trust, int
                    int returning);
 void sm_proprio_consume(sm_brain *b);
 int sm_speech_age(const sm_brain *b);
+/* 1 when the last reply was decoded by the predictive core rather than
+ * composed from the lexicon. */
+int sm_last_reply_source(void);
 const char *sm_speech_age_name(int age);
 
 /* ---- senses -------------------------------------------------------------- */

@@ -732,6 +732,42 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   per passage) so wedges can genuinely densify; a 1.2M-passage run indexes
   ~3.4M words at ~77k passages/s inside the 10 GB grant.
 
+## The predictive core (`core/seed_predict.c`, in the cortex map)
+
+* The cortex files words; the predictive core learns what comes next. It lives
+  in the **same `cortex.mmap`**, in a region appended after the node regions
+  (`sm_cx_header.predict_off/bytes`, laid out in `cx_layout`). Older cortex
+  files carry zeros there and get a region on the next open, so no migration is
+  needed. `sm_predict_attach()` is idempotent and is called from
+  `sm_cortex_open`; `sm_cortex_learn` calls `sm_predict_learn` on every filed
+  passage, so every mode (nurture, chat, study, stream) trains it.
+* Layout: header → word table (32-float vectors, counts, text) → bucket table
+  (open-addressed, 8 continuation slots each) → the 32x32 projection matrix.
+  The region is capped at 32 MB regardless of the cortex grant, so a 1 TB organ
+  still costs the predictor 32 MB, and untouched pages never enter RAM.
+* **Word ids are 1-based** (`0` means unknown). `px_word_id(px, text, len, 1)`
+  is lookup-only and **must not write**: a half-made slot with a zero count
+  would later be taken by another word and the id it handed out would silently
+  point at the wrong token.
+* Probability is absolute discounting down the orders: `px_bucket_p()` keeps
+  `(cnt - 0.75)/total` and hands `0.75 * n_distinct / total` to the order below.
+  Do not replace it with a fixed interpolation weight — with fixed weights a
+  context that has been read many times drowns its own backoff and held-out
+  loss rises with every extra pass.
+* `sm_predict_learn` probes each order **once** per token and shares the bucket
+  between the loss and the count (`px_bucket_bump_at`); the gradient is the hot
+  loop and the transposed error vector is computed once for all context tokens.
+  That is what keeps `--cortexbench` above the 20k passages/s floor in
+  `tests/test_scale.py`.
+* The decoder (`sm_predict_say`) never opens on punctuation, strikes a
+  boundary drawn before four words are said (and pushes it into the context so
+  the same draw cannot repeat), penalises words it just said, and returns 0
+  under four words so the caller can fall back. `sm_reply` tries it first and
+  records `sm_last_reply_source()` → `"source":"predict"|"compose"`.
+* Measure with `--predictbench FILE [--predict-epochs N]`: it holds out every
+  tenth line, reports the untrained and trained held-out loss, top-1 accuracy
+  and three samples. `tests/test_predict.py` is the regression suite.
+
 ## Pausing when there is nothing to do
 
 * `Seed.offline_idle()` is the seed's own rest: no network (`online_now()`,

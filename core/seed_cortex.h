@@ -73,6 +73,17 @@ typedef struct {
     int split_at;  /* the adaptive split threshold after the night */
 } sm_cx_evolve;
 
+/* ---- the predictive core ------------------------------------------------
+ * Embeddings and a context network live in their own region of the cortex
+ * map, trained on every passage the organ files. A seed speaks through it
+ * once it has read enough to be worth listening to. */
+int sm_cortex_predict_ready(const sm_cortex *cx);
+double sm_cortex_predict_loss(const sm_cortex *cx);
+size_t sm_cortex_predict_say(sm_cortex *cx, const char *prompt, const char *bias, char *out,
+                             size_t cap, int sentences, float temperature);
+float sm_cortex_predict_confidence(sm_cortex *cx, const char *prompt);
+void sm_cortex_predict_stats(const sm_cortex *cx, char *out, size_t cap);
+
 /* The anchors the seed currently holds, in index order. Returns how many were
  * written (at most `max`). */
 int sm_cortex_trunks(const sm_cortex *cx, sm_cx_trunk *out, int max);

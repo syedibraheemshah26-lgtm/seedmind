@@ -10,11 +10,15 @@
 
 #include "seed_core.h"
 #include "seed_cortex.h"
+#include "seed_predict.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <signal.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -714,6 +718,7 @@ static void cmd_perceive(sm_buf *sb, sm_brain *b, const char *text, int with_rep
     if (with_reply) {
         sm_buf_puts(sb, ",\"reply\":");
         json_escape(sb, r.reply);
+        sm_buf_printf(sb, ",\"source\":\"%s\"", r.reply_src[0] ? r.reply_src : "compose");
     }
     sm_buf_puts(sb, ",\"lex_count\":");
     sm_buf_printf(sb, "%u,\"coined_count\":%u,\"rule_count\":%u,\"stage_name\":\"%s\"}",
@@ -993,6 +998,35 @@ static void cmd_archive(sm_buf *sb, sm_brain *b, int limit) {
         shown++;
     }
     sm_buf_puts(sb, "]}");
+}
+
+/* Speak through the predictive core: the model decodes a continuation of the
+ * prompt, biased towards what the cortex retrieved. */
+static void cmd_predict_say(sm_buf *sb, sm_brain *b, const char *line) {
+    char prompt[512] = "", bias[512] = "", text[SM_REPLY_CAP];
+    double sentences = 2, temp = 0.85;
+    size_t n;
+    float conf;
+    json_get_str(line, "prompt", prompt, sizeof(prompt));
+    json_get_str(line, "bias", bias, sizeof(bias));
+    json_get_num(line, "sentences", &sentences);
+    json_get_num(line, "temperature", &temp);
+    if (!b->cortex) {
+        sm_buf_puts(sb, "{\"ok\":false,\"error\":\"no cortex\"}");
+        return;
+    }
+    if (sentences < 1) sentences = 1;
+    if (sentences > 6) sentences = 6;
+    text[0] = '\0';
+    n = sm_cortex_predict_say((sm_cortex *)b->cortex, prompt, bias, text, sizeof(text),
+                              (int)sentences, (float)temp);
+    conf = sm_cortex_predict_confidence((sm_cortex *)b->cortex, prompt);
+    sm_buf_printf(sb, "{\"ok\":%s,\"ready\":%s,\"confidence\":%.3f,\"text\":",
+                  n ? "true" : "false",
+                  sm_cortex_predict_ready((sm_cortex *)b->cortex) ? "true" : "false",
+                  (double)conf);
+    json_escape(sb, text);
+    sm_buf_puts(sb, "}");
 }
 
 static void cmd_lexicon(sm_buf *sb, sm_brain *b, int limit) {
@@ -1842,6 +1876,8 @@ static int serve(sm_brain *b) {
             double lim = 60;
             json_get_num(line, "limit", &lim);
             cmd_lexicon(&sb, b, (int)lim);
+        } else if (!strcmp(cmd, "predict_say")) {
+            cmd_predict_say(&sb, b, line);
         } else if (!strcmp(cmd, "sync")) {
             sm_brain_sync(b);
             sm_buf_puts(&sb, "{\"ok\":true}");
@@ -1997,7 +2033,8 @@ static void usage(void) {
            "usage: seedmind-core [--state PATH] [--seed N] [--serve]\n"
            "                     [--cortex PATH] [--cortex-max BYTES]\n"
            "                     [--selftest] [--bench N [--scale PARAMS]] [--body]\n"
-           "                     [--cortexbench N [--cortex-nights K] [--cortex-max BYTES]]\n");
+           "                     [--cortexbench N [--cortex-nights K] [--cortex-max BYTES]]\n"
+           "                     [--predictbench FILE [--predict-epochs N]]\n");
 }
 
 static void derive_cortex_path(const char *state, char *out, size_t cap) {
@@ -2067,11 +2104,174 @@ static int cortexbench(int rounds, uint64_t budget, int nights) {
     return 0;
 }
 
+/* A scale probe for the predictive core alone: read a corpus, hold a slice of
+ * it out, and report what the model knows before and after training. The
+ * held-out slice is never learned from, so the second number is what the seed
+ * can actually predict, not what it just wrote. */
+static int predictbench(const char *file, int epochs, uint64_t budget) {
+    char path[512], *corpus = NULL, sample[512], out[4096], stats[512];
+    size_t len = 0, cap = 0, i;
+    FILE *f;
+    int fd, r;
+    void *base;
+    sm_predict *px;
+    double before = 0.0, after = 0.0, acc = 0.0;
+    char *hold = NULL;
+    size_t hold_len = 0, train_len = 0;
+    struct timespec t0, t1;
+    double secs;
+    char *samples[3] = {NULL, NULL, NULL};
+
+    f = fopen(file, "rb");
+    if (!f) {
+        printf("{\"ok\":false,\"error\":\"cannot read %s\"}\n", file);
+        return 1;
+    }
+    for (;;) {
+        size_t got;
+        if (len + 65536 + 1 > cap) {
+            char *nb;
+            cap = cap ? cap * 2 : 1 << 20;
+            nb = (char *)realloc(corpus, cap);
+            if (!nb) break;
+            corpus = nb;
+        }
+        got = fread(corpus + len, 1, cap - len - 1, f);
+        if (!got) break;
+        len += got;
+    }
+    fclose(f);
+    if (!corpus) {
+        printf("{\"ok\":false,\"error\":\"out of memory\"}\n");
+        return 1;
+    }
+    corpus[len] = '\0';
+
+    /* Every tenth line is held out; the rest is training material. */
+    {
+        size_t pos = 0, line = 0, hold_cap = len / 8 + 4096;
+        hold = (char *)malloc(hold_cap);
+        if (!hold) {
+            free(corpus);
+            printf("{\"ok\":false,\"error\":\"out of memory\"}\n");
+            return 1;
+        }
+        hold[0] = '\0';
+        while (pos < len) {
+            char *nl = strchr(corpus + pos, '\n');
+            size_t end = nl ? (size_t)(nl - corpus) : len;
+            size_t llen = end - pos;
+            if (line % 10 == 9 && hold_len + llen + 2 < hold_cap) {
+                memcpy(hold + hold_len, corpus + pos, llen);
+                hold_len += llen;
+                hold[hold_len++] = '\n';
+                hold[hold_len] = '\0';
+                memset(corpus + pos, ' ', llen); /* blanked, not removed */
+            }
+            train_len += llen;
+            line++;
+            pos = end + 1;
+        }
+    }
+
+    snprintf(path, sizeof(path), "%s/predictbench.%ld.mmap", "/tmp", (long)getpid());
+    unlink(path);
+    fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) {
+        free(corpus);
+        free(hold);
+        printf("{\"ok\":false,\"error\":\"cannot create region\"}\n");
+        return 1;
+    }
+    {
+        uint64_t bytes = sm_predict_bytes(budget);
+        if (ftruncate(fd, (off_t)bytes) != 0) {
+            close(fd);
+            free(corpus);
+            free(hold);
+            printf("{\"ok\":false,\"error\":\"cannot size region\"}\n");
+            return 1;
+        }
+        base = mmap(NULL, (size_t)bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (base == MAP_FAILED) {
+            close(fd);
+            free(corpus);
+            free(hold);
+            printf("{\"ok\":false,\"error\":\"cannot map region\"}\n");
+            return 1;
+        }
+        px = sm_predict_attach(base, (size_t)bytes);
+    }
+    if (!px) {
+        close(fd);
+        free(corpus);
+        free(hold);
+        printf("{\"ok\":false,\"error\":\"attach\"}\n");
+        return 1;
+    }
+    before = sm_predict_eval(px, hold);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (r = 0; r < epochs; r++) {
+        size_t pos = 0;
+        while (pos < len) {
+            char *nl = strchr(corpus + pos, '\n');
+            size_t end = nl ? (size_t)(nl - corpus) : len;
+            size_t llen = end - pos;
+            if (llen < sizeof(sample) - 1) {
+                memcpy(sample, corpus + pos, llen);
+                sample[llen] = '\0';
+                sm_predict_learn(px, sample);
+            }
+            pos = end + 1;
+        }
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    secs = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+    after = sm_predict_eval(px, hold);
+    acc = sm_predict_eval_acc(px, hold);
+    for (i = 0; i < 3; i++) {
+        static const char *const prompts[] = {"the", "a system", "def"};
+        size_t n;
+        out[0] = '\0';
+        n = sm_predict_say(px, prompts[i], "", out, sizeof(out), 2, 0.85f);
+        samples[i] = n ? strdup(out) : NULL;
+    }
+    sm_predict_stats(px, stats, sizeof(stats));
+    {
+        static char jbuf[16384];
+        sm_buf jb;
+        sm_buf_init(&jb, jbuf, sizeof(jbuf));
+        sm_buf_printf(&jb,
+                      "{\"ok\":true,\"file\":\"%s\",\"epochs\":%d,\"train_bytes\":%llu,"
+                      "\"holdout_bytes\":%llu,\"secs\":%.3f,\"loss_before\":%.4f,"
+                      "\"loss_after\":%.4f,\"top1\":%.3f,\"rss_kb\":%ld,"
+                      "\"model\":%s,\"samples\":[",
+                      file, epochs, (unsigned long long)train_len,
+                      (unsigned long long)hold_len, secs, before, after, acc,
+                      rss_kb("VmRSS:"), stats);
+        for (i = 0; i < 3; i++) {
+            if (i) sm_buf_puts(&jb, ",");
+            json_escape(&jb, samples[i] ? samples[i] : "");
+            free(samples[i]);
+        }
+        sm_buf_puts(&jb, "]}");
+        printf("%s\n", jb.buf);
+    }
+    sm_predict_detach(px);
+    munmap(base, (size_t)sm_predict_bytes(budget));
+    close(fd);
+    unlink(path);
+    free(corpus);
+    free(hold);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *state = "runtime/state/brain.mmap";
     uint64_t seed = 1;
     int do_serve = 0, do_self = 0, do_body = 0, do_bench = 0, do_cortexbench = 0;
-    int cortex_nights = 0;
+    int cortex_nights = 0, predict_epochs = 3;
+    const char *predict_file = NULL;
     uint64_t scale = 0;
     const char *cortex_path = NULL;
     uint64_t cortex_max = 10ull * 1000000000ull;
@@ -2096,6 +2296,10 @@ int main(int argc, char **argv) {
             scale = strtoull(argv[++i], NULL, 10);
         } else if (!strcmp(argv[i], "--cortex") && i + 1 < argc) {
             cortex_path = argv[++i];
+        } else if (!strcmp(argv[i], "--predictbench") && i + 1 < argc) {
+            predict_file = argv[++i];
+        } else if (!strcmp(argv[i], "--predict-epochs") && i + 1 < argc) {
+            predict_epochs = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--cortex-max") && i + 1 < argc) {
             cortex_max = strtoull(argv[++i], NULL, 10);
         } else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
@@ -2106,6 +2310,7 @@ int main(int argc, char **argv) {
     if (do_self) return selftest();
     if (do_bench) return bench(do_bench, scale);
     if (do_cortexbench) return cortexbench(do_cortexbench, cortex_max, cortex_nights);
+    if (predict_file) return predictbench(predict_file, predict_epochs, cortex_max);
 
     if (sm_brain_open(&b, state, seed, 1) != 0) {
         fprintf(stderr, "seedmind-core: cannot open state '%s': %s\n", state, strerror(errno));

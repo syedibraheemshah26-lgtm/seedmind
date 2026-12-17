@@ -6,6 +6,7 @@
 #define _DEFAULT_SOURCE
 #endif
 #include "seed_cortex.h"
+#include "seed_predict.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -126,6 +127,11 @@ typedef struct {
     uint64_t merged;             /* stagnant anchors folded into a neighbour */
     uint64_t pruned_roots;       /* anchors dropped once they were empty */
     uint64_t reshapes;           /* nights that changed the topology */
+    /* The predictive core's region, laid out once between the first node
+     * region and the ones that follow it. Appended for the same reason: an
+     * older file reads zeros here and is given a region on its next open. */
+    uint64_t predict_off;
+    uint64_t predict_len;
 } sm_cx_header;
 
 struct sm_cortex {
@@ -141,6 +147,7 @@ struct sm_cortex {
     sm_dormant_node *dormant;
     sm_cx_node *nodes;
     uint64_t node_cap;
+    sm_predict *predict;
     void *old_base;
     size_t old_len;
     char path[512];
@@ -248,6 +255,14 @@ static void cx_bind(sm_cortex *cx) {
     cx->dormant = (sm_dormant_node *)((char *)cx->base + CX_DORMANT_OFF(cx->h));
     cx->nodes = (sm_cx_node *)((char *)cx->base + cx->h->node_off);
     cx->node_cap = cx->h->node_cap;
+    if (cx->predict) {
+        sm_predict_detach(cx->predict);
+        cx->predict = NULL;
+    }
+    if (cx->h->predict_off && cx->h->predict_len &&
+        cx->h->predict_off + cx->h->predict_len <= cx->map_len)
+        cx->predict = sm_predict_attach((char *)cx->base + cx->h->predict_off,
+                                        (size_t)cx->h->predict_len);
 }
 
 /* Size the index from the budget: one cluster per 128 KB granted, between
@@ -269,6 +284,12 @@ static void cx_layout(sm_cx_header *h, uint64_t max_bytes) {
         h->node_cap = cap;
         h->node_span = cap * sizeof(sm_cx_node);
     }
+    /* The predictive core sits between the first node region and every later
+     * one, so its address never moves as the organ grows. It is sparse until
+     * learned into: a 10 GB cortex pays for the pages it uses, not the grant. */
+    h->predict_off = (h->node_off + h->node_span + 4095ull) & ~4095ull;
+    h->predict_len = sm_predict_bytes(max_bytes);
+    h->node_span = (h->predict_off - h->node_off) + h->predict_len;
 }
 
 /* The smallest map that carries the index and a working node table. The
@@ -279,7 +300,7 @@ static uint64_t cx_initial_bytes(uint64_t max_bytes) {
     uint64_t want;
     memset(&probe, 0, sizeof(probe));
     cx_layout(&probe, max_bytes);
-    want = probe.node_off + probe.node_cap * sizeof(sm_cx_node) + (4ull << 20);
+    want = probe.node_off + probe.node_span + (4ull << 20);
     if (want < SM_CX_MIN_BYTES) want = SM_CX_MIN_BYTES;
     if (want > max_bytes) want = max_bytes;
     return want;
@@ -518,9 +539,31 @@ sm_cortex *sm_cortex_open(const char *path, uint64_t seed, uint64_t max_bytes, i
     } else {
         uint64_t need;
         cx->h->max_bytes = max_bytes;
+        /* A file written before the predictive core existed gets its region
+         * now, between the first node region and the ones that follow it. */
+        if ((!cx->h->predict_off || !cx->h->predict_len) && cx->h->node_off) {
+            uint64_t off = (cx->h->node_off + cx->h->node_span + 4095ull) & ~4095ull;
+            uint64_t len = sm_predict_bytes(max_bytes);
+            if (off + len <= max_bytes) {
+                cx->h->predict_off = off;
+                cx->h->predict_len = len;
+                cx->h->node_span = (off - cx->h->node_off) + len;
+                if (off + len > (uint64_t)st.st_size) {
+                    uint64_t want2 = off + len + (1ull << 20);
+                    if (want2 > max_bytes) want2 = off + len;
+                    if (ftruncate(cx->fd, (off_t)want2) == 0 && cx_map(cx, want2) == 0)
+                        cx_bind(cx);
+                } else {
+                    cx_bind(cx);
+                }
+            }
+        }
         /* A file written by a build that reserved the whole grant is trimmed
-         * back to the region that actually holds its words. */
+         * back to the regions that actually hold its words and its model. */
         need = cx->h->node_off + cx->h->node_cap * sizeof(sm_cx_node);
+        if (cx->h->predict_off &&
+            need < cx->h->predict_off + cx->h->predict_len)
+            need = cx->h->predict_off + cx->h->predict_len;
         if (need > CX_HEADER_BYTES && need < (uint64_t)st.st_size) {
             if (ftruncate(cx->fd, (off_t)need) == 0 && cx_map(cx, need) == 0)
                 cx_bind(cx);
@@ -533,6 +576,10 @@ sm_cortex *sm_cortex_open(const char *path, uint64_t seed, uint64_t max_bytes, i
 
 void sm_cortex_close(sm_cortex *cx) {
     if (!cx) return;
+    if (cx->predict) {
+        sm_predict_detach(cx->predict);
+        cx->predict = NULL;
+    }
     if (cx->base) {
         msync(cx->base, cx->map_len, MS_SYNC);
         munmap(cx->base, cx->map_len);
@@ -660,6 +707,9 @@ static int cx_grow_nodes(sm_cortex *cx) {
     sm_cx_node *old_nodes = cx->nodes;
 
     new_off = (old_off + old_cap * sizeof(sm_cx_node) + 4095ull) & ~4095ull;
+    if (cx->h->predict_off && new_off <= cx->h->predict_off &&
+        new_off + new_cap * sizeof(sm_cx_node) > cx->h->predict_off)
+        new_off = (cx->h->predict_off + cx->h->predict_len + 4095ull) & ~4095ull;
     if (new_off + new_cap * sizeof(sm_cx_node) > cx->max_bytes) {
         uint64_t room = cx->max_bytes > new_off ? cx->max_bytes - new_off : 0;
         new_cap = room / sizeof(sm_cx_node);
@@ -806,6 +856,10 @@ int sm_cortex_learn(sm_cortex *cx, const char *text, const int *ids, int n) {
             if (r > 0) fresh++;
         }
     }
+    /* The same passage trains the predictive core: the next-token error at
+     * every word moves the vectors it came from, so language sharpens on
+     * every sentence the organ files. */
+    if (cx->predict) sm_predict_learn(cx->predict, text);
     cx->h->learned += learned;
     cx->h->tick++;
     if (learned) {
@@ -1225,6 +1279,30 @@ static uint64_t cx_disk_bytes(const sm_cortex *cx) {
     return (uint64_t)st.st_blocks * 512ull;
 }
 
+/* ---- the predictive core's public face ---------------------------------- */
+int sm_cortex_predict_ready(const sm_cortex *cx) {
+    return cx && cx->predict && sm_predict_ready(cx->predict);
+}
+
+double sm_cortex_predict_loss(const sm_cortex *cx) {
+    return cx && cx->predict ? sm_predict_loss(cx->predict) : 0.0;
+}
+
+size_t sm_cortex_predict_say(sm_cortex *cx, const char *prompt, const char *bias, char *out,
+                             size_t cap, int sentences, float temperature) {
+    if (!cx || !cx->predict) return 0;
+    return sm_predict_say(cx->predict, prompt, bias, out, cap, sentences, temperature);
+}
+
+float sm_cortex_predict_confidence(sm_cortex *cx, const char *prompt) {
+    if (!cx || !cx->predict) return 0.0f;
+    return sm_predict_confidence(cx->predict, prompt);
+}
+
+void sm_cortex_predict_stats(const sm_cortex *cx, char *out, size_t cap) {
+    sm_predict_stats(cx ? cx->predict : NULL, out, cap);
+}
+
 void sm_cortex_stats(const sm_cortex *cx, const sm_brain *b, char *out, size_t cap) {
     sm_cx_trunk roots[SM_CX_MAX_TRUNKS];
     int per[CX_NTRUNKS];
@@ -1259,8 +1337,10 @@ void sm_cortex_stats(const sm_cortex *cx, const sm_brain *b, char *out, size_t c
                    (unsigned long long)cx->h->sleeps, cx->path, nr, branches,
                    (unsigned long long)cx->h->splits, cx->h->cluster_cap,
                    (unsigned long long)cx->h->node_cap,
-                   (unsigned long long)(cx->max_bytes > cx->h->node_off
-                                            ? (cx->max_bytes - cx->h->node_off) /
+                   (unsigned long long)(cx->max_bytes >
+                                                cx->h->node_off + cx->h->predict_len
+                                            ? (cx->max_bytes - cx->h->node_off -
+                                               cx->h->predict_len) /
                                                   sizeof(sm_cx_node)
                                             : 0),
                    cx_split_at(cx), (unsigned long long)cx->h->spawned,
@@ -1286,7 +1366,11 @@ void sm_cortex_stats(const sm_cortex *cx, const sm_brain *b, char *out, size_t c
         if (n < 0) break;
         off += n;
     }
-    if (off > 0 && (size_t)off < cap) snprintf(out + off, cap - (size_t)off, "]}");
+    if (off > 0 && (size_t)off < cap) {
+        char px[256];
+        sm_predict_stats(cx->predict, px, sizeof(px));
+        snprintf(out + off, cap - (size_t)off, "],\"predict\":%s}", px);
+    }
 }
 
 /* ------------------------------------------------------------ basal ganglia

@@ -26,6 +26,7 @@ def _purpose(kind: str) -> str:
         "compressor": "compress its own notes so more of them fit in memory",
         "checker": "check whether a logical statement holds for every case",
         "linker": "link concepts that keep appearing in different domains",
+        "predictor": "predict what comes next where its own error stays high",
     }[kind]
 
 
@@ -330,12 +331,67 @@ if __name__ == "__main__":
     print(self_test())
 '''
 
+PREDICTOR = '''
+"""Organ: a small next-token predictor.
+
+Written by the seed during a night, because in some domains its own
+prediction error stayed high and it wanted a second opinion about what
+comes next.
+"""
+
+
+def train(pairs):
+    table = {}
+    for ctx, nxt in pairs:
+        row = table.setdefault(ctx, {})
+        row[nxt] = row.get(nxt, 0) + 1
+    return table
+
+
+def predict(table, ctx):
+    row = table.get(ctx) or {}
+    if not row:
+        return None
+    return max(row, key=row.get)
+
+
+def entropy(table, ctx):
+    row = table.get(ctx) or {}
+    total = sum(row.values())
+    if not total:
+        return 0.0
+    out = 0.0
+    for count in row.values():
+        p = count / total
+        out -= p * (p and __import__("math").log(p))
+    return out
+
+
+def run(pairs):
+    table = train(pairs)
+    return {"contexts": len(table), "predict": predict(table, pairs[-1][0]) if pairs else None}
+
+
+def self_test():
+    table = train([("a b", "c"), ("a b", "c"), ("a b", "d")])
+    assert predict(table, "a b") == "c"
+    assert predict(table, "zz") is None
+    assert entropy(table, "a b") > 0
+    assert run([("x", "y")])["predict"] == "y"
+    return "OK"
+
+
+if __name__ == "__main__":
+    print(self_test())
+'''
+
 SOURCES = {
     "parser": PARSER,
     "solver": SOLVER,
     "compressor": COMPRESSOR,
     "checker": CHECKER,
     "linker": LINKER,
+    "predictor": PREDICTOR,
 }
 KINDS = tuple(SOURCES)
 
@@ -380,6 +436,14 @@ def bottleneck(seed, st: dict, stats: dict):
         scores["checker"] = 1.0 + min(2.0, rules / 60.0)
     if "linker" not in have and trunks > 7 and lex > 60:
         scores["linker"] = 1.0 + min(2.0, trunks / 20.0)
+    # The predictive core reports its own error. A domain the seed reads a lot
+    # but still cannot predict is exactly where a second opinion is worth
+    # writing, so the loss it measures is the score.
+    px = cx.get("predict") or {}
+    loss = float(px.get("loss") or 0.0)
+    if ("predictor" not in have and px.get("on") and int(px.get("tokens") or 0) > 2000
+            and loss > 6.0):
+        scores["predictor"] = 1.0 + min(2.0, (loss - 6.0) / 2.0)
     if "parser" not in have and docs > 40 and queued > 0:
         scores["parser"] = max(scores.get("parser", 0.0), 1.5)
     if not scores:

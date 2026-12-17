@@ -518,6 +518,42 @@ moves `cortex.mmap` to another drive (the file is moved, not copied) so the
 cortex can grow on the disk with room. `POST /api/seeds/<id>/cortexcap` takes
 `{max_bytes, dir?}`.
 
+### The predictive core
+
+Slot-stitching is not language. Inside the same `cortex.mmap` lives a second,
+smaller structure — the predictive core (`core/seed_predict.c`) — that learns
+what comes next from every passage the seed reads, in any mode: nurture, chat,
+web study, the background stream. It has three parts:
+
+* **A distributed embedding.** Every word owns a 32-float vector in the map and
+  a projection matrix maps the last three word vectors onto the next one. The
+  error is corrected online, so words that appear in the same places drift
+  towards each other — the seed generalises to contexts it has never seen.
+* **A sparse n-gram table.** Hashed contexts of one, two and three words keep
+  their eight likeliest continuations with counts. Absolute discounting hands
+  the unseen mass to the order below, so a rare trigram falls back to its
+  bigram, its word, and finally the vocabulary instead of collapsing to zero.
+* **A decoder.** `sm_predict_say()` samples a continuation with a temperature,
+  biases it towards what the cortex just retrieved, refuses to open on
+  punctuation, penalises words it has just said and refuses to answer in fewer
+  than four words. From `fluent` age a second sentence is seeded with a
+  question word, so the question it asks back is a prediction and not a
+  template.
+
+The loss it reports is a real cross-entropy: the training curve is an EMA of
+`-log p(next word)` and the benchmark measures a **held-out** slice it never
+learned from. `./bin/seedmind-core --predictbench corpus.txt --predict-epochs 6`
+prints both, plus top-1 accuracy and three samples. On a 289 KB Wikipedia
+sample the untrained model scores **20.7 nats** and after six passes **9.2**;
+on structured text (a few thousand repeated frames) it goes **20.7 → 2.0** with
+top-1 accuracy around 65%. The state of the model (`tokens`, `vocab`,
+`contexts`, `loss`, `ready`) is part of `/api/seeds/<id>/state` under
+`cortex.predict`.
+
+Every reply says where it came from: `"source": "predict"` when the decoder
+spoke, `"compose"` when the lexicon composer did. The composer is the fallback
+for a seed that has not read enough yet, never a cage.
+
 ### Proprioception
 
 Every chat, greeting, invention and periodic tick pushes a `proprio` block into

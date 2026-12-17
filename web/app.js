@@ -1745,6 +1745,15 @@
         ? `${nights} night(s) reshaped · +${spawned} grown · ${merged} folded · ${pruned} pruned`
         : "no night has reshaped it yet";
     }
+    /* The predictive core: how well it guesses the next word, and how much
+     * it has read to get there. */
+    const px = c.predict || {};
+    const lossEl = $("#px-loss");
+    if (lossEl) lossEl.textContent = px.ready ? Number(px.loss || 0).toFixed(2) : "—";
+    const tokEl = $("#px-tokens");
+    if (tokEl) tokEl.textContent = fmt(px.tokens || 0);
+    const vocabEl = $("#px-vocab");
+    if (vocabEl) vocabEl.textContent = fmt(px.vocab || 0);
     renderAnchors(Array.isArray(c.trunk_map) ? c.trunk_map : []);
     $("#cx-disk").textContent = fmtBytes(c.disk_bytes || 0);
     $("#cx-learned").textContent = `${c.learned || 0} learned · ${c.pruned || 0} pruned · ${c.sleeps || 0} sleeps`;

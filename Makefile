@@ -7,7 +7,7 @@ OPENMP  ?= auto
 LDLIBS  := -lm
 PREFIX  ?= $(HOME)/.local
 
-SRC := core/seed_mentalese.c core/seed_brain.c core/seed_cortex.c core/seed_stream.c \
+SRC := core/seed_mentalese.c core/seed_brain.c core/seed_cortex.c core/seed_predict.c core/seed_stream.c \
        core/seed_audio.c core/seed_vision.c core/seed_scene.c core/main.c
 OBJ := $(SRC:.c=.o)
 BIN := bin/seedmind-core
@@ -33,7 +33,7 @@ $(BIN): $(OBJ)
 	@mkdir -p bin
 	$(CC) $(CFLAGS) -o $@ $(OBJ) $(LDLIBS)
 
-core/%.o: core/%.c core/seed_core.h core/seed_cortex.h
+core/%.o: core/%.c core/seed_core.h core/seed_cortex.h core/seed_predict.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 run: $(BIN)
@@ -51,6 +51,7 @@ test: $(BIN)
 	$(PYTHON) tests/test_persistence.py
 	$(PYTHON) tests/test_portability.py
 	$(PYTHON) tests/test_scale.py
+	$(PYTHON) tests/test_predict.py
 	$(PYTHON) tests/test_evolution.py
 
 selftest: $(BIN)

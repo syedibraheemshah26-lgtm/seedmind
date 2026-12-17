@@ -4138,11 +4138,75 @@ static void sm_speak_surface(sm_brain *b, char *s) {
     snprintf(s, SM_REPLY_CAP, "%s", out);
 }
 
+/* Speak through the predictive core: a continuation decoded from the live
+ * context, then a question the model asks back. Only used once the model has
+ * read enough to be worth listening to; the composer is the fallback, never a
+ * cage. Returns 1 when it produced a reply of its own. */
+static int sm_reply_source = 0; /* 1 when the last reply came from the core */
+
+int sm_last_reply_source(void) { return sm_reply_source; }
+
+static int sm_predictive_reply(sm_brain *b, const char *said, int age, char *out, size_t cap) {
+    sm_cortex *cx = (sm_cortex *)b->cortex;
+    char first[SM_REPLY_CAP / 2], second[SM_REPLY_CAP / 2];
+    static const char *const WH[] = {"why", "how", "what", "which"};
+    float conf;
+    size_t n1 = 0, n2 = 0;
+    uint32_t h = 0;
+    const char *p;
+    if (!cx || !sm_cortex_predict_ready(cx)) return 0;
+    if (age < SM_AGE_CHILD) return 0;
+    if (said && *said) {
+        conf = sm_cortex_predict_confidence(cx, said);
+        if (conf < 0.20f) return 0;
+    }
+    n1 = sm_cortex_predict_say(cx, said ? said : "", said ? said : "", first, sizeof(first), 1,
+                               0.80f);
+    if (!n1) return 0;
+    for (p = said ? said : ""; *p; p++) h = h * 31u + (unsigned char)*p;
+    if (age >= SM_AGE_CHILD) {
+        /* A child says more than one thing: the second sentence continues the
+         * first. From fluent on it is the model's own question - seeded with
+         * a question word and asked to finish the thought, so the '?' is a
+         * prediction and not a template. */
+        n2 = sm_cortex_predict_say(cx, age >= SM_AGE_FLUENT ? WH[h % 4] : first,
+                                   said ? said : "", second, sizeof(second), 1,
+                                   age >= SM_AGE_FLUENT ? 0.75f : 0.80f);
+        if (n2) {
+            size_t k = strlen(second);
+            while (k && second[k - 1] == '.') second[--k] = '\0';
+            if (k && second[k - 1] != '?') {
+                second[k++] = '?';
+                second[k] = '\0';
+            }
+        }
+    }
+    if (n2)
+        snprintf(out, cap, "%s %s", first, second);
+    else
+        snprintf(out, cap, "%s", first);
+    return out[0] ? 1 : 0;
+}
+
 static void sm_reply(sm_brain *b, const int *ids, int n, int accepted, float fe, float harmony,
                      int intent, const char *said, char *out, size_t cap) {
     char tmp[SM_REPLY_CAP];
     int salt, direct = sm_direct_question(said);
     tmp[0] = '\0';
+    if (sm_predictive_reply(b, said, sm_speech_age(b), tmp, sizeof(tmp))) {
+        sm_utf8_trim(tmp);
+        sm_dedupe_words(tmp);
+        sm_trim_tail(tmp);
+        sm_speak_surface(b, tmp);
+        if (tmp[0] && !sm_said_recently(b, tmp, 3) && !sm_echoes(tmp, said)) {
+            snprintf(out, cap, "%s", tmp);
+            sm_remember(b, out);
+            sm_reply_source = 1;
+            return;
+        }
+        tmp[0] = '\0';
+    }
+    sm_reply_source = 0;
     for (salt = 0; salt < 10; salt++) {
         sm_buf sb;
         sm_buf_init(&sb, tmp, sizeof(tmp));
@@ -4250,6 +4314,8 @@ int sm_perceive(sm_brain *b, const char *text, sm_result *out) {
         if (ids[i] > 0) b->focus[b->n_focus++] = (uint32_t)ids[i];
 
     sm_reply(b, ids, n, accepted, fe, harmony, intent, text, out->reply, sizeof(out->reply));
+    snprintf(out->reply_src, sizeof(out->reply_src), "%s",
+             sm_last_reply_source() ? "predict" : "compose");
 
     /* Use-dependent depth. Perception itself deepens sensory; a thought whose
      * free energy fell sharply was an insight and deepens that wedge; a reply
