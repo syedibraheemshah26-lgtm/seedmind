@@ -211,6 +211,27 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   so a feeling question also emits the mood concept (`wonder`, `quiet`, ...).
   The syntax test depends on it; do not remove that clause.
 
+### The room is a place that persists
+
+* `server/world_sim.py` keeps the room in `runtime/seeds/<id>/world.bin` beside
+  the brain: `"SMWD" | version | location | counts | n | record* | JSON deltas`.
+  `record = "<B11fI"` (kind, x, y, mass, hardness, roughness, temp, moisture,
+  charge, wear, growth, built, uses). Adding a `Thing` field means bumping
+  `WORLD_VERSION` and changing `_ROW`, `save()`, `load()` and `as_dict()`
+  together, or the pack will raise and the world will silently stop persisting.
+* Written **after every action, never on a timer**, atomically (tmp + replace),
+  about a kilobyte. A file this build cannot read is replaced, not fatal: the
+  seed wakes into a fresh room. A world that has never been written writes
+  itself at construction, so the room does not re-roll on every boot.
+* `deltas` are permanent changes only (`_delta()`), in the units they happened
+  in; `/state.world.sim` and the caregiver's `room=` line both read them.
+  `combine`/`split`/`observe` (actions 6/7/8) are the verbs that reshape things;
+  `observe` touches nothing physical and must stay that way.
+* Two brains never share a `cortex.mmap`: the dormant stratum lives in the
+  organ, so a shared map means one seed's archive is another's. Tests that
+  assert archive contents need their own directory and `setparams` past 50B
+  (the stratum does not exist in a womb seed).
+
 ## The resonant faculty field (seven anchors)
 
 * `core/seed_core.h` holds `sm_faculty_anchor` and `sm_anchor_field` inside
@@ -223,9 +244,22 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   (norm 0.1), drifts only at 2% per use, and `sm_anchor_couple` never lets a
   capture replace it. Integration is a wedge; identity is not.
 * Frequency comes from the wave itself (`sm_anchor_wave_omega`): phase travel
-  across the dimensions plus dimension coherence. Typical prose lands in the
-  0.5-1.1 band, so most captures go to agency/bond/expression; the outer wedges
-  are reached by patterns with more internal disagreement.
+  across the dimensions plus dimension coherence. The seven natural frequencies
+  split `SM_OMEGA_LO`..`SM_OMEGA_HI` into **seven equal slices**, and the wave's
+  winding names its slice (`sm_anchor_wedge_for`), so a synthesis wave cannot be
+  swallowed by a slow wedge merely because it sits nearer the centre.
+* Routing is `band 0.45 + angle 0.25 + distance 0.30`, multiplied by a **parity
+  fair share** `1/(1 + 0.85 * captured/mean)`. Without it the two slowest wedges
+  took nearly every wave and agency/insight/integration starved by geometry, not
+  by experience; with it a wedge at 2x its seventh is worth ~0.4 of a match and a
+  starved one ~2x. `tests/test_cognition.py` (9b) asserts every one of the seven
+  receives captures and that synthesis routes to integration - keep that true.
+* What the seed *does* with a faculty fires its other half, which is how the
+  tree's bridges earn their cortex side: a spoken turn of more than one clause
+  fires expression (heart + cortex), a causal rule named for the first time
+  fires insight's cortex, and a night coining a symbol for several concepts or
+  for a rule fires the integration canopy. Coining must route where the night
+  reports it, or `captured` and the dream disagree.
 * A wave is captured by **at most one** wedge (best resonance over the capture
   threshold). `sm_superpose` then biases the branch whose sweep matches that
   wedge, so the collapse lands in the faculty the thought belongs to.
@@ -234,6 +268,11 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   bond voice (bond), rest (grounding), replayed surprise and settled WM chains
   (insight). `sm_anchor_integrate` re-reads integration from the six below it.
   Do not add topic rules - every hook must be a measurement of what happened.
+* `sm_mature()` ties a night's compounding to what was actually absorbed
+  (`docs`, plus a vigour weight from vocabulary, named rules, episodes and
+  cortex nodes, floor 1.0, no cap). Growth must stay earned: a blank newborn
+  still grows at its old pace, and a mind that learned compounds faster
+  (`tests/test_cognition.py` 9c).
 * Foreground salience flows `world_room.foreground() -> app._salience() ->
   cmd="ingest" salience= -> field.pending_salience -> episode_salience[]`, and
   sleep replays the heaviest `(0.25 + 0.75*salience) * (0.5 + 0.5*surprise)`
@@ -647,6 +686,20 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   `SEEDMIND_TEST_MODE=1` so they never touch real seeds or wait for growth.
 * Forged organs and the cortex are per-seed files (`organs/`, `cortex.mmap`);
   they must be included in export and removed on delete.
+
+## The caregiver's live header
+
+* `server/parent.py` `Parent.telemetry(state, meta)` builds the five-line
+  `[LIVE]` header that leads every snapshot (~130 tokens): size, stage and
+  growth since the last turn; the cortex organ; all seven faculties as
+  `captured/coupling`; what the mind knows; the room and its last changes.
+  `snapshot()` must start with it, and `SNAPSHOT_CHARS` must fit both.
+* It is a read-out, not prose: numbers only, five lines, no sentences. Growth is
+  measured (`_last_params`/`_last_seen`), never estimated. Coupling is a bridge's
+  cortex side, a trunk tip's depth, or the canopy's coherence for integration.
+* It must degrade gracefully: a newborn has no cortex nodes and no captures, and
+  the header still has to name the stage (`STAGE_WORDS` from `meta["stage"]`) and
+  show the organ asleep rather than drop the line.
 
 ## The dashboard
 
