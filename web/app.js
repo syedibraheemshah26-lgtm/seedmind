@@ -727,7 +727,9 @@
     }
     const pool = t.pool || {};
     const answering = Number(pool.healthy || 0);
-    const total = Number(pool.endpoints || 0);
+    const total = Array.isArray(pool.endpoints)
+      ? pool.endpoints.length
+      : Number(pool.endpoints || 0);
     const note = $("#tutor-note");
     if (note) {
       note.textContent = !t.enabled
