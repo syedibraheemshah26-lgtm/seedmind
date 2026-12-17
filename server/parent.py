@@ -73,6 +73,9 @@ def estimate_tokens(text: str) -> int:
     return max(1, len(str(text or "")) // 4)
 
 
+STAGE_WORDS = ("womb", "childhood", "graduated")
+
+
 class Parent:
     """The caregiver's side: prompt, snapshot, one turn at a time."""
 
@@ -198,14 +201,18 @@ class Parent:
         else:
             growth = ""
         mood = str(st.get("mood") or meta.get("mood") or "quiet")
+        stage = str(st.get("stage_name") or meta.get("stage_name")
+                    or STAGE_WORDS[min(2, max(0, int(meta.get("stage", 0) or 0)))])
         lines = [
-            f"[LIVE] {name} params={self._size(params)} stage={st.get('stage_name', '?')}"
+            f"[LIVE] {name} params={self._size(params)} stage={stage}"
             f"{growth} mood={mood} energy={float(st.get('energy', 0) or 0):.2f}"
             f" cur={float(st.get('curiosity', 0) or 0):.2f}"
             f" fe={float(st.get('free_energy', 0) or 0):.2f}"
             f" sleep={float(st.get('sleep_pressure', 0) or 0):.2f}"
         ]
         cx = st.get("cortex") or {}
+        # Always reported, even before the organ wakes: "no cortex yet" is
+        # something a caregiver needs to know, not something to leave out.
         if cx:
             lines.append(
                 f"cortex: trunks=7 sub={int(cx.get('branches', 0) or 0)}"

@@ -296,6 +296,12 @@ def main() -> int:
               f"{parent_mod.estimate_tokens(live)} tokens")
         check("the header is structured, not one run-on line",
               3 <= live.count("\n") + 1 <= 8, f"{live.count(chr(10)) + 1} lines")
+        newborn = carer.telemetry({"params": 1_000_000, "cortex": {"awake": False}},
+                                  {"stage": 0})
+        check("a newborn's header still names its stage", "stage=womb" in newborn,
+              newborn[:60])
+        check("and shows the organ still asleep",
+              "awake=0" in newborn and "nodes=0" in newborn, newborn.splitlines()[-2:])
         grown = carer.telemetry({**state, "params": 61_000_000}, meta)
         check("a header can report growth since the last turn",
               " +" in grown or grown.startswith("[LIVE]"), grown.splitlines()[0][:60])
