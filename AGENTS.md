@@ -317,10 +317,12 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   domain clusters (code/language/social/world/self/abstract) learn nodes from
   perception and consolidate/prune on sleep. Cap the file with
   `sm_cortex_set_max`; never let it grow unbounded.
-* Organs (`server/organs.py`) are maturity-gated: locked below `X`, sandbox +
-  read-only workspace between `X` and `Z`, forging only at `Z`. Every run goes
-  through the Heart's `judge` command and a sandbox policy; forging writes a
-  script, runs its self-test, then registers it in `organs_manifest.json`.
+* Organs (`server/organs.py`) are not tiered: `tier_for()` returns `open` for
+  every seed, so forging works from the first breath and `z_params` survives
+  only so old `seed_meta.json` files still load (the Maturity lock Z control
+  was removed from the dashboard). Every run goes through the Heart's `judge`
+  command and a sandbox policy; forging writes a script, runs its self-test,
+  then registers it in `organs_manifest.json`.
 * `web_explorer` is the only external-scope organ. Its trust scope opens at the
   upper academy (`UPPER_ACADEMY = 5T`), *before* forging, because supervised
   study is the Academy's job: between 5T and graduation the server runs it
