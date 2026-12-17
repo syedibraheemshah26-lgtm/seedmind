@@ -713,7 +713,10 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   a trunk that has spread into many neighbourhoods (`CX_SPAWN_SUBTREE` words,
   `CX_SPAWN_BRANCHES` sub-clusters) hands its busiest neighbourhood its own
   top-level anchor, named from the words the seed actually filed there
-  (`cx_child_name`); an anchor that never earned a branch or a word is folded
+  (`cx_child_name`) — or from the domain whose vocabulary the wedge actually
+  speaks (`CX_DOMAIN_LEX`: dialogue, mathematics, algorithms, systems,
+  literature, meta-cognition; it must be ≥8 words and ≥1/6 of the wedge, or the
+  busiest word wins); an anchor that never earned a branch or a word is folded
   into its nearest neighbour in hyperbolic space, and an empty anchor whose
   strength has faded is released. The seven innate anchors are never dropped.
   Every reshape is counted in the header (`spawned`, `merged`, `pruned_roots`,
@@ -741,10 +744,22 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   needed. `sm_predict_attach()` is idempotent and is called from
   `sm_cortex_open`; `sm_cortex_learn` calls `sm_predict_learn` on every filed
   passage, so every mode (nurture, chat, study, stream) trains it.
-* Layout: header → word table (32-float vectors, counts, text) → bucket table
-  (open-addressed, 8 continuation slots each) → the 32x32 projection matrix.
-  The region is capped at 32 MB regardless of the cortex grant, so a 1 TB organ
-  still costs the predictor 32 MB, and untouched pages never enter RAM.
+* Layout: header → word table (`dim`-float vectors, counts, text) → bucket
+  table (open-addressed, 8 continuation slots each) → the `dim`x`dim`
+  projection matrix. `dim`/`window`/`order` come from `px_choose_layout`, which
+  scales with the region: **64-d / 8-token window / order 4** under 24 MB and
+  **128-d / 10-token window / order 4** from 24 MB up (the region is
+  `min(grant/8, 40 MB)`, so a 1 TB organ still costs the predictor 40 MB). A
+  live seed measured **67 MB RSS** after 300 Wikipedia passages; untouched
+  pages never enter RAM.
+* **Version 2 migrates version 1 in place** (`px_migrate_v1`). A v1 region
+  (32-d, order 3) is widened: words keep text/counts and their first 32 floats
+  (the new dimensions are zero), buckets are **rehashed** into the new table
+  (a bucket's slot is `key % bucket_cap`, so shifting by index loses them), the
+  network is copied into the top-left corner, and the header is written **last**
+  so a torn migration reads as a fresh model instead of a half-moved one. The
+  old header must be copied to a local first: it aliases the bytes being
+  rewritten. `--predictmigrate` exercises the whole path.
 * **Word ids are 1-based** (`0` means unknown). `px_word_id(px, text, len, 1)`
   is lookup-only and **must not write**: a half-made slot with a zero count
   would later be taken by another word and the id it handed out would silently
@@ -757,8 +772,18 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
 * `sm_predict_learn` probes each order **once** per token and shares the bucket
   between the loss and the count (`px_bucket_bump_at`); the gradient is the hot
   loop and the transposed error vector is computed once for all context tokens.
-  That is what keeps `--cortexbench` above the 20k passages/s floor in
-  `tests/test_scale.py`.
+  The projection is corrected on a **stride** (`px_grad_stride`: every 8th word
+  at 64-d, every 32nd at 128-d) — at 128-d an unstrided step costs ~40 µs and
+  drops `--cortexbench` under the 20k passages/s floor in
+  `tests/test_scale.py`. Because `updates` therefore counts corrections and
+  not tokens, readiness is `updates >= 250`, not `>= 4000`.
+* Attention weights use a running product (`PX_RECAY`) instead of one `exp`
+  per context word; ten exponentials per token was measurable.
+* `sm_predict_answer(px, question, facts, ...)` conditions the decode on the
+  question *and* on what the seed retrieved (`sm_predict_facts` in
+  `seed_brain.c`: focus glosses + strongest causal rule). The anchor rule
+  forces question/fact content words into the answer; the caller drops a
+  second sentence that repeats the first (`sm_reply_overlap` > 0.5).
 * The decoder (`sm_predict_say`) never opens on punctuation, strikes a
   boundary drawn before four words are said (and pushes it into the context so
   the same draw cannot repeat), penalises words it just said, and returns 0
@@ -766,7 +791,13 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   records `sm_last_reply_source()` → `"source":"predict"|"compose"`.
 * Measure with `--predictbench FILE [--predict-epochs N]`: it holds out every
   tenth line, reports the untrained and trained held-out loss, top-1 accuracy
-  and three samples. `tests/test_predict.py` is the regression suite.
+  and three samples. `tests/test_predict.py` is the regression suite (section 6
+  asks six questions and requires the answers to use the asked words; section 7
+  runs `--predictmigrate`).
+* A cortex written by the current build is unchanged across restarts; a v1
+  cortex opened by this build reports `migrated: true` once and keeps every
+  counter. Verified against a real v1 binary: 28 561 tokens / 590 passages /
+  4 836 words / 47 678 contexts survived exactly.
 
 ## Pausing when there is nothing to do
 

@@ -1754,6 +1754,11 @@
     if (tokEl) tokEl.textContent = fmt(px.tokens || 0);
     const vocabEl = $("#px-vocab");
     if (vocabEl) vocabEl.textContent = fmt(px.vocab || 0);
+    const shapeEl = $("#px-shape");
+    if (shapeEl) {
+      shapeEl.textContent = px.dim ? `${px.dim}-d · ${px.window} words` : "—";
+      shapeEl.title = px.order ? `backoff down to ${px.order}-word contexts` : "";
+    }
     renderAnchors(Array.isArray(c.trunk_map) ? c.trunk_map : []);
     $("#cx-disk").textContent = fmtBytes(c.disk_bytes || 0);
     $("#cx-learned").textContent = `${c.learned || 0} learned · ${c.pruned || 0} pruned · ${c.sleeps || 0} sleeps`;

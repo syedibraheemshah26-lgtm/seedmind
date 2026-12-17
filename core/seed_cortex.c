@@ -1038,13 +1038,44 @@ static double cx_dist2(const sm_point *a, const sm_point *b) {
 /* The word a wedge is really about: the most frequent of its own tokens. The
  * scan is a bounded window, so naming a new anchor never becomes a full-table
  * pass over a multi-GB organ. */
+/* The vocabularies a grown anchor can recognise itself in. A wedge is named
+ * after the domain whose words it actually holds, so the map says what a
+ * concept tree is about instead of what its busiest word happens to be. */
+static const struct {
+    const char *name;
+    const char *words[10];
+} CX_DOMAIN_LEX[] = {
+    {"dialogue", {"say", "said", "speak", "ask", "answer", "reply", "talk", "tell", "listen",
+                  "word"}},
+    {"mathematics", {"number", "sum", "proof", "theorem", "prime", "equation", "integral",
+                     "matrix", "vector", "zero"}},
+    {"algorithms", {"sort", "search", "tree", "graph", "hash", "queue", "stack", "complexity",
+                    "loop", "array"}},
+    {"systems", {"kernel", "memory", "process", "thread", "socket", "disk", "driver", "cpu",
+                 "cache", "buffer"}},
+    {"literature", {"story", "poem", "novel", "character", "narrative", "verse", "author",
+                    "book", "chapter", "prose"}},
+    {"meta-cognition", {"think", "belief", "reason", "doubt", "know", "learn", "mind", "idea",
+                        "question", "reflect"}},
+};
+#define CX_NDOMAIN_LEX ((int)(sizeof(CX_DOMAIN_LEX) / sizeof(CX_DOMAIN_LEX[0])))
+
+static int cx_domain_hit(const char *w) {
+    int d, k;
+    for (d = 0; d < CX_NDOMAIN_LEX; d++)
+        for (k = 0; k < 10; k++)
+            if (!strcmp(w, CX_DOMAIN_LEX[d].words[k])) return d;
+    return -1;
+}
+
 static void cx_child_name(const sm_cortex *cx, uint32_t slot, char *out, size_t cap) {
     struct {
         char w[24];
         int n;
     } top[6];
-    uint64_t start, i, seen = 0;
+    uint64_t start, i, seen = 0, sampled = 0;
     int k, best = -1;
+    int dom[CX_NDOMAIN_LEX] = {0};
     memset(top, 0, sizeof(top));
     if (cx->node_cap == 0) {
         snprintf(out, cap, "trunk%u", slot);
@@ -1055,6 +1086,11 @@ static void cx_child_name(const sm_cortex *cx, uint32_t slot, char *out, size_t 
         const sm_cx_node *n = &cx->nodes[(start + i) % cx->node_cap];
         if (!n->used || n->cluster != slot || n->lex != 0) continue;
         if (strlen(n->text) < 4 || !strncmp(n->text, "lex:", 4)) continue;
+        sampled++;
+        {
+            int d = cx_domain_hit(n->text);
+            if (d >= 0) dom[d]++;
+        }
         for (k = 0; k < 6; k++) {
             if (top[k].n && !strcmp(top[k].w, n->text)) {
                 top[k].n++;
@@ -1069,6 +1105,22 @@ static void cx_child_name(const sm_cortex *cx, uint32_t slot, char *out, size_t 
     }
     for (k = 0; k < 6; k++)
         if (top[k].n && (best < 0 || top[k].n > top[best].n)) best = k;
+    /* A wedge that speaks one domain's vocabulary is named for that domain:
+     * a concept tree of algorithms should not be called after whichever word
+     * happened to be filed most often in it. The domain must be a real share
+     * of the wedge, not three lucky words. */
+    {
+        int d, bestd = -1;
+        for (d = 0; d < CX_NDOMAIN_LEX; d++) {
+            if (dom[d] < 8) continue;
+            if (sampled >= 16 && (uint64_t)dom[d] * 6 < sampled) continue;
+            if (bestd < 0 || dom[d] > dom[bestd]) bestd = d;
+        }
+        if (bestd >= 0) {
+            snprintf(out, cap, "%s", CX_DOMAIN_LEX[bestd].name);
+            return;
+        }
+    }
     if (best < 0) {
         snprintf(out, cap, "trunk%u", slot);
         return;
@@ -1292,6 +1344,12 @@ size_t sm_cortex_predict_say(sm_cortex *cx, const char *prompt, const char *bias
                              size_t cap, int sentences, float temperature) {
     if (!cx || !cx->predict) return 0;
     return sm_predict_say(cx->predict, prompt, bias, out, cap, sentences, temperature);
+}
+
+size_t sm_cortex_predict_answer(sm_cortex *cx, const char *question, const char *facts,
+                                char *out, size_t cap, int sentences, float temperature) {
+    if (!cx || !cx->predict) return 0;
+    return sm_predict_answer(cx->predict, question, facts, out, cap, sentences, temperature);
 }
 
 float sm_cortex_predict_confidence(sm_cortex *cx, const char *prompt) {

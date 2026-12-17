@@ -128,6 +128,12 @@ def engine_tests(corpus: Path) -> None:
     check("the model trains on the text", six["model"]["tokens"] > 10000,
           f"{six['model']['tokens']} tokens")
     check("it is ready to speak", six["model"]["ready"] is True)
+    check("it reads a wider window than three words", six["model"]["window"] >= 8,
+          f"{six['model']['window']} tokens")
+    check("its embeddings are wider than 32 numbers", six["model"]["dim"] >= 64,
+          f"{six['model']['dim']}-d")
+    check("it knows how far back its contexts reach", six["model"]["order"] >= 4,
+          f"order {six['model']['order']}")
     check("an untrained model is honestly clueless", six["loss_before"] > 5.0,
           f"{six['loss_before']:.2f} nats")
     check("held-out loss falls with training",
@@ -256,6 +262,105 @@ def organ_tests() -> None:
     check("a low error asks for no such organ", kind2 != "predictor", str(kind2))
 
 
+TOPICS = {
+    "memory": ["memory is the faculty that stores what the system learned",
+               "memory is a bounded region the process reads and writes",
+               "a memory is a shared structure that holds the last request",
+               "the memory keeps the queue small and the lookup cheap"],
+    "cache": ["a cache is a small fast structure that holds recent results",
+              "the cache stores the answer so the next request is cheap",
+              "a cache is a bounded map from a key to a value",
+              "the cache evicts the oldest entry when it is full"],
+    "language model": ["a language model is a system that predicts the next word",
+                       "a language model is trained on text and learns its statistics",
+                       "the language model scores every word against its context",
+                       "a language model is a probability distribution over words"],
+    "creativity": ["creativity is the ability to make something new from what is known",
+                   "creativity needs curiosity and a willingness to fail",
+                   "the creativity of the seed grows from play and experiment",
+                   "creativity is a habit of trying what has not been tried"],
+    "kernel": ["the kernel is the part of the system that owns the hardware",
+               "the kernel schedules the process and maps the memory",
+               "a kernel is a small trusted core the rest depends on",
+               "the kernel locks the queue before it reads the head"],
+}
+
+
+def topical_corpus(path: Path) -> None:
+    lines = []
+    for i in range(700):
+        for topic, frames in TOPICS.items():
+            f = frames[i % len(frames)]
+            lines.append(f"{f}.")
+            lines.append(f"in the {topic} case the system {('reads', 'writes', 'checks')[i % 3]} "
+                         f"the {('queue', 'buffer', 'index')[i % 3]} before it answers.")
+    path.write_text("\n".join(lines) + "\n")
+
+
+def relevance_tests(corpus: Path, tmp: Path) -> None:
+    print("\n\033[1m6. it answers what it was asked\033[0m")
+    state = tmp / "rel" / "brain.mmap"
+    cortex = tmp / "rel" / "cortex.mmap"
+    state.parent.mkdir(parents=True, exist_ok=True)
+    lines = [json.dumps({"cmd": "setparams", "params": 3e12})]
+    for ln in corpus.read_text().splitlines()[:1500]:
+        lines.append(json.dumps({"cmd": "nurture", "text": ln}))
+    questions = ["what is a language model?", "why does memory matter?",
+                 "how does a cache work?", "tell me about creativity",
+                 "what does the kernel do?", "what is a cache?"]
+    for q in questions:
+        lines.append(json.dumps({"cmd": "predict_say", "prompt": q, "bias": "",
+                                 "sentences": 1, "answer": 1}))
+    lines.append(json.dumps({"cmd": "quit"}))
+    out = subprocess.run(
+        [str(CORE), "--state", str(state), "--cortex", str(cortex),
+         "--cortex-max", "1000000000", "--serve"],
+        input="\n".join(lines) + "\n", capture_output=True, text=True, timeout=600,
+    )
+    answers = []
+    for ln in out.stdout.splitlines():
+        if not ln.startswith("{"):
+            continue
+        try:
+            d = json.loads(ln)
+        except Exception:
+            continue
+        if "text" in d:
+            answers.append(d["text"])
+    check("the seed answers every question it is asked", len(answers) == len(questions),
+          f"{len(answers)} answers")
+    stops = {"what", "why", "how", "does", "the", "about", "tell", "me", "is", "a", "an", "of"}
+    on_topic = 0
+    for q, a in zip(questions, answers):
+        keys = {w.strip("?.,") for w in q.lower().split() if w.strip("?.,") not in stops}
+        got = a.lower()
+        if any(k and k in got for k in keys):
+            on_topic += 1
+    check("an answer uses the words it was asked with", on_topic >= len(questions) * 0.6,
+          f"{on_topic}/{len(questions)} on topic")
+    check("its answers read as sentences",
+          all(len(a.split()) >= 4 and a.strip().endswith((".", "?", "!")) for a in answers),
+          (answers[0] if answers else "")[:70])
+
+
+def migration_tests() -> None:
+    print("\n\033[1m7. an older cortex is carried forward, not thrown away\033[0m")
+    out = subprocess.run([str(CORE), "--predictmigrate"], capture_output=True, text=True,
+                         timeout=300)
+    line = [ln for ln in out.stdout.splitlines() if ln.startswith("{")]
+    check("the migration self-test runs", bool(line), out.stderr[:120])
+    if not line:
+        return
+    d = json.loads(line[-1])
+    check("the model recognises the old layout", d.get("migrated") is True)
+    check("it widens rather than resets", d.get("dim", 0) >= 64, f"{d.get('dim')}-d")
+    check("it remembers how much it read", d.get("tokens") == 4321, str(d.get("tokens")))
+    check("it keeps its words", d.get("words") == 40, str(d.get("words")))
+    check("it keeps its context buckets", d.get("buckets") == 1, str(d.get("buckets")))
+    check("the words still read the same", d.get("first_word") == "w0", str(d.get("first_word")))
+    check("the migration reports success", d.get("ok") is True)
+
+
 def main() -> int:
     if not CORE.exists():
         print(f"missing {CORE}; run make first")
@@ -267,6 +372,10 @@ def main() -> int:
     sample_corpus(corpus)
     try:
         engine_tests(corpus)
+        top = RUNTIME / "topical.txt"
+        topical_corpus(top)
+        relevance_tests(top, RUNTIME)
+        migration_tests()
         persistence_tests(corpus, tmp)
         server_tests(corpus)
         organ_tests()

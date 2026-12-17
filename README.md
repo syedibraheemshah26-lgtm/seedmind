@@ -501,7 +501,10 @@ consolidates them, merges near-duplicates and prunes low-salience nodes.
 **The map is self-evolving.** After every night the organ reshapes its own
 topology: a trunk that has spread into many neighbourhoods hands its busiest
 one a top-level anchor of its own, named from the words the seed actually filed
-there; an anchor that never earned a word is folded into its nearest neighbour
+there — or, when the wedge speaks one domain's vocabulary (dialogue,
+mathematics, algorithms, systems, literature, meta-cognition), named for that
+domain instead of for its busiest word; an anchor that never earned a word is
+folded into its nearest neighbour
 in the Poincaré ball; an empty anchor whose strength has faded is released. The
 seven innate anchors are never dropped, and the split threshold is a curve
 (256 words in an empty organ, ~48 in a million-node one), so a young cortex
@@ -525,30 +528,56 @@ smaller structure — the predictive core (`core/seed_predict.c`) — that learn
 what comes next from every passage the seed reads, in any mode: nurture, chat,
 web study, the background stream. It has three parts:
 
-* **A distributed embedding.** Every word owns a 32-float vector in the map and
-  a projection matrix maps the last three word vectors onto the next one. The
-  error is corrected online, so words that appear in the same places drift
-  towards each other — the seed generalises to contexts it has never seen.
-* **A sparse n-gram table.** Hashed contexts of one, two and three words keep
-  their eight likeliest continuations with counts. Absolute discounting hands
-  the unseen mass to the order below, so a rare trigram falls back to its
-  bigram, its word, and finally the vocabulary instead of collapsing to zero.
+* **A distributed embedding.** Every word owns a vector in the map and a
+  projection matrix maps the last ten word vectors onto the next one. The
+  width is chosen from the workspace the seed was granted: **64 numbers** on
+  the smallest maps (a cortex grant under ~192 MB), **128** once the region can
+  hold a few hundred thousand contexts (both are set at layout time and
+  reported as `cortex.predict.dim`). The error is corrected
+  online, so words that appear in the same places drift towards each other —
+  the seed generalises to contexts it has never seen. Each context word is
+  weighted by attention: recency times cosine similarity to the word being
+  predicted, normalised to sum to one.
+* **A sparse n-gram table.** Hashed contexts of one to four words keep their
+  eight likeliest continuations with counts. Absolute discounting hands the
+  unseen mass to the order below, so a rare four-gram falls back to its
+  trigram, its bigram, its word, and finally the vocabulary instead of
+  collapsing to zero.
 * **A decoder.** `sm_predict_say()` samples a continuation with a temperature,
   biases it towards what the cortex just retrieved, refuses to open on
   punctuation, penalises words it has just said and refuses to answer in fewer
   than four words. From `fluent` age a second sentence is seeded with a
   question word, so the question it asks back is a prediction and not a
   template.
+* **Question-conditioned decoding.** `sm_predict_answer()` takes the question
+  *and* the facts the seed retrieved about it (the concepts in focus, the
+  strongest causal rule among them) and conditions the decode on both: the
+  question's content words are boosted in the first few positions, the
+  retrieved facts in the middle, and every content word the question was about
+  must appear in the answer before it may end. An answer therefore talks about
+  what it was asked, not about whatever the seed read last.
+
+The model is learned, not sized to a machine: the gradient is corrected on a
+stride (every 8th word at 64-d, every 32nd at 128-d) so a weak laptop can still
+read a few hundred thousand sentences a minute while the counts themselves are
+updated on every word.
+
+A cortex written by an older build is carried forward, not thrown away: the
+first time a v1 region is opened it is **migrated in place** — words keep their
+text, counts and the first 32 dimensions of their vectors, context buckets are
+rehashed into the wider table, and the counters survive — and
+`cortex.predict.migrated` says so. `./bin/seedmind-core --predictmigrate`
+exercises exactly that path and reports what survived.
 
 The loss it reports is a real cross-entropy: the training curve is an EMA of
 `-log p(next word)` and the benchmark measures a **held-out** slice it never
 learned from. `./bin/seedmind-core --predictbench corpus.txt --predict-epochs 6`
 prints both, plus top-1 accuracy and three samples. On a 289 KB Wikipedia
-sample the untrained model scores **20.7 nats** and after six passes **9.2**;
+sample the untrained model scores **20.7 nats** and after six passes **9.9**;
 on structured text (a few thousand repeated frames) it goes **20.7 → 2.0** with
 top-1 accuracy around 65%. The state of the model (`tokens`, `vocab`,
-`contexts`, `loss`, `ready`) is part of `/api/seeds/<id>/state` under
-`cortex.predict`.
+`contexts`, `loss`, `ready`, `dim`, `window`, `order`, `migrated`) is part of
+`/api/seeds/<id>/state` under `cortex.predict`.
 
 Every reply says where it came from: `"source": "predict"` when the decoder
 spoke, `"compose"` when the lexicon composer did. The composer is the fallback

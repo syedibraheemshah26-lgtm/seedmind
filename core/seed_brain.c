@@ -1866,6 +1866,8 @@ static int sm_best_rule_avoid(const sm_brain *b, const int *concepts, int nc, ui
 /* The strongest rule that mentions the thought, or - when the strongest one
  * already opened a clause - the strongest one that has not. */
 static int sm_best_rule(const sm_brain *b, const int *concepts, int nc, uint32_t *cause,
+                        uint32_t *effect, uint32_t *support);
+static int sm_best_rule(const sm_brain *b, const int *concepts, int nc, uint32_t *cause,
                         uint32_t *effect, uint32_t *support) {
     if (sm_best_rule_avoid(b, concepts, nc, cause, effect, support, 1)) return 1;
     return sm_best_rule_avoid(b, concepts, nc, cause, effect, support, 0);
@@ -4146,6 +4148,54 @@ static int sm_reply_source = 0; /* 1 when the last reply came from the core */
 
 int sm_last_reply_source(void) { return sm_reply_source; }
 
+/* What the seed has actually retrieved about the thought it is answering:
+ * the concepts in focus, the strongest causal rule among them, and the value
+ * basin the thought landed nearest. The decoder is conditioned on these, so
+ * an answer draws on what the seed knows instead of on whatever it read
+ * last. */
+static void sm_predict_facts(const sm_brain *b, const char *said, char *out, size_t cap) {
+    sm_buf sb;
+    int i, nc = 0;
+    int concepts[8];
+    uint32_t cause = 0, effect = 0, support = 0;
+    sm_buf_init(&sb, out, cap);
+    for (i = 0; i < (int)b->n_focus && i < 8; i++) {
+        uint32_t id = b->focus[i];
+        if (!id || id >= b->meta.lex_count) continue;
+        if (!b->lex[id].gloss[0]) continue;
+        sm_buf_puts(&sb, b->lex[id].gloss);
+        sm_buf_putc(&sb, ' ');
+        concepts[nc++] = (int)id;
+    }
+    if (nc > 0 && b->meta.rule_count &&
+        sm_best_rule(b, concepts, nc, &cause, &effect, &support)) {
+        if (cause && cause < b->meta.lex_count) sm_buf_puts(&sb, b->lex[cause].gloss);
+        sm_buf_puts(&sb, " leads to ");
+        if (effect && effect < b->meta.lex_count) sm_buf_puts(&sb, b->lex[effect].gloss);
+    }
+    (void)said;
+    sm_utf8_trim(out);
+}
+
+/* How much of `b` is already in `a`, counted over the words long enough to
+ * carry meaning. A second sentence that says what the first one said is not
+ * a second thought. */
+static float sm_reply_overlap(const char *a, const char *b) {
+    char wa[96][32], wb[96][32];
+    int na = sm_tokenize(a, wa, 96), nb = sm_tokenize(b, wb, 96);
+    int i, j, hits = 0, total = 0;
+    for (i = 0; i < nb; i++) {
+        if (strlen(wb[i]) < 3) continue;
+        total++;
+        for (j = 0; j < na; j++)
+            if (!strcmp(wb[i], wa[j])) {
+                hits++;
+                break;
+            }
+    }
+    return total ? (float)hits / (float)total : 1.0f;
+}
+
 static int sm_predictive_reply(sm_brain *b, const char *said, int age, char *out, size_t cap) {
     sm_cortex *cx = (sm_cortex *)b->cortex;
     char first[SM_REPLY_CAP / 2], second[SM_REPLY_CAP / 2];
@@ -4160,8 +4210,14 @@ static int sm_predictive_reply(sm_brain *b, const char *said, int age, char *out
         conf = sm_cortex_predict_confidence(cx, said);
         if (conf < 0.20f) return 0;
     }
-    n1 = sm_cortex_predict_say(cx, said ? said : "", said ? said : "", first, sizeof(first), 1,
-                               0.80f);
+    {
+        char facts[512];
+        sm_predict_facts(b, said, facts, sizeof(facts));
+        n1 = sm_cortex_predict_answer(cx, said ? said : "", facts, first, sizeof(first), 1, 0.80f);
+        if (!n1)
+            n1 = sm_cortex_predict_say(cx, said ? said : "", said ? said : "", first, sizeof(first),
+                                       1, 0.80f);
+    }
     if (!n1) return 0;
     for (p = said ? said : ""; *p; p++) h = h * 31u + (unsigned char)*p;
     if (age >= SM_AGE_CHILD) {
@@ -4169,18 +4225,29 @@ static int sm_predictive_reply(sm_brain *b, const char *said, int age, char *out
          * first. From fluent on it is the model's own question - seeded with
          * a question word and asked to finish the thought, so the '?' is a
          * prediction and not a template. */
-        n2 = sm_cortex_predict_say(cx, age >= SM_AGE_FLUENT ? WH[h % 4] : first,
-                                   said ? said : "", second, sizeof(second), 1,
-                                   age >= SM_AGE_FLUENT ? 0.75f : 0.80f);
-        if (n2) {
-            size_t k = strlen(second);
-            while (k && second[k - 1] == '.') second[--k] = '\0';
-            if (k && second[k - 1] != '?') {
-                second[k++] = '?';
-                second[k] = '\0';
+        int tries;
+        for (tries = 0; tries < 3; tries++) {
+            n2 = sm_cortex_predict_say(cx,
+                                       age >= SM_AGE_FLUENT ? WH[(h + (uint32_t)tries) % 4] : first,
+                                       said ? said : "", second, sizeof(second), 1,
+                                       age >= SM_AGE_FLUENT ? 0.75f : 0.80f);
+            if (!n2) break;
+            {
+                size_t k = strlen(second);
+                while (k && second[k - 1] == '.') second[--k] = '\0';
+                if (k && second[k - 1] != '?') {
+                    second[k++] = '?';
+                    second[k] = '\0';
+                }
             }
+            /* A second sentence that says the first one again is not a
+             * second thought: draw another. */
+            if (sm_reply_overlap(first, second) <= 0.5f) break;
+            second[0] = '\0';
+            n2 = 0;
         }
     }
+    if (n2 && sm_reply_overlap(first, second) > 0.5f) n2 = 0;
     if (n2)
         snprintf(out, cap, "%s %s", first, second);
     else

@@ -1018,8 +1018,16 @@ static void cmd_predict_say(sm_buf *sb, sm_brain *b, const char *line) {
     if (sentences < 1) sentences = 1;
     if (sentences > 6) sentences = 6;
     text[0] = '\0';
-    n = sm_cortex_predict_say((sm_cortex *)b->cortex, prompt, bias, text, sizeof(text),
-                              (int)sentences, (float)temp);
+    {
+        double answer = 0;
+        json_get_num(line, "answer", &answer);
+        if (answer > 0)
+            n = sm_cortex_predict_answer((sm_cortex *)b->cortex, prompt, bias, text, sizeof(text),
+                                         (int)sentences, (float)temp);
+        else
+            n = sm_cortex_predict_say((sm_cortex *)b->cortex, prompt, bias, text, sizeof(text),
+                                      (int)sentences, (float)temp);
+    }
     conf = sm_cortex_predict_confidence((sm_cortex *)b->cortex, prompt);
     sm_buf_printf(sb, "{\"ok\":%s,\"ready\":%s,\"confidence\":%.3f,\"text\":",
                   n ? "true" : "false",
@@ -2034,7 +2042,7 @@ static void usage(void) {
            "                     [--cortex PATH] [--cortex-max BYTES]\n"
            "                     [--selftest] [--bench N [--scale PARAMS]] [--body]\n"
            "                     [--cortexbench N [--cortex-nights K] [--cortex-max BYTES]]\n"
-           "                     [--predictbench FILE [--predict-epochs N]]\n");
+           "                     [--predictbench FILE [--predict-epochs N]] [--predictmigrate]\n");
 }
 
 static void derive_cortex_path(const char *state, char *out, size_t cap) {
@@ -2270,6 +2278,7 @@ int main(int argc, char **argv) {
     const char *state = "runtime/state/brain.mmap";
     uint64_t seed = 1;
     int do_serve = 0, do_self = 0, do_body = 0, do_bench = 0, do_cortexbench = 0;
+    int do_predictmigrate = 0;
     int cortex_nights = 0, predict_epochs = 3;
     const char *predict_file = NULL;
     uint64_t scale = 0;
@@ -2298,6 +2307,8 @@ int main(int argc, char **argv) {
             cortex_path = argv[++i];
         } else if (!strcmp(argv[i], "--predictbench") && i + 1 < argc) {
             predict_file = argv[++i];
+        } else if (!strcmp(argv[i], "--predictmigrate")) {
+            do_predictmigrate = 1;
         } else if (!strcmp(argv[i], "--predict-epochs") && i + 1 < argc) {
             predict_epochs = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--cortex-max") && i + 1 < argc) {
@@ -2310,6 +2321,12 @@ int main(int argc, char **argv) {
     if (do_self) return selftest();
     if (do_bench) return bench(do_bench, scale);
     if (do_cortexbench) return cortexbench(do_cortexbench, cortex_max, cortex_nights);
+    if (do_predictmigrate) {
+        char report[512];
+        int ok = sm_predict_migrate_selftest(report, sizeof(report));
+        printf("%s\n", report);
+        return ok ? 0 : 1;
+    }
     if (predict_file) return predictbench(predict_file, predict_epochs, cortex_max);
 
     if (sm_brain_open(&b, state, seed, 1) != 0) {

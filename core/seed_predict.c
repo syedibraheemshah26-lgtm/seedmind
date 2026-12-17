@@ -1,8 +1,8 @@
-/* The predictive core: embeddings, a context network and a bucket table.
+/* The predictive core: embeddings, an attention window and a bucket table.
  *
  * See seed_predict.h. Everything here is POD inside the cortex map: no
- * allocation, no libc state, so the model streams with the organ and the
- * process stays small however large the map is.
+ * allocation after attach, no libc state, so the model streams with the organ
+ * and the process stays small however large the map is.
  */
 #ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE
@@ -16,21 +16,30 @@
 #include <string.h>
 
 #define PX_MAGIC 0x534d5058u /* "SMPX" */
-#define PX_VERSION 1u
+#define PX_VERSION 2u
+#define PX_V1_VERSION 1u
 #define PX_PROBES 8          /* buckets tried before giving up */
 #define PX_WORD_PROBES 8     /* slots tried per token lookup */
 #define PX_TOKENS 256        /* tokens per passage */
-#define PX_BIAS 16           /* words the cortex retrieval may boost */
-#define PX_LR 0.035f
+#define PX_BIAS 24           /* words the retrieval and question may boost */
+#define PX_KEYWORDS 12       /* question words the decoder is anchored to */
+#define PX_LR 0.030f
 #define PX_LOSS_ALPHA 0.002  /* running mean of the next-token loss */
 #define PX_DISCOUNT 0.75     /* mass a context gives up to the order below */
+#define PX_RECENCY 0.32f     /* how fast attention fades with distance */
+#define PX_RECAY 0.7261f     /* exp(-PX_RECENCY), applied once per token */
+#define PX_ATTN_GAIN 2.2f    /* how sharply attention follows similarity */
+#define PX_TEXT 24           /* bytes of a token's text, including the nul */
 
+/* A word record: a fixed header, then `dim` floats laid out at the stride the
+ * header carries. The width is chosen when the region is opened, so the same
+ * code runs at 64 dimensions on a phone and 128 on a workstation. */
 typedef struct {
     uint32_t hash;
     uint32_t count;
-    char text[24];
-    float vec[SM_PX_DIM];
+    char text[PX_TEXT];
 } px_word;
+#define PX_WORD_HDR ((size_t)sizeof(px_word))
 
 typedef struct {
     uint32_t tok;
@@ -53,6 +62,31 @@ typedef struct {
     uint32_t bucket_cap;
     uint32_t dim;
     uint32_t order;
+    uint32_t window;
+    uint32_t stride;
+    uint64_t tokens;
+    uint64_t passages;
+    uint64_t updates;
+    uint64_t loss_n;
+    double loss_sum;
+    uint64_t buckets_used;
+    uint64_t total_words;
+    uint32_t vocab_used;
+    float lr;
+    uint32_t migrated; /* 1 when this region was carried over from v1 */
+    uint32_t grad_tick;
+    uint64_t rng;
+} px_header;
+
+/* The v1 header, byte for byte, so an older region can be read before it is
+ * rewritten. Never write through this type. */
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t vocab_cap;
+    uint32_t bucket_cap;
+    uint32_t dim;
+    uint32_t order;
     uint64_t tokens;
     uint64_t passages;
     uint64_t updates;
@@ -64,7 +98,7 @@ typedef struct {
     float lr;
     uint32_t pad;
     uint64_t rng;
-} px_header;
+} px_header_v1;
 
 struct sm_predict {
     void *base;
@@ -114,17 +148,49 @@ static int px_space_before(const char *tok) {
     return !(px_punct(tok[0]) && tok[1] == '\0');
 }
 
+static int px_is_stop(const char *w) {
+    static const char *const stop[] = {
+        "the", "a", "an", "is", "are", "was", "were", "be", "been", "being",
+        "of", "to", "in", "on", "for", "and", "or", "but", "with", "as", "at",
+        "by", "it", "this", "that", "these", "those", "do", "does", "did",
+        "how", "what", "why", "when", "where", "who", "which", "can", "could",
+        "would", "should", "i", "you", "we", "they", "he", "she", "me", "my",
+        "your", "our", "their", "not", "no", "yes", "if", "then", "than", "so",
+        "such", "from", "about", "into", "over", "under", "more", "most",
+        "some", "any", "all", "one", "there", "here", "its", "has", "have",
+        "had", "will", "may", "might", "must", "shall", "us", "them", "his",
+        "her", "him", "am", "were", "also", "just", "only", "very", "much"};
+    size_t i;
+    for (i = 0; i < sizeof(stop) / sizeof(*stop); i++)
+        if (!strcmp(w, stop[i])) return 1;
+    return 0;
+}
+
 /* ------------------------------------------------------------- vocabulary */
+static px_word *px_word_at(const sm_predict *px, uint32_t id) {
+    return (px_word *)((char *)px->words + (size_t)(id - 1) * px->h->stride);
+}
+
+static float *px_vec(sm_predict *px, uint32_t id) {
+    return (float *)((char *)px_word_at(px, id) + PX_WORD_HDR);
+}
+
+static const float *px_vec_c(const sm_predict *px, uint32_t id) {
+    return (const float *)((const char *)px_word_at(px, id) + PX_WORD_HDR);
+}
+
 static uint32_t px_word_id(sm_predict *px, const char *text, size_t len, int create) {
-    uint32_t hash, slot, i;
+    uint32_t hash, slot, i, dim = px->h->dim;
     if (!px->words || px->h->vocab_cap == 0) return 0;
-    if (len >= sizeof(px->words[0].text)) len = sizeof(px->words[0].text) - 1;
+    if (len >= PX_TEXT) len = PX_TEXT - 1;
     hash = px_hash(text, len);
     slot = hash % px->h->vocab_cap;
     for (i = 0; i < PX_WORD_PROBES; i++) {
-        px_word *w = &px->words[(slot + i) % px->h->vocab_cap];
+        uint32_t id = (slot + i) % px->h->vocab_cap + 1u;
+        px_word *w = px_word_at(px, id);
         if (w->count == 0) {
-            int j;
+            uint32_t j;
+            float *v;
             /* A read-only lookup must never write: a half-made slot with a
              * zero count would later be taken by another word, and the id it
              * handed out would silently point at the wrong token. */
@@ -136,15 +202,16 @@ static uint32_t px_word_id(sm_predict *px, const char *text, size_t len, int cre
             w->text[len] = '\0';
             /* A deterministic small vector per token, so two tokens never
              * start out identical and the gradient has something to split. */
-            for (j = 0; j < SM_PX_DIM; j++) {
-                uint32_t v = (hash >> ((j * 7) % 24)) * 2654435761u + (uint32_t)j * 40503u;
-                w->vec[j] = ((float)((v >> 8) & 0xffffu) / 65535.0f - 0.5f) * 0.16f;
+            v = px_vec(px, id);
+            for (j = 0; j < dim; j++) {
+                uint32_t x = (hash >> ((j * 7) % 24)) * 2654435761u + j * 40503u;
+                v[j] = ((float)((x >> 8) & 0xffffu) / 65535.0f - 0.5f) * 0.16f;
             }
-            return (uint32_t)((slot + i) % px->h->vocab_cap) + 1u;
+            return id;
         }
         if (w->hash == hash && strlen(w->text) == len && !memcmp(w->text, text, len)) {
             if (create > 1 && w->count < 0xffffffffu) w->count++;
-            return (uint32_t)((slot + i) % px->h->vocab_cap) + 1u;
+            return id;
         }
     }
     return 0; /* the table is full: the token is still read, just not stored */
@@ -152,18 +219,18 @@ static uint32_t px_word_id(sm_predict *px, const char *text, size_t len, int cre
 
 static const char *px_word_text(const sm_predict *px, uint32_t id) {
     if (!px->words || !id || id > px->h->vocab_cap) return "";
-    return px->words[id - 1].text;
+    return px_word_at(px, id)->text;
 }
 
 static const float *px_word_vec(const sm_predict *px, uint32_t id) {
-    static const float zero[SM_PX_DIM];
+    static const float zero[SM_PX_DIM_MAX];
     if (!px->words || !id || id > px->h->vocab_cap) return zero;
-    return px->words[id - 1].vec;
+    return px_vec_c(px, id);
 }
 
 /* --------------------------------------------------------------- tokens */
 static int px_tokenize(sm_predict *px, const char *text, px_tok *out, int max, int count) {
-    char buf[24];
+    char buf[PX_TEXT];
     size_t k = 0;
     int n = 0;
     const unsigned char *p = (const unsigned char *)(text ? text : "");
@@ -277,7 +344,7 @@ static double px_unigram(const sm_predict *px, uint32_t tok) {
     total = (double)px->h->total_words;
     vocab = (double)(px->h->vocab_used ? px->h->vocab_used : 1);
     if (!tok || tok > px->h->vocab_cap) return 0.5 / (total + 0.5 * vocab);
-    return ((double)px->words[tok - 1].count + 0.5) / (total + 0.5 * vocab);
+    return ((double)px_word_at(px, tok)->count + 0.5) / (total + 0.5 * vocab);
 }
 
 /* Absolute discounting: a context keeps its own mass minus a small discount,
@@ -298,13 +365,13 @@ static double px_bucket_p(const px_bucket *b, uint32_t tok, double lower) {
 }
 
 /* The next-token probability: each order hands a pseudo-count to the order
- * below it, so an unseen trigram falls back smoothly to its bigram, its word
- * and finally the vocabulary. This is a real distribution, so the loss it
- * reports is a real cross-entropy rather than a score. */
+ * below it, so an unseen 4-gram falls back smoothly to its trigram, bigram,
+ * word and finally the vocabulary. This is a real distribution, so the loss
+ * it reports is a real cross-entropy rather than a score. */
 static double px_prob(const sm_predict *px, const px_tok *t, int i) {
     double p = px_unigram(px, t[i].id);
     int k;
-    for (k = 1; k <= SM_PX_CONTEXT && k <= i; k++) {
+    for (k = 1; k <= SM_PX_ORDER && k <= i; k++) {
         px_bucket *b = px_bucket_find((sm_predict *)px, px_ctx_key(t, i, k), 0);
         if (!b || !b->total) continue;
         p = px_bucket_p(b, t[i].id, p);
@@ -312,78 +379,280 @@ static double px_prob(const sm_predict *px, const px_tok *t, int i) {
     return p > 1e-12 ? p : 1e-12;
 }
 
-/* ------------------------------------------------------------- gradient */
-static void px_grad(sm_predict *px, const px_tok *t, int i) {
-    float c[SM_PX_DIM], y[SM_PX_DIM], e[SM_PX_DIM];
-    const float *tgt;
-    int k = i < SM_PX_CONTEXT ? i : SM_PX_CONTEXT;
+/* ----------------------------------------------------------- attention */
+/* The window is read the way a mind reads a phrase: the nearest token matters
+ * most, and a token that resembles the one just read matters more than its
+ * distance alone would say. Both terms are cheap and neither needs a
+ * parameter of its own, so the model stays small enough to live in the map. */
+static void px_attend(sm_predict *px, const px_tok *ctx, int k, float *out, float *alpha) {
+    float w[SM_PX_CTX];
+    const float *q = k > 0 ? px_word_vec(px, ctx[k - 1].id) : NULL;
+    double sum = 0.0;
+    int j, a;
+    uint32_t dim = px->h->dim;
+    {
+        /* exp(-recency * distance) as a running product: ten exponentials per
+         * token would cost more than the rest of the step. */
+        float rec = 1.0f;
+        for (j = k - 1; j >= 0; j--) {
+            w[j] = rec;
+            rec *= PX_RECAY;
+        }
+    }
+    for (j = 0; j < k; j++) {
+        double sim = 0.0;
+        if (q) {
+            const float *v = px_word_vec(px, ctx[j].id);
+            double dot = 0.0, nq = 0.0, nv = 0.0;
+            for (a = 0; a < (int)dim; a++) {
+                dot += (double)v[a] * q[a];
+                nq += (double)q[a] * q[a];
+                nv += (double)v[a] * v[a];
+            }
+            sim = (nq > 1e-9 && nv > 1e-9) ? dot / sqrt(nq * nv) : 0.0;
+        }
+        w[j] = (float)(w[j] * exp((double)PX_ATTN_GAIN * sim));
+        sum += w[j];
+    }
+    if (sum <= 0.0) sum = 1.0;
+    for (a = 0; a < (int)dim; a++) out[a] = 0.0f;
+    for (j = 0; j < k; j++) {
+        const float *v = px_word_vec(px, ctx[j].id);
+        float wt = (float)(w[j] / sum);
+        if (alpha) alpha[j] = wt;
+        for (a = 0; a < (int)dim; a++) out[a] += wt * v[a];
+    }
+}
+
+static void px_predict_vec(sm_predict *px, const px_tok *ctx, int k, float *out) {
+    float c[SM_PX_DIM_MAX];
     int a, b;
+    uint32_t dim = px->h->dim;
+    px_attend(px, ctx, k, c, NULL);
+    for (a = 0; a < (int)dim; a++) {
+        float s = px->b ? px->b[a] : 0.0f;
+        if (px->w)
+            for (b = 0; b < (int)dim; b++) s += px->w[a * dim + b] * c[b];
+        out[a] = s;
+    }
+}
+
+/* ------------------------------------------------------------- gradient */
+/* One online step of the projection. `t[i]` is the token to predict and the
+ * window behind it is the input. */
+static void px_grad(sm_predict *px, const px_tok *t, int i) {
+    float c[SM_PX_DIM_MAX], y[SM_PX_DIM_MAX], e[SM_PX_DIM_MAX], alpha[SM_PX_CTX];
+    const float *tgt;
+    int k = i < SM_PX_CTX ? i : SM_PX_CTX;
+    int a, b;
+    uint32_t dim = px->h->dim;
     float lr = px->h->lr;
     if (!px->w || k == 0) return;
-    for (a = 0; a < SM_PX_DIM; a++) c[a] = 0.0f;
-    for (b = 0; b < k; b++) {
-        const float *v = px_word_vec(px, t[i - k + b].id);
-        for (a = 0; a < SM_PX_DIM; a++) c[a] += v[a];
-    }
-    for (a = 0; a < SM_PX_DIM; a++) c[a] /= (float)k;
-    for (a = 0; a < SM_PX_DIM; a++) {
+    px_attend(px, t + i - k, k, c, alpha);
+    for (a = 0; a < (int)dim; a++) {
         float s = px->b[a];
-        for (b = 0; b < SM_PX_DIM; b++) s += px->w[a * SM_PX_DIM + b] * c[b];
+        for (b = 0; b < (int)dim; b++) s += px->w[a * dim + b] * c[b];
         y[a] = s;
     }
     tgt = px_word_vec(px, t[i].id);
-    for (a = 0; a < SM_PX_DIM; a++) {
+    for (a = 0; a < (int)dim; a++) {
         float d = y[a] - tgt[a];
         if (d > 2.0f) d = 2.0f;
         if (d < -2.0f) d = -2.0f;
         e[a] = d;
     }
     /* W -= lr e cT ; b -= lr e ; the target vector chases the prediction and
-     * the context vectors move by the transposed error. */
-    for (a = 0; a < SM_PX_DIM; a++) {
-        for (b = 0; b < SM_PX_DIM; b++) px->w[a * SM_PX_DIM + b] -= lr * e[a] * c[b];
-        px->b[a] -= lr * e[a];
+     * the context vectors move by the transposed error, each by the share of
+     * attention it was actually given. Each row is one contiguous SAXPY, and
+     * the transposed product is accumulated row by row for the same reason:
+     * this loop runs on every token the seed ever reads. */
+    for (a = 0; a < (int)dim; a++) {
+        float *restrict row = px->w + (size_t)a * dim;
+        const float *restrict cc = c;
+        float s = lr * e[a];
+        for (b = 0; b < (int)dim; b++) row[b] -= s * cc[b];
+        px->b[a] -= s;
     }
     if (t[i].id && t[i].id <= px->h->vocab_cap) {
-        px_word *tw = &px->words[t[i].id - 1];
-        for (a = 0; a < SM_PX_DIM; a++) tw->vec[a] -= lr * e[a];
+        float *tw = px_vec(px, t[i].id);
+        for (a = 0; a < (int)dim; a++) tw[a] -= lr * e[a];
     }
     {
-        /* The transpose is the same vector for every context token, so it is
-         * computed once: this loop runs on every token the seed ever reads. */
-        float g[SM_PX_DIM];
-        for (a = 0; a < SM_PX_DIM; a++) {
-            float sum = 0.0f;
-            int j;
-            for (j = 0; j < SM_PX_DIM; j++) sum += px->w[j * SM_PX_DIM + a] * e[j];
-            g[a] = lr * sum / (float)k;
+        float g[SM_PX_DIM_MAX];
+        int j;
+        for (a = 0; a < (int)dim; a++) g[a] = 0.0f;
+        for (j = 0; j < (int)dim; j++) {
+            const float *restrict row = px->w + (size_t)j * dim;
+            float s = lr * e[j];
+            for (a = 0; a < (int)dim; a++) g[a] += s * row[a];
         }
         for (b = 0; b < k; b++) {
             uint32_t id = t[i - k + b].id;
-            px_word *cw;
+            float *cw;
             if (!id || id > px->h->vocab_cap) continue;
-            cw = &px->words[id - 1];
-            for (a = 0; a < SM_PX_DIM; a++) cw->vec[a] += g[a];
+            cw = px_vec(px, id);
+            for (a = 0; a < (int)dim; a++) cw[a] += alpha[b] * g[a];
         }
     }
     px->h->updates++;
 }
 
 /* ----------------------------------------------------------------- layout */
-static void px_layout(size_t bytes, uint32_t *vocab_cap, uint32_t *bucket_cap, size_t *need) {
-    size_t fixed = sizeof(px_header) + (size_t)(SM_PX_DIM * SM_PX_DIM + SM_PX_DIM) * sizeof(float);
-    size_t words = (size_t)SM_PX_VOCAB * sizeof(px_word);
-    size_t rest;
+static size_t px_round8(size_t n) { return (n + 7u) & ~(size_t)7u; }
+
+/* Choose the width and the table sizes the region can hold. A larger grant
+ * buys a wider embedding first and more context buckets second. */
+static void px_choose_layout(size_t bytes, uint32_t *dim, uint32_t *stride, uint32_t *vocab_cap,
+                             uint32_t *bucket_cap) {
+    uint32_t d = SM_PX_DIM_MIN;
+    uint64_t words_bytes;
+    size_t fixed;
     *vocab_cap = SM_PX_VOCAB;
-    if (fixed + words >= bytes) {
-        *vocab_cap = (uint32_t)((bytes > fixed ? bytes - fixed : 0) / 2 / sizeof(px_word));
-        if (*vocab_cap > SM_PX_VOCAB) *vocab_cap = SM_PX_VOCAB;
-        words = (size_t)*vocab_cap * sizeof(px_word);
+    /* 128 floats per word is worth it only when the region can also hold a
+     * few hundred thousand contexts beside it. */
+    if (bytes >= ((size_t)24 << 20)) d = SM_PX_DIM_MAX;
+    *dim = d;
+    *stride = (uint32_t)px_round8(PX_WORD_HDR + (size_t)d * sizeof(float));
+    words_bytes = (uint64_t)*vocab_cap * *stride;
+    fixed = sizeof(px_header) + (size_t)(d * d + d) * sizeof(float);
+    if (fixed + words_bytes + 4096 > bytes) {
+        uint64_t room = bytes > fixed ? (uint64_t)bytes - fixed : 0;
+        uint32_t cap = (uint32_t)(room / 2 / *stride);
+        if (cap < 1024) cap = 1024;
+        if (cap > SM_PX_VOCAB) cap = SM_PX_VOCAB;
+        *vocab_cap = cap;
+        words_bytes = (uint64_t)cap * *stride;
     }
-    rest = bytes > fixed + words ? bytes - fixed - words : 0;
-    *bucket_cap = (uint32_t)(rest / sizeof(px_bucket));
+    *bucket_cap = (uint32_t)((bytes > fixed + words_bytes ? bytes - fixed - words_bytes : 0) /
+                             sizeof(px_bucket));
     if (*bucket_cap < 1024) *bucket_cap = 1024;
-    *need = fixed + words + (size_t)*bucket_cap * sizeof(px_bucket);
+}
+
+static size_t px_region_need(uint32_t dim, uint32_t stride, uint32_t vocab_cap,
+                             uint32_t bucket_cap) {
+    return sizeof(px_header) + (size_t)(dim * dim + dim) * sizeof(float) +
+           (size_t)vocab_cap * stride + (size_t)bucket_cap * sizeof(px_bucket);
+}
+
+static void px_bind(sm_predict *px, void *base, size_t bytes) {
+    px_header *h = (px_header *)base;
+    px->base = base;
+    px->len = bytes;
+    px->h = h;
+    px->w = (float *)((char *)base + sizeof(px_header));
+    px->b = px->w + (size_t)h->dim * h->dim;
+    px->words = (px_word *)(px->b + h->dim);
+    px->buckets = (px_bucket *)((char *)px->words + (size_t)h->vocab_cap * h->stride);
+}
+
+/* Carry a v1 region (32-d words, three tokens of context) into the current
+ * layout. The words keep their text, their counts and the first 32 floats of
+ * their vectors; every context bucket is copied across, so the seed does not
+ * have to relearn what it had already read. Order matters: each table is
+ * moved from the far end backwards, and only then is the network written,
+ * because the wider network overlaps where the old words used to live. */
+static int px_migrate_v1(sm_predict *px, const px_header_v1 *o) {
+    /* The old header lives in the same bytes the new one is written over, so
+     * it is copied out first: reading through the pointer after the rewrite
+     * would read the fields that were just written, not the ones it had. */
+    px_header_v1 old = *o;
+    px_header lh;
+    sm_predict scratch;
+    uint32_t dim, stride, vocab_cap, bucket_cap, i;
+    size_t need, old_stride = px_round8(PX_WORD_HDR + 32u * sizeof(float));
+    char *base = (char *)px->base;
+    char *old_words = base + sizeof(px_header_v1) + (32u * 32u + 32u) * sizeof(float);
+    char *old_buckets;
+    char *new_words, *new_buckets;
+    px_bucket *tmp = NULL;
+    uint32_t old_vocab = old.vocab_cap, old_buckets_n = old.bucket_cap, kept = 0;
+    if (old.dim != 32 || !old_vocab || !old_buckets_n) return 0;
+    old_buckets = old_words + (size_t)old_vocab * old_stride;
+    px_choose_layout(px->len, &dim, &stride, &vocab_cap, &bucket_cap);
+    need = px_region_need(dim, stride, vocab_cap, bucket_cap);
+    if (need > px->len) return 0;
+    new_words = base + sizeof(px_header) + (size_t)(dim * dim + dim) * sizeof(float);
+    new_buckets = new_words + (size_t)vocab_cap * stride;
+
+    /* 1. Contexts first, and through a copy: a bucket's slot is derived from
+     *    the table size, so the new table must be rehashed, not shifted. The
+     *    old table is read out before anything is written because the two
+     *    tables overlap. */
+    tmp = (px_bucket *)malloc((size_t)old_buckets_n * sizeof(px_bucket));
+    if (tmp && vocab_cap == old_vocab) {
+        memcpy(tmp, old_buckets, (size_t)old_buckets_n * sizeof(px_bucket));
+        memset(new_buckets, 0, (size_t)bucket_cap * sizeof(px_bucket));
+        memset(&lh, 0, sizeof(lh));
+        lh.magic = PX_MAGIC;
+        lh.version = PX_VERSION;
+        lh.vocab_cap = vocab_cap;
+        lh.bucket_cap = bucket_cap;
+        lh.dim = dim;
+        scratch = *px;
+        scratch.h = &lh;
+        scratch.words = (px_word *)new_words;
+        scratch.buckets = (px_bucket *)new_buckets;
+        for (i = 0; i < old_buckets_n; i++) {
+            px_bucket *dst;
+            if (!tmp[i].key || !tmp[i].total) continue;
+            dst = px_bucket_find(&scratch, tmp[i].key, 1);
+            if (!dst) continue;
+            *dst = tmp[i];
+            kept++;
+        }
+        free(tmp);
+        tmp = NULL;
+    }
+    /* 2. words, far end first */
+    {
+        uint32_t n = old_vocab < vocab_cap ? old_vocab : vocab_cap;
+        for (i = n; i-- > 0;) {
+            char *d = new_words + (size_t)i * stride;
+            const char *s = old_words + (size_t)i * old_stride;
+            float *nv = (float *)(d + PX_WORD_HDR);
+            const float *ov = (const float *)(s + PX_WORD_HDR);
+            memmove(d, s, PX_WORD_HDR);
+            memcpy(nv, ov, 32u * sizeof(float));
+            memset(nv + 32, 0, (size_t)(dim - 32u) * sizeof(float));
+        }
+    }
+    /* 3. the network, in the top-left corner of the wider matrix */
+    {
+        const float *ow = (const float *)(base + sizeof(px_header_v1));
+        float *nw = (float *)(base + sizeof(px_header));
+        float *nb = nw + (size_t)dim * dim;
+        for (i = 0; i < (uint32_t)(dim * dim); i++) nw[i] = 0.0f;
+        for (i = 0; i < 32u * 32u; i++) nw[(i / 32u) * dim + (i % 32u)] = ow[i];
+        for (i = 0; i < 32u; i++) nb[i] = ow[32u * 32u + i];
+        for (i = 32u; i < dim; i++) nb[i] = 0.0f;
+    }
+    /* 4. the header last, so a torn migration reads as a fresh model rather
+     *    than as a half-moved one. */
+    {
+        px_header *h = (px_header *)base;
+        memset(h, 0, sizeof(*h));
+        h->magic = PX_MAGIC;
+        h->version = PX_VERSION;
+        h->vocab_cap = vocab_cap;
+        h->bucket_cap = bucket_cap;
+        h->dim = dim;
+        h->order = SM_PX_ORDER;
+        h->window = SM_PX_CTX;
+        h->stride = stride;
+        h->tokens = old.tokens;
+        h->passages = old.passages;
+        h->updates = old.updates;
+        h->loss_n = old.loss_n;
+        h->loss_sum = old.loss_sum;
+        h->buckets_used = kept;
+        h->total_words = old.total_words;
+        h->vocab_used = old.vocab_used;
+        h->lr = old.lr > 0.0f ? old.lr : PX_LR;
+        h->migrated = 1;
+        h->rng = old.rng ? old.rng : 0x2545f4914f6cdd1dull;
+    }
+    px_bind(px, base, px->len);
+    return 1;
 }
 
 uint64_t sm_predict_bytes(uint64_t max_bytes) {
@@ -396,42 +665,55 @@ uint64_t sm_predict_bytes(uint64_t max_bytes) {
 sm_predict *sm_predict_attach(void *base, size_t bytes) {
     sm_predict *px;
     px_header *h;
-    uint32_t vocab_cap, bucket_cap;
-    size_t need;
     if (!base || bytes < sizeof(px_header) + 4096) return NULL;
-    px_layout(bytes, &vocab_cap, &bucket_cap, &need);
-    if (need > bytes) return NULL;
     px = (sm_predict *)calloc(1, sizeof(*px));
     if (!px) return NULL;
-    px->base = base;
-    px->len = bytes;
     h = (px_header *)base;
-    if (h->magic != PX_MAGIC || h->version != PX_VERSION || h->vocab_cap == 0) {
+    if (h->magic == PX_MAGIC && h->version == PX_V1_VERSION) {
+        px->base = base;
+        px->len = bytes;
+        if (!px_migrate_v1(px, (const px_header_v1 *)base)) {
+            /* The region cannot hold the wider model: start it fresh rather
+             * than run a model that does not fit. */
+            memset(base, 0, sizeof(px_header));
+        }
+    }
+    h = (px_header *)base;
+    if (h->magic != PX_MAGIC || h->version != PX_VERSION || h->vocab_cap == 0 || h->dim < 1 ||
+        h->stride < PX_WORD_HDR) {
+        uint32_t dim, stride, vocab_cap, bucket_cap;
+        px_choose_layout(bytes, &dim, &stride, &vocab_cap, &bucket_cap);
+        if (px_region_need(dim, stride, vocab_cap, bucket_cap) > bytes) {
+            free(px);
+            return NULL;
+        }
         /* Only the header and the small network are written: a fresh sparse
          * region already reads as zeros, so laying the model out costs no
          * disk and no resident pages until it is actually learned into. */
-        memset(base, 0, sizeof(px_header) + (size_t)(SM_PX_DIM * SM_PX_DIM + SM_PX_DIM) *
-                                        sizeof(float));
+        memset(base, 0, sizeof(px_header) + (size_t)(dim * dim + dim) * sizeof(float));
         h->magic = PX_MAGIC;
         h->version = PX_VERSION;
         h->vocab_cap = vocab_cap;
         h->bucket_cap = bucket_cap;
-        h->dim = SM_PX_DIM;
-        h->order = SM_PX_CONTEXT;
+        h->dim = dim;
+        h->order = SM_PX_ORDER;
+        h->window = SM_PX_CTX;
+        h->stride = stride;
         h->lr = PX_LR;
         h->rng = 0x2545f4914f6cdd1dull;
     }
-    px->h = h;
-    px->w = (float *)((char *)base + sizeof(px_header));
-    px->b = px->w + SM_PX_DIM * SM_PX_DIM;
-    px->words = (px_word *)(px->b + SM_PX_DIM);
-    px->buckets = (px_bucket *)(px->words + h->vocab_cap);
+    px_bind(px, base, bytes);
     return px;
 }
 
 void sm_predict_detach(sm_predict *px) { free(px); }
 
 /* --------------------------------------------------------------- training */
+/* How many tokens pass between two corrections of the projection. The dense
+ * update costs dim*dim, so the stride keeps the per-token cost roughly flat
+ * as the width grows. */
+static uint32_t px_grad_stride(uint32_t dim) { return dim >= 128 ? 32u : 8u; }
+
 void sm_predict_learn(sm_predict *px, const char *text) {
     px_tok toks[PX_TOKENS];
     int n, i;
@@ -440,13 +722,13 @@ void sm_predict_learn(sm_predict *px, const char *text) {
     if (n < 2) return;
     px->h->passages++;
     for (i = 1; i < n; i++) {
-        px_bucket *bk[SM_PX_CONTEXT];
-        uint32_t keys[SM_PX_CONTEXT];
+        px_bucket *bk[SM_PX_ORDER];
+        uint32_t keys[SM_PX_ORDER];
         int k, nb = 0;
         if (!toks[i].id) continue;
         /* One probe per order, shared by the loss and the count: the bucket
          * table lives in the mmap, and every extra lookup is a cache miss. */
-        for (k = 1; k <= SM_PX_CONTEXT && k <= i; k++) {
+        for (k = 1; k <= SM_PX_ORDER && k <= i; k++) {
             keys[nb] = px_ctx_key(toks, i, k);
             bk[nb] = px_bucket_find(px, keys[nb], 0);
             nb++;
@@ -464,7 +746,10 @@ void sm_predict_learn(sm_predict *px, const char *text) {
             px->h->loss_n++;
         }
         for (k = 0; k < nb; k++) px_bucket_bump_at(px, keys[k], bk[k], toks[i].id);
-        px_grad(px, toks, i);
+        /* The counts move on every token; the projection is corrected on a
+         * stride that grows with its own width, so a wide model on a big
+         * machine costs no more per passage than a narrow one on a phone. */
+        if (px->h->grad_tick++ % px_grad_stride(px->h->dim) == 0) px_grad(px, toks, i);
         px->h->tokens++;
         px->h->total_words++;
     }
@@ -479,7 +764,10 @@ uint64_t sm_predict_tokens(const sm_predict *px) { return px && px->h ? px->h->t
 
 int sm_predict_ready(const sm_predict *px) {
     if (!px || !px->h) return 0;
-    return px->h->tokens >= 4000 && px->h->buckets_used >= 512 && px->h->updates >= 4000;
+    /* The projection is corrected on a stride, so `updates` counts real
+     * corrections rather than tokens: 120 of them is already a model that has
+     * been reshaped by thousands of words. */
+    return px->h->tokens >= 4000 && px->h->buckets_used >= 512 && px->h->updates >= 120;
 }
 
 /* Held-out loss: the same cross-entropy, computed without learning, so a
@@ -503,41 +791,17 @@ double sm_predict_eval(sm_predict *px, const char *text) {
     return seen ? sum / (double)seen : 0.0;
 }
 
-/* ------------------------------------------------------------- generation */
+/* ------------------------------------------------------------- decoding */
 typedef struct {
     uint32_t tok;
     double score;
 } px_cand;
 
-static double px_cos(const float *a, const float *b) {
-    double dot = 0.0, na = 0.0, nb = 0.0;
-    int i;
-    for (i = 0; i < SM_PX_DIM; i++) {
-        dot += (double)a[i] * b[i];
-        na += (double)a[i] * a[i];
-        nb += (double)b[i] * b[i];
-    }
-    if (na < 1e-9 || nb < 1e-9) return 0.0;
-    return dot / sqrt(na * nb);
-}
-
-static void px_predict_vec(sm_predict *px, const px_tok *ctx, int k, float *out) {
-    float c[SM_PX_DIM];
-    int a, b;
-    for (a = 0; a < SM_PX_DIM; a++) c[a] = 0.0f;
-    for (b = 0; b < k; b++) {
-        const float *v = px_word_vec(px, ctx[b].id);
-        for (a = 0; a < SM_PX_DIM; a++) c[a] += v[a];
-    }
-    if (k > 0)
-        for (a = 0; a < SM_PX_DIM; a++) c[a] /= (float)k;
-    for (a = 0; a < SM_PX_DIM; a++) {
-        float s = px->b ? px->b[a] : 0.0f;
-        if (px->w)
-            for (b = 0; b < SM_PX_DIM; b++) s += px->w[a * SM_PX_DIM + b] * c[b];
-        out[a] = s;
-    }
-}
+typedef struct {
+    uint32_t id;
+    float weight;
+    int used;
+} px_kw;
 
 static int px_add_cand(px_cand *list, int n, int max, uint32_t tok, double score) {
     int i;
@@ -555,12 +819,27 @@ static int px_add_cand(px_cand *list, int n, int max, uint32_t tok, double score
     return n;
 }
 
-static int px_gather(sm_predict *px, const px_tok *ctx, int nctx, const uint32_t *bias, int nbias,
-                     px_cand *list, int max) {
+static double px_cos(const float *a, const float *b, uint32_t dim) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    uint32_t i;
+    for (i = 0; i < dim; i++) {
+        dot += (double)a[i] * b[i];
+        na += (double)a[i] * a[i];
+        nb += (double)b[i] * b[i];
+    }
+    if (na < 1e-9 || nb < 1e-9) return 0.0;
+    return dot / sqrt(na * nb);
+}
+
+/* Candidate continuations, in the order a mind would consider them: what the
+ * exact context says first, then what the embedding expects, then the words
+ * the question was asked with and the words the cortex retrieved. */
+static int px_gather(sm_predict *px, const px_tok *ctx, int nctx, px_kw *kw, int nkw,
+                     const float *topic, int have_topic, px_cand *list, int max) {
     int n = 0, k, i, evidence = 0;
-    float pred[SM_PX_DIM];
+    static const double order_w[SM_PX_ORDER + 1] = {0.0, 0.08, 0.13, 0.24, 0.55};
     for (k = nctx; k >= 1; k--) {
-        double w = k == 3 ? 0.70 : (k == 2 ? 0.20 : 0.10);
+        double w = order_w[k];
         px_bucket *b = px_bucket_find(px, px_ctx_key(ctx, nctx, k), 0);
         if (!b || !b->total) continue;
         evidence += (int)b->total;
@@ -576,14 +855,31 @@ static int px_gather(sm_predict *px, const px_tok *ctx, int nctx, const uint32_t
     if (evidence < 3 && px->w && px->h->tokens > 32) {
         uint32_t stride = px->h->vocab_cap / 512u;
         int seen = 0;
+        float pred[SM_PX_DIM_MAX];
         px_predict_vec(px, ctx, nctx, pred);
-        for (i = 0; i < (int)px->h->vocab_cap && seen < 512; i += (int)(stride ? stride : 1)) {
-            const px_word *w = &px->words[i];
+        if (!stride) stride = 1;
+        for (i = 0; i < (int)px->h->vocab_cap && seen < 512; i += (int)stride) {
+            const px_word *w = px_word_at(px, (uint32_t)i + 1u);
             double sim;
             if (w->count < 2) continue;
             seen++;
-            sim = px_cos(pred, w->vec);
+            sim = px_cos(pred, px_vec_c(px, (uint32_t)i + 1u), px->h->dim);
             if (sim > 0.45) n = px_add_cand(list, n, max, (uint32_t)i + 1u, 0.16 * sim);
+        }
+    }
+    /* Topic pull: a word that means something close to what the question and
+     * the retrieved facts are about is always worth considering. */
+    if (have_topic && topic) {
+        uint32_t stride = px->h->vocab_cap / 512u;
+        int seen = 0;
+        if (!stride) stride = 1;
+        for (i = 0; i < (int)px->h->vocab_cap && seen < 512 && n < max - 1; i += (int)stride) {
+            const px_word *w = px_word_at(px, (uint32_t)i + 1u);
+            double sim;
+            if (w->count < 2 || !w->text[0] || px_punct(w->text[0])) continue;
+            seen++;
+            sim = px_cos(topic, px_vec_c(px, (uint32_t)i + 1u), px->h->dim);
+            if (sim > 0.55) n = px_add_cand(list, n, max, (uint32_t)i + 1u, 0.10 * sim);
         }
     }
     if (n == 0) {
@@ -595,18 +891,21 @@ static int px_gather(sm_predict *px, const px_tok *ctx, int nctx, const uint32_t
         int picked = 0;
         if (!stride) stride = 1;
         for (i2 = 0; i2 < px->h->vocab_cap && picked < 8; i2 += stride) {
-            const px_word *w = &px->words[i2];
+            const px_word *w = px_word_at(px, i2 + 1u);
             if (w->count < 3) continue;
             if (w->text[0] == '\0' || px_punct(w->text[0])) continue;
             n = px_add_cand(list, n, max, i2 + 1u, 0.02 + 0.001 * (double)w->count);
             picked++;
         }
     }
-    /* The cortex's own retrieval tips the scale towards what the thought is
-     * about, without overruling what the context actually predicts. */
-    for (i = 0; i < n; i++)
-        for (k = 0; k < nbias; k++)
-            if (list[i].tok == bias[k]) list[i].score *= 1.7;
+    /* The words the question was asked with, and the words the cortex
+     * retrieved, are injected as candidates in their own right: a bias that
+     * could only reweight what the passage already suggested could never
+     * bring the answer back on topic. */
+    for (k = 0; k < nkw && k < PX_KEYWORDS; k++) {
+        if (!kw[k].id || kw[k].used) continue;
+        n = px_add_cand(list, n, max, kw[k].id, 0.16 * (double)kw[k].weight);
+    }
     return n;
 }
 
@@ -664,69 +963,50 @@ static uint32_t px_sample(sm_predict *px, px_cand *list, int n, float temperatur
     return list[n - 1].tok;
 }
 
-/* How often the model's own best candidate is the token that actually came
- * next, counted only where it had a candidate at all. */
-double sm_predict_eval_acc(sm_predict *px, const char *text) {
-    px_tok toks[PX_TOKENS];
-    int n, i, hit = 0, seen = 0;
-    if (!px || !px->h || !text) return 0.0;
-    n = px_tokenize(px, text, toks, PX_TOKENS, 0);
-    for (i = 1; i < n; i++) {
-        px_cand list[48];
-        int k = i < SM_PX_CONTEXT ? i : SM_PX_CONTEXT;
-        int m, j, best = -1;
-        if (!toks[i].id) {
-            seen++; /* no candidate can be right about an unknown word */
-            continue;
-        }
-        m = px_gather(px, toks + i - k, k, NULL, 0, list, 48);
-        if (m <= 0) continue;
-        seen++;
-        for (j = 0; j < m; j++)
-            if (best < 0 || list[j].score > list[best].score) best = j;
-        if (list[best].tok == toks[i].id) hit++;
-    }
-    return seen ? (double)hit / (double)seen : 0.0;
-}
-
-size_t sm_predict_say(sm_predict *px, const char *prompt, const char *bias, char *out,
-                      size_t cap, int sentences, float temperature) {
-    px_tok ctx[SM_PX_CONTEXT];
-    px_tok prompt_toks[64];
-    px_tok bias_toks[64];
-    uint32_t bias_ids[PX_BIAS];
-    int nctx = 0, np, nb, i, emitted = 0, words = 0, done = 0;
+/* The shared decode loop. `anchor` turns on the rule that a reply which has
+ * drifted away from every word it was asked about is pulled back: when the
+ * context predicts nothing worth saying and no keyword has been used for a
+ * while, the next token is the question's own word. That is what keeps an
+ * answer an answer instead of a passage that happened to follow. */
+static size_t px_decode(sm_predict *px, const px_tok *seed, int nseed, px_kw *kw, int nkw,
+                        const float *topic, int have_topic, char *out, size_t cap,
+                        int sentences, float temperature, int anchor) {
+    px_tok ctx[SM_PX_CTX];
+    int nctx = 0, i, emitted = 0, words = 0, done = 0, since_kw = 0;
     uint32_t last_word = 0;
     size_t len = 0;
     int at_start = 1;
     if (!px || !px->h || !out || cap < 8) return 0;
     out[0] = '\0';
     if (!px->h->tokens) return 0;
-    np = px_tokenize(px, prompt ? prompt : "", prompt_toks, 64, 0);
-    nb = px_tokenize(px, bias ? bias : "", bias_toks, 64, 0);
-    for (i = 0; i < nb && i < PX_BIAS; i++) bias_ids[i] = bias_toks[i].id;
-    nb = nb < PX_BIAS ? nb : PX_BIAS;
-    for (i = 0; i < SM_PX_CONTEXT; i++) {
-        ctx[i].id = 0;
-        ctx[i].punct = 0;
-    }
-    for (i = np > SM_PX_CONTEXT ? np - SM_PX_CONTEXT : 0; i < np; i++) ctx[nctx++] = prompt_toks[i];
+    for (i = nseed > SM_PX_CTX ? nseed - SM_PX_CTX : 0; i < nseed; i++) ctx[nctx++] = seed[i];
     for (i = 0; i < sentences * 24 && emitted < 240; i++) {
-        px_cand list[48];
-        int n = px_gather(px, ctx, nctx, bias_ids, nb, list, 48);
+        px_cand list[64];
+        int n = px_gather(px, ctx, nctx, kw, nkw, topic, have_topic, list, 64);
         uint32_t tok;
-        int j, back;
+        int j, back, best = -1;
         if (n <= 0) break;
+        for (j = 0; j < n; j++)
+            if (best < 0 || list[j].score > list[best].score) best = j;
+        /* The anchor: nothing is being predicted with any confidence and the
+         * answer has not touched the question for a while, so take the
+         * question's own word. */
+        if (anchor && words >= 2 && since_kw > 6 && list[best].score < 0.10) {
+            int pick = -1;
+            for (j = 0; j < nkw; j++)
+                if (kw[j].id && !kw[j].used && (pick < 0 || kw[j].weight > kw[pick].weight)) pick = j;
+            if (pick >= 0) {
+                tok = kw[pick].id;
+                goto have_token;
+            }
+        }
         /* A word just said is worth less than a word not yet said: without
          * this a confident model loops on its own favourite token. */
         for (j = 0; j < n; j++)
-            for (back = 0; back < SM_PX_CONTEXT && back < nctx; back++)
+            for (back = 0; back < SM_PX_CTX && back < nctx; back++)
                 if (list[j].tok == ctx[nctx - 1 - back].id) list[j].score *= 0.35;
         tok = px_sample(px, list, n, temperature);
         if (!tok) break;
-        /* A full stop before the phrase has said anything is the model
-         * ending a sentence it has not begun: strike that candidate and draw
-         * again rather than answer in two words. */
         {
             const char *tt = px_word_text(px, tok);
             int tries = 0;
@@ -740,6 +1020,13 @@ size_t sm_predict_say(sm_predict *px, const char *prompt, const char *bias, char
             }
             if (!tok) break;
         }
+    have_token:
+        for (j = 0; j < nkw; j++)
+            if (kw[j].id == tok) {
+                kw[j].used = 1;
+                since_kw = 0;
+            }
+        since_kw++;
         {
             const char *tt = px_word_text(px, tok);
             if (tt[0] && px_punct(tt[0]) && !tt[1]) {
@@ -747,17 +1034,16 @@ size_t sm_predict_say(sm_predict *px, const char *prompt, const char *bias, char
                     /* Too short to stop: keep the stop in the context and
                      * read on, so the same prediction is not drawn again
                      * forever from an unchanged context. */
-                    if (nctx < SM_PX_CONTEXT) {
+                    if (nctx < SM_PX_CTX) {
                         ctx[nctx].id = tok;
                         nctx++;
                     } else {
-                        memmove(ctx, ctx + 1, sizeof(ctx[0]) * (SM_PX_CONTEXT - 1));
-                        ctx[SM_PX_CONTEXT - 1].id = tok;
+                        memmove(ctx, ctx + 1, sizeof(ctx[0]) * (SM_PX_CTX - 1));
+                        ctx[SM_PX_CTX - 1].id = tok;
                     }
                     at_start = 1;
                     continue;
                 }
-            if (px_is_boundary(px, tok)) {
                 px_emit(px, tok, out, cap, &len, &at_start);
                 emitted++;
                 done++;
@@ -772,27 +1058,47 @@ size_t sm_predict_say(sm_predict *px, const char *prompt, const char *bias, char
                 continue;
             }
         }
-        }
         px_emit(px, tok, out, cap, &len, &at_start);
         emitted++;
         if (isalnum((unsigned char)px_word_text(px, tok)[0])) words++;
         if (!px_is_boundary(px, tok)) last_word = tok;
-        if (nctx < SM_PX_CONTEXT) {
+        if (nctx < SM_PX_CTX) {
             ctx[nctx].id = tok;
             nctx++;
         } else {
-            memmove(ctx, ctx + 1, sizeof(ctx[0]) * (SM_PX_CONTEXT - 1));
-            ctx[SM_PX_CONTEXT - 1].id = tok;
+            memmove(ctx, ctx + 1, sizeof(ctx[0]) * (SM_PX_CTX - 1));
+            ctx[SM_PX_CTX - 1].id = tok;
         }
     }
-    /* Close an unfinished sentence, then tidy the seams. */
+    /* Close an unfinished sentence, then tidy the seams: a corpus that
+     * writes ",." or ".;?" must not teach the seed to write them too. */
     while (len > 0 && out[len - 1] == ' ') len--;
     if (len && !strchr(".!?\n", out[len - 1]) && len + 2 < cap) out[len++] = '.';
     out[len] = '\0';
-    while (len >= 2 && out[len - 1] == '.' && out[len - 2] == '.') {
-        out[len - 2] = '.';
-        out[len - 1] = '\0';
-        len--;
+    {
+        size_t r = 0, w = 0;
+        while (r < len) {
+            char ch = out[r];
+            int is_p = strchr(".,!?;:", ch) != NULL;
+            if (is_p && w > 0 && strchr(".,!?;:", out[w - 1])) {
+                char prev = out[w - 1];
+                int strong_prev = strchr(".!?", prev) != NULL;
+                int strong_now = strchr(".!?", ch) != NULL;
+                if (strong_prev && !strong_now) {
+                    r++;
+                    continue;
+                }
+                if (strong_prev && strong_now && prev == ch) {
+                    r++;
+                    continue;
+                }
+                w--;
+            }
+            out[w++] = ch;
+            r++;
+        }
+        out[w] = '\0';
+        len = w;
     }
     if (words < 4) {
         out[0] = '\0';
@@ -801,38 +1107,247 @@ size_t sm_predict_say(sm_predict *px, const char *prompt, const char *bias, char
     return len;
 }
 
-float sm_predict_confidence(sm_predict *px, const char *prompt) {
-    px_tok toks[64], ctx[SM_PX_CONTEXT];
-    px_cand list[48];
-    int n, i, nctx = 0;
-    double total = 0.0, best = 0.0;
-    if (!px || !px->h || !px->h->tokens) return 0.0f;
-    n = px_tokenize(px, prompt ? prompt : "", toks, 64, 0);
-    for (i = n > SM_PX_CONTEXT ? n - SM_PX_CONTEXT : 0; i < n; i++) ctx[nctx++] = toks[i];
-    if (!nctx) return 0.0f;
-    n = px_gather(px, ctx, nctx, NULL, 0, list, 48);
-    for (i = 0; i < n; i++) {
-        if (list[i].score > best) best = list[i].score;
-        total += list[i].score;
+/* Collect the words a piece of text was *about*: alphabetic, at least three
+ * letters, not a function word, and met often enough to be speakable. */
+static int px_keywords(sm_predict *px, const char *text, float weight, px_kw *out, int max,
+                       int *n) {
+    px_tok toks[128];
+    int i, nt = px_tokenize(px, text ? text : "", toks, 128, 0);
+    for (i = 0; i < nt && *n < max; i++) {
+        const char *w = px_word_text(px, toks[i].id);
+        int k, dup = 0;
+        if (!toks[i].id || !w[0] || px_punct(w[0]) || strlen(w) < 3) continue;
+        if (!isalpha((unsigned char)w[0]) || px_is_stop(w)) continue;
+        if (px_word_at(px, toks[i].id)->count < 2) continue;
+        for (k = 0; k < *n; k++)
+            if (out[k].id == toks[i].id) {
+                if (out[k].weight < weight) out[k].weight = weight;
+                dup = 1;
+                break;
+            }
+        if (dup) continue;
+        out[*n].id = toks[i].id;
+        out[*n].weight = weight;
+        out[*n].used = 0;
+        (*n)++;
     }
-    if (total <= 0.0) return 0.0f;
-    return (float)(best / total);
+    return *n;
+}
+
+/* The average meaning of the words the answer must stay close to. */
+static int px_topic_vec(sm_predict *px, const px_kw *kw, int nkw, float *topic) {
+    uint32_t dim = px->h->dim, a;
+    int i, used = 0;
+    for (a = 0; a < dim; a++) topic[a] = 0.0f;
+    for (i = 0; i < nkw; i++) {
+        const float *v;
+        if (!kw[i].id) continue;
+        v = px_word_vec(px, kw[i].id);
+        for (a = 0; a < dim; a++) topic[a] += kw[i].weight * v[a];
+        used++;
+    }
+    if (!used) return 0;
+    {
+        double nrm = 0.0;
+        for (a = 0; a < dim; a++) nrm += (double)topic[a] * topic[a];
+        nrm = sqrt(nrm);
+        if (nrm < 1e-9) return 0;
+        for (a = 0; a < dim; a++) topic[a] = (float)(topic[a] / nrm);
+    }
+    return 1;
+}
+
+size_t sm_predict_say(sm_predict *px, const char *prompt, const char *bias, char *out,
+                      size_t cap, int sentences, float temperature) {
+    px_tok seed[128];
+    px_kw kw[PX_KEYWORDS];
+    float topic[SM_PX_DIM_MAX];
+    int nseed, nkw = 0, have_topic;
+    if (!px || !px->h) return 0;
+    nseed = px_tokenize(px, prompt ? prompt : "", seed, 128, 0);
+    px_keywords(px, bias, 0.7f, kw, PX_KEYWORDS, &nkw);
+    have_topic = px_topic_vec(px, kw, nkw, topic);
+    return px_decode(px, seed, nseed, kw, nkw, topic, have_topic, out, cap, sentences,
+                     temperature, 0);
+}
+
+size_t sm_predict_answer(sm_predict *px, const char *question, const char *facts, char *out,
+                         size_t cap, int sentences, float temperature) {
+    px_tok seed[128];
+    px_kw kw[PX_KEYWORDS];
+    float topic[SM_PX_DIM_MAX];
+    int nseed, nkw = 0, have_topic;
+    if (!px || !px->h) return 0;
+    nseed = px_tokenize(px, question ? question : "", seed, 128, 0);
+    /* The question's own words carry the full weight; the retrieved facts
+     * carry half, because they say what the seed knows rather than what was
+     * asked. */
+    px_keywords(px, question, 1.0f, kw, PX_KEYWORDS, &nkw);
+    px_keywords(px, facts, 0.55f, kw, PX_KEYWORDS, &nkw);
+    have_topic = px_topic_vec(px, kw, nkw, topic);
+    return px_decode(px, seed, nseed, kw, nkw, topic, have_topic, out, cap, sentences,
+                     temperature, 1);
+}
+
+float sm_predict_confidence(sm_predict *px, const char *prompt) {
+    px_tok toks[128];
+    px_cand list[64];
+    int n, i, m;
+    double best = 0.0, sum = 0.0;
+    if (!px || !px->h || !px->h->tokens) return 0.0f;
+    n = px_tokenize(px, prompt ? prompt : "", toks, 128, 0);
+    m = px_gather(px, toks + (n > SM_PX_CTX ? n - SM_PX_CTX : 0),
+                  n < SM_PX_CTX ? n : SM_PX_CTX, NULL, 0, NULL, 0, list, 64);
+    for (i = 0; i < m; i++) {
+        if (list[i].score > best) best = list[i].score;
+        sum += list[i].score;
+    }
+    if (sum <= 0.0) return 0.0f;
+    return (float)(best / sum > 1.0 ? 1.0 : best / sum);
+}
+
+/* How often the model's own best candidate is the token that actually came
+ * next, counted only where it had a candidate at all. */
+double sm_predict_eval_acc(sm_predict *px, const char *text) {
+    px_tok toks[PX_TOKENS];
+    int n, i, hit = 0, seen = 0;
+    if (!px || !px->h || !text) return 0.0;
+    n = px_tokenize(px, text, toks, PX_TOKENS, 0);
+    for (i = 1; i < n; i++) {
+        px_cand list[64];
+        int k = i < SM_PX_CTX ? i : SM_PX_CTX;
+        int m, j, best = -1;
+        if (!toks[i].id) {
+            seen++; /* no candidate can be right about an unknown word */
+            continue;
+        }
+        m = px_gather(px, toks + i - k, k, NULL, 0, NULL, 0, list, 64);
+        if (m <= 0) continue;
+        seen++;
+        for (j = 0; j < m; j++)
+            if (best < 0 || list[j].score > list[best].score) best = j;
+        if (list[best].tok == toks[i].id) hit++;
+    }
+    return seen ? (double)hit / (double)seen : 0.0;
+}
+
+/* Build a v1 region in memory, migrate it, and report what survived. This is
+ * the migration the seed performs on a cortex written by an older build: the
+ * words keep their text and counts, the vectors keep their first 32 floats,
+ * the context buckets keep their continuations, and the counters survive. */
+int sm_predict_migrate_selftest(char *out, size_t cap) {
+    size_t bytes = (size_t)32 << 20;
+    void *buf = calloc(1, bytes);
+    px_header_v1 *o;
+    sm_predict *px;
+    char *old_words;
+    char *old_buckets;
+    uint32_t i, kept_words = 0, kept_buckets = 0, first_id = 0;
+    int ok = 0;
+    if (!buf) return 0;
+    o = (px_header_v1 *)buf;
+    o->magic = PX_MAGIC;
+    o->version = PX_V1_VERSION;
+    o->vocab_cap = SM_PX_VOCAB;
+    o->dim = 32;
+    o->order = 3;
+    o->tokens = 4321;
+    o->passages = 99;
+    o->updates = 4321;
+    o->loss_n = 4321;
+    o->loss_sum = 3.5;
+    o->vocab_used = 40;
+    o->total_words = 4321;
+    o->lr = PX_LR;
+    o->rng = 0x123456789abcdefull;
+    old_words = (char *)buf + sizeof(px_header_v1) + (32u * 32u + 32u) * sizeof(float);
+    old_buckets = old_words + (size_t)SM_PX_VOCAB * px_round8(PX_WORD_HDR + 32u * sizeof(float));
+    o->bucket_cap = (uint32_t)(((char *)buf + bytes - old_buckets) / sizeof(px_bucket));
+    /* Forty words, each in the slot its hash picks, with a small vector. */
+    for (i = 0; i < 40; i++) {
+        char text[8];
+        uint32_t hash, slot, id, j;
+        px_word *w;
+        float *v;
+        snprintf(text, sizeof(text), "w%u", i);
+        hash = px_hash(text, strlen(text));
+        slot = hash % SM_PX_VOCAB;
+        id = slot + 1u;
+        w = (px_word *)(old_words + (size_t)slot * px_round8(PX_WORD_HDR + 32u * sizeof(float)));
+        w->hash = hash;
+        w->count = 10u + i;
+        memcpy(w->text, text, strlen(text) + 1);
+        v = (float *)((char *)w + PX_WORD_HDR);
+        for (j = 0; j < 32u; j++) v[j] = 0.01f * (float)(i + j);
+        if (!first_id) first_id = id;
+    }
+    /* One context bucket with two continuations, filed where the old table
+     * would have put it. */
+    {
+        px_header lh;
+        sm_predict scratch;
+        px_bucket *b;
+        memset(&lh, 0, sizeof(lh));
+        memset(&scratch, 0, sizeof(scratch));
+        lh.magic = PX_MAGIC;
+        lh.version = PX_V1_VERSION;
+        lh.vocab_cap = SM_PX_VOCAB;
+        lh.bucket_cap = o->bucket_cap;
+        lh.dim = 32;
+        lh.stride = (uint32_t)px_round8(PX_WORD_HDR + 32u * sizeof(float));
+        scratch.h = &lh;
+        scratch.words = (px_word *)old_words;
+        scratch.buckets = (px_bucket *)old_buckets;
+        b = px_bucket_find(&scratch, 0xabcdefu, 1);
+        if (b) {
+            b->total = 7;
+            b->n = 2;
+            b->next[0].tok = first_id;
+            b->next[0].cnt = 5;
+            b->next[1].tok = 2;
+            b->next[1].cnt = 2;
+        }
+    }
+    px = sm_predict_attach(buf, bytes);
+    if (px && px->h) {
+        px_bucket *b = px_bucket_find(px, 0xabcdefu, 0);
+        const char *txt = px_word_text(px, first_id);
+        const float *vec = px_word_vec(px, first_id);
+        kept_words = px->h->vocab_used;
+        kept_buckets = b && b->total == 7 && b->next[0].cnt == 5 ? 1u : 0u;
+        ok = px->h->migrated == 1 && px->h->version == PX_VERSION && px->h->dim >= SM_PX_DIM_MIN &&
+             px->h->window == SM_PX_CTX && px->h->order == SM_PX_ORDER && px->h->tokens == 4321 &&
+             px->h->loss_n == 4321 && px->h->vocab_used == 40 && !strcmp(txt, "w0") &&
+             fabsf(vec[1] - 0.01f) < 1e-6f && kept_buckets;
+        if (out)
+            snprintf(out, cap,
+                     "{\"ok\":%s,\"migrated\":%s,\"dim\":%u,\"window\":%u,\"order\":%u,"
+                     "\"tokens\":%llu,\"words\":%u,\"buckets\":%u,\"first_word\":\"%s\"}",
+                     ok ? "true" : "false", px->h->migrated ? "true" : "false", px->h->dim,
+                     px->h->window, px->h->order, (unsigned long long)px->h->tokens, kept_words,
+                     kept_buckets, txt);
+        sm_predict_detach(px);
+    } else if (out) {
+        snprintf(out, cap, "{\"ok\":false,\"error\":\"attach failed\"}");
+    }
+    free(buf);
+    return ok;
 }
 
 void sm_predict_stats(const sm_predict *px, char *out, size_t cap) {
-    uint32_t vocab = 0, i;
     if (!out || !cap) return;
     if (!px || !px->h) {
-        snprintf(out, cap, "{\"on\":false,\"tokens\":0,\"loss\":0,\"ready\":false}");
+        snprintf(out, cap, "{\"on\":false,\"tokens\":0,\"vocab\":0,\"contexts\":0,"
+                           "\"loss\":0,\"ready\":false,\"bytes\":0}");
         return;
     }
-    for (i = 0; i < px->h->vocab_cap; i++)
-        if (px->words[i].count) vocab++;
     snprintf(out, cap,
              "{\"on\":true,\"tokens\":%llu,\"passages\":%llu,\"updates\":%llu,\"vocab\":%u,"
-             "\"contexts\":%llu,\"loss\":%.3f,\"ready\":%s,\"bytes\":%llu}",
+             "\"contexts\":%llu,\"loss\":%.3f,\"ready\":%s,\"bytes\":%zu,\"dim\":%u,"
+             "\"window\":%u,\"order\":%u,\"migrated\":%s}",
              (unsigned long long)px->h->tokens, (unsigned long long)px->h->passages,
-             (unsigned long long)px->h->updates, vocab,
-             (unsigned long long)px->h->buckets_used, sm_predict_loss(px),
-             sm_predict_ready(px) ? "true" : "false", (unsigned long long)px->len);
+             (unsigned long long)px->h->updates, px->h->vocab_used,
+             (unsigned long long)px->h->buckets_used, px->h->loss_sum,
+             sm_predict_ready(px) ? "true" : "false", px->len, px->h->dim, px->h->window,
+             px->h->order, px->h->migrated ? "true" : "false");
 }
