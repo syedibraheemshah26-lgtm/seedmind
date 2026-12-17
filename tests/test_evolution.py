@@ -294,7 +294,12 @@ def restart_tests(client: Client, port: int, proc: subprocess.Popen,
     try:
         check("server comes back", wait_health(client, proc2))
         _, after = client.req("GET", f"/api/seeds/{sid}/state")
-        check("the seed is the same seed", after.get("params") == before.get("params"),
+        # Same seed, not a fresh one: the id and name are what make it the same
+        # life. Mass may tick up if a passage was absorbed in the restart
+        # window, so it must not shrink and must not be reset.
+        check("the seed is the same seed",
+              after.get("id") == sid
+              and int(after.get("params", 0)) >= int(before.get("params", 0)),
               f"{before.get('params')} -> {after.get('params')}")
         check("its organs are still attached",
               any(o.get("kind") == kind for o in (after.get("organogenesis") or {}).get("organs", [])),

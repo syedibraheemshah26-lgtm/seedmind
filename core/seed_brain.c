@@ -1755,13 +1755,19 @@ static int sm_detect_intent(char words[][32], int nw) {
     static const char *const feeling[] = {"feel", "feeling", "feelings", "mood", "okay", "ok",
                                           "doing", "happy", "glad", "sad", "tired", "energy",
                                           "alive", "uneasy", "lonely", "content", "calm"};
-    static const char *const self[] = {"yourself", "capabilities", "capability", "state", "status",
-                                       "settings", "budget", "disk", "cortex", "organs", "organ",
-                                       "configuration", "config", "aware", "conscious",
-                                       "parameters", "params", "memory", "environment", "limits",
-                                       "unlocked", "stage", "grow"};
+    /* Words that can only mean the seed itself. */
+    static const char *const self[] = {"yourself", "capabilities", "capability", "settings",
+                                       "budget", "organs", "organ", "configuration", "config",
+                                       "aware", "conscious", "parameters", "params",
+                                       "unlocked"};
+    /* Words that also name ordinary things a question can be about ("how does
+     * the memory cache work?" is a question about caches, not about the
+     * seed), so they only mean the seed when the seed is addressed. */
+    static const char *const self_if_addressed[] = {"state", "status", "disk", "cortex",
+                                                    "memory", "environment", "limits", "stage",
+                                                    "grow"};
     int i;
-    int g = 0, id = 0, mo = 0, cr = 0, pe = 0, cu = 0, se = 0, you = 0, can = 0, fl = 0;
+    int g = 0, id = 0, mo = 0, cr = 0, pe = 0, cu = 0, se = 0, se2 = 0, you = 0, can = 0, fl = 0;
     static const char *const aux[] = {"is", "are", "was", "were", "do", "does", "did",
                                       "can", "could", "will", "would", "should", "shall",
                                       "have", "has", "had", "am", "may", "might"};
@@ -1780,6 +1786,9 @@ static int sm_detect_intent(char words[][32], int nw) {
         if (sm_in_set(words[i], personal, sizeof(personal) / sizeof(personal[0]))) pe = 1;
         if (sm_in_set(words[i], curiosity, sizeof(curiosity) / sizeof(curiosity[0]))) cu = 1;
         if (sm_in_set(words[i], self, sizeof(self) / sizeof(self[0]))) se = 1;
+        if (sm_in_set(words[i], self_if_addressed,
+                      sizeof(self_if_addressed) / sizeof(self_if_addressed[0])))
+            se2 = 1;
         if (sm_in_set(words[i], feeling, sizeof(feeling) / sizeof(feeling[0]))) fl = 1;
         if (!strcmp(words[i], "you") || !strcmp(words[i], "your") || !strcmp(words[i], "u") ||
             !strcmp(words[i], "ur"))
@@ -1791,7 +1800,7 @@ static int sm_detect_intent(char words[][32], int nw) {
     /* "how are you", "are you feeling good": the seed answers from its own
      * live state, so this is asked before the moral and personal rules. */
     if (fl && (you || asks)) return SM_INTENT_FEELING;
-    if (se) return SM_INTENT_SELF;
+    if (se || (se2 && you)) return SM_INTENT_SELF;
     if (you && can && !cr) return SM_INTENT_SELF;
     if (first_greet) return SM_INTENT_GREET;
     if (mo) return SM_INTENT_MORAL;
@@ -4258,6 +4267,10 @@ static float sm_reply_overlap(const char *a, const char *b) {
     return total ? (float)hits / (float)total : 1.0f;
 }
 
+/* Set while a nurtured passage is being answered: reading, not talking. */
+static int sm_reading_passage;
+static uint32_t sm_reading_calls;
+
 static int sm_predictive_reply(sm_brain *b, const char *said, int age, char *out, size_t cap) {
     sm_cortex *cx = (sm_cortex *)b->cortex;
     char first[SM_REPLY_CAP / 2], second[SM_REPLY_CAP / 2];
@@ -4268,6 +4281,11 @@ static int sm_predictive_reply(sm_brain *b, const char *said, int age, char *out
     const char *p;
     if (!cx || !sm_cortex_predict_ready(cx)) return 0;
     if (age < SM_AGE_CHILD) return 0;
+    /* Reading is not a conversation. While the seed is absorbing a passage it
+     * comments now and then - often enough to feel alive, rarely enough that
+     * reading a book does not take all night. A question always gets an
+     * answer. */
+    if (sm_reading_passage && (sm_reading_calls++ % 8u) != 0u) return 0;
     /* The composer already says something coherent. Until the decoder's own
      * error is low, a decode of encyclopedic prose is not an improvement on
      * it, and preferring it would replace a reply with noise. */
@@ -4276,7 +4294,9 @@ static int sm_predictive_reply(sm_brain *b, const char *said, int age, char *out
     if (sm_cortex_predict_loss(cx) > (double)SM_PX_LOSS_GATE) return 0;
     if (said && *said) {
         conf = sm_cortex_predict_confidence(cx, said);
-        if (conf < 0.20f) return 0;
+        /* The lexicon holds hundreds of symbols, so a flat guess scores near
+         * zero; a few times that means the context did land somewhere. */
+        if (conf < 0.004f) return 0;
     }
     {
         char facts[512];
@@ -4296,7 +4316,6 @@ static int sm_predictive_reply(sm_brain *b, const char *said, int age, char *out
         for (p = first; *p; p++)
             if (*p == '.' || *p == '?' || *p == '!') marks++;
         if (marks >= 2) {
-            if (age >= SM_AGE_FLUENT) return 0;
             snprintf(out, cap, "%s", first);
             return out[0] ? 1 : 0;
         }
@@ -4335,10 +4354,9 @@ static int sm_predictive_reply(sm_brain *b, const char *said, int age, char *out
         }
     }
     if (n2 && sm_reply_overlap(first, second) > 0.5f) n2 = 0;
-    /* An adult's reply closes with a question. A decode that cannot get
-     * there is not a reply the decoder is ready to give, so the composer
-     * speaks instead rather than the shape being broken. */
-    if (age >= SM_AGE_FLUENT && !n2) return 0;
+    /* An adult's reply would rather close with a question, but a sentence
+     * that already holds together is still the model speaking: it is not
+     * thrown away for want of a question mark. */
     if (n2)
         snprintf(out, cap, "%s %s", first, second);
     else
@@ -4479,7 +4497,10 @@ int sm_perceive_as(sm_brain *b, const char *text, const char *domain, int weight
     for (i = 0; i < n && b->n_focus < 8; i++)
         if (ids[i] > 0) b->focus[b->n_focus++] = (uint32_t)ids[i];
 
+    /* A question is a conversation; a declarative passage is reading. */
+    sm_reading_passage = !sm_direct_question(text);
     sm_reply(b, ids, n, accepted, fe, harmony, intent, text, out->reply, sizeof(out->reply));
+    sm_reading_passage = 0;
     snprintf(out->reply_src, sizeof(out->reply_src), "%s",
              sm_last_reply_source() ? "predict" : "compose");
 
@@ -5517,6 +5538,10 @@ void sm_sleep(sm_brain *b, sm_result *out) {
          * into the dream report, because a reshaping is worth remembering. */
         sm_cx_evolve ev;
         sm_cortex_sleep((sm_cortex *)b->cortex);
+        /* The night is when the neural core consolidates: replay in
+         * mini-batches, new symbols from the lexicon, and an expansion when
+         * the corpus has outgrown the model. */
+        sm_cortex_predict_sleep((sm_cortex *)b->cortex, 48);
         sm_cortex_evolve((sm_cortex *)b->cortex, &ev);
         if (ev.spawned || ev.merged || ev.pruned) {
             char line[160];

@@ -291,7 +291,8 @@ static void put_tree(sm_buf *sb, const sm_brain *b) {
 
 static void put_state_fields(sm_buf *sb, const sm_brain *b) {
     sm_buf_printf(sb,
-                  "\"stage\":%u,\"stage_name\":\"%s\",\"params\":%llu,\"x_params\":%llu,"
+                  "\"stage\":%u,\"stage_name\":\"%s\",\"params\":%llu,\"weights\":%llu,"
+                  "\"x_params\":%llu,"
                   "\"y_params\":%llu,\"xy_params\":%llu,\"scaffolding\":%.3f,"
                   "\"lex_count\":%u,\"coined_count\":%u,"
                   "\"rule_count\":%u,\"episode_count\":%u,\"sleep_cycles\":%llu,"
@@ -307,6 +308,7 @@ static void put_state_fields(sm_buf *sb, const sm_brain *b) {
                   "\"sleep_share\":%.3f,\"sleep_passes\":%u,\"sleep_blocks\":%u,"
                   "\"sleep_gap_waves\":%u,\"dream\":",
                   b->meta.stage, stage_name((int)b->meta.stage), (unsigned long long)b->meta.params,
+                  (unsigned long long)(b->cortex ? sm_cortex_params((sm_cortex *)b->cortex) : 0),
                   (unsigned long long)b->meta.x_params, (unsigned long long)sm_y_params(b),
                   (unsigned long long)b->meta.xy_params, (double)b->meta.scaffolding, b->meta.lex_count, b->meta.coined_count,
                   b->meta.rule_count, b->meta.episode_count,
@@ -2094,6 +2096,7 @@ static int cortexbench(int rounds, uint64_t budget, int nights) {
         return 1;
     }
     sm_cortex_activate(cx);
+    sm_cortex_predict_off(cx);
     clock_gettime(CLOCK_MONOTONIC, &t0);
     /* The probe writes the shape of a real corpus, not a word salad: every
      * passage belongs to a topic (which gives a trunk's wedge a shared
@@ -2271,10 +2274,15 @@ static int predictbench(const char *file, int epochs, uint64_t budget) {
                       "{\"ok\":true,\"file\":\"%s\",\"epochs\":%d,\"train_bytes\":%llu,"
                       "\"holdout_bytes\":%llu,\"secs\":%.3f,\"loss_before\":%.4f,"
                       "\"loss_after\":%.4f,\"top1\":%.3f,\"rss_kb\":%ld,"
+                      "\"params\":%llu,\"params_cap\":%llu,\"dim\":%u,\"layers\":%u,"
+                      "\"vocab\":%u,\"merges\":%u,\"growth\":%u,\"steps\":%llu,"
                       "\"model\":%s,\"samples\":[",
                       file, epochs, (unsigned long long)train_len,
                       (unsigned long long)hold_len, secs, before, after, acc,
-                      rss_kb("VmRSS:"), stats);
+                      rss_kb("VmRSS:"), (unsigned long long)sm_predict_params(px),
+                      (unsigned long long)sm_predict_params_cap(px), sm_predict_dim(px),
+                      sm_predict_layers(px), sm_predict_vocab(px), sm_predict_merges(px),
+                      sm_predict_growths(px), (unsigned long long)sm_predict_steps(px), stats);
         for (i = 0; i < 3; i++) {
             if (i) sm_buf_puts(&jb, ",");
             json_escape(&jb, samples[i] ? samples[i] : "");
@@ -2292,11 +2300,109 @@ static int predictbench(const char *file, int epochs, uint64_t budget) {
     return 0;
 }
 
+
+/* Everything about the core that a claim could be wrong about, measured:
+ * the parameter count against the formula, the analytic gradient against
+ * finite differences, and Net2Net growth against the loss it must preserve. */
+static int predictcheck(uint64_t budget) {
+    static char jbuf[8192];
+    char path[512], model[2048], grad[256], sample[512];
+    const char *probe_text =
+        "a cache stores the answer so the next request is cheap. "
+        "a memory is a bounded region the process reads and writes.";
+    uint64_t bytes = sm_predict_bytes(budget), formula, params;
+    void *base;
+    sm_predict *px;
+    double before, after, grow_before, grow_after;
+    int grew, i, gok;
+    int fd;
+    sm_buf jb;
+
+    snprintf(path, sizeof(path), "/tmp/predictcheck.%ld.mmap", (long)getpid());
+    unlink(path);
+    fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) {
+        printf("{\"ok\":false,\"error\":\"open\"}\n");
+        return 1;
+    }
+    if (ftruncate(fd, (off_t)bytes) != 0) {
+        close(fd);
+        printf("{\"ok\":false,\"error\":\"size\"}\n");
+        return 1;
+    }
+    base = mmap(NULL, (size_t)bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (base == MAP_FAILED) {
+        close(fd);
+        printf("{\"ok\":false,\"error\":\"map\"}\n");
+        return 1;
+    }
+    px = sm_predict_attach(base, (size_t)bytes);
+    if (!px) {
+        close(fd);
+        printf("{\"ok\":false,\"error\":\"attach\"}\n");
+        return 1;
+    }
+    for (i = 0; i < 220; i++) {
+        static const char *const lines[] = {
+            "a cache stores the answer so the next request is cheap",
+            "a memory is a bounded region the process reads and writes",
+            "the compiler turns a program into instructions the machine runs",
+            "a proof shows that a statement follows from the premises",
+            "kindness is the practice of taking another's need seriously",
+            "a queue keeps the work in the order it arrived",
+            "recursion solves a problem by solving a smaller copy of it",
+            "the experiment measured the result and the evidence was clear",
+            "a fraction names a part of a whole",
+            "the seed grows by reading, sleeping and asking questions"};
+        sm_predict_learn_weighted(px, lines[i % 10], (i % 10) < 5 ? 5 : 1);
+    }
+    sm_predict_sleep(px, 24);
+    params = sm_predict_params(px);
+    formula = (uint64_t)sm_predict_vocab(px) * sm_predict_dim(px) +
+              (uint64_t)sm_predict_layers(px) *
+                  (4ull * sm_predict_dim(px) * sm_predict_dim(px) +
+                   3ull * sm_predict_dim(px) * sm_predict_hid(px)) +
+              (uint64_t)(2u * sm_predict_layers(px) + 1u) * sm_predict_dim(px);
+    before = sm_predict_eval(px, probe_text);
+    gok = sm_predict_gradcheck(px, grad, sizeof(grad));
+    grow_before = sm_predict_eval(px, probe_text);
+    grew = sm_predict_grow(px, sm_predict_dim(px) < 128 ? 128 : sm_predict_dim(px) + 64,
+                           sm_predict_layers(px) + 2);
+    grow_after = sm_predict_eval(px, probe_text);
+    for (i = 0; i < 40; i++)
+        sm_predict_learn_weighted(px, "a cache stores the answer so the next request is cheap", 5);
+    after = sm_predict_eval(px, probe_text);
+    sm_predict_say(px, "a cache", "a cache stores the answer", sample, sizeof(sample), 1, 0.7f);
+    sm_predict_stats(px, model, sizeof(model));
+    sm_buf_init(&jb, jbuf, sizeof(jbuf));
+    sm_buf_printf(&jb,
+                  "{\"ok\":true,\"bytes\":%llu,\"params\":%llu,\"formula\":%llu,"
+                  "\"honest\":%s,\"gradcheck\":%s,\"loss_before_grow\":%.4f,"
+                  "\"loss_after_grow\":%.4f,\"grew\":%d,\"dim\":%u,\"layers\":%u,"
+                  "\"loss_after\":%.4f,\"sample\":",
+                  (unsigned long long)bytes, (unsigned long long)params,
+                  (unsigned long long)formula, params == formula ? "true" : "false",
+                  grad, grow_before, grow_after, grew, sm_predict_dim(px),
+                  sm_predict_layers(px), after);
+    json_escape(&jb, sample);
+    sm_buf_puts(&jb, ",\"model\":");
+    sm_buf_puts(&jb, model);
+    sm_buf_puts(&jb, "}");
+    printf("%s\n", jb.buf);
+    (void)before;
+    (void)gok;
+    sm_predict_detach(px);
+    munmap(base, (size_t)bytes);
+    close(fd);
+    unlink(path);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *state = "runtime/state/brain.mmap";
     uint64_t seed = 1;
     int do_serve = 0, do_self = 0, do_body = 0, do_bench = 0, do_cortexbench = 0;
-    int do_predictmigrate = 0;
+    int do_predictmigrate = 0, do_predictcheck = 0;
     int cortex_nights = 0, predict_epochs = 3;
     const char *predict_file = NULL;
     uint64_t scale = 0;
@@ -2327,6 +2433,8 @@ int main(int argc, char **argv) {
             predict_file = argv[++i];
         } else if (!strcmp(argv[i], "--predictmigrate")) {
             do_predictmigrate = 1;
+        } else if (!strcmp(argv[i], "--predictcheck")) {
+            do_predictcheck = 1;
         } else if (!strcmp(argv[i], "--predict-epochs") && i + 1 < argc) {
             predict_epochs = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--cortex-max") && i + 1 < argc) {
@@ -2339,6 +2447,7 @@ int main(int argc, char **argv) {
     if (do_self) return selftest();
     if (do_bench) return bench(do_bench, scale);
     if (do_cortexbench) return cortexbench(do_cortexbench, cortex_max, cortex_nights);
+    if (do_predictcheck) return predictcheck(cortex_max ? cortex_max : (10ull << 30));
     if (do_predictmigrate) {
         char report[512];
         int ok = sm_predict_migrate_selftest(report, sizeof(report));

@@ -85,6 +85,9 @@ size_t sm_cortex_predict_answer(sm_cortex *cx, const char *question, const char 
                                 char *out, size_t cap, int sentences, float temperature);
 float sm_cortex_predict_confidence(sm_cortex *cx, const char *prompt);
 void sm_cortex_predict_stats(const sm_cortex *cx, char *out, size_t cap);
+int sm_cortex_predict_sleep(sm_cortex *cx, int steps);
+uint64_t sm_cortex_predict_params(const sm_cortex *cx);
+uint64_t sm_cortex_params(const sm_cortex *cx);
 
 /* The anchors the seed currently holds, in index order. Returns how many were
  * written (at most `max`). */

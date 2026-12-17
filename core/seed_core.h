@@ -1300,6 +1300,8 @@ typedef struct sm_cortex sm_cortex;
 
 sm_cortex *sm_cortex_open(const char *path, uint64_t seed, uint64_t max_bytes, int create);
 void sm_cortex_close(sm_cortex *cx);
+/* Detach the predictive core so a scale probe measures the organ alone. */
+void sm_cortex_predict_off(sm_cortex *cx);
 int sm_cortex_awake(const sm_cortex *cx);
 int sm_cortex_activate(sm_cortex *cx);
 int sm_cortex_learn(sm_cortex *cx, const char *text, const int *ids, int n);

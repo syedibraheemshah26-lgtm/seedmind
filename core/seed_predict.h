@@ -1,17 +1,20 @@
-/* The predictive core: continuous embeddings, an attention window and a
- * context table.
+/* SeedNet: the seed's real neural core.
  *
- * Language is not assembled from slots. Every token the seed reads is folded
- * into a distributed embedding; a recency-weighted attention over the last
- * few tokens predicts the next token's vector, and a bounded table of context
- * buckets remembers which token actually followed. Training is online: the
- * prediction error at each token moves the vectors it came from, so the model
- * sharpens on every sentence, question and code block.
+ * A compact transformer, not a bucket of counts. Causal self-attention with
+ * rotary positions, RMSNorm, SwiGLU blocks and residual streams, over a
+ * byte-pair vocabulary the model grows for itself (256 byte symbols plus up
+ * to 8192 learned merges). Training is backpropagation with AdamW; sleep runs
+ * mini-batches of replay over what the seed lived through.
+ *
+ * The model starts at 64 wide and two layers - a few hundred thousand real
+ * weights - and is widened and deepened during sleep by Net2Net expansion,
+ * which copies the old weights into the wider matrices so growth never
+ * resets what was learned.
  *
  * The whole model lives in the cortex map (a reserved region laid out at
- * open), so it grows, sharpens and travels with the organ. A v1 region (32-d,
- * three tokens of context) is carried over in place when it is opened: the
- * words, their vectors and every context bucket survive the move.
+ * open), so it grows, sharpens and travels with the organ. A region written
+ * by the old bucket model is replaced in place on open; the cortex memories
+ * it trained from are untouched and the next night replays them.
  */
 #ifndef SEED_PREDICT_H
 #define SEED_PREDICT_H
@@ -19,16 +22,16 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SM_PX_DIM_MIN 64    /* embedding width on a small machine */
-#define SM_PX_DIM_MAX 128   /* embedding width when the workspace is large */
-#define SM_PX_CTX 10        /* tokens of context the attention window reads */
-#define SM_PX_ORDER 4       /* n-gram orders remembered in the bucket table */
-#define SM_PX_VOCAB 16384   /* token slots (hashed, open addressing) */
-#define SM_PX_NEXT 8        /* continuations remembered per context bucket */
+#define SM_PX_DIM_MIN 64    /* width of the residual stream at birth */
+#define SM_PX_LAYERS_MIN 2  /* transformer blocks at birth */
+#define SM_PX_CTX 32        /* tokens of context the attention window reads */
+#define SM_PX_ORDER 4       /* orders of context the merge lexicon spans */
+#define SM_PX_VOCAB 8448    /* 256 byte symbols + 8192 byte-pair merges */
+#define SM_PX_NEXT 8        /* vocabulary growth rounds per passage */
 #define SM_PX_WEIGHT_MAX 8  /* most a lived passage is counted over a read one */
-#define SM_PX_LOSS_GATE 3.5 /* nats below which the decoder is worth speaking through */
-#define SM_PX_MIN_BYTES (8ull << 20)
-#define SM_PX_MAX_BYTES (40ull << 20)
+#define SM_PX_LOSS_GATE 3.8 /* nats below which decoding is worth blending in */
+#define SM_PX_MIN_BYTES (12ull << 20)
+#define SM_PX_MAX_BYTES (48ull << 20)
 
 typedef struct sm_predict sm_predict;
 
@@ -81,7 +84,39 @@ float sm_predict_confidence(sm_predict *px, const char *prompt);
 /* Build a v1 region, migrate it and report what survived, as JSON. */
 int sm_predict_migrate_selftest(char *out, size_t cap);
 
-/* JSON: tokens, vocabulary, contexts, loss, readiness, window and width. */
+/* The weights that are actually trained: vocab x dim + every projection and
+ * gain. This is the honest parameter count - never a wall-clock tick. */
+uint64_t sm_predict_params(const sm_predict *px);
+uint32_t sm_predict_dim(const sm_predict *px);
+uint32_t sm_predict_layers(const sm_predict *px);
+uint32_t sm_predict_merges(const sm_predict *px);
+uint32_t sm_predict_vocab(const sm_predict *px);
+uint32_t sm_predict_hid(const sm_predict *px);
+/* Weights the region reserves (the full merge budget), for the footprint. */
+uint64_t sm_predict_params_cap(const sm_predict *px);
+uint64_t sm_predict_steps(const sm_predict *px);
+uint32_t sm_predict_growths(const sm_predict *px);
+uint64_t sm_predict_bytes_used(const sm_predict *px);
+
+/* Net2Net expansion: widen and deepen in place, preserving the function. 1
+ * when it grew, 0 when the shape was already that, negative on refusal. */
+int sm_predict_grow(sm_predict *px, uint32_t dim, uint32_t layers);
+/* Grow when the corpus has outgrown the model. 1 when it grew. */
+int sm_predict_autogrow(sm_predict *px);
+
+/* Stop coining new symbols: once the lexicon covers the corpus, the alphabet
+ * holds still so every further step sharpens words instead of re-learning. */
+void sm_predict_freeze_lexicon(sm_predict *px);
+int sm_predict_lexicon_frozen(const sm_predict *px);
+/* Consolidate: mini-batch replay over the buffer plus lexicon growth, then
+ * consider an expansion. Returns the work done. */
+int sm_predict_sleep(sm_predict *px, int steps);
+
+/* Finite differences against the analytic gradient, as JSON. */
+int sm_predict_gradcheck(sm_predict *px, char *out, size_t cap);
+
+/* JSON: tokens, vocabulary, merges, loss, readiness, width, depth, honest
+ * parameter count and the region's real footprint. */
 void sm_predict_stats(const sm_predict *px, char *out, size_t cap);
 
 #endif

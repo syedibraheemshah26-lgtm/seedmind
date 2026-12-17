@@ -247,6 +247,21 @@ static uint64_t cx_mix(uint64_t h) {
 #define CX_DORMANT_OFF(h) ((CX_SKILL_OFF(h) + CX_SKILL_BYTES + 4095ull) & ~4095ull)
 #define CX_NODE_OFF(h) ((CX_DORMANT_OFF(h) + CX_DORMANT_BYTES + 4095ull) & ~4095ull)
 
+/* The cortex scale probe measures the organ, not the predictor, which has a
+ * bench of its own; releasing the predictor keeps the two costs apart. */
+void sm_cortex_predict_off(sm_cortex *cx) {
+    if (!cx) return;
+    if (cx->predict) {
+        sm_predict_detach(cx->predict);
+        cx->predict = NULL;
+    }
+    /* Growth rebinds the organ; clearing the region keeps it detached. */
+    if (cx->h) {
+        cx->h->predict_off = 0;
+        cx->h->predict_len = 0;
+    }
+}
+
 static void cx_bind(sm_cortex *cx) {
     cx->h = (sm_cx_header *)cx->base;
     cx->clusters = (sm_cx_cluster *)((char *)cx->base + cx->h->cluster_off);
@@ -1376,6 +1391,25 @@ void sm_cortex_predict_stats(const sm_cortex *cx, char *out, size_t cap) {
     sm_predict_stats(cx ? cx->predict : NULL, out, cap);
 }
 
+/* The night consolidates the neural core: mini-batch replay over what the
+ * seed lived through, the lexicon learning new symbols, and an expansion when
+ * the corpus has outgrown the model. */
+int sm_cortex_predict_sleep(sm_cortex *cx, int steps) {
+    if (!cx || !cx->predict) return 0;
+    return sm_predict_sleep(cx->predict, steps);
+}
+
+uint64_t sm_cortex_predict_params(const sm_cortex *cx) {
+    return cx && cx->predict ? sm_predict_params(cx->predict) : 0;
+}
+
+/* The honest size of the organ: the neural core's trained weights plus the
+ * synaptic nodes the map is actually holding. Not a clock, not a projection. */
+uint64_t sm_cortex_params(const sm_cortex *cx) {
+    if (!cx || !cx->h) return 0;
+    return (uint64_t)cx->h->node_count + sm_cortex_predict_params(cx);
+}
+
 void sm_cortex_stats(const sm_cortex *cx, const sm_brain *b, char *out, size_t cap) {
     sm_cx_trunk roots[SM_CX_MAX_TRUNKS];
     int per[CX_NTRUNKS];
@@ -1440,7 +1474,7 @@ void sm_cortex_stats(const sm_cortex *cx, const sm_brain *b, char *out, size_t c
         off += n;
     }
     if (off > 0 && (size_t)off < cap) {
-        char px[256];
+        char px[1024];
         sm_predict_stats(cx->predict, px, sizeof(px));
         snprintf(out + off, cap - (size_t)off, "],\"predict\":%s}", px);
     }
