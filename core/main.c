@@ -2045,8 +2045,10 @@ static int cortexbench(int rounds, uint64_t budget) {
     clock_gettime(CLOCK_MONOTONIC, &t1);
     secs = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
     sm_cortex_stats(cx, NULL, stats, sizeof(stats));
-    printf("{\"ok\":true,\"rounds\":%d,\"secs\":%.3f,\"per_sec\":%.0f,\"cortex\":%s}\n", i, secs,
-           secs > 0 ? (double)i / secs : 0.0, stats);
+    printf("{\"ok\":true,\"rounds\":%d,\"secs\":%.3f,\"per_sec\":%.0f,\"rss_kb\":%ld,"
+           "\"peak_rss_kb\":%ld,\"cortex\":%s}\n",
+           i, secs, secs > 0 ? (double)i / secs : 0.0, rss_kb("VmRSS:"), rss_kb("VmHWM:"),
+           stats);
     sm_cortex_close(cx);
     unlink(path);
     return 0;

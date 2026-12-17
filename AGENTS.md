@@ -699,6 +699,43 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
 * Face hashes cross the JSON bridge as doubles: keep them to 48 bits (the
   browser's `frameStats` does) or the low bits are rounded away.
 
+## The cortex organ (`core/seed_cortex.c`, format v5)
+
+* The organ has **no fixed shape**. The cluster table is sized at open from the
+  granted budget (8192..65536 slots, `cx_cluster_slot` probes by hash and never
+  rehashes), and the node table starts at `SM_CX_NODE_SEED` slots and doubles
+  into a **new region laid after the current one** (`cx_grow_nodes`). Regions
+  never overlap, so a rehash reads the old table while writing the new one; the
+  old blocks are `fallocate(PUNCH_HOLE)`d so disk tracks what is held.
+* The file is mapped **sparsely to what it needs**, not to the whole grant:
+  `cx_initial_bytes` covers the index plus the first node region. A 10 GB grant
+  therefore costs 8 MB of index on disk, not 10 GB. An older file that reserved
+  the whole grant is trimmed to its live region at open.
+* Header fields that must stay in step: `node_off`, `node_span`, `node_cap`
+  (slots in the current region) and `node_cap_max` (the grant). `cx_bind`
+  derives `cx->node_cap` from the header; anything that remaps must call it.
+* Nodes are filed in 32 KB shards (`SM_CX_SHARD`): the hash picks a shard and
+  the probe stays inside it, so a write lands next to the words it belongs
+  with instead of scattering pages across a sparse map.
+* Seven domain seeds specialise in parallel (`CX_DOMAINS`), and sub-cluster
+  counts come from the parent slot a child carries, never from a fixed grid.
+* `CX_VERSION` is 5; a v4 file is migrated in place by `cx4_*` (recreate each
+  cluster by label, carry its nodes and beliefs), so an old organ opens word
+  for word.
+* Measure both promises with `--cortexbench N [--cortex-max BYTES]` and
+  `tests/test_scale.py` (1.7M nodes at ~140k sentences/s, 145 MB on disk).
+
+## No external gate on what the seed may learn
+
+* `pathway.filter_doc` refuses only what is not language (`sanitize`). There is
+  no readiness gate, no held shelf and no risk block: risky material carries a
+  value *hint* that the seed weighs against its own free energy, and the
+  decision to take it in is the seed's.
+* A reply that is nothing but Mentalese symbols is never answered with a canned
+  "Hmm."; a one-word greeting carries the night's thought behind it.
+* The world does not simulate toy physics: a thing keeps its temperature,
+  moisture and wear until the seed's own hand changes it.
+
 ## Gotchas
 
 * `_DEFAULT_SOURCE` is required for `ftruncate`/`mmap` under `-std=c11`.
