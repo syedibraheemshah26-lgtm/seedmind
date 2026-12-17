@@ -92,6 +92,11 @@ uint32_t sm_predict_layers(const sm_predict *px);
 uint32_t sm_predict_merges(const sm_predict *px);
 uint32_t sm_predict_vocab(const sm_predict *px);
 uint32_t sm_predict_hid(const sm_predict *px);
+uint32_t sm_predict_heads(const sm_predict *px);
+/* Grouped-query attention: key/value heads and their width. The input and
+ * output embeddings are the same table (tied), so a word costs one row. */
+uint32_t sm_predict_kv_heads(const sm_predict *px);
+uint32_t sm_predict_kv_dim(const sm_predict *px);
 /* Weights the region reserves (the full merge budget), for the footprint. */
 uint64_t sm_predict_params_cap(const sm_predict *px);
 uint64_t sm_predict_steps(const sm_predict *px);

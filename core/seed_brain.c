@@ -1336,6 +1336,68 @@ static int sm_stopword(const char *w) {
     return 0;
 }
 
+/* A rule is a weight with a meaning. Every time one is observed the folded
+ * table learns it too: the concept, the role the word's shape suggests, the
+ * relation and the strength. That is what lets the seed read a thought back
+ * out of its own weights instead of re-deriving it. */
+static void sm_rules_fold(sm_brain *b, uint32_t cause, uint32_t effect, float strength) {
+    sm_fold *f = sm_cortex_fold((sm_cortex *)b->cortex);
+    if (!f || !cause || !effect || cause >= b->meta.lex_count || effect >= b->meta.lex_count)
+        return;
+    sm_fold_touch(f, cause, sm_role_from_cues(b->lex[cause].gloss, NULL, NULL), SM_REL_CAUSES,
+                  effect, strength);
+    sm_fold_vote(f, effect, sm_role_from_cues(b->lex[effect].gloss, NULL, NULL), strength);
+}
+
+/* Read the relations a sentence states, not just the words it uses. The cue
+ * between two content words names the relation they stand in: "is" makes a
+ * kind, "requires" a precondition, "causes" an effect, "becomes" a change.
+ * This is what fills the folded weights with structure rather than mere
+ * co-occurrence. */
+static void sm_fold_read(sm_brain *b, const int *ids, int n) {
+    sm_fold *f = sm_cortex_fold((sm_cortex *)b->cortex);
+    int i;
+    if (!f) return;
+    for (i = 1; i + 1 < n; i++) {
+        const char *cue = b->lex[ids[i]].gloss;
+        uint32_t rel = sm_rel_from_cue(cue);
+        int l = -1, r = -1, k;
+        if (!rel) continue;
+        for (k = i - 1; k >= 0 && k >= i - 3; k--)
+            if (ids[k] > 0 && !sm_stopword(b->lex[ids[k]].gloss)) {
+                l = k;
+                break;
+            }
+        for (k = i + 1; k < n && k <= i + 3; k++)
+            if (ids[k] > 0 && !sm_stopword(b->lex[ids[k]].gloss)) {
+                r = k;
+                break;
+            }
+        if (l < 0 || r < 0) continue;
+        /* "a cache is a kind of memory": the kind is what follows "of", not
+         * the word "kind" itself. */
+        if (rel == SM_REL_IS_A && (!strcmp(b->lex[ids[r]].gloss, "kind") ||
+                                   !strcmp(b->lex[ids[r]].gloss, "type") ||
+                                   !strcmp(b->lex[ids[r]].gloss, "sort"))) {
+            for (k = r + 1; k < n && k <= r + 2; k++)
+                if (ids[k] > 0 && !sm_stopword(b->lex[ids[k]].gloss)) {
+                    r = k;
+                    break;
+                }
+        }
+        /* "because" and "since" introduce the cause, so the clause after them
+         * acts on the clause before. */
+        if (!strcmp(cue, "because") || !strcmp(cue, "since")) {
+            sm_fold_touch(f, (uint32_t)ids[r],
+                          sm_role_from_cues(b->lex[ids[r]].gloss, NULL, NULL), SM_REL_CAUSES,
+                          (uint32_t)ids[l], 0.7f);
+            continue;
+        }
+        sm_fold_touch(f, (uint32_t)ids[l], sm_role_from_cues(b->lex[ids[l]].gloss, NULL, NULL),
+                      rel, (uint32_t)ids[r], 0.7f);
+    }
+}
+
 static void sm_rules_observe(sm_brain *b, const int *ids, int n) {
     int i, j;
     for (i = 0; i < n; i++) {
@@ -1351,6 +1413,7 @@ static void sm_rules_observe(sm_brain *b, const int *ids, int n) {
             if (idx >= 0) {
                 b->rules[idx].support++;
                 b->rules[idx].strength = 1.0f - 1.0f / (float)(b->rules[idx].support + 1);
+                sm_rules_fold(b, (uint32_t)a, (uint32_t)c, b->rules[idx].strength);
                 /* New evidence for one explanation of a cause retires the
                  * weaker explanations of the same cause. */
                 if (b->rules[idx].support > 1) sm_rule_supersede(b, &b->rules[idx]);
@@ -1374,6 +1437,7 @@ static void sm_rules_observe(sm_brain *b, const int *ids, int n) {
                 r->alive = 1;
                 r->coined = 0;
                 if (slot == b->meta.rule_count) b->meta.rule_count++;
+                sm_rules_fold(b, (uint32_t)a, (uint32_t)c, 0.5f);
                 sm_grow_params(b, 64 + b->meta.params / 200000);
                 /* A cause named for the first time is an insight, and the
                  * deduction that produced it is cortex work. */
@@ -2800,8 +2864,8 @@ static uint32_t sm_open_clause(sm_brain *b, const sm_point *topic, float gate, i
                                const uint32_t *cand, int nc, const uint32_t *used, int nused,
                                uint32_t salt, uint32_t avoid) {
     uint32_t s = sm_pick_role_word(b, topic, gate, role, cand, nc, used, nused, salt, avoid);
-    if (!s && role != SM_ROLE_ENTITY)
-        s = sm_pick_role_word(b, topic, gate, SM_ROLE_ENTITY, cand, nc, used, nused, salt + 1u,
+    if (!s && role != SM_FROLE_ENTITY)
+        s = sm_pick_role_word(b, topic, gate, SM_FROLE_ENTITY, cand, nc, used, nused, salt + 1u,
                               avoid);
     if (!s)
         s = sm_pick_role_word(b, topic, gate, SM_ROLE_OBJECT, cand, nc, used, nused, salt + 3u,
@@ -3631,7 +3695,7 @@ static void sm_say_thought(sm_brain *b, const uint32_t *cand, int nc, int age, i
 
     /* The thought's subject, then what it does, in one clause. */
     if (sm_say_room(sb, body_room)) {
-        s = sm_open_clause(b, &topic, gate, SM_ROLE_ENTITY, cand, nc, used, nused, salt, last);
+        s = sm_open_clause(b, &topic, gate, SM_FROLE_ENTITY, cand, nc, used, nused, salt, last);
         if (direct && intent != SM_INTENT_FEELING) {
             uint32_t subj = sm_subject_word(b, &topic, cand, nc);
             if (subj && subj != s) s = subj;
@@ -3737,7 +3801,7 @@ static void sm_say_thought(sm_brain *b, const uint32_t *cand, int nc, int age, i
                               &nused, &last) > 0)
                 sm_clause_done(b, sb, seg, 2, 1);
         } else {
-            uint32_t q = sm_open_clause(b, &topic, gate, SM_ROLE_ENTITY, cand, nc, used, nused,
+            uint32_t q = sm_open_clause(b, &topic, gate, SM_FROLE_ENTITY, cand, nc, used, nused,
                                         salt + 41u, last);
             if (q && sm_say_clause(b, &topic, gate, q, 4 + (int)sm_variant(b, salt + 43u, 4u), 0,
                                    sb, used, &nused, &last) > 0)
@@ -4224,6 +4288,85 @@ static int sm_reply_asks(const char *second, const char *said) {
  * basin the thought landed nearest. The decoder is conditioned on these, so
  * an answer draws on what the seed knows instead of on whatever it read
  * last. */
+/* ---------------------------------------------------- folded introspection
+ * The seed reads its own weights. No signal is pushed through a stack of
+ * filters to find out what a concept means: the folded unit carries its role,
+ * its relations, its circuit and its stiffness, so the thought is assembled by
+ * lookup. */
+
+static const char *sm_fold_gloss(void *ctx, uint32_t id) {
+    const sm_brain *b = (const sm_brain *)ctx;
+    if (!b || id == 0 || id >= b->meta.lex_count) return NULL;
+    return b->lex[id].gloss;
+}
+
+static void sm_fold_lex_for(const sm_brain *b, sm_fold_lex *lex) {
+    lex->text = sm_fold_gloss;
+    lex->ctx = (void *)b;
+}
+
+void sm_fold_lex_brain(const sm_brain *b, sm_fold_lex *lex) { sm_fold_lex_for(b, lex); }
+
+int sm_unfold_thought(sm_brain *b, const sm_spine *sp, char *out, size_t cap) {
+    sm_fold *f = sm_cortex_fold((sm_cortex *)b->cortex);
+    sm_fold_lex lex;
+    if (!f || !sp) return 0;
+    sm_fold_lex_for(b, &lex);
+    return sm_fold_unfold(f, &lex, sp, out, cap);
+}
+
+int sm_introspect_circuit(sm_brain *b, uint32_t concept, sm_spine *out) {
+    sm_fold *f = sm_cortex_fold((sm_cortex *)b->cortex);
+    sm_fold_lex lex;
+    if (!f || !out) return 0;
+    sm_fold_lex_for(b, &lex);
+    return sm_fold_spine(f, concept, &lex, out);
+}
+
+/* The strongest thought held by any concept in focus. Ties go to the concept
+ * with the stiffer weight: the seed trusts what it has confirmed. */
+static int sm_spine_best(const sm_brain *b, const int *ids, int n, sm_spine *sp) {
+    sm_spine best;
+    int i, got = 0;
+    memset(&best, 0, sizeof(best));
+    for (i = 0; i < n; i++) {
+        sm_spine one;
+        if (ids[i] <= 0 || ids[i] >= (int)b->meta.lex_count) continue;
+        /* A spine about "is" or "what" is not a thought about anything. */
+        if (sm_stopword(b->lex[ids[i]].gloss)) continue;
+        /* Reading a weight does not change it, so the cast is honest. */
+        if (!sm_introspect_circuit((sm_brain *)b, (uint32_t)ids[i], &one)) continue;
+        if (!got || one.confidence > best.confidence ||
+            (one.confidence == best.confidence && one.stiffness > best.stiffness)) {
+            best = one;
+            got = 1;
+        }
+    }
+    if (got && sp) *sp = best;
+    return got;
+}
+
+/* Speak from the spine: the structure the weights hold, unfolded into the
+ * clauses the relations imply. This is the seed saying what it knows rather
+ * than what it read last. */
+static int sm_spine_reply(sm_brain *b, const int *ids, int n, const char *said, char *out,
+                          size_t cap) {
+    sm_spine sp;
+    sm_fold *f = sm_cortex_fold((sm_cortex *)b->cortex);
+    sm_fold_lex lex;
+    char text[SM_REPLY_CAP];
+    if (!f || !sm_spine_best(b, ids, n, &sp)) return 0;
+    if (sp.confidence < 0.16f) return 0;
+    sm_fold_lex_for(b, &lex);
+    if (!sm_fold_unfold(f, &lex, &sp, text, sizeof(text))) return 0;
+    /* The subject of a definition is the word that was asked about, so the
+     * echo test would reject exactly the right answer to "what is a cache?".
+     * Holding together is the test that matters here. */
+    if (!sm_reply_holds(text, said, 3)) return 0;
+    snprintf(out, cap, "%s", text);
+    return out[0] ? 1 : 0;
+}
+
 static void sm_predict_facts(const sm_brain *b, const char *said, char *out, size_t cap) {
     sm_buf sb;
     int i, nc = 0;
@@ -4243,6 +4386,31 @@ static void sm_predict_facts(const sm_brain *b, const char *said, char *out, siz
         if (cause && cause < b->meta.lex_count) sm_buf_puts(&sb, b->lex[cause].gloss);
         sm_buf_puts(&sb, " leads to ");
         if (effect && effect < b->meta.lex_count) sm_buf_puts(&sb, b->lex[effect].gloss);
+    }
+    /* Top-2 trunk routing: the two anchors this thought lands nearest name
+     * the region it is about, and that name is context the decoder can use. */
+    {
+        sm_cortex *cx = (sm_cortex *)b->cortex;
+        char labels[2][24];
+        uint32_t slots[2];
+        if (cx && sm_cortex_route_top2(cx, (const sm_point *)b->pattern, labels, slots) == 2) {
+            sm_buf_puts(&sb, "in the ");
+            sm_buf_puts(&sb, labels[0]);
+            sm_buf_puts(&sb, " region ");
+        }
+    }
+    /* The verified spine goes into the decode as facts: the model speaks
+     * about the structure the weights hold, not about whatever it read last. */
+    {
+        sm_spine sp;
+        if (nc > 0 && sm_spine_best(b, concepts, nc, &sp) && sp.confidence >= 0.16f) {
+            char line[256];
+            sm_fold_lex lex;
+            sm_fold_lex_for(b, &lex);
+            if (sm_fold_unfold(sm_cortex_fold((sm_cortex *)b->cortex), &lex, &sp, line,
+                               sizeof(line)))
+                sm_buf_puts(&sb, line);
+        }
     }
     (void)said;
     sm_utf8_trim(out);
@@ -4384,6 +4552,23 @@ static void sm_reply(sm_brain *b, const int *ids, int n, int accepted, float fe,
         tmp[0] = '\0';
         sm_reply_held = 1;
     }
+    /* The folded weights answer next: a thought the seed can read straight out
+     * of its own structure beats a sentence stitched from surface habits. */
+    if (sm_spine_reply(b, ids, n, said, tmp, sizeof(tmp))) {
+        sm_utf8_trim(tmp);
+        sm_dedupe_words(tmp);
+        sm_trim_tail(tmp);
+        sm_speak_surface(b, tmp);
+        /* Only the sentence just spoken blocks a spine: a thought the seed
+         * murmured while reading is still the answer to a question about it. */
+        if (tmp[0] && !sm_said_recently(b, tmp, 1)) {
+            snprintf(out, cap, "%s", tmp);
+            sm_remember(b, out);
+            sm_reply_source = 2;
+            return;
+        }
+        tmp[0] = '\0';
+    }
     sm_reply_source = 0;
     for (salt = 0; salt < 10; salt++) {
         sm_buf sb;
@@ -4465,6 +4650,7 @@ int sm_perceive_as(sm_brain *b, const char *text, const char *domain, int weight
 
     sm_update_values(b, accepted, harmony);
     if (accepted) {
+        sm_fold_read(b, ids, n);
         sm_rules_observe(b, ids, n);
         sm_phrases_observe(b, ids, n);
         /* Grammar is read from word order, never from a dictionary. */
@@ -4502,7 +4688,9 @@ int sm_perceive_as(sm_brain *b, const char *text, const char *domain, int weight
     sm_reply(b, ids, n, accepted, fe, harmony, intent, text, out->reply, sizeof(out->reply));
     sm_reading_passage = 0;
     snprintf(out->reply_src, sizeof(out->reply_src), "%s",
-             sm_last_reply_source() ? "predict" : "compose");
+             sm_last_reply_source() == 2   ? "spine"
+             : sm_last_reply_source() == 1 ? "predict"
+                                           : "compose");
 
     /* Use-dependent depth. Perception itself deepens sensory; a thought whose
      * free energy fell sharply was an insight and deepens that wedge; a reply

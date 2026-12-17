@@ -10,6 +10,8 @@
 
 #include "seed_core.h"
 #include "seed_cortex.h"
+#include "seed_fold.h"
+#include "seed_vm.h"
 #include "seed_predict.h"
 
 #include <errno.h>
@@ -2360,7 +2362,8 @@ static int predictcheck(uint64_t budget) {
     params = sm_predict_params(px);
     formula = (uint64_t)sm_predict_vocab(px) * sm_predict_dim(px) +
               (uint64_t)sm_predict_layers(px) *
-                  (4ull * sm_predict_dim(px) * sm_predict_dim(px) +
+                  (2ull * sm_predict_dim(px) * sm_predict_dim(px) +
+                   2ull * sm_predict_kv_dim(px) * sm_predict_dim(px) +
                    3ull * sm_predict_dim(px) * sm_predict_hid(px)) +
               (uint64_t)(2u * sm_predict_layers(px) + 1u) * sm_predict_dim(px);
     before = sm_predict_eval(px, probe_text);
@@ -2379,11 +2382,12 @@ static int predictcheck(uint64_t budget) {
                   "{\"ok\":true,\"bytes\":%llu,\"params\":%llu,\"formula\":%llu,"
                   "\"honest\":%s,\"gradcheck\":%s,\"loss_before_grow\":%.4f,"
                   "\"loss_after_grow\":%.4f,\"grew\":%d,\"dim\":%u,\"layers\":%u,"
-                  "\"loss_after\":%.4f,\"sample\":",
+                  "\"loss_after\":%.4f,\"heads\":%u,\"kv_heads\":%u,\"sample\":",
                   (unsigned long long)bytes, (unsigned long long)params,
                   (unsigned long long)formula, params == formula ? "true" : "false",
                   grad, grow_before, grow_after, grew, sm_predict_dim(px),
-                  sm_predict_layers(px), after);
+                  sm_predict_layers(px), after, sm_predict_heads(px),
+                  sm_predict_kv_heads(px));
     json_escape(&jb, sample);
     sm_buf_puts(&jb, ",\"model\":");
     sm_buf_puts(&jb, model);
@@ -2398,11 +2402,151 @@ static int predictcheck(uint64_t budget) {
     return 0;
 }
 
+/* ---- folded weights and SeedByte, from the command line ------------------ */
+
+/* A concept's folded unit, its circuit, the thought it holds and the same
+ * thought unfolded into English, as one JSON line. */
+static int introspect_json(sm_brain *b, uint32_t concept, char *out, size_t cap) {
+    sm_fold *f = sm_cortex_fold((sm_cortex *)b->cortex);
+    const sm_fold_unit *u = sm_fold_get(f, concept);
+    sm_spine sp;
+    char thought[512], circ[512];
+    uint32_t ids[SM_FOLD_CIRCUIT];
+    int n, i, off = 0;
+    if (!f || !u) {
+        snprintf(out, cap, "{\"ok\":false}");
+        return 0;
+    }
+    n = sm_fold_circuit(f, concept, ids, SM_FOLD_CIRCUIT);
+    circ[0] = '\0';
+    for (i = 0; i < n; i++) {
+        const char *t = (ids[i] < b->meta.lex_count) ? b->lex[ids[i]].gloss : "?";
+        snprintf(circ + strlen(circ), sizeof(circ) - strlen(circ), "%s\"%s\"", i ? "," : "",
+                 t);
+    }
+    thought[0] = '\0';
+    if (!sm_introspect_circuit(b, concept, &sp)) sp.confidence = 0.0f;
+    sm_unfold_thought(b, &sp, thought, sizeof(thought));
+    off = snprintf(out, cap,
+                   "{\"ok\":true,\"concept\":\"%s\",\"role\":\"%s\",\"evidence\":%u,"
+                   "\"stiffness\":%.3f,\"gain\":%.3f,\"links\":%u,\"circuit\":[%s],"
+                   "\"relation\":\"%s\",\"confidence\":%.3f,\"thought\":\"%s\"}",
+                   concept < b->meta.lex_count ? b->lex[concept].gloss : "?",
+                   sm_role_name(u->role), u->evidence, (double)u->stiffness, (double)u->gain,
+                   u->n_links, circ, sm_rel_name(sp.relation), (double)sp.confidence, thought);
+    return off > 0;
+}
+
+/* Folded-weight self-test: learn a handful of relations, then read them back
+ * out of the weights the way the seed does, and run a SeedByte organ over
+ * them. Prints one JSON line. */
+static int foldcheck(uint64_t budget) {
+    sm_brain *b = NULL;
+    sm_result r;
+    char path[] = "/tmp/seedmind-foldcheck-XXXXXX";
+    char cortex_path[512], js[2048], vmout[256];
+    static const char *const DOCS[] = {
+        "A cache is a kind of memory structure that stores answers.",
+        "A queue is a kind of memory structure that stores work in order.",
+        "A cache requires eviction because memory is bounded.",
+        "A cache causes speed because the answer is already there.",
+        "An index is a kind of structure that finds a record quickly.",
+        "An index requires sorting because search needs an order."};
+    int fd = mkstemp(path);
+    int ok = 1, i;
+    uint32_t cache = 0, queue = 0, eviction = 0;
+    double analog_same = 0.0, analog_diff = 0.0;
+    uint64_t ops = 0;
+    double ops_per_sec;
+    sm_fold *f;
+    if (fd < 0) return 1;
+    close(fd);
+    unlink(path);
+    snprintf(cortex_path, sizeof(cortex_path), "%s.cortex", path);
+    if (sm_brain_open(&b, path, 11, 1) != 0) return 1;
+    snprintf(b->cortex_path, sizeof(b->cortex_path), "%s", cortex_path);
+    b->cortex_max = budget;
+    b->cortex = sm_cortex_open(b->cortex_path, 11, budget, 1);
+    if (!b->cortex || sm_cortex_activate((sm_cortex *)b->cortex) != 0) {
+        fprintf(stderr, "foldcheck: cortex did not wake\n");
+        sm_brain_close(b);
+        return 1;
+    }
+    for (i = 0; i < 3; i++) {
+        size_t k;
+        for (k = 0; k < sizeof(DOCS) / sizeof(DOCS[0]); k++) sm_perceive(b, DOCS[k], &r);
+        sm_sleep(b, &r);
+    }
+    f = sm_cortex_fold((sm_cortex *)b->cortex);
+    if (!f || sm_fold_count(f) == 0) {
+        fprintf(stderr, "foldcheck: no folded weights were learned\n");
+        ok = 0;
+    }
+    /* The three concepts the corpus is about. */
+    for (i = 0; i < (int)b->meta.lex_count; i++) {
+        if (!strcmp(b->lex[i].gloss, "cache")) cache = (uint32_t)i;
+        if (!strcmp(b->lex[i].gloss, "queue")) queue = (uint32_t)i;
+        if (!strcmp(b->lex[i].gloss, "eviction")) eviction = (uint32_t)i;
+    }
+    if (!cache || !queue || !eviction) {
+        fprintf(stderr, "foldcheck: concepts missing (cache=%u queue=%u eviction=%u)\n", cache,
+                queue, eviction);
+        ok = 0;
+    } else {
+        analog_same = sm_fold_analog(f, cache, queue);
+        analog_diff = sm_fold_analog(f, cache, eviction);
+        if (!(analog_same > analog_diff)) {
+            fprintf(stderr, "foldcheck: role transfer failed (%.3f <= %.3f)\n",
+                    analog_same, analog_diff);
+            ok = 0;
+        }
+    }
+    /* A SeedByte organ reading the same weights. */
+    {
+        sm_prog p;
+        sm_vm vm;
+        sm_fold_lex lex;
+        sm_fold_lex_brain(b, &lex);
+        sm_prog_init(&p, "introspect");
+        if (sm_vm_asm("introspect r1, r0\nattend r2, r1, 3\ncausal r3, r1, 2\n"
+                      "emitl \"circuit\"\nemit r1\nemit r3\nhalt\n", &p) != 0) {
+            fprintf(stderr, "foldcheck: assembler rejected the organ: %s\n", p.name);
+            ok = 0;
+        } else {
+            sm_vm_init(&vm, f, &lex, vmout, sizeof(vmout));
+            vm.r[0] = cache;
+            if (sm_vm_run(&vm, &p) != 0 || !vmout[0]) {
+                fprintf(stderr, "foldcheck: organ did not run\n");
+                ok = 0;
+            }
+        }
+        sm_prog_free(&p);
+    }
+    ops_per_sec = sm_vm_bench(20000, &ops);
+    if (ops_per_sec < 1e6) {
+        fprintf(stderr, "foldcheck: vm too slow (%.0f ops/s)\n", ops_per_sec);
+        ok = 0;
+    }
+    sm_fold_stats(f, js, sizeof(js));
+    printf("{\"ok\":%s,\"fold\":%s,\"analog_same\":%.3f,\"analog_diff\":%.3f,"
+           "\"vm_out\":\"%s\",\"vm_ops_per_sec\":%.0f,\"vm_ops\":%llu}\n",
+           ok ? "true" : "false", js, analog_same, analog_diff, vmout, ops_per_sec,
+           (unsigned long long)ops);
+    sm_cortex_close((sm_cortex *)b->cortex);
+    sm_brain_close(b);
+    unlink(cortex_path);
+    unlink(path);
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     const char *state = "runtime/state/brain.mmap";
     uint64_t seed = 1;
     int do_serve = 0, do_self = 0, do_body = 0, do_bench = 0, do_cortexbench = 0;
     int do_predictmigrate = 0, do_predictcheck = 0;
+    int do_foldcheck = 0, do_vmbench = 0, do_introspect = 0;
+    const char *introspect_text = NULL;
+    int vm_iters = 20000;
     int cortex_nights = 0, predict_epochs = 3;
     const char *predict_file = NULL;
     uint64_t scale = 0;
@@ -2435,6 +2579,14 @@ int main(int argc, char **argv) {
             do_predictmigrate = 1;
         } else if (!strcmp(argv[i], "--predictcheck")) {
             do_predictcheck = 1;
+        } else if (!strcmp(argv[i], "--foldcheck")) {
+            do_foldcheck = 1;
+        } else if (!strcmp(argv[i], "--vmbench") && i + 1 < argc) {
+            do_vmbench = 1;
+            vm_iters = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--introspect") && i + 1 < argc) {
+            do_introspect = 1;
+            introspect_text = argv[++i];
         } else if (!strcmp(argv[i], "--predict-epochs") && i + 1 < argc) {
             predict_epochs = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--cortex-max") && i + 1 < argc) {
@@ -2448,6 +2600,14 @@ int main(int argc, char **argv) {
     if (do_bench) return bench(do_bench, scale);
     if (do_cortexbench) return cortexbench(do_cortexbench, cortex_max, cortex_nights);
     if (do_predictcheck) return predictcheck(cortex_max ? cortex_max : (10ull << 30));
+    if (do_foldcheck) return foldcheck(cortex_max ? cortex_max : SM_CX_MIN_BUDGET);
+    if (do_vmbench) {
+        uint64_t ops = 0;
+        double per = sm_vm_bench(vm_iters, &ops);
+        printf("{\"ok\":true,\"iters\":%d,\"ops\":%llu,\"ops_per_sec\":%.0f}\n", vm_iters,
+               (unsigned long long)ops, per);
+        return 0;
+    }
     if (do_predictmigrate) {
         char report[512];
         int ok = sm_predict_migrate_selftest(report, sizeof(report));
@@ -2469,6 +2629,31 @@ int main(int argc, char **argv) {
     b->cortex = sm_cortex_open(b->cortex_path, seed, cortex_max, 1);
     if (b->cortex && !sm_cortex_awake((sm_cortex *)b->cortex)) {
         if (sm_cortex_activate((sm_cortex *)b->cortex) == 0) b->meta.cortex_awake = 1;
+    }
+    if (do_introspect && introspect_text) {
+        char js[2048];
+        sm_result r;
+        sm_fold *fold;
+        uint32_t concept = 0;
+        int k;
+        sm_perceive(b, introspect_text, &r);
+        /* The first word in focus that the seed actually holds a folded unit
+         * for: a question about a cache should not introspect "the". */
+        fold = sm_cortex_fold((sm_cortex *)b->cortex);
+        for (k = 0; k < (int)b->n_focus; k++)
+            if (fold && sm_fold_get(fold, b->focus[k])) {
+                concept = b->focus[k];
+                break;
+            }
+        if (!concept) {
+            printf("{\"ok\":false,\"error\":\"nothing folded in focus\"}\n");
+        } else {
+            printf("%s\n", introspect_json(b, concept, js, sizeof(js)) ? js
+                                                                       : "{\"ok\":false}");
+        }
+        sm_cortex_close((sm_cortex *)b->cortex);
+        sm_brain_close(b);
+        return 0;
     }
     if (do_body) {
         static char html[16384];

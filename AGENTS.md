@@ -276,6 +276,7 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   cortex nodes, floor 1.0, no cap). Growth must stay earned: a blank newborn
   still grows at its old pace, and a mind that learned compounds faster
   (`tests/test_cognition.py` 9c).
+
 ## The syntactic planner (fluent and adult)
 
 * Grammar is **induced, never declared**. `sm_syntax_observe()` runs on every
@@ -748,65 +749,81 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
 
 * The cortex files words; the predictive core learns what comes next. It lives
   in the **same `cortex.mmap`**, in a region appended after the node regions
-  (`sm_cx_header.predict_off/bytes`, laid out in `cx_layout`). Older cortex
-  files carry zeros there and get a region on the next open, so no migration is
-  needed. `sm_predict_attach()` is idempotent and is called from
-  `sm_cortex_open`; `sm_cortex_learn` calls `sm_predict_learn` on every filed
-  passage, so every mode (nurture, chat, study, stream) trains it.
-* Layout: header → word table (`dim`-float vectors, counts, text) → bucket
-  table (open-addressed, 8 continuation slots each) → the `dim`x`dim`
-  projection matrix. `dim`/`window`/`order` come from `px_choose_layout`, which
-  scales with the region: **64-d / 8-token window / order 4** under 24 MB and
-  **128-d / 10-token window / order 4** from 24 MB up (the region is
-  `min(grant/8, 40 MB)`, so a 1 TB organ still costs the predictor 40 MB). A
-  live seed measured **67 MB RSS** after 300 Wikipedia passages; untouched
-  pages never enter RAM.
-* **Version 2 migrates version 1 in place** (`px_migrate_v1`). A v1 region
-  (32-d, order 3) is widened: words keep text/counts and their first 32 floats
-  (the new dimensions are zero), buckets are **rehashed** into the new table
-  (a bucket's slot is `key % bucket_cap`, so shifting by index loses them), the
-  network is copied into the top-left corner, and the header is written **last**
-  so a torn migration reads as a fresh model instead of a half-moved one. The
-  old header must be copied to a local first: it aliases the bytes being
-  rewritten. `--predictmigrate` exercises the whole path.
+  (`sm_cx_header.predict_off/bytes`, laid out in `cx_layout`). `sm_predict_attach()`
+  is idempotent and is called from `sm_cortex_open`; `sm_cortex_learn` calls
+  `sm_predict_learn` on every filed passage, so every mode (nurture, chat,
+  study, stream) trains it.
+* **It is a real transformer, not a table of counts.** `SeedNet` is
+  pre-RMSNorm blocks with rotary positions, SwiGLU, residual streams and a tied
+  output projection. `px_choose_layout` gives **64-d x 2 layers x 4 heads** at
+  the small grant and **128-d x 4 layers x 8 heads** from 24 MB up.
+* **Grouped-query attention, group size 2.** `kv_heads = heads / 2`, so
+  `kv_dim = heads/kv_heads * head_dim`. Sharing four query heads onto one kv
+  head was measured on `tests/test_predict.py`'s corpus and cost 0.4 nats of
+  held-out loss at 64-d; the group stays at two. The parameters that frees go
+  into the feed-forward width (`px_hid_for` = 10/3 dim, rounded to 64).
+* **The parameter count is the tensors, never a declaration.**
+  `params = vocab*dim + layers*(2*dim*dim + 2*kv_dim*dim + 3*dim*hid) + (2*layers+1)*dim`
+  (`2*dim*dim` because q and o are full width, and the embedding is tied so it
+  is counted once). `--predictcheck` prints both sides (`"honest": true`) and
+  finite-difference-checks the analytic gradient; if you change the layout,
+  change `px_params_for`, `sm_predict_params` and `tests/test_predict.py`'s
+  formula together.
 * **Word ids are 1-based** (`0` means unknown). `px_word_id(px, text, len, 1)`
   is lookup-only and **must not write**: a half-made slot with a zero count
   would later be taken by another word and the id it handed out would silently
   point at the wrong token.
-* Probability is absolute discounting down the orders: `px_bucket_p()` keeps
-  `(cnt - 0.75)/total` and hands `0.75 * n_distinct / total` to the order below.
-  Do not replace it with a fixed interpolation weight — with fixed weights a
-  context that has been read many times drowns its own backoff and held-out
-  loss rises with every extra pass.
-* `sm_predict_learn` probes each order **once** per token and shares the bucket
-  between the loss and the count (`px_bucket_bump_at`); the gradient is the hot
-  loop and the transposed error vector is computed once for all context tokens.
-  The projection is corrected on a **stride** (`px_grad_stride`: every 8th word
-  at 64-d, every 32nd at 128-d) — at 128-d an unstrided step costs ~40 µs and
-  drops `--cortexbench` under the 20k passages/s floor in
-  `tests/test_scale.py`. Because `updates` therefore counts corrections and
-  not tokens, readiness is `updates >= 250`, not `>= 4000`.
-* Attention weights use a running product (`PX_RECAY`) instead of one `exp`
-  per context word; ten exponentials per token was measurable.
+* **AdamW on cross-entropy**, mini-batches of replay drawn from what the seed
+  lived through during sleep. Net2Net expansion copies the old weights into the
+  wider matrices so growth never resets what was learned (`px_lbs`/`px_layer_off`
+  recompute the layout; copy before you zero).
+* A region written by the old bucket model cannot be read by a net, so it is
+  **rebuilt in place** (same offset, same size, trained from the cortex memories
+  the next sleep replays). `cortex.predict.migrated` says so.
 * `sm_predict_answer(px, question, facts, ...)` conditions the decode on the
   question *and* on what the seed retrieved (`sm_predict_facts` in
-  `seed_brain.c`: focus glosses + strongest causal rule). The anchor rule
-  forces question/fact content words into the answer; the caller drops a
-  second sentence that repeats the first (`sm_reply_overlap` > 0.5).
-* The decoder (`sm_predict_say`) never opens on punctuation, strikes a
-  boundary drawn before four words are said (and pushes it into the context so
-  the same draw cannot repeat), penalises words it just said, and returns 0
-  under four words so the caller can fall back. `sm_reply` tries it first and
-  records `sm_last_reply_source()` → `"source":"predict"|"compose"`.
+  `seed_brain.c`: top-2 trunk labels + focus glosses + the unfolded spine).
+* `sm_reply` tries, in order: the decoder, the folded spine, the composer, and
+  records `sm_last_reply_source()` → `"source":"predict"|"spine"|"compose"`.
 * Measure with `--predictbench FILE [--predict-epochs N]`: it holds out every
-  tenth line, reports the untrained and trained held-out loss, top-1 accuracy
-  and three samples. `tests/test_predict.py` is the regression suite (section 6
-  asks six questions and requires the answers to use the asked words; section 7
-  runs `--predictmigrate`).
-* A cortex written by the current build is unchanged across restarts; a v1
-  cortex opened by this build reports `migrated: true` once and keeps every
-  counter. Verified against a real v1 binary: 28 561 tokens / 590 passages /
-  4 836 words / 47 678 contexts survived exactly.
+  tenth line, reports untrained and trained held-out loss, top-1 accuracy and
+  three samples.
+
+## Folded weights and SeedByte (`core/seed_fold.c`, `core/seed_vm.c`)
+
+* The other half of the cortex weights is **folded**: `sm_fold_unit` carries its
+  own meaning (concept, role, circuit, up to four `rel/tgt/lw` links, evidence,
+  role votes, stiffness, gain, a 256-bit signature). Reading a weight is a
+  lookup, not an inference, so the seed can say what it knows.
+* The table lives in the cortex map too (`sm_cx_header.fold_off/fold_len`,
+  `FOLD_LAYOUT` 3, `FOLD_MAX_UNITS` 65536). Bump the layout constant when
+  `sm_fold_unit` changes; `sm_fold_attach` re-formats a mismatched region.
+  `sm_fold_attach` returns one handle per region (a small pool keyed by base
+  pointer) — do not make it a single static again, two cortices can be open.
+* **Roles are induced from structure** (`is-a` -> instance/kind, `causes` ->
+  cause, `requires` -> action/condition), never from a part-of-speech table.
+* **The signature is the analogy test**: sign-random-projection over role and
+  every `(relation, role-of-target, target)` view of the links; `popcount(a^b)`
+  is similarity. One view per link is too coarse — sets of 2-3 features collide
+  and every pair scores 1.0. Keep four views per link.
+* **The spine is the thought before the words**: `sm_fold_spine` prefers the
+  `is-a` link (a definition reads better than a list of effects), adds the
+  `requires` link as a precondition, and `sm_fold_unfold` renders the clauses.
+  Co-occurrence `causes` links from the rule table are *not* spoken as facts.
+* `sm_fold_read` (called from `sm_perceive`) is what gives the table structure:
+  it walks each accepted passage for the cue between two content words (`is`,
+  `requires`, `causes`, `becomes`, `because`) and records the relation it names.
+  The rule table alone only ever produces `causes`.
+* `sm_fold_touch` joins a co-activation circuit (`head/next` chain, cycle
+  guarded), and sleep hardens what recurs (`sm_fold_harden`, EWC-style
+  stiffness) and sets down what never helped (`sm_fold_prune`).
+* `core/seed_vm.c` is a 64-bit-word VM (computed goto) over those units: 27
+  opcodes (`fold`, `introspect`, `rolepopcnt`, `attend`, `causal`, `spine`,
+  `emit`, arithmetic, branches). `sm_vm_asm` assembles the organs the seed
+  writes; `--vmbench` and `--foldcheck` measure it (~500 Mops/s).
+* CLI: `--foldcheck`, `--introspect "text"`, `--vmbench N`.
+  `tests/test_fold.py` is the regression suite (analogy, hardening, VM, role
+  induction, spine, GQA/tied reporting).
 
 ## Pausing when there is nothing to do
 

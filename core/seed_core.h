@@ -12,6 +12,7 @@
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "seed_fold.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -1062,6 +1063,15 @@ void sm_anchor_route(sm_brain *b, int which, float amount);
 /* Set a superseded rule down in the deep stratum and etch the insight wedge.
  * Returns 1 when it was archived. */
 int sm_dormant_archive(sm_brain *b, const sm_rule *r, float fe);
+
+/* ---- folded introspection ------------------------------------------------
+ * Read a thought straight out of the seed's own weights: the role, the
+ * relations, the co-active circuit and the stiffness of what it holds. */
+int sm_introspect_circuit(sm_brain *b, uint32_t concept, sm_spine *out);
+/* Unfold a spine into the clauses its relations imply, in the seed's words. */
+int sm_unfold_thought(sm_brain *b, const sm_spine *sp, char *out, size_t cap);
+/* The brain's own id-to-word resolver, for anything reading folded ids. */
+void sm_fold_lex_brain(const sm_brain *b, sm_fold_lex *lex);
 /* Associative recall: a perception landing near a dormant node brings it back.
  * Returns the nostalgia valence, or 0 when nothing surfaced. */
 float sm_dormant_probe(sm_brain *b, const sm_point *p, float radius);

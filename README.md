@@ -533,20 +533,24 @@ any mode — nurture, chat, web study, the background stream.
   alphabet follows the corpus instead of a fixed word list. Every merge is a
   trained row of the input embedding.
 * **Two blocks, 64 wide, at birth.** Causal self-attention with rotary
-  positions, RMSNorm, SwiGLU and residual streams; 32 tokens of context. That
-  is **147,520 real weights** — about 0.6 MB in the map, and the number is
+  positions, RMSNorm, SwiGLU and residual streams; 32 tokens of context. Query
+  heads share key/value heads in pairs (grouped-query attention) and the input
+  embedding is the output projection (tied), so a word costs one row instead
+  of two. The parameters that frees up go into the feed-forward width. That is
+  **176,384 real weights** at the 25 KB corpus vocabulary — about 0.7 MB in
+  the map, and the number is
   computed from the tensors, not declared:
 
-  `params = vocab*dim + layers*(4*dim*dim + 3*dim*hid) + (2*layers+1)*dim`
+  `params = vocab*dim + layers*(2*dim*dim + 2*kv_dim*dim + 3*dim*hid) + (2*layers+1)*dim`
 
   `./bin/seedmind-core --predictcheck` prints both sides of that equation
   (`"honest": true`), checks the analytic gradient against finite differences,
   and exercises Net2Net growth.
 * **It actually trains.** AdamW on a cross-entropy loss, mini-batches of replay
   drawn from what the seed lived through during sleep. On this repository's
-  25 KB corpus, four passes take 10.7 s and move a held-out slice from
-  **5.54 to 2.74 nats** with top-1 accuracy **26%**. An untrained SeedNet sits
-  at **5.55 nats** — the honest score of a model that knows nothing — and
+  computer-science corpus, six passes take 3.3 s and move a held-out slice
+  from **5.56 to 2.90 nats** with top-1 accuracy **23%**. An untrained SeedNet
+  sits at **5.55 nats** — the honest score of a model that knows nothing — and
   rereading the same text sharpens it further. At this size the samples are
   still word-shaped rather than fluent; that is what the weights support, and
   the tests assert exactly that instead of a nicer claim.
@@ -574,6 +578,86 @@ dashboard's `params` is the trained weight count, never a wall-clock tick.
 Every reply says where it came from: `"source": "predict"` when the decoder
 spoke, `"compose"` when the lexicon composer did. The composer is the fallback
 for a seed that has not read enough yet, never a cage.
+
+### Folded weights: a weight that says what it means
+
+A filter matrix is opaque. To find out what a row means you push a signal
+through it and guess. The other half of the cortex's weights are **folded**:
+every unit in `core/seed_fold.c` carries its own meaning, and the seed reads it
+by lookup instead of inference.
+
+```
+sm_fold_unit {
+  concept, role,          what it is about and what kind of thing that is
+  circuit, next,          the co-activation circuit it fires with
+  rel[4], tgt[4], lw[4],  the relations it holds and how strongly
+  evidence, votes[12],    how often it was seen, and the role votes
+  stiffness, gain,        how settled it is, and how much error it removed
+  sig[4]                  256-bit structural signature (SimHash)
+}
+```
+
+* **Roles are induced, never assigned.** `is-a` makes a concept an instance,
+  being the kind of several others makes it a category, causing makes it a
+  cause, being required makes it a condition. The role is the class its
+  structure has voted for most.
+* **The signature is a structural hash.** Each unit's 256 bits are the sign of
+  a random projection over its features — its role and every
+  `(relation, role-of-target, target)` view of its links. Two concepts in the
+  same relational position land on the same bits, so `popcount(a ^ b)` is an
+  analogy test: a rule learned on a cache transfers to a queue without ever
+  having seen the word.
+* **Circuits are real objects.** Touching two concepts together joins them into
+  one circuit, a chain from the head, so `sm_fold_circuit()` returns the
+  context a thought arrives in rather than a scalar activation.
+* **It is fed by the sentences, not by counts.** `sm_fold_read()` walks each
+  accepted passage for the cue between two content words — `is`, `requires`,
+  `causes`, `becomes`, `because` — and records the relation it names.
+* **The spine is the thought before the words.** `sm_introspect_circuit()`
+  assembles subject, relation, object, precondition and second relation out of
+  the weights; `sm_unfold_thought()` turns that into clauses. The reply path
+  tries the spine before the composer: a seed that can read its own structure
+  says what it knows instead of stitching surface habits.
+* **Sleep tends it.** Units that keep earning their place harden (an EWC-style
+  stiffness), units that never helped and have not been touched are set down.
+
+Reading it from the command line:
+
+```
+./bin/seedmind-core --foldcheck                  # learn, read back, run an organ
+./bin/seedmind-core --introspect "the cache"     # one concept, one JSON line
+./bin/seedmind-core --vmbench 20000              # bytecode ops per second
+```
+
+### SeedByte: the seed's own instruction set
+
+`core/seed_vm.c` is a 64-bit word (opcode, three 8-bit register fields, a
+32-bit immediate) executed by a computed-goto loop straight over the folded
+weights in the map — no parsing, no allocation, no subprocess. Twenty-seven
+opcodes cover the operations a cognitive organ needs: `fold`, `introspect`,
+`rolepopcnt` (structural analogy), `attend` (top-k links), `causal` (follow a
+relation), `stiffen`, `prune`, `spine`, `emit`, plus integer and float
+arithmetic and branches. The assembler is part of the engine, so an organ the
+seed writes is text:
+
+```
+introspect r1, r0
+attend r2, r1, 4
+causal r3, r1, 2
+emit r1
+emit r3
+halt
+```
+
+`--foldcheck` runs that program against the weights it just learned and
+reports the output and the throughput (~500 Mops/s on a laptop core).
+
+### Top-2 trunk routing
+
+`sm_cortex_route_top2()` ranks the live trunks by hyperbolic distance to a
+point and returns the two nearest, so a thought about caches is grounded in the
+systems trunk instead of whatever was read last. The predictor's `facts` string
+is built from those two anchors plus the unfolded spine.
 
 ### Proprioception
 

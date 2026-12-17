@@ -142,12 +142,18 @@ def engine_tests(corpus: Path) -> None:
     check("its width and depth are the ones it reports",
           six["model"]["arch"] == f"d{six['model']['dim']}x{six['model']['layers']}",
           six["model"]["arch"])
+    # Grouped-query attention: key and value are projected at the shared-head
+    # width, not the full width, so the honest count has to say so.
     check("its parameter count is the weights it actually trains",
           six["params"] == (six["model"]["vocab"] * six["model"]["dim"]
-                            + six["model"]["layers"] * (4 * six["model"]["dim"] ** 2
+                            + six["model"]["layers"] * (2 * six["model"]["dim"] ** 2
+                                                        + 2 * six["model"]["kv_dim"] * six["model"]["dim"]
                                                         + 3 * six["model"]["dim"] * six["model"]["hid"])
                             + (2 * six["model"]["layers"] + 1) * six["model"]["dim"]),
           f"{six['params']} weights")
+    check("its query heads share key/value heads",
+          six["model"]["kv_heads"] < six["model"]["heads"],
+          f"{six['model']['heads']} q / {six['model']['kv_heads']} kv")
     check("the lexicon is grown, not a fixed byte table",
           six["model"]["merges"] > 0, f"{six['model']['merges']} learned symbols")
     check("an untrained model is honestly clueless", six["loss_before"] > 5.0,
@@ -285,7 +291,8 @@ def server_tests(corpus: Path) -> None:
         # only that one of them spoke. That the decoder itself answers from
         # what it read is tested directly in `engine_tests` (section 1).
         check("a fluent seed answers from its own faculties",
-              str(reply.get("source")) in ("predict", "compose"), str(reply.get("source")))
+              str(reply.get("source")) in ("predict", "spine", "compose"),
+              str(reply.get("source")))
         # A decode that holds together may be a single sentence; the composer
         # always says more than one thing.
         check("the reply is at least one full sentence",

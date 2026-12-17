@@ -6,6 +6,7 @@
 #define _DEFAULT_SOURCE
 #endif
 #include "seed_cortex.h"
+#include "seed_fold.h"
 #include "seed_predict.h"
 
 #include <ctype.h>
@@ -132,6 +133,11 @@ typedef struct {
      * older file reads zeros here and is given a region on its next open. */
     uint64_t predict_off;
     uint64_t predict_len;
+    /* The folded weights: the self-describing half of the organ. Appended for
+     * the same reason as the predictor's region, so an older cortex reads
+     * zeros and is given one on its next open. */
+    uint64_t fold_off;
+    uint64_t fold_len;
 } sm_cx_header;
 
 struct sm_cortex {
@@ -148,6 +154,7 @@ struct sm_cortex {
     sm_cx_node *nodes;
     uint64_t node_cap;
     sm_predict *predict;
+    sm_fold *fold;
     void *old_base;
     size_t old_len;
     char path[512];
@@ -278,6 +285,10 @@ static void cx_bind(sm_cortex *cx) {
         cx->h->predict_off + cx->h->predict_len <= cx->map_len)
         cx->predict = sm_predict_attach((char *)cx->base + cx->h->predict_off,
                                         (size_t)cx->h->predict_len);
+    if (cx->h->fold_off && cx->h->fold_len &&
+        cx->h->fold_off + cx->h->fold_len <= cx->map_len)
+        cx->fold = sm_fold_attach((char *)cx->base + cx->h->fold_off,
+                                  (size_t)cx->h->fold_len, cx->h->seed);
 }
 
 /* Size the index from the budget: one cluster per 128 KB granted, between
@@ -304,7 +315,11 @@ static void cx_layout(sm_cx_header *h, uint64_t max_bytes) {
      * learned into: a 10 GB cortex pays for the pages it uses, not the grant. */
     h->predict_off = (h->node_off + h->node_span + 4095ull) & ~4095ull;
     h->predict_len = sm_predict_bytes(max_bytes);
-    h->node_span = (h->predict_off - h->node_off) + h->predict_len;
+    /* The folded table follows the predictor, for the same reason: its
+     * address is fixed at layout time so it never moves as words arrive. */
+    h->fold_off = (h->predict_off + h->predict_len + 4095ull) & ~4095ull;
+    h->fold_len = sm_fold_bytes(max_bytes);
+    h->node_span = (h->fold_off - h->node_off) + h->fold_len;
 }
 
 /* The smallest map that carries the index and a working node table. The
@@ -573,12 +588,37 @@ sm_cortex *sm_cortex_open(const char *path, uint64_t seed, uint64_t max_bytes, i
                 }
             }
         }
+        /* The folded table is placed the same way: a cortex written before it
+         * existed gets the region on its next open, after the predictor. */
+        if ((!cx->h->fold_off || !cx->h->fold_len) && cx->h->node_off) {
+            uint64_t base = cx->h->predict_off && cx->h->predict_len
+                                ? cx->h->predict_off + cx->h->predict_len
+                                : cx->h->node_off + cx->h->node_cap * sizeof(sm_cx_node);
+            uint64_t off = (base + 4095ull) & ~4095ull;
+            uint64_t len = sm_fold_bytes(max_bytes);
+            if (off + len <= max_bytes) {
+                cx->h->fold_off = off;
+                cx->h->fold_len = len;
+                if (off + len > cx->h->node_off + cx->h->node_span)
+                    cx->h->node_span = (off - cx->h->node_off) + len;
+                if (off + len > (uint64_t)st.st_size) {
+                    uint64_t want2 = off + len + (1ull << 20);
+                    if (want2 > max_bytes) want2 = off + len;
+                    if (ftruncate(cx->fd, (off_t)want2) == 0 && cx_map(cx, want2) == 0)
+                        cx_bind(cx);
+                } else {
+                    cx_bind(cx);
+                }
+            }
+        }
         /* A file written by a build that reserved the whole grant is trimmed
          * back to the regions that actually hold its words and its model. */
         need = cx->h->node_off + cx->h->node_cap * sizeof(sm_cx_node);
         if (cx->h->predict_off &&
             need < cx->h->predict_off + cx->h->predict_len)
             need = cx->h->predict_off + cx->h->predict_len;
+        if (cx->h->fold_off && need < cx->h->fold_off + cx->h->fold_len)
+            need = cx->h->fold_off + cx->h->fold_len;
         if (need > CX_HEADER_BYTES && need < (uint64_t)st.st_size) {
             if (ftruncate(cx->fd, (off_t)need) == 0 && cx_map(cx, need) == 0)
                 cx_bind(cx);
@@ -722,9 +762,14 @@ static int cx_grow_nodes(sm_cortex *cx) {
     sm_cx_node *old_nodes = cx->nodes;
 
     new_off = (old_off + old_cap * sizeof(sm_cx_node) + 4095ull) & ~4095ull;
+    /* The predictor and the folded table are fixed islands: a new node
+     * region steps over both instead of being laid on top of them. */
     if (cx->h->predict_off && new_off <= cx->h->predict_off &&
         new_off + new_cap * sizeof(sm_cx_node) > cx->h->predict_off)
         new_off = (cx->h->predict_off + cx->h->predict_len + 4095ull) & ~4095ull;
+    if (cx->h->fold_off && new_off <= cx->h->fold_off &&
+        new_off + new_cap * sizeof(sm_cx_node) > cx->h->fold_off)
+        new_off = (cx->h->fold_off + cx->h->fold_len + 4095ull) & ~4095ull;
     if (new_off + new_cap * sizeof(sm_cx_node) > cx->max_bytes) {
         uint64_t room = cx->max_bytes > new_off ? cx->max_bytes - new_off : 0;
         new_cap = room / sizeof(sm_cx_node);
@@ -973,6 +1018,12 @@ int sm_cortex_sleep(sm_cortex *cx) {
         cx->live[live_n++] = s;
     }
     cx->h->live_count = live_n;
+    /* The night also tends the folded weights: the ones that keep earning
+     * their place harden, the ones that never did are set down. */
+    if (cx->fold) {
+        uint32_t hardened = 0;
+        pruned += (uint32_t)sm_fold_prune(cx->fold, cx->h->sleeps, 3, &hardened);
+    }
     cx->h->pruned += pruned;
     cx->h->sleeps++;
     return (int)pruned;
@@ -1474,9 +1525,20 @@ void sm_cortex_stats(const sm_cortex *cx, const sm_brain *b, char *out, size_t c
         off += n;
     }
     if (off > 0 && (size_t)off < cap) {
-        char px[1024];
+        char px[1024], fd[512], route[128];
+        char labels[2][24];
+        uint32_t slots[2];
+        int nr2 = 0;
         sm_predict_stats(cx->predict, px, sizeof(px));
-        snprintf(out + off, cap - (size_t)off, "],\"predict\":%s}", px);
+        sm_fold_stats(cx->fold, fd, sizeof(fd));
+        route[0] = '\0';
+        if (b && sm_cortex_route_top2(cx, (const sm_point *)b->pattern, labels, slots) > 0) {
+            nr2 = 2;
+            snprintf(route, sizeof(route), "[\"%s\",\"%s\"]", labels[0], labels[1]);
+        }
+        if (!nr2) snprintf(route, sizeof(route), "[]");
+        snprintf(out + off, cap - (size_t)off, "],\"predict\":%s,\"fold\":%s,\"route\":%s}",
+                 px, fd, route);
     }
 }
 
@@ -1727,4 +1789,48 @@ void sm_cortex_dormant_stats(const sm_cortex *cx, char *out, size_t cap) {
              (unsigned long long)cx->h->dormant_count,
              (unsigned long long)cx->h->dormant_archived,
              (unsigned long long)cx->h->dormant_surfaced, SM_CX_DORMANT);
+}
+
+/* --------------------------------------------------------------- folded view
+ * The organ's self-describing half: the table the seed can read directly
+ * instead of pushing a signal through layers to find out what it knows. */
+sm_fold *sm_cortex_fold(sm_cortex *cx) { return cx ? cx->fold : NULL; }
+
+/* Top-2 trunk routing: the two anchors a thought lands nearest are the two
+ * the decoder is allowed to draw on, so a reply about caches is grounded in
+ * the systems trunk instead of whatever was read last. */
+int sm_cortex_route_top2(const sm_cortex *cx, const sm_point *p, char labels[2][24],
+                         uint32_t *slots) {
+    uint32_t i, best[2] = {0, 0};
+    float d[2] = {1e9f, 1e9f};
+    int n = 0;
+    if (!cx || !cx->h || !p) return 0;
+    for (i = 0; i < cx->h->cluster_cap; i++) {
+        const sm_cx_cluster *c = &cx->clusters[i];
+        float dist;
+        if (!c->alive || c->parent != CX_NO_PARENT) continue;
+        dist = sm_dist(&c->centroid, p);
+        if (dist < d[0]) {
+            d[1] = d[0];
+            best[1] = best[0];
+            d[0] = dist;
+            best[0] = i;
+        } else if (dist < d[1]) {
+            d[1] = dist;
+            best[1] = i;
+        }
+        n++;
+    }
+    if (!n) return 0;
+    if (labels && slots) {
+        int k, out = 0;
+        for (k = 0; k < 2 && k < n; k++) {
+            const sm_cx_cluster *c = &cx->clusters[best[k]];
+            snprintf(labels[out], 24, "%s", c->label);
+            slots[out] = best[k];
+            out++;
+        }
+        return out;
+    }
+    return n < 2 ? n : 2;
 }

@@ -10,6 +10,7 @@
 #define SEED_CORTEX_H
 
 #include "seed_core.h"
+#include "seed_fold.h"
 
 /* Cluster capacity is sized at open from the granted budget (8192..65536);
  * this is only the floor a phone-sized cortex starts with. */
@@ -72,6 +73,14 @@ typedef struct {
     int pruned;    /* empty anchors released */
     int split_at;  /* the adaptive split threshold after the night */
 } sm_cx_evolve;
+
+/* ---- the folded weights -------------------------------------------------
+ * Every weight in the organ that stands for a concept is a self-describing
+ * unit: role, relation, circuit, evidence and stiffness travel with it. */
+sm_fold *sm_cortex_fold(sm_cortex *cx);
+/* The two anchors a point lands nearest, in the order they were ranked. */
+int sm_cortex_route_top2(const sm_cortex *cx, const sm_point *p, char labels[2][24],
+                         uint32_t *slots);
 
 /* ---- the predictive core ------------------------------------------------
  * Embeddings and a context network live in their own region of the cortex

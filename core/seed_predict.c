@@ -88,7 +88,8 @@ typedef struct {
     double loss_hold;
     uint64_t bytes_used;
     float lr;
-    uint32_t pad;
+    uint32_t kv_heads; /* key/value heads: GQA shares each across a group */
+    uint32_t kv_dim;   /* kv_heads * head width */
 } px_header;
 
 /* Transient activations for one training step. Heap, sized by the model. */
@@ -148,8 +149,10 @@ static float px_normal(sm_predict *px) {
 static uint32_t px_align_up(uint64_t v) { return (uint32_t)((v + PX_ALIGN - 1) & ~(uint64_t)(PX_ALIGN - 1)); }
 
 static uint32_t px_hid_for(uint32_t dim) {
-    /* SwiGLU's 8/3 width, rounded to a cache-friendly multiple. */
-    uint32_t hid = (uint32_t)((8ull * dim + 2ull) / 3ull);
+    /* SwiGLU's 8/3 width, widened by half a step: the key/value projections
+     * are shared between query heads, so the parameters that buys back go to
+     * the feed-forward path, where a small model spends them best. */
+    uint32_t hid = (uint32_t)((10ull * dim + 2ull) / 3ull);
     hid = (hid + 63u) & ~63u;
     if (hid < 64u) hid = 64u;
     return hid;
@@ -163,14 +166,29 @@ static uint32_t px_heads_for(uint32_t dim) {
     return heads ? heads : 1u;
 }
 
+/* Grouped-query attention: every query head still has its own view, but a
+ * group of four shares one key/value head. That is what keeps the cache and
+ * the key/value projections small enough for the weights to stay in the map
+ * while the query side stays wide. */
+static uint32_t px_kv_heads_for(uint32_t heads) {
+    /* Two query heads share one key/value head. Sharing four of them is
+     * cheaper still, but at 64 dimensions the shared subspace gets too narrow
+     * to tell keys apart and held-out error pays for it, so the group stays at
+     * two. */
+    uint32_t kv = heads / 2u;
+    return kv ? kv : 1u;
+}
+
 /* The symbols the lexicon has actually coined: 256 bytes plus its merges. */
 static uint32_t px_vocab_used(const px_header *h) { return PX_BASE + h->merges; }
 
 /* Weights of a configuration: V*d + L*(4d^2 + 3*d*hid) + (2L+1)*d. */
 static uint64_t px_params_for(uint32_t dim, uint32_t layers, uint32_t vocab) {
     uint32_t hid = px_hid_for(dim);
+    uint32_t heads = px_heads_for(dim);
+    uint32_t kvd = px_kv_heads_for(heads) * (dim / heads);
     uint64_t p = (uint64_t)vocab * dim;
-    p += (uint64_t)layers * (4ull * dim * dim + 3ull * dim * hid);
+    p += (uint64_t)layers * (2ull * dim * dim + 2ull * kvd * dim + 3ull * dim * hid);
     p += (uint64_t)(2u * layers + 1u) * dim;
     return p;
 }
@@ -200,6 +218,8 @@ static int px_layout(sm_predict *px) {
     if (h->merges > h->merge_cap) h->merges = h->merge_cap;
     h->hid = px_hid_for(h->dim);
     h->heads = px_heads_for(h->dim);
+    h->kv_heads = px_kv_heads_for(h->heads);
+    h->kv_dim = h->kv_heads * (h->dim / h->heads);
     h->vocab_alloc = PX_BASE + h->merge_cap;
     h->idx_cap = px_idx_cap(h->merge_cap);
     h->wcap = (uint32_t)px_params_for(h->dim, h->layers, h->vocab_alloc);
@@ -355,7 +375,7 @@ static void px_bpe_decode(const sm_predict *px, const uint16_t *ids, int n, char
 
 /* ---------------------------------------------------------------- shapes */
 static size_t px_lbs(const px_header *h) {
-    return 4ull * h->dim * h->dim + 3ull * h->dim * h->hid;
+    return 2ull * h->dim * h->dim + 2ull * h->kv_dim * h->dim + 3ull * h->dim * h->hid;
 }
 
 /* Where layer `l`'s four projections begin, and where the gains begin. */
@@ -492,10 +512,11 @@ static void px_block_forward(sm_predict *px, px_ws *ws, const float *xin, uint32
                              float *xout) {
     px_header *h = px->h;
     const int d = (int)h->dim, hid = (int)h->hid, heads = (int)h->heads, hd = d / heads;
+    const int kvh = (int)h->kv_heads, kvd = (int)h->kv_dim, group = heads / kvh;
     const size_t lo = px_layer_off(h, l), go = px_gain_off(h, l);
     const float *w = px->w;
-    const float *Wq = w + lo, *Wk = Wq + (size_t)d * d, *Wv = Wk + (size_t)d * d;
-    const float *Wo = Wv + (size_t)d * d;
+    const float *Wq = w + lo, *Wk = Wq + (size_t)d * d, *Wv = Wk + (size_t)kvd * d;
+    const float *Wo = Wv + (size_t)kvd * d;
     const float *W1 = Wo + (size_t)d * d, *W3 = W1 + (size_t)d * hid;
     const float *W2 = W3 + (size_t)d * hid;
     const float *g1 = w + go, *g2 = g1 + d;
@@ -505,18 +526,19 @@ static void px_block_forward(sm_predict *px, px_ws *ws, const float *xin, uint32
     for (t = 0; t < T; t++)
         px_rmsnorm(xin + (size_t)t * d, g1, ws->xn + (size_t)t * d, d);
     px_mm(ws->q, ws->xn, Wq, T, d, d);
-    px_mm(ws->k, ws->xn, Wk, T, d, d);
-    px_mm(ws->v, ws->xn, Wv, T, d, d);
+    px_mm(ws->k, ws->xn, Wk, T, kvd, d);
+    px_mm(ws->v, ws->xn, Wv, T, kvd, d);
     px_rope(ws->q, T, heads, hd, 1);
-    px_rope(ws->k, T, heads, hd, 1);
+    px_rope(ws->k, T, kvh, hd, 1);
     memset(ws->p, 0, (size_t)heads * T * T * sizeof(float));
     for (hh = 0; hh < heads; hh++) {
+        const int kh = hh / group;
         for (t = 0; t < T; t++) {
             const float *qt = ws->q + ((size_t)t * heads + hh) * hd;
             float *row = ws->p + ((size_t)hh * T + t) * T;
             float mx = -1e30f, sum = 0.0f;
             for (j = 0; j <= t; j++) {
-                const float *kj = ws->k + ((size_t)j * heads + hh) * hd;
+                const float *kj = ws->k + ((size_t)j * kvh + kh) * hd;
                 float s = 0.0f;
                 for (i = 0; i < hd; i++) s += qt[i] * kj[i];
                 row[j] = s * scale;
@@ -532,7 +554,7 @@ static void px_block_forward(sm_predict *px, px_ws *ws, const float *xin, uint32
                 float *out = ws->att + ((size_t)t * heads + hh) * hd;
                 for (i = 0; i < hd; i++) out[i] = 0.0f;
                 for (j = 0; j <= t; j++) {
-                    const float *vj = ws->v + ((size_t)j * heads + hh) * hd;
+                    const float *vj = ws->v + ((size_t)j * kvh + kh) * hd;
                     float pw = row[j];
                     for (i = 0; i < hd; i++) out[i] += pw * vj[i];
                 }
@@ -620,14 +642,15 @@ static void px_block_backward(sm_predict *px, px_ws *ws, const float *xin, uint3
                               const float *dout) {
     px_header *h = px->h;
     const int d = (int)h->dim, hid = (int)h->hid, heads = (int)h->heads, hd = d / heads;
+    const int kvh = (int)h->kv_heads, kvd = (int)h->kv_dim, group = heads / kvh;
     const size_t lo = px_layer_off(h, l), go = px_gain_off(h, l);
     float *grad = px->grad;
-    float *Wq = px->w + lo, *Wk = Wq + (size_t)d * d, *Wv = Wk + (size_t)d * d;
-    float *Wo = Wv + (size_t)d * d, *W1 = Wo + (size_t)d * d;
+    float *Wq = px->w + lo, *Wk = Wq + (size_t)d * d, *Wv = Wk + (size_t)kvd * d;
+    float *Wo = Wv + (size_t)kvd * d, *W1 = Wo + (size_t)d * d;
     float *W3 = W1 + (size_t)d * hid, *W2 = W3 + (size_t)d * hid;
     float *g1 = px->w + go, *g2 = g1 + d;
-    float *dWq = grad + lo, *dWk = dWq + (size_t)d * d, *dWv = dWk + (size_t)d * d;
-    float *dWo = dWv + (size_t)d * d, *dW1 = dWo + (size_t)d * d;
+    float *dWq = grad + lo, *dWk = dWq + (size_t)d * d, *dWv = dWk + (size_t)kvd * d;
+    float *dWo = dWv + (size_t)kvd * d, *dW1 = dWo + (size_t)d * d;
     float *dW3 = dW1 + (size_t)d * hid, *dW2 = dW3 + (size_t)d * hid;
     float *dg1 = grad + go, *dg2 = dg1 + d;
     int t, hh, j, i;
@@ -667,19 +690,21 @@ static void px_block_backward(sm_predict *px, px_ws *ws, const float *xin, uint3
     px_mm_bt(ws->datt, ws->dout, Wo, T, d, d);
     memset(ws->dp, 0, (size_t)heads * T * T * sizeof(float));
     for (t = 0; t < T; t++)
-        for (i = 0; i < d; i++) {
-            ws->dq[(size_t)t * d + i] = 0.0f;
-            ws->dk[(size_t)t * d + i] = 0.0f;
-            ws->dv[(size_t)t * d + i] = 0.0f;
+        for (i = 0; i < d; i++) ws->dq[(size_t)t * d + i] = 0.0f;
+    for (t = 0; t < T; t++)
+        for (i = 0; i < kvd; i++) {
+            ws->dk[(size_t)t * kvd + i] = 0.0f;
+            ws->dv[(size_t)t * kvd + i] = 0.0f;
         }
     for (hh = 0; hh < heads; hh++) {
+        const int kh = hh / group;
         for (t = 0; t < T; t++) {
             const float *datt = ws->datt + ((size_t)t * heads + hh) * hd;
             float *row = ws->p + ((size_t)hh * T + t) * T;
             float *drow = ws->dp + ((size_t)hh * T + t) * T;
             float dot = 0.0f;
             for (j = 0; j <= t; j++) {
-                const float *vj = ws->v + ((size_t)j * heads + hh) * hd;
+                const float *vj = ws->v + ((size_t)j * kvh + kh) * hd;
                 float s = 0.0f;
                 for (i = 0; i < hd; i++) s += datt[i] * vj[i];
                 drow[j] = s;
@@ -689,10 +714,10 @@ static void px_block_backward(sm_predict *px, px_ws *ws, const float *xin, uint3
             {
                 float *dq = ws->dq + ((size_t)t * heads + hh) * hd;
                 for (j = 0; j <= t; j++) {
-                    const float *kj = ws->k + ((size_t)j * heads + hh) * hd;
+                    const float *kj = ws->k + ((size_t)j * kvh + kh) * hd;
                     float ds = drow[j] * scale;
-                    float *dvj = ws->dv + ((size_t)j * heads + hh) * hd;
-                    const float *vj = ws->v + ((size_t)j * heads + hh) * hd;
+                    float *dvj = ws->dv + ((size_t)j * kvh + kh) * hd;
+                    const float *vj = ws->v + ((size_t)j * kvh + kh) * hd;
                     (void)vj;
                     for (i = 0; i < hd; i++) {
                         dq[i] += ds * kj[i];
@@ -701,7 +726,7 @@ static void px_block_backward(sm_predict *px, px_ws *ws, const float *xin, uint3
                 }
                 for (j = 0; j <= t; j++) {
                     const float *qt = ws->q + ((size_t)t * heads + hh) * hd;
-                    float *dkj = ws->dk + ((size_t)j * heads + hh) * hd;
+                    float *dkj = ws->dk + ((size_t)j * kvh + kh) * hd;
                     float ds = drow[j] * scale;
                     for (i = 0; i < hd; i++) dkj[i] += ds * qt[i];
                 }
@@ -709,15 +734,15 @@ static void px_block_backward(sm_predict *px, px_ws *ws, const float *xin, uint3
         }
     }
     px_rope(ws->dq, T, heads, hd, -1);
-    px_rope(ws->dk, T, heads, hd, -1);
+    px_rope(ws->dk, T, kvh, hd, -1);
     px_mm_at(dWq, ws->dq, ws->xn, T, d, d);
-    px_mm_at(dWk, ws->dk, ws->xn, T, d, d);
-    px_mm_at(dWv, ws->dv, ws->xn, T, d, d);
+    px_mm_at(dWk, ws->dk, ws->xn, T, kvd, d);
+    px_mm_at(dWv, ws->dv, ws->xn, T, kvd, d);
     px_mm_bt(ws->dxn, ws->dq, Wq, T, d, d);
-    px_mm_bt(ws->tmp, ws->dk, Wk, T, d, d);
+    px_mm_bt(ws->tmp, ws->dk, Wk, T, kvd, d);
     for (t = 0; t < T; t++)
         for (i = 0; i < d; i++) ws->dxn[(size_t)t * d + i] += ws->tmp[(size_t)t * d + i];
-    px_mm_bt(ws->tmp, ws->dv, Wv, T, d, d);
+    px_mm_bt(ws->tmp, ws->dv, Wv, T, kvd, d);
     for (t = 0; t < T; t++)
         for (i = 0; i < d; i++) ws->dxn[(size_t)t * d + i] += ws->tmp[(size_t)t * d + i];
     for (t = 0; t < T; t++)
@@ -942,11 +967,15 @@ static void px_init_weights(sm_predict *px) {
     for (i = 0; i < (size_t)h->vocab_alloc * d; i++) w[i] = px_normal(px) * emb;
     for (l = 0; l < h->layers; l++) {
         size_t lo = px_layer_off(h, l);
-        int k;
-        for (k = 0; k < 4; k++)
-            for (i = 0; i < (size_t)d * d; i++) w[lo + (size_t)k * d * d + i] = px_normal(px) * attn;
-        for (i = 0; i < (size_t)2 * d * hid; i++) w[lo + 4ull * d * d + i] = px_normal(px) * mlp_in;
-        for (i = 0; i < (size_t)d * hid; i++) w[lo + 4ull * d * d + 2ull * d * hid + i] = px_normal(px) * mlp_out;
+        const size_t q = (size_t)d * d, kv = (size_t)h->kv_dim * d;
+        /* q, then k and v at the shared-head width, then o. */
+        for (i = 0; i < q; i++) w[lo + i] = px_normal(px) * attn;
+        for (i = 0; i < 2u * kv; i++) w[lo + q + i] = px_normal(px) * attn;
+        for (i = 0; i < q; i++) w[lo + q + 2u * kv + i] = px_normal(px) * attn;
+        for (i = 0; i < (size_t)2 * d * hid; i++)
+            w[lo + 2u * q + 2u * kv + i] = px_normal(px) * mlp_in;
+        for (i = 0; i < (size_t)d * hid; i++)
+            w[lo + 2u * q + 2u * kv + 2u * (size_t)d * hid + i] = px_normal(px) * mlp_out;
         for (i = 0; i < (size_t)2 * d; i++) w[px_gain_off(h, l) + i] = 1.0f;
     }
     for (i = 0; i < (size_t)d; i++) w[px_gf_off(h) + i] = 1.0f;
@@ -1013,6 +1042,9 @@ uint32_t sm_predict_dim(const sm_predict *px) { return px ? px->h->dim : 0; }
 uint32_t sm_predict_layers(const sm_predict *px) { return px ? px->h->layers : 0; }
 uint32_t sm_predict_merges(const sm_predict *px) { return px ? px->h->merges : 0; }
 uint32_t sm_predict_hid(const sm_predict *px) { return px ? px->h->hid : 0; }
+uint32_t sm_predict_heads(const sm_predict *px) { return px ? px->h->heads : 0; }
+uint32_t sm_predict_kv_heads(const sm_predict *px) { return px ? px->h->kv_heads : 0; }
+uint32_t sm_predict_kv_dim(const sm_predict *px) { return px ? px->h->kv_dim : 0; }
 uint64_t sm_predict_params_cap(const sm_predict *px) {
     if (!px || !px->h) return 0;
     return px_params_for(px->h->dim, px->h->layers, px->h->vocab_alloc);
@@ -1683,16 +1715,36 @@ static void px_expand_into(sm_predict *px, float *dst, const float *src, const p
         size_t dgo = px_gain_off(h, l), sgo = px_gain_off(oh, from);
         const float *sw = src + slo;
         float *dw = dst + dlo;
-        for (k = 0; k < 3; k++) /* q, k, v */
-            px_copy_block(dw + (size_t)k * nd * nd, nd, sw + (size_t)k * od * od, od, od, od);
-        if (!identity) /* o: a duplicated block writes nothing back */
-            px_copy_block(dw + 3ull * nd * nd, nd, sw + 3ull * od * od, od, od, od);
-        px_copy_block(dw + 4ull * nd * nd, nd, sw + 4ull * od * od, od, ohid, od);
-        px_copy_block(dw + 4ull * nd * nd + (size_t)nd * h->hid, nd,
-                      sw + 4ull * od * od + (size_t)od * ohid, od, ohid, od);
-        if (!identity)
-            px_copy_block(dw + 4ull * nd * nd + 2ull * (size_t)nd * h->hid, h->hid,
-                          sw + 4ull * od * od + 2ull * (size_t)od * ohid, ohid, od, ohid);
+        /* Query, key, value and output are copied in the corner of the wider
+         * matrices. A key/value head that did not exist starts from zero, so
+         * the heads that did exist keep computing exactly what they did. */
+        {
+            uint32_t nkvd = h->kv_dim, okvd = oh->kv_dim;
+            uint32_t kvrows = nkvd < okvd ? nkvd : okvd;
+            px_copy_block(dw, nd, sw, od, od, od);
+            px_copy_block(dw + (size_t)nd * nd, nd, sw + (size_t)od * od, od, kvrows, od);
+            px_copy_block(dw + (size_t)nd * nd + (size_t)nkvd * nd, nd,
+                          sw + (size_t)od * od + (size_t)okvd * od, od, kvrows, od);
+            if (!identity) /* o: a duplicated block writes nothing back */
+                px_copy_block(dw + (size_t)nd * nd + 2ull * (size_t)nkvd * nd, nd,
+                              sw + (size_t)od * od + 2ull * (size_t)okvd * od, od, od, od);
+            px_copy_block(dw + 2ull * (size_t)nd * nd + 2ull * (size_t)nkvd * nd, nd,
+                          sw + 2ull * (size_t)od * od + 2ull * (size_t)okvd * od, od, ohid,
+                          od);
+            px_copy_block(dw + 2ull * (size_t)nd * nd + 2ull * (size_t)nkvd * nd +
+                              (size_t)nd * h->hid,
+                          nd,
+                          sw + 2ull * (size_t)od * od + 2ull * (size_t)okvd * od +
+                              (size_t)od * ohid,
+                          od, ohid, od);
+            if (!identity)
+                px_copy_block(dw + 2ull * (size_t)nd * nd + 2ull * (size_t)nkvd * nd +
+                                  2ull * (size_t)nd * h->hid,
+                              h->hid,
+                              sw + 2ull * (size_t)od * od + 2ull * (size_t)okvd * od +
+                                  2ull * (size_t)od * ohid,
+                              ohid, od, ohid);
+        }
         for (k = 0; k < 2u * nd; k++)
             dst[dgo + k] = k < od ? src[sgo + k] * gain : new_gain;
     }
@@ -1851,7 +1903,8 @@ void sm_predict_stats(const sm_predict *px, char *out, size_t cap) {
     snprintf(out, cap,
              "{\"on\":true,\"tokens\":%llu,\"passages\":%llu,\"updates\":%llu,\"steps\":%llu,"
              "\"vocab\":%u,\"merges\":%u,\"contexts\":%u,\"loss\":%.4f,\"loss_n\":%llu,"
-             "\"ready\":%s,\"bytes\":%llu,\"dim\":%u,\"layers\":%u,\"heads\":%u,\"hid\":%u,"
+             "\"ready\":%s,\"bytes\":%llu,\"dim\":%u,\"layers\":%u,\"heads\":%u,"
+             "\"kv_heads\":%u,\"kv_dim\":%u,\"tied\":true,\"hid\":%u,"
              "\"window\":%u,\"order\":%u,\"params\":%llu,\"params_cap\":%llu,\"arch\":\"%s\","
              "\"growth\":%u,\"replay\":%u,\"loss_gate\":%.2f,\"speaks\":%s,\"migrated\":%s}",
              (unsigned long long)px->h->tokens, (unsigned long long)px->h->passages,
@@ -1859,7 +1912,7 @@ void sm_predict_stats(const sm_predict *px, char *out, size_t cap) {
              px_vocab_used(px->h), px->h->merges, px->h->merges, sm_predict_loss(px),
              (unsigned long long)px->h->loss_n, sm_predict_ready(px) ? "true" : "false",
              (unsigned long long)px->h->bytes_used, px->h->dim, px->h->layers, px->h->heads,
-             px->h->hid, px->h->ctx, SM_PX_ORDER,
+             px->h->kv_heads, px->h->kv_dim, px->h->hid, px->h->ctx, SM_PX_ORDER,
              (unsigned long long)sm_predict_params(px),
              (unsigned long long)px_params_for(px->h->dim, px->h->layers, px->h->vocab_alloc),
              arch, px->h->grow_count, px->h->replay_len, (double)SM_PX_LOSS_GATE,
