@@ -196,6 +196,15 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   It is empty by default, fails over fast (`_cool`), never blocks a passage
   (the composer is the floor) and masks keys in every response. Only
   `discover()` touches the network, only `127.0.0.1`, only `/v1/models`.
+* `server/tutor.py` is the optional Socratic tutor. Its prompt is the
+  *model's*; the seed never gets one. `tutor.telemetry()` is capped at
+  ~120-150 tokens on purpose. `Tutor.apply()` handles `enable|pause|prompt|reset`
+  and persists to the seed's `tutor.json` (`tutor_prompt`, `tutor_enabled`,
+  `tutor_paused`). A turn goes through `SeedMind.tutor_turn()` (core cmd
+  `perceive`) and is then *lived*: `_learn_dialogue()` files both sides with
+  `cmd="nurture", domain="dialogue"`, which reaches
+  `sm_cortex_learn_as()` and lands under a grown `dialogue` trunk. Keep that
+  path: a tutor exchange must change the mind that had it.
 * `world_view()` in `server/app.py` enriches `/state.world` with `llm`,
   `streams`, `latest` and `focus_arbitration`; `/state.hearing` carries the
   audio contour (`infant`, `infant_frames`, `contour`, `protests`), which the

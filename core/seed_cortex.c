@@ -816,6 +816,16 @@ static int cx_node_insert(sm_cortex *cx, int cluster, uint32_t lex, uint64_t has
 }
 
 int sm_cortex_learn(sm_cortex *cx, const char *text, const int *ids, int n) {
+    return sm_cortex_learn_as(cx, text, ids, n, NULL);
+}
+
+/* `domain` names the trunk the passage is filed under. It is used when the
+ * caller knows the shape of the text better than the word list does: a tutor
+ * exchange is a dialogue whether or not it happens to use dialogue words.
+ * A trunk that does not exist yet is grown on demand, so the map keeps the
+ * shape of what the seed actually lives through. */
+int sm_cortex_learn_as(sm_cortex *cx, const char *text, const int *ids, int n,
+                       const char *domain) {
     char w[64];
     size_t k = 0;
     const char *p;
@@ -823,7 +833,8 @@ int sm_cortex_learn(sm_cortex *cx, const char *text, const int *ids, int n) {
     uint32_t learned = 0, fresh = 0;
     if (!cx || !cx->h->awake) return 0;
     if (!text) text = "";
-    trunk = cx_cluster_get(cx, cx_classify(text), 1, CX_NO_PARENT);
+    trunk = cx_cluster_get(cx, (domain && *domain) ? domain : cx_classify(text),
+                           1, CX_NO_PARENT);
     if (trunk < 0) return 0;
     cluster = cx_cluster_for(cx, trunk, text);
     p = text;

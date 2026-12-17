@@ -4304,6 +4304,10 @@ static void sm_reply(sm_brain *b, const int *ids, int n, int accepted, float fe,
 
 /* ------------------------------------------------------------- perceive */
 int sm_perceive(sm_brain *b, const char *text, sm_result *out) {
+    return sm_perceive_as(b, text, NULL, out);
+}
+
+int sm_perceive_as(sm_brain *b, const char *text, const char *domain, sm_result *out) {
     int ids[SM_MAX_TRACE_IDS];
     int neg[SM_MAX_TRACE_IDS] = {0};
     char words[128][32];
@@ -4355,7 +4359,8 @@ int sm_perceive(sm_brain *b, const char *text, sm_result *out) {
         sm_syntax_observe(b, text, ids, n);
     }
     sm_episode_record(b, ids, n, fe, harmony);
-    if (accepted && b->cortex) sm_cortex_learn((sm_cortex *)b->cortex, text, ids, n);
+    if (accepted && b->cortex)
+        sm_cortex_learn_as((sm_cortex *)b->cortex, text, ids, n, domain);
 
     b->meta.free_energy = 0.72f * b->meta.free_energy + 0.28f * fe;
     b->meta.curiosity += 0.05f * ((float)novel / (float)n) - 0.0015f;

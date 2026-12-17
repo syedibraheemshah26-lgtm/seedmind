@@ -511,6 +511,26 @@
           <p id="llm-hint" class="muted small"></p>
           <p id="llm-note" class="muted small"></p>
 
+          <div class="tutor" id="tutor-card">
+            <div class="panel-head sub">
+              <h4>Let the tutor speak to this seed</h4>
+              <span class="muted small" id="tutor-note">—</span>
+            </div>
+            <div class="tutor-toggles">
+              <label class="toggle"><input type="checkbox" id="tutor-on"> Tutor enabled</label>
+              <label class="toggle"><input type="checkbox" id="tutor-pause"> Pause tutor</label>
+              <span class="muted small" id="tutor-turns">0 turns</span>
+            </div>
+            <label class="muted small" for="tutor-prompt">Its system prompt — instructions for the model, never for the seed</label>
+            <textarea id="tutor-prompt" rows="5" spellcheck="false"
+                      placeholder="The tutor's instructions…"></textarea>
+            <div class="tutor-actions">
+              <button id="tutor-save" class="btn small" type="button">Save prompt</button>
+              <button id="tutor-reset" class="btn ghost small" type="button">Reset to Default</button>
+              <button id="tutor-turn" class="btn primary small" type="button">Speak now</button>
+            </div>
+            <p id="tutor-last" class="muted small"></p>
+          </div>
         </div>
       </div>
     </section>

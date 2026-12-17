@@ -1161,6 +1161,53 @@ and the last changes its own hands made there.
 The narrative lines that follow say what the numbers mean: the last thing the
 seed chose and why, the last three exchanges, and the words it invented.
 
+### The tutor (optional)
+
+A connected endpoint can also **teach**, not just speak. The endpoint panel in
+the dashboard carries a small **tutor** card: `Let the tutor speak to this seed`,
+a `Pause tutor` switch, an editable **system prompt**, `Save prompt`,
+`Reset to Default` and `Speak now`. All of it is per seed and lives in that
+seed's `tutor.json`, so the prompt and both switches come back exactly as they
+were left.
+
+The tutor (`server/tutor.py`) is Socratic and technical: it asks one short
+question or sets one small coding task per turn, chosen from the seed's live
+telemetry — its weakest domain, the topic it just read, or the code it just
+wrote. What it is shown is capped at roughly **120-150 tokens** of numbers:
+
+```text
+seed=Ripple stage=pathway params=52.0M +1.2M/9s mood=curious fe=0.42
+cortex: nodes=48213 sub=412 domains language=1204 facts=990 code=880 dialogue=64
+predict: loss=5.86 vocab=4836 seen=57231
+weak=mathematics,code | reading=memory caches; erosion
+talk:
+q: What is a cache? a: A cache stores copies of data so later reads are fast.
+```
+
+Two rules make it a tutor rather than an echo:
+
+* **The seed never gets a system prompt.** The textarea holds the *model's*
+  instructions. The seed's own speech is synthesised by the C engine from what
+  it has lived, and it answers the question in its own voice.
+* **The exchange is lived, not overheard.** Both sides are filed into the
+  cortex under the `dialogue` trunk (`sm_cortex_learn_as`, a grown trunk, not
+  one of the innate anchors) and fed to the predictive core, so the next answer
+  is shaped by the conversation that produced this one. The seed still decides
+  whether to accept it: a passage it judges dissonant is declined and learned
+  from not at all.
+
+With no endpoint answering, `Speak now` still works: the seed asks itself a
+question from its own queue (`local_prompt`), answers it, and files that.
+
+| Endpoint | What it does |
+|---|---|
+| `GET /api/seeds/<id>/tutor` | prompt, default prompt, both switches, turns, last exchange, endpoint rows |
+| `POST /api/seeds/<id>/tutor/enable` | `{"value": true|false}` |
+| `POST /api/seeds/<id>/tutor/pause` | `{"value": true|false}` |
+| `POST /api/seeds/<id>/tutor/prompt` | `{"text": "..."}` — empty means the default |
+| `POST /api/seeds/<id>/tutor/reset` | drop the custom prompt |
+| `POST /api/seeds/<id>/tutor/turn` | one turn now (`Speak now`); `409` when the seed declines to speak |
+
 ### Heard prosody
 
 A companion that only reads text never learns how people *sound*. Every ten

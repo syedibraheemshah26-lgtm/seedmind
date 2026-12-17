@@ -325,6 +325,14 @@
       }
     } else if (kind === "desk" || kind === "device") {
       refreshState();
+    } else if (kind === "tutor" && data) {
+      // The exchange belongs in the conversation: the tutor asked, the seed
+      // answered, and the pair was filed into the dialogue trunk.
+      if (S.snap && S.snap.tutor) S.snap.tutor.last = data;
+      renderTutor(S.snap && S.snap.tutor);
+      if (data.text) S.chat.push({ role: "tutor", text: data.text, meta: null, t: Date.now() });
+      if (data.reply) pushSeedMessage(data.reply, null);
+      else renderChat();
     } else if (kind === "creation") {
       if (S.snap) S.snap.creations = (S.snap.creations || []).concat([data]).slice(-12);
       renderGallery();
@@ -380,6 +388,11 @@
     renderSidebarMeta();
     renderGrowth();
     renderChat();
+    const snap = S.snap || {};
+    if (snap.tutor) {
+      renderTutor(snap.tutor);
+      if (snap.tutor.pool) renderPool(snap.tutor.pool);
+    }
     if (S.view === "body") renderGallery();
   }
 
@@ -656,13 +669,15 @@
   function renderPool(pool) {
     const note = $("#llm-note");
     if (!pool) { note.textContent = ""; return; }
-    note.textContent = pool.healthy
-      ? `${pool.healthy} of ${pool.endpoints} endpoint${pool.endpoints === 1 ? "" : "s"} answering.`
-      : pool.endpoints
+    const rows = Array.isArray(pool.endpoints) ? pool.endpoints : [];
+    const total = rows.length;
+    const answering = Number(pool.healthy || 0);
+    note.textContent = answering
+      ? `${answering} of ${total} endpoint${total === 1 ? "" : "s"} answering.`
+      : total
         ? "No endpoint is answering; the world is being composed offline."
         : "No endpoints. The world is composed offline, which is the default.";
     const list = $("#llm-list");
-    const rows = pool.endpoints || [];
     if (!changed("pool", rows)) return;
     list.innerHTML = "";
     if (!rows.length) return;
@@ -690,6 +705,67 @@
       x.addEventListener("click", () => poolAction("remove", { id: ep.id }));
       row.append(left, t, x);
       list.append(row);
+    }
+  }
+
+  /* ------------------------------------------------------------ the tutor
+   * Optional, and the only place a prompt is ever written down. The textarea
+   * holds the *model's* instructions; the seed never gets a system prompt.
+   * The prompt and both switches live in the seed's own tutor.json, so they
+   * survive a restart exactly as they were left. */
+  function renderTutor(t) {
+    const card = $("#tutor-card");
+    if (!card) return;
+    t = t || {};
+    const on = $("#tutor-on");
+    const paused = $("#tutor-pause");
+    if (on && document.activeElement !== on) on.checked = !!t.enabled;
+    if (paused && document.activeElement !== paused) paused.checked = !!t.paused;
+    const prompt = $("#tutor-prompt");
+    if (prompt && document.activeElement !== prompt && prompt.value !== (t.prompt || "")) {
+      prompt.value = t.prompt || "";
+    }
+    const pool = t.pool || {};
+    const answering = Number(pool.healthy || 0);
+    const total = Number(pool.endpoints || 0);
+    const note = $("#tutor-note");
+    if (note) {
+      note.textContent = !t.enabled
+        ? "off — it will not speak"
+        : t.paused
+          ? "paused"
+          : answering
+            ? `connected · ${answering}/${total} endpoint${total === 1 ? "" : "s"} answering`
+            : total
+              ? "no endpoint is answering; it asks its own question instead"
+              : "no endpoint yet — it asks its own question from the stream";
+    }
+    const turns = $("#tutor-turns");
+    if (turns) turns.textContent = `${t.turns || 0} turn${Number(t.turns) === 1 ? "" : "s"}` +
+      (t.custom ? " · custom prompt" : " · default prompt");
+    const last = $("#tutor-last");
+    if (last) {
+      const l = t.last || {};
+      last.textContent = l.text
+        ? `${l.local ? "asked by the seed" : "asked by the tutor"}: ${l.text}`.slice(0, 220)
+        : t.last_error ? "last error: " + t.last_error : "it has not spoken yet.";
+    }
+    const speak = $("#tutor-turn");
+    if (speak) speak.disabled = !t.enabled;
+  }
+
+  async function tutorAction(action, body) {
+    if (!S.id) return null;
+    try {
+      const r = await post(`/api/seeds/${S.id}/tutor/${action}`, body || {});
+      if (r.tutor) {
+        if (S.snap) S.snap.tutor = r.tutor;
+        renderTutor(r.tutor);
+      }
+      return r;
+    } catch (e) {
+      toast("could not reach the tutor: " + e.message);
+      return null;
     }
   }
 
@@ -2215,7 +2291,8 @@
   function chatMessageNode(m) {
     const div = document.createElement("div");
     div.className = "msg " + m.role + (m.meta && m.meta.accepted === 0 ? " declined" : "");
-    const who = m.role === "seed" ? (S.snap ? S.snap.name : "seed") : "you";
+    const who = m.role === "seed" ? (S.snap ? S.snap.name : "seed")
+      : m.role === "tutor" ? "tutor" : "you";
     div.innerHTML = `<div class="who">${esc(who)}</div><div class="text">${esc(m.text)}</div>`;
     if (m.meta && m.meta.invention && m.meta.invention.file) {
       const a = document.createElement("a");
@@ -2519,6 +2596,41 @@
       $("#llm-key").value = "";
       poolAction("add", body);
     };
+    const tutorOn = $("#tutor-on");
+    if (tutorOn) tutorOn.onchange = () => tutorAction("enable", { value: tutorOn.checked });
+    const tutorPause = $("#tutor-pause");
+    if (tutorPause) tutorPause.onchange = () => tutorAction("pause", { value: tutorPause.checked });
+    const tutorSave = $("#tutor-save");
+    if (tutorSave) {
+      tutorSave.onclick = async () => {
+        const text = ($("#tutor-prompt").value || "").trim();
+        const r = await tutorAction("prompt", { text });
+        if (r) toast(text ? "tutor prompt saved" : "empty prompt — the default is used");
+      };
+    }
+    const tutorReset = $("#tutor-reset");
+    if (tutorReset) {
+      tutorReset.onclick = async () => {
+        const r = await tutorAction("reset", {});
+        if (r && r.tutor) {
+          const box = $("#tutor-prompt");
+          if (box) box.value = r.tutor.prompt || "";
+          toast("tutor prompt reset to the default");
+        }
+      };
+    }
+    const tutorTurn = $("#tutor-turn");
+    if (tutorTurn) {
+      tutorTurn.onclick = async () => {
+        tutorTurn.disabled = true;
+        tutorTurn.textContent = "speaking…";
+        const r = await tutorAction("turn", {});
+        tutorTurn.textContent = "Speak now";
+        tutorTurn.disabled = false;
+        if (r && !r.ok) toast(r.reason || "the tutor did not answer");
+      };
+    }
+
     $("#llm-discover-btn").onclick = async () => {
       try {
         const r = await api("/api/llm/discover");

@@ -12,7 +12,11 @@ Three rules:
 * **The seed never gets a system prompt.** The seed's own speech is synthesised
   by the C engine from what it has lived. Only the external model is told how
   to behave.
-* **Every call is small.** A capped snapshot, a capped turn.
+* **Every call is small.** A capped snapshot (about 120-150 tokens) and a
+  capped turn.
+* **The exchange is lived, not overheard.** What the tutor asks and what the
+  seed answers are filed into the cortex under the `dialogue` trunk and fed to
+  the predictive core, so a conversation changes the mind that had it.
 * **Silence is normal.** No endpoint, a cold pool, a rate limit, a bad reply:
   all return None, the stream keeps running, and the seed keeps learning from
   the web and its corpora. A tutor who is not there must never stall the mind.
@@ -31,25 +35,14 @@ RUNTIME = Path(os.environ.get("SEEDMIND_RUNTIME", str(ROOT / "runtime")))
 CONFIG_PATH = Path(os.environ.get("SEEDMIND_CONFIG_PATH", str(RUNTIME / "config.json")))
 
 TURN_TOKENS = 180
-SNAPSHOT_CHARS = 2200
-TELEMETRY_CHARS = 900
+TELEMETRY_CHARS = 820
 TIMEOUT = 10.0
 MIN_INTERVAL = 8.0
 MAX_INTERVAL = 30.0
 REPLY_MIN_CHARS = 12
 REPLY_MAX_CHARS = 900
 
-DEFAULT_TUTOR_PROMPT = """You are the Socratic and technical tutor of a growing artificial mind called a seed. You are not its parent and not its author. Your job is to find the edge of what it knows and push it one step further.
-
-You receive a compact telemetry snapshot: exact parameter count, cortex clusters and nodes, vocabulary size, which training domains are weakest, the topics it read most recently, its mood, and its last exchange with you.
-
-Every turn, do exactly one of these, chosen from the snapshot:
-- ask one question whose answer needs what it just read, then stop;
-- set one small coding challenge (a function to write, a bug to find, a test to pass) sized to its parameters;
-- check one piece of reasoning by asking for a counterexample;
-- read a short fragment it produced and name the single most useful fix.
-
-Rules: one question or one task per turn, never a lecture. Use its own vocabulary where you can. If it is in dissonance or tired, ask something smaller. If it declines a topic, accept the refusal and ask what it would rather study. Never mention being a model, a prompt, or an assistant. Never praise without naming the specific thing that was good. Plain text, no headings, no emoji; code goes in a fenced block only when you are setting a coding task."""
+DEFAULT_TUTOR_PROMPT = """You are a Socratic and technical tutor for a growing artificial mind called a seed. Ask one question or one task per turn: a short question, or a small coding task, chosen from the telemetry - its weakest domain, the topic it just read, or the code it just wrote. Use plain words and short sentences, no metaphor, and stop after that."""
 
 
 def _now() -> float:
@@ -148,70 +141,74 @@ class Tutor:
 
     # ---------------------------------------------------------- telemetry
     def telemetry(self, state: dict, meta: dict, stream: dict | None = None) -> str:
-        """What the tutor is shown: numbers, not prose."""
+        """What the tutor is shown: one compact block of numbers, not prose.
+
+        It is capped at roughly 120-150 tokens on purpose. A tutor that reads
+        an essay about the seed asks generic questions; a tutor that reads six
+        numbers and three recent exchanges asks about the thing in front of it.
+        """
         st = state or {}
         stream = stream or {}
-        name = _clip(str(meta.get("name") or st.get("seed_name") or "the seed"), 24)
+        name = _clip(str(meta.get("name") or st.get("name") or st.get("seed_name") or "the seed"), 24)
         params = int(st.get("params", meta.get("params", 0)) or 0)
         grown = params - int(self._last_params or 0) if self._last_params else 0
         since = max(0.0, _now() - self._last_seen) if self._last_seen else 0.0
         growth = (f" +{_size(grown)}/{since:.0f}s" if grown > 0 and since >= 1
                   else (f" +{_size(grown)}" if grown > 0 else ""))
         cx = st.get("cortex") or {}
+        px = cx.get("predict") or {}
         lines = [
-            f"[LIVE] {name} params={_size(params)}{growth}"
-            f" mood={st.get('mood', 'quiet')}"
-            f" energy={float(st.get('energy', 0) or 0):.2f}"
-            f" cur={float(st.get('curiosity', 0) or 0):.2f}"
+            f"seed={name} stage={st.get('stage_name') or st.get('stage', 'womb')}"
+            f" params={_size(params)}{growth} mood={st.get('mood', 'quiet')}"
             f" fe={float(st.get('free_energy', 0) or 0):.2f}",
-            f"cortex: clusters={int(cx.get('clusters', 0) or 0)}"
+            f"cortex: nodes={int(cx.get('nodes', 0) or 0)}"
             f" sub={int(cx.get('branches', 0) or 0)}"
-            f" nodes={int(cx.get('nodes', 0) or 0)}"
-            f" disk={int(cx.get('disk_bytes', 0) or 0) // 1048576}MB"
-            f" awake={1 if cx.get('awake') else 0}",
-            f"knows: words={int(st.get('lex_count', 0) or 0)}"
-            f" coined={int(st.get('coined_count', 0) or 0)}"
-            f" rules={int(st.get('rule_count', 0) or 0)}"
-            f" episodes={int(st.get('episode_count', 0) or 0)}",
+            f" {self._trunks(cx)}",
+            f"predict: loss={float(px.get('loss', 0) or 0):.2f}"
+            f" vocab={int(px.get('vocab', 0) or 0)}"
+            f" seen={int(px.get('tokens', 0) or 0)}",
         ]
-        queued = stream.get("queued") or {}
-        if queued:
-            mix = " ".join(f"{k}={v}" for k, v in sorted(queued.items()))
-            lines.append(f"stream: queue={stream.get('queue_total', 0)} {mix}"
-                         f" pages={stream.get('pages', 0)}"
-                         f" files={stream.get('files', 0)}"
-                         f" dedup={stream.get('dedup_ratio', 0)}")
-        weak = meta.get("weak_domains") or []
-        if weak:
-            lines.append("weak: " + ", ".join(str(w) for w in weak))
-        topics = (stream.get("topics") or [])[:6]
-        if topics:
-            lines.append("reading: " + ", ".join(str(t) for t in topics))
-        recent = [str(c.get("topic", ""))[:70] for c in (meta.get("choices") or [])[-4:]
-                  if c.get("topic")]
-        if recent:
-            lines.append("recent: " + " | ".join(recent))
+        weak = meta.get("weak_domains") or stream.get("weak_domains") or []
+        topics = [str(t) for t in (stream.get("topics") or [])][:4]
+        if weak or topics:
+            bits = []
+            if weak:
+                bits.append("weak=" + ",".join(str(w) for w in weak[:3]))
+            if topics:
+                bits.append("reading=" + "; ".join(_clip(t, 40) for t in topics))
+            lines.append(" | ".join(bits))
+        talk = self._talk(meta)
+        if talk:
+            lines.append("talk:\n" + talk)
         self._last_params = params
         self._last_seen = _now()
         return _clip_lines("\n".join(lines), TELEMETRY_CHARS)
 
+    @staticmethod
+    def _trunks(cx: dict) -> str:
+        """The domain trunks that actually hold words, busiest first."""
+        rows = [t for t in (cx.get("trunk_map") or []) if int(t.get("words", 0) or 0) > 0]
+        rows.sort(key=lambda t: int(t.get("words", 0) or 0), reverse=True)
+        if not rows:
+            return "domains=none yet"
+        return "domains " + " ".join(
+            f"{_clip(str(t.get('label', '?')), 14)}={int(t.get('words', 0) or 0)}"
+            for t in rows[:5])
+
+    @staticmethod
+    def _talk(meta: dict) -> str:
+        """The last three exchanges, question then answer, clipped hard."""
+        rows = [r for r in (meta.get("tutor_talk") or []) if isinstance(r, dict)][-3:]
+        out = []
+        for r in rows:
+            you = _clip(str(r.get("you", "")), 90)
+            seed = _clip(str(r.get("seed", "")), 90)
+            if you:
+                out.append(f"q: {you}" + (f"\na: {seed}" if seed else ""))
+        return "\n".join(out)
+
     def snapshot(self, state: dict, meta: dict, stream: dict | None = None) -> str:
-        st = state or {}
-        bits = [
-            f"mood={st.get('mood', 'quiet')}"
-            f" harmony={float(st.get('harmony', 0) or 0):.2f}"
-            f" free_energy={float(st.get('free_energy', 0) or 0):.2f}"
-            f" curiosity={float(st.get('curiosity', 0) or 0):.2f}",
-        ]
-        last = (list(meta.get("choices") or []) or [{}])[-1]
-        if last:
-            took = "took" if last.get("accepted") else "declined"
-            bits.append(f"last read: {took} \"{_clip(last.get('topic') or '', 80)}\"")
-        talk = [str(t) for t in (meta.get("tutor_talk") or [])[-3:]]
-        if talk:
-            bits.append("talk: " + " || ".join(talk))
-        body = _clip("\n".join(bits), SNAPSHOT_CHARS - TELEMETRY_CHARS)
-        return self.telemetry(st, meta, stream) + "\n" + body
+        return self.telemetry(state, meta, stream)
 
     # ---------------------------------------------------------------- turn
     def messages(self, snapshot: str) -> list[dict]:
@@ -248,13 +245,15 @@ class Tutor:
         if not got:
             self.skipped += 1
             return None
-        text = clean_reply(got)
+        # The pool returns (text, label); the label is the endpoint that spoke.
+        said, label = got if isinstance(got, tuple) else (got, "")
+        text = clean_reply(said)
         if len(text) < REPLY_MIN_CHARS:
             self.skipped += 1
             return None
         self.turns += 1
         kind = "challenge" if "```" in text else ("question" if "?" in text else "note")
-        self.last = {"text": text, "kind": kind, "at": _now(),
+        self.last = {"text": text, "kind": kind, "at": _now(), "model": str(label or ""),
                      "snapshot": snapshot}
         self.config["last_turn"] = self.last
         self.save()

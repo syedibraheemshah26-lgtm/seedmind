@@ -2432,9 +2432,11 @@ class Seed:
     def tutor_turn(self, force: bool = False, st: dict | None = None) -> dict | None:
         """One Socratic turn: the tutor asks, the seed answers in its own voice.
 
-        The tutor's text is never ingested as training data - a model talking
-        to a model would teach it its own reflection. It is a question put to
-        the seed, answered by the engine from what the seed has actually read.
+        The exchange is then lived rather than overheard: both sides are filed
+        into the cortex under the `dialogue` trunk and fed to the predictive
+        core, so the next answer is shaped by the conversation that produced
+        this one. The seed still decides whether to accept it - a passage it
+        judges dissonant is declined and learned from not at all.
         """
         st = dict(st or self.status())
         if not force and not self.tutor.due(st, self.meta):
@@ -2456,10 +2458,11 @@ class Seed:
             return None
         with self.lock:
             self.start()
-            r = self.core.call(cmd="chat", text=text[:1200])  # type: ignore[union-attr]
+            r = self.core.call(cmd="perceive", text=text[:1200])  # type: ignore[union-attr]
             self.sync_from(r)
             reply = spoken_reply(str(r.get("reply", "") or ""))
             self._remember_talk(text, reply, "tutor")
+            self._learn_dialogue(text, reply)
             event = {"t": now(), "text": text, "reply": reply,
                      "kind": turn.get("kind", "question"),
                      "local": bool(turn.get("local")),
@@ -2468,6 +2471,24 @@ class Seed:
             self.save()
             BUS.emit(self.id, "tutor", event)
             return event
+
+    def _learn_dialogue(self, question: str, answer: str) -> None:
+        """File one tutor exchange as dialogue, in the mind that just had it.
+
+        The passage carries both sides, so the predictive core learns the
+        shape of a question and the shape of an answer to it, and the cortex
+        files it under the `dialogue` trunk rather than under whatever domain
+        the words happen to look like.
+        """
+        text = f"tutor: {str(question or '').strip()}\nseed: {str(answer or '').strip()}"
+        if len(text.strip()) < 24:
+            return
+        try:
+            r = self.core.call(cmd="nurture", text=text[:1600], domain="dialogue")  # type: ignore[union-attr]
+            self.sync_from(r)
+            self.meta["dialogue_turns"] = int(self.meta.get("dialogue_turns", 0) or 0) + 1
+        except Exception as exc:  # a conversation that cannot be filed is still a conversation
+            self.meta["tutor_error"] = f"{type(exc).__name__}: {exc}"[:160]
 
     def _tutor_step_async(self, st: dict | None = None) -> None:
         """Ask the tutor off the tick path: a slow socket must not stall growth."""
@@ -2486,9 +2507,16 @@ class Seed:
 
     def tutor_view(self) -> dict:
         view = self.tutor.view()
+        # Turns are exchanges actually filed into the mind, so they survive a
+        # restart the same way the mind does; the in-memory count is a floor.
+        view["turns"] = max(int(self.meta.get("dialogue_turns", 0) or 0),
+                            int(view.get("turns") or 0))
         view["last"] = self.meta.get("tutor_last") or self.tutor.last
         view["talk"] = (self.meta.get("tutor_talk") or [])[-6:]
-        view["pool"] = world_llm.pool().stats() if TUTOR_POOL else {}
+        # The full pool view, keys masked: the dashboard draws the endpoint
+        # rows from here, so one request paints the whole panel.
+        pool = world_llm.pool() if TUTOR_POOL else None
+        view["pool"] = pool.pool() if pool else {"endpoints": [], "healthy": 0}
         return view
 
     def tutor_apply(self, action: str, payload: dict | None = None) -> dict:

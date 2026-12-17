@@ -710,9 +710,10 @@ static void cmd_status(sm_buf *sb, sm_brain *b) {
                   sm_brain_footprint(b));
 }
 
-static void cmd_perceive(sm_buf *sb, sm_brain *b, const char *text, int with_reply) {
+static void cmd_perceive(sm_buf *sb, sm_brain *b, const char *text, int with_reply,
+                         const char *domain) {
     sm_result r;
-    sm_perceive(b, text, &r);
+    sm_perceive_as(b, text, domain, &r);
     sm_buf_puts(sb, "{\"ok\":true,");
     put_result_fields(sb, &r);
     if (with_reply) {
@@ -1771,12 +1772,13 @@ static int serve(sm_brain *b) {
         }
         if (!strcmp(cmd, "status") || !strcmp(cmd, "ping")) {
             cmd_status(&sb, b);
-        } else if (!strcmp(cmd, "perceive")) {
+        } else if (!strcmp(cmd, "perceive") || !strcmp(cmd, "nurture")) {
+            /* `domain` names the trunk the passage is filed under. A tutor
+             * exchange arrives as a dialogue whatever its words look like. */
+            char domain[32];
             if (!json_get_str(line, "text", text, sizeof(text))) text[0] = '\0';
-            cmd_perceive(&sb, b, text, 1);
-        } else if (!strcmp(cmd, "nurture")) {
-            if (!json_get_str(line, "text", text, sizeof(text))) text[0] = '\0';
-            cmd_perceive(&sb, b, text, 0);
+            if (!json_get_str(line, "domain", domain, sizeof(domain))) domain[0] = '\0';
+            cmd_perceive(&sb, b, text, cmd[0] == 'p', domain);
         } else if (!strcmp(cmd, "contemplate")) {
             cmd_contemplate(&sb, b);
         } else if (!strcmp(cmd, "mature")) {
