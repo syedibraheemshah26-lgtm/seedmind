@@ -14,11 +14,13 @@ The seed decides what to do; this module only says what happened.
 from __future__ import annotations
 
 import base64
+import json
 import math
 import random
 import struct
 import threading
 import time
+from pathlib import Path
 
 GRID_W = 4
 GRID_H = 3
@@ -167,7 +169,15 @@ RESIDENTS = {
     "observatory": (("Gus", "watcher", 110.0, 0.5),),
 }
 
-ACTIONS = ("rest", "move", "inspect", "touch", "use", "converse")
+ACTIONS = ("rest", "move", "inspect", "touch", "use", "converse",
+           "combine", "split", "observe")
+
+# The world is written down, not re-imagined at every boot. A version names the
+# layout of that file so an older world.bin is simply ignored, never misread.
+WORLD_MAGIC = b"SMWD"
+WORLD_VERSION = 1
+KIND_ORDER = tuple(KINDS)
+LOC_ORDER = tuple(LOCATIONS)
 
 
 def _face_id(name: str) -> int:
@@ -237,6 +247,21 @@ class Thing:
         if self.kind == "tree":
             return _clamp(0.18 + 0.45 * self.growth + 0.15 * light)
         return _clamp(albedo * (0.35 + 0.65 * light))
+
+    def record(self) -> tuple:
+        """The fixed-width row this thing occupies in world.bin."""
+        return (KIND_ORDER.index(self.kind), self.x, self.y, self.mass,
+                self.hardness, self.roughness, self.temp, self.moisture,
+                self.charge, self.wear, self.growth, self.built, self.uses)
+
+    @classmethod
+    def from_record(cls, row: tuple) -> "Thing":
+        kind = KIND_ORDER[int(row[0]) % len(KIND_ORDER)]
+        t = cls.__new__(cls)
+        t.kind = kind
+        (t.x, t.y, t.mass, t.hardness, t.roughness, t.temp, t.moisture,
+         t.charge, t.wear, t.growth, t.built, t.uses) = row[1:]
+        return t
 
     def as_dict(self) -> dict:
         return {
@@ -351,7 +376,8 @@ def pooled_frame(frame: dict, pw: int = 16, ph: int = 12) -> dict:
 class World:
     """One seed's place. Physics runs on its own clock; perception is read."""
 
-    def __init__(self, seed: str = "seed", rng_seed: int | None = None, clock: bool = True):
+    def __init__(self, seed: str = "seed", rng_seed: int | None = None, clock: bool = True,
+                 path=None):
         self.seed = seed
         self.rng = random.Random(rng_seed if rng_seed is not None else hash(seed) & 0xFFFF)
         self.lock = threading.RLock()
@@ -379,6 +405,18 @@ class World:
         self.last_vision: dict = {}
         self.last_touch: dict = {}
         self.last_voice: dict = {}
+        # What the seed's own actions have changed for good. The world file
+        # carries the last few so a caregiver reading a snapshot after a
+        # restart still sees what the body did, not a blank slate.
+        self.deltas: list[dict] = []
+        self.path = None
+        self._last_save = 0.0
+        if path:
+            self.path = Path(path)
+            # A world that has never been written is written now, so the room
+            # the seed wakes in is the room it wakes in tomorrow.
+            if not self.load():
+                self.save()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._clock = clock
@@ -407,6 +445,113 @@ class World:
             step = time.time() - last
             last = time.time()
             self.advance(min(step, 2.0))
+
+    # -- what the world remembers -----------------------------------------
+    # A row is one thing: kind index, then twelve measured numbers.
+    _ROW = struct.Struct("<B11fI")
+    _HEAD = struct.Struct("<4sHHdIB")
+    _TAIL = b"\nSMWDJ"
+
+    def save(self) -> bool:
+        """Write the world down. Called after every action, never on a timer.
+
+        The file is small (a few kilobytes) and replaced atomically, so a
+        reader never sees half a world."""
+        if not self.path:
+            return False
+        with self.lock:
+            try:
+                rows = []
+                rooms = []
+                for loc in LOC_ORDER:
+                    things = self.things.get(loc, [])
+                    rooms.append((LOC_ORDER.index(loc), len(things)))
+                    rows.extend(t.record() for t in things)
+                head = self._HEAD.pack(WORLD_MAGIC, WORLD_VERSION, len(rooms),
+                                       float(self.now),
+                                       LOC_ORDER.index(self.location)
+                                       if self.location in LOC_ORDER else 0,
+                                       len(rows))
+                blob = head + b"".join(self._ROW.pack(*r) for r in rows)
+                blob += b"".join(struct.pack("<BH", r[0], r[1]) for r in rooms)
+                blob += self._TAIL + json.dumps({
+                    "seed": self.seed,
+                    "stage": int(self.stage),
+                    "counts": {"actions": self.actions, "moves": self.moves,
+                               "touches": self.touches, "spoken": self.spoken},
+                    "deltas": self.deltas[-8:],
+                }).encode("utf-8")
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self.path.with_name(self.path.name + ".tmp")
+                tmp.write_bytes(blob)
+                tmp.replace(self.path)
+                self._last_save = time.time()
+                return True
+            except (OSError, struct.error):
+                return False
+
+    def load(self) -> bool:
+        """Read the world back. A file this build cannot read is not fatal:
+        the seed simply wakes into a freshly made room."""
+        if not self.path or not self.path.is_file():
+            return False
+        try:
+            blob = self.path.read_bytes()
+        except OSError:
+            return False
+        cut = blob.find(self._TAIL)
+        body, tail = (blob[:cut], blob[cut + len(self._TAIL):]) if cut >= 0 else (blob, b"")
+        try:
+            magic, version, n_rooms, now, here, n_rows = self._HEAD.unpack_from(body, 0)
+            if magic != WORLD_MAGIC or version != WORLD_VERSION:
+                return False
+            off = self._HEAD.size
+            rows = []
+            for _ in range(n_rows):
+                rows.append(self._ROW.unpack_from(body, off))
+                off += self._ROW.size
+            rooms = []
+            for _ in range(n_rooms):
+                rooms.append(struct.unpack_from("<BH", body, off))
+                off += 3
+        except (struct.error, ValueError):
+            return False
+        with self.lock:
+            fresh = {}
+            for loc, count in rooms:
+                if loc >= len(LOC_ORDER):
+                    continue
+                fresh[LOC_ORDER[loc]] = [Thing.from_record(r) for r in rows[:count]]
+                rows = rows[count:]
+            for loc in LOC_ORDER:
+                fresh.setdefault(loc, [])
+            self.things = fresh
+            self.now = float(now)
+            if 0 <= here < len(LOC_ORDER):
+                self.location = LOC_ORDER[here]
+            self.last_grid = None
+            self.last_vision = {}
+            try:
+                extra = json.loads(tail.decode("utf-8")) if tail else {}
+            except (ValueError, UnicodeDecodeError):
+                extra = {}
+            self.stage = int(extra.get("stage", self.stage) or 0)
+            counts = extra.get("counts") or {}
+            self.actions = int(counts.get("actions", 0) or 0)
+            self.moves = int(counts.get("moves", 0) or 0)
+            self.touches = int(counts.get("touches", 0) or 0)
+            self.spoken = int(counts.get("spoken", 0) or 0)
+            self.deltas = [d for d in (extra.get("deltas") or []) if isinstance(d, dict)][-8:]
+        return True
+
+    def _delta(self, kind: str, field: str, before: float, after: float) -> None:
+        """One permanent change, in the units it happened in."""
+        if abs(after - before) < 1e-4:
+            return
+        self.deltas.append({"kind": kind, "field": field,
+                            "from": round(before, 3), "to": round(after, 3),
+                            "at": round(self.now, 1)})
+        del self.deltas[:-8]
 
     # -- physics ----------------------------------------------------------
     def set_acuity(self, w: int, h: int) -> None:
@@ -543,6 +688,30 @@ class World:
                 # Handling, looking over and using all put a hand on a thing.
                 self.touches += 1
                 out["note"] = f"{action} {t.kind}"
+            elif action == "combine" and len(things) >= 2:
+                idx = int(target or 0) % len(things)
+                out["note"] = self._combine(idx)
+                self.touches += 1
+            elif action == "split" and things:
+                idx = int(target or 0) % len(things)
+                out["note"] = self._split(idx)
+                self.touches += 1
+            elif action == "observe" and things:
+                idx = int(target or 0) % len(things)
+                t = things[idx]
+                t.uses += 1
+                light = self.room_light()
+                out["felt"] = {
+                    "object": idx, "name": t.kind,
+                    "resistance": round(t.hardness, 3),
+                    "roughness": round(t.roughness, 3),
+                    "warmth": round(_clamp((t.temp - 5.0) / 40.0), 3),
+                    "load": round(t.mass / (t.mass + 4.0), 3),
+                    "kind": 0,   # watched, not handled: no hand on it
+                    "luminance": round(t.luminance(light), 3),
+                    "edge": round(_clamp(1.0 - t.hardness), 3),
+                }
+                out["note"] = f"watched the {t.kind}"
             elif action == "converse":
                 people = self.residents[self.location]
                 if people:
@@ -568,11 +737,74 @@ class World:
             self.log.append(dict(self.last_action))
             if len(self.log) > 40:
                 del self.log[:-40]
+            # Every action the seed takes is written down; the clock alone is
+            # not. The file is a kilobyte, so a body that acts once every few
+            # seconds costs the disk nothing.
+            self.save()
             return out
+
+    def _combine(self, idx: int) -> str:
+        """Join two things into one. The mass adds, the harder surface wins.
+
+        Nothing here is scripted by kind: what comes out is decided by the
+        numbers the two things already had.
+        """
+        things = self.things[self.location]
+        a = things[idx]
+        b = min((o for o in things if o is not a),
+                key=lambda o: (o.x - a.x) ** 2 + (o.y - a.y) ** 2)
+        mass = a.mass + b.mass
+        hardness = max(a.hardness, b.hardness)
+        merged = Thing.__new__(Thing)
+        merged.kind = a.kind if a.hardness >= b.hardness else b.kind
+        merged.x = (a.x * a.mass + b.x * b.mass) / max(mass, 1e-6)
+        merged.y = (a.y * a.mass + b.y * b.mass) / max(mass, 1e-6)
+        merged.mass = mass
+        merged.hardness = hardness
+        merged.roughness = _clamp((a.roughness + b.roughness) * 0.5 + 0.08)
+        merged.temp = (a.temp * a.mass + b.temp * b.mass) / max(mass, 1e-6)
+        merged.moisture = (a.moisture * a.mass + b.moisture * b.mass) / max(mass, 1e-6)
+        merged.charge = a.charge + b.charge
+        merged.wear = max(a.wear, b.wear)
+        merged.growth = 0.0
+        merged.built = _clamp(a.built + b.built)
+        merged.uses = a.uses + b.uses
+        things.remove(b)
+        things[idx if idx < len(things) else 0] = merged
+        self._delta(merged.kind, "mass", max(a.mass, b.mass), mass)
+        return f"joined the {a.kind} and the {b.kind}"
+
+    def _split(self, idx: int) -> str:
+        """Divide one thing in two. Each half keeps half the mass and is a
+        little rougher where it was cut."""
+        things = self.things[self.location]
+        a = things[idx]
+        half = Thing.__new__(Thing)
+        half.kind = a.kind
+        half.x = _clamp(a.x + 0.06)
+        half.y = _clamp(a.y + 0.05)
+        half.mass = a.mass * 0.5
+        half.hardness = a.hardness
+        half.roughness = _clamp(a.roughness + 0.12)
+        half.temp = a.temp
+        half.moisture = a.moisture
+        half.charge = a.charge * 0.5
+        half.wear = a.wear
+        half.growth = 0.0
+        half.built = a.built
+        half.uses = 0
+        before = a.mass
+        a.mass *= 0.5
+        a.roughness = _clamp(a.roughness + 0.12)
+        things.append(half)
+        self._delta(a.kind, "mass", before, a.mass)
+        return f"divided the {a.kind} in two"
 
     def _use(self, t: Thing, out: dict) -> None:
         """Use a thing on the thing that makes physical sense of it."""
         things = self.things[self.location]
+        before = {"temp": t.temp, "moisture": t.moisture, "wear": t.wear,
+                  "built": t.built}
         if t.kind == "can":
             wet = [o for o in things if o.kind in ("soil", "tree")]
             for o in wet:
@@ -601,6 +833,8 @@ class World:
         else:
             t.wear_by(0.04)
             out["note"] = f"used the {t.kind}"
+        for field in ("temp", "moisture", "wear", "built"):
+            self._delta(t.kind, field, before[field], getattr(t, field))
 
     # -- perception -------------------------------------------------------
     def light_field(self) -> dict:
@@ -806,4 +1040,9 @@ class World:
                 "counts": {"actions": self.actions, "moves": self.moves,
                            "touches": self.touches, "spoken": self.spoken},
                 "clock": round(self.now, 1),
+                # What the body has changed for good, newest last, and whether
+                # the place is written down at all.
+                "deltas": list(self.deltas[-6:]),
+                "persisted": bool(self.path and self.path.is_file()),
+                "world_file": str(self.path) if self.path else "",
             }

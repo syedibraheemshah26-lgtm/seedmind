@@ -12,8 +12,9 @@ Three rules shape everything here.
   lived. The system prompt in this file is sent to the *external* model only,
   and it is the model - not the seed - that is told how to behave.
 * **Every call is small.** A free endpoint pool is a scarce resource: the
-  snapshot is capped at `SNAPSHOT_CHARS` (roughly 300 tokens), the turn is
-  capped at `TURN_TOKENS` (120), and nothing else about the seed is sent.
+  snapshot is capped at `SNAPSHOT_CHARS` (roughly 470 tokens, of which the
+  live telemetry header is about 130), the turn is capped at `TURN_TOKENS`
+  (120), and nothing else about the seed is sent.
 * **Silence is normal.** No endpoint, a cold pool, a rate limit, a bad reply -
   all of them return None and the offline room keeps feeding the seed. A
   parent that is not there must never stall the child.
@@ -34,7 +35,8 @@ RUNTIME = Path(os.environ.get("SEEDMIND_RUNTIME", str(ROOT / "runtime")))
 CONFIG_PATH = Path(os.environ.get("SEEDMIND_CONFIG_PATH", str(RUNTIME / "config.json")))
 
 TURN_TOKENS = 120          # 1-3 sentences, never an essay
-SNAPSHOT_CHARS = 1150      # ~280 tokens at four characters a token
+SNAPSHOT_CHARS = 1900      # ~470 tokens at four characters a token
+TELEMETRY_CHARS = 620      # the live header alone: ~150 tokens, never more
 TIMEOUT = 8.0
 MIN_INTERVAL = 6.0         # seconds between turns, awake
 MAX_INTERVAL = 24.0        # a quiet, incurious seed is spoken to less often
@@ -59,6 +61,13 @@ def _clip(text: str, n: int) -> str:
     return text if len(text) <= n else text[: max(0, n - 1)].rstrip() + "…"
 
 
+def _clip_lines(text: str, n: int) -> str:
+    """Clip a structured read-out without collapsing its lines: the header's
+    shape is part of what it says."""
+    text = "\n".join(line.rstrip() for line in str(text or "").splitlines() if line.strip())
+    return text if len(text) <= n else text[: max(0, n - 1)].rstrip() + "…"
+
+
 def estimate_tokens(text: str) -> int:
     """A cheap estimate: about four characters per token for English."""
     return max(1, len(str(text or "")) // 4)
@@ -76,6 +85,10 @@ class Parent:
         self.skipped = 0
         self.last_error = ""
         self._next_at = 0.0
+        # What the header compares against: the size and the moment of the
+        # last snapshot, so "grown since we last spoke" is measured, not guessed.
+        self._last_params = 0
+        self._last_seen = 0.0
         self.load()
 
     # ------------------------------------------------------------- storage
@@ -154,8 +167,102 @@ class Parent:
                 found.append(str(inv))
         return [_clip(f, 60) for f in found[-n:]]
 
+    # --------------------------------------------------------- telemetry
+    @staticmethod
+    def _size(params: int) -> str:
+        """A size in the unit a person would use, never in raw digits."""
+        p = float(max(0, int(params or 0)))
+        for unit, scale in (("T", 1e12), ("B", 1e9), ("M", 1e6), ("k", 1e3)):
+            if p >= scale:
+                return f"{p / scale:.1f}{unit}"
+        return f"{int(p)}"
+
+    def telemetry(self, state: dict, meta: dict) -> str:
+        """The live header: everything the parent needs to see the mind move.
+
+        Five compact lines - size and growth since the last turn, the cortex
+        organ, the seven faculties with their capture counts and cortex
+        coupling, what the mind knows, and the room it stands in with what its
+        own actions have changed. Numbers only, no prose: it is a read-out,
+        not a paragraph."""
+        st = state or {}
+        name = _clip(str(meta.get("name") or st.get("seed_name") or "the seed"), 24)
+        params = int(st.get("params", meta.get("params", 0)) or 0)
+        now_s = _now()
+        grown = params - int(self._last_params or 0) if self._last_params else 0
+        since = max(0.0, now_s - self._last_seen) if self._last_seen else 0.0
+        if grown > 0 and since >= 1:
+            growth = f" +{self._size(grown)}/{since:.0f}s"
+        elif grown > 0:
+            growth = f" +{self._size(grown)}"
+        else:
+            growth = ""
+        mood = str(st.get("mood") or meta.get("mood") or "quiet")
+        lines = [
+            f"[LIVE] {name} params={self._size(params)} stage={st.get('stage_name', '?')}"
+            f"{growth} mood={mood} energy={float(st.get('energy', 0) or 0):.2f}"
+            f" cur={float(st.get('curiosity', 0) or 0):.2f}"
+            f" fe={float(st.get('free_energy', 0) or 0):.2f}"
+            f" sleep={float(st.get('sleep_pressure', 0) or 0):.2f}"
+        ]
+        cx = st.get("cortex") or {}
+        if cx:
+            lines.append(
+                f"cortex: trunks=7 sub={int(cx.get('branches', 0) or 0)}"
+                f" nodes={int(cx.get('nodes', 0) or 0)}"
+                f" clusters={int(cx.get('clusters', 0) or 0)}"
+                f" learned={int(cx.get('learned', 0) or 0)}"
+                f" sleeps={int(cx.get('sleeps', 0) or 0)}"
+                f" awake={1 if cx.get('awake') else 0}"
+                f" debt={float(st.get('consolidation_debt', 0) or 0):.2f}")
+        # The seven faculties: how many waves each took in, and how strongly
+        # its two halves agree (a bridge's cortex side, a tip's own depth, or
+        # the canopy's coherence for synthesis).
+        bridge = {}
+        for b in (st.get("tree") or {}).get("bridges") or []:
+            if isinstance(b, dict):
+                bridge[str(b.get("name"))] = float(b.get("cortex", 0) or 0)
+        canopy = float((st.get("tree") or {}).get("canopy_coherence", 0) or 0)
+        wedges = []
+        for w in (st.get("anchors") or {}).get("list") or []:
+            if not isinstance(w, dict):
+                continue
+            fac = str(w.get("name", ""))
+            coup = bridge.get(fac, float(w.get("depth", 0) or 0))
+            if fac == "integration":
+                coup = canopy
+            wedges.append(f"{fac}={int(w.get('captured', 0) or 0)}/{coup:.2f}")
+        if wedges:
+            lines.append("faculty: " + " ".join(wedges))
+        social = (st.get("senses") or {}).get("social") or {}
+        eye = st.get("perception") or {}
+        lines.append(
+            f"know: rules={int(st.get('rule_count', 0) or 0)}"
+            f" words={int(st.get('lex_count', 0) or 0)}"
+            f" coined={int(st.get('coined_count', 0) or 0)}"
+            f" voice={float(social.get('openness', 0) or 0):.2f}"
+            f" eye={int(eye.get('grid_w', 0) or 0)}x{int(eye.get('grid_h', 0) or 0)}"
+            f" branches={int(st.get('branches', 0) or 0)}")
+        room = st.get("room") or meta.get("room") or {}
+        if isinstance(room, dict) and room.get("name"):
+            deltas = [d for d in (room.get("deltas") or []) if isinstance(d, dict)][-3:]
+            moved = "; ".join(
+                f"{d.get('kind')} {d.get('field')} {d.get('from')}->{d.get('to')}"
+                for d in deltas)
+            lines.append(
+                f"room={room.get('name')} things={int(room.get('things', 0) or 0)}"
+                f" people={int(room.get('people', 0) or 0)}"
+                f" kept={'y' if room.get('persisted') else 'n'}"
+                + (f" world: {moved}" if moved else ""))
+        self._last_params = params
+        self._last_seen = now_s
+        return _clip_lines("\n".join(lines), TELEMETRY_CHARS)
+
     def snapshot(self, state: dict, meta: dict) -> str:
-        """The whole of what the parent is told, capped at SNAPSHOT_CHARS."""
+        """The whole of what the parent is told, capped at SNAPSHOT_CHARS.
+
+        The live telemetry header comes first - it is the part that changes -
+        and the narrative lines that follow say what the numbers mean."""
         st = state or {}
         names = ["womb", "childhood", "academy", "graduated"]
         idx = max(0, min(len(names) - 1, int(meta.get("stage", 0) or 0)))
@@ -164,7 +271,7 @@ class Parent:
         mood = str(st.get("mood") or meta.get("mood") or "quiet")
         room = str(meta.get("world_home") or "nursery")
         bits = [
-            f"stage={stage} size={params/1e9:.1f}B mood={mood} "
+            f"stage={stage} size={self._size(params)} mood={mood} "
             f"energy={float(st.get('energy', 0) or 0):.2f} "
             f"curiosity={float(st.get('curiosity', 0) or 0):.2f} "
             f"free_energy={float(st.get('free_energy', 0) or 0):.2f} room={room}"
@@ -181,8 +288,8 @@ class Parent:
         found = self._discoveries(meta)
         if found:
             bits.append("found: " + ", ".join(found))
-        text = "\n".join(bits)
-        return _clip(text, SNAPSHOT_CHARS)
+        body = _clip("\n".join(bits), SNAPSHOT_CHARS - TELEMETRY_CHARS)
+        return self.telemetry(st, meta) + "\n" + body
 
     # ---------------------------------------------------------------- turn
     def messages(self, snapshot: str) -> list[dict]:
@@ -249,6 +356,7 @@ class Parent:
             "last": dict(self.last),
             "max_tokens": TURN_TOKENS,
             "snapshot_chars": SNAPSHOT_CHARS,
+            "telemetry_chars": TELEMETRY_CHARS,
             "error": self.last_error,
         }
 

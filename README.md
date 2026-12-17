@@ -124,6 +124,27 @@ interfered with, so superposition collapses toward the faculty the thought belon
 Depth grows with use and widens the wedge's radius. Unused wedges relax a little each
 night, and integration is re-read from the six below it.
 
+The seven natural frequencies split the whole band (`SM_OMEGA_LO` … `SM_OMEGA_HI`)
+into seven equal slices, and a wave's winding *names* its slice: a wave in the
+synthesis slice cannot be swallowed by the slow wedges merely because they sit
+nearer the centre of the ball. Which wedge takes the wave is then decided by
+three things at once — how well the band matches (0.45), where the wave's own
+angle sits on the circle the wedges orbit (0.25), and how close it landed
+(0.30) — multiplied by a **fair share**: a wedge that has taken far more than
+its seventh of the waves is worth about two fifths of a fair match, and a
+starved one about twice a match, so the field cannot be monopolised by the two
+slowest bands while the fast ones never hear anything.
+
+Routing is not only a matter of where a wave lands. What the seed *does* with a
+faculty fires that faculty's other half, which is how the tree's bridges earn
+their cortex side:
+
+| Event | Faculty | Fires |
+|---|---|---|
+| a spoken turn of more than one clause | expression | the heart (clause richness) and the cortex (the grammar) |
+| a causal rule named for the first time | insight | the cortex |
+| a night coins a symbol for several concepts, or for a rule | integration | the canopy |
+
 The **root identity is never a wedge**: it stays near the centre of the ball, drifting
 only slowly, and no faculty may own it. That is what keeps a seed recognisably itself
 while its faculties deepen around it.
@@ -138,6 +159,15 @@ Co-occurring concept pairs become causal micro-rules (`support`, `strength`).
 Sleep distils the strongest uncoined rules into single glyphs, consolidates
 high-surprise episodes by growing new hyperbolic branches and synapses, applies
 synaptic homeostasis, and re-anchors the value basins.
+
+Growth follows learning, not only the clock. A night's compounding term is
+weighted by what the seed has actually absorbed — the size of its vocabulary,
+the rules it has named, the episodes it carries and the nodes in its cortex
+organ — so a mind that learned compounds up to about 45% faster per night than
+one that slept on nothing. The floor of that weight is 1.0: a blank newborn
+still grows at the pace it always did, and nothing here is a cap. A branch grown
+from a surprising episode also carries the weight of how much it surprised the
+seed, so the night grows the mind the day earned.
 
 ---
 
@@ -972,6 +1002,68 @@ womb seed receives a 4x3 frame, a child 8x6, and an adult all 192 cells of a
 16x12 room, in all six locations. The frame names its own `grid_w`/`grid_h`, and
 the dashboard draws exactly that grid, so what the panel shows is what the
 engine saw.
+
+### The room remembers
+
+A room that is re-rolled at every boot is a stage set, not a place. The seed's
+world is written down in `runtime/seeds/<id>/world.bin` beside its brain: the
+location it is standing in, every thing in every room with its measured mass,
+hardness, roughness, temperature, moisture, charge, wear and growth, the
+counters of what the body has done, and the last few permanent changes its own
+hands made. The file is about a kilobyte, replaced atomically, and rewritten
+after every action the seed takes — never on a timer, so an idle room costs the
+disk nothing.
+
+The format is a small binary record per thing (`<B11fI`) behind a magic and a
+version, with a JSON tail for the deltas. A file this build cannot read is not
+fatal: the seed wakes into a freshly made room and the bad file is replaced.
+
+Persistence makes the physics *cumulative*. Water poured today is still in the
+soil tomorrow; the timber worked last night is still partly built; a cup that
+was heated stays warm until it cools. The body has three more ways to leave a
+mark, chosen by the engine and carried out by the physics:
+
+| Verb | What happens | What stays |
+| --- | --- | --- |
+| `combine` | two things at hand are joined: mass adds, the harder surface wins, the result sits at the mass-weighted midpoint | one thing fewer, and a `mass` delta |
+| `split` | one thing is divided: each half keeps half the mass and is rougher where it was cut | one thing more, and a `mass` delta |
+| `observe` | a thing is watched, not handled: no wear, no hand on it, only a luminance and an edge reading | nothing physical — only the record of having looked |
+
+`/state.world.sim` reports `deltas` (the last permanent changes, in the units
+they happened in) and `persisted`, and the caregiver's snapshot carries the room
+and its last changes too.
+
+### The caregiver sees the mind move
+
+When a model endpoint is connected, the seed gains a **parent** (`server/parent.py`):
+a caregiver on the far side of the endpoint that talks with it while it grows.
+The seed never gets a system prompt — the seed is the child, and its speech is
+synthesised by the engine from what it has lived; only the external model is
+told how to behave.
+
+What the parent is shown is capped (`SNAPSHOT_CHARS`, ~470 tokens) and it opens
+with a **live telemetry header** of about 130 tokens, in five structured lines:
+
+```text
+[LIVE] Ada params=48.0T stage=graduated +2.3B/12s mood=curious energy=0.62 cur=0.71 fe=0.18 sleep=0.34
+cortex: trunks=7 sub=41 nodes=18234 clusters=120 learned=9001 sleeps=12 awake=1 debt=0.12
+faculty: grounding=812/0.44 sensory=1204/0.51 agency=97/0.12 bond=214/0.41 expression=165/0.93 insight=142/0.77 integration=80/0.59
+know: rules=318 words=4210 coined=57 voice=0.71 eye=128x96 branches=41
+room=Garden things=4 people=2 kept=y world: soil moisture 0.55->0.61
+```
+
+Line one is the developmental state and the **growth since the last turn** —
+measured, not guessed, from the size at the previous snapshot and the seconds
+between them. Line two is the cortex organ (sub-branches, nodes, clusters,
+learned nodes, nights, whether it is awake, and the consolidation debt still to
+be digested). Line three is all seven faculties, each as `captured/coupling`:
+how many waves it has taken in, and how strongly its two halves agree (a
+bridge's cortex side, a trunk tip's own depth, the canopy's coherence for
+synthesis). Line four is what the mind knows. Line five is the room it stands in
+and the last changes its own hands made there.
+
+The narrative lines that follow say what the numbers mean: the last thing the
+seed chose and why, the last three exchanges, and the words it invented.
 
 ### Heard prosody
 

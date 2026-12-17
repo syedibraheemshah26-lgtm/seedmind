@@ -694,6 +694,12 @@ enum {
     ANCHOR_COUNT = 7
 };
 
+/* The band range every wave's winding is measured in. The seven faculties
+ * split it into equal slices, so a wave's frequency names its band rather than
+ * merely leaning toward the nearest base tone. */
+#define SM_OMEGA_LO 0.15f
+#define SM_OMEGA_HI 2.40f
+
 typedef struct {
     sm_point pos;       /* its own orbit in the ball, distinct from every other */
     float omega_base;   /* the frequency this faculty resonates at, Hz-ish */
@@ -988,6 +994,11 @@ float sm_bridge_coupling(const sm_brain *b);
 /* The canopy: integration is the whole tree's phase coherence, never a
  * directly practised wedge. */
 void sm_anchor_canopy(sm_brain *b);
+/* Route an event into the faculty it belongs to: a spoken turn into
+ * expression, a named rule into insight, a cross-domain synthesis into
+ * integration. This is the event-side counterpart of a wave's band, and it is
+ * how a faculty that no passage happens to resonate with still grows. */
+void sm_anchor_route(sm_brain *b, int which, float amount);
 /* Set a superseded rule down in the deep stratum and etch the insight wedge.
  * Returns 1 when it was archived. */
 int sm_dormant_archive(sm_brain *b, const sm_rule *r, float fe);
@@ -1016,7 +1027,13 @@ enum {
     SM_ACT_TOUCH = 3,
     SM_ACT_USE = 4,
     SM_ACT_CONVERSE = 5,
-    SM_ACT_COUNT = 6
+    /* The hands can do more than handle one thing at a time: two things can
+     * be joined into one, one thing can be divided, and a thing can simply be
+     * watched. Each leaves a permanent mark on the world's own state. */
+    SM_ACT_COMBINE = 6,
+    SM_ACT_SPLIT = 7,
+    SM_ACT_OBSERVE = 8,
+    SM_ACT_COUNT = 9
 };
 const char *sm_world_action_name(int a);
 int sm_world_choose_action(sm_brain *b, int n_objects, int n_exits, int *target);

@@ -206,12 +206,35 @@ static float sleep_gain(const sm_brain *b) {
  * would have carried, so a night costs reading but not maturity. Called by the
  * server once per asleep tick; it never touches sleep pressure, which is what
  * keeps a night from feeding itself. */
+/* What the seed has actually absorbed, as a multiplier on the compounding
+ * term of a night's growth. The floor is 1.0, so a blank newborn still grows
+ * at the pace it always did - there is no stall and no cap - but a mind that
+ * carries a vocabulary, named rules, replayed episodes and cortex nodes
+ * compounds faster. Growth follows learning, not the clock alone. */
+static float sm_learned_vigour(const sm_brain *b) {
+    float lex = (float)b->meta.lex_count / 2048.0f;
+    float rules = (float)b->meta.rule_count / 256.0f;
+    float eps = (float)b->meta.episode_count / 48.0f;
+    float cx = 0.0f;
+    float v;
+    if (b->cortex) cx = (float)sm_cortex_node_count((const sm_cortex *)b->cortex) / 2048.0f;
+    if (lex > 1.0f) lex = 1.0f;
+    if (rules > 1.0f) rules = 1.0f;
+    if (eps > 1.0f) eps = 1.0f;
+    if (cx > 1.0f) cx = 1.0f;
+    v = 1.0f + 0.45f * (0.35f * lex + 0.25f * rules + 0.20f * eps + 0.20f * cx);
+    return v;
+}
+
 void sm_mature(sm_brain *b, uint32_t docs) {
     /* A passage averages about two dozen tokens in this tree, so a night that
      * carries `docs` passages of growth keeps the same wall-clock pace a day of
-     * reading would have: sleeping costs reading, never maturity. */
+     * reading would have: sleeping costs reading, never maturity. The
+     * compounding term is weighted by what the seed has actually learned, so
+     * the night grows the mind the day earned. */
     uint64_t delta = (uint64_t)docs * SM_PASSAGE_TOKENS * SM_GROWTH_PER_TOKEN +
-                     (uint64_t)((double)b->meta.params * sm_growth_rate(b));
+                     (uint64_t)((double)b->meta.params * sm_growth_rate(b) *
+                                (double)sm_learned_vigour(b));
     sm_grow_params(b, delta);
 }
 
@@ -581,6 +604,33 @@ static void anchor_grow(sm_brain *b, int which, float amount, int side) {
     sm_anchor_strain(b, which, amount);
 }
 
+/* An event is a wave too, and it carries its own faculty. A spoken turn is
+ * expression (and the grammar it was built with lives in the cortex map, so
+ * that is the side of the bridge that fires); a named rule is insight; a
+ * synthesis that binds several concepts at once is the canopy's own work. */
+void sm_anchor_route(sm_brain *b, int which, float amount) {
+    if (!b || which < 0 || which >= ANCHOR_COUNT || !(amount > 0.0f)) return;
+    if (amount > 1.0f) amount = 1.0f;
+    if (which == ANCHOR_INTEGRATION) {
+        sm_faculty_anchor *a = &b->field.anchors[which];
+        a->strain += amount;
+        if (a->strain > 1.0f) a->strain = 1.0f;
+        a->uses++;
+        a->captured++;
+        sm_anchor_canopy(b);
+        return;
+    }
+    if (which == ANCHOR_BOND) {
+        sm_bridge_fire(b, which, SM_BRIDGE_BOTH, amount);
+        return;
+    }
+    if (which == ANCHOR_EXPRESSION || which == ANCHOR_INSIGHT) {
+        sm_bridge_fire(b, which, SM_BRIDGE_CORTEX, amount);
+        return;
+    }
+    sm_anchor_strain(b, which, amount);
+}
+
 void sm_anchor_set_salience(sm_brain *b, float salience) {
     if (salience < 0.0f) salience = 0.0f;
     if (salience > 1.0f) salience = 1.0f;
@@ -642,9 +692,25 @@ float sm_anchor_wave_omega(const sm_cphase *wave) {
         coh = sqrtf(re * re + im * im) / (float)SM_DIM;
         var = total / (pi * (float)(SM_DIM - 1));
         if (var > 1.0f) var = 1.0f;
-        omega = 0.15f + 2.05f * (0.78f * (1.0f - coh) + 0.22f * var);
-        if (omega < 0.15f) omega = 0.15f;
-        if (omega > 2.4f) omega = 2.4f;
+        /* The conflict in [0,1] is stretched across the whole band range with
+         * a convex curve. The plain sum sat every ordinary wave in the two
+         * slowest bands, so expression, insight and synthesis never heard one;
+         * the curve keeps a calm wave at grounding and sends a genuinely
+         * conflicted one to the fast end, with the middle bands reachable. */
+        {
+            float x = 0.78f * (1.0f - coh) + 0.22f * var;
+            if (x < 0.0f) x = 0.0f;
+            if (x > 1.0f) x = 1.0f;
+            /* The measured conflict lives in roughly 0..0.4 for real text, so
+             * the curve is calibrated to that range: the calmest passage still
+             * reaches the grounding band and only a genuinely torn one reaches
+             * the synthesis band. */
+            float u = x / 0.42f;
+            if (u > 1.0f) u = 1.0f;
+            omega = SM_OMEGA_LO + (SM_OMEGA_HI - SM_OMEGA_LO) * powf(u, 0.55f);
+        }
+        if (omega < SM_OMEGA_LO) omega = SM_OMEGA_LO;
+        if (omega > SM_OMEGA_HI) omega = SM_OMEGA_HI;
         return omega;
     }
 }
@@ -657,11 +723,33 @@ float sm_anchor_wave_omega(const sm_cphase *wave) {
 int sm_anchor_couple(sm_brain *b, const sm_point *pattern, float omega) {
     float best = -1.0f, second = -1.0f;
     int i, bi = -1, d;
+    /* The wave's own angle on the circle the wedges orbit: two waves in the
+     * same band but on opposite sides of the ball belong to different
+     * faculties, and the angle is what tells them apart. */
+    float th = atan2f(pattern->p[1], pattern->p[0]);
+    /* Frequency is a band, not a distance: the winding names one of seven
+     * equal slices of the range, so a fast wave cannot be swallowed by the
+     * slow wedges merely because they sit closer to the centre. */
+    float band = (omega - SM_OMEGA_LO) / ((SM_OMEGA_HI - SM_OMEGA_LO) / (float)ANCHOR_COUNT);
+    /* Fair share: a wedge that has taken far more than its seventh of the
+     * waves has to be a much better match to take the next one. This is what
+     * keeps the inner wedges from absorbing everything before the outer ones
+     * can resonate - and it fades as the counts even out. */
+    float total = 0.0f, mean;
+    for (i = 0; i < ANCHOR_COUNT; i++) total += (float)b->field.anchors[i].captured;
+    mean = total / (float)ANCHOR_COUNT + 1.0f;
     for (i = 0; i < ANCHOR_COUNT; i++) {
         sm_faculty_anchor *a = &b->field.anchors[i];
-        float freq = expf(-fabsf(omega - a->omega_base) / 0.55f);
-        float geo = expf(-sm_dist(pattern, &a->pos) / (a->radius + 0.05f));
-        float r = 0.60f * freq + 0.40f * geo;
+        float th_a = atan2f(a->pos.p[1], a->pos.p[0]);
+        float freq = expf(-fabsf(band - (float)i) / 1.15f);
+        float ang = 0.5f + 0.5f * cosf(th - th_a);
+        float geo = expf(-sm_dist(pattern, &a->pos) / (sm_anchor_orbit[i] * 0.55f + 0.16f));
+        /* Parity is 1.0, a starved wedge is worth about twice a fair match and
+         * a leader about two fifths of one. The wave still has to match the
+         * band to be taken: fairness reorders the wedges, it does not invent
+         * resonance where there is none. */
+        float share = 2.0f / (1.0f + ((float)a->captured + 1.0f) / mean);
+        float r = (0.45f * freq + 0.25f * ang + 0.30f * geo) * (0.40f + 0.60f * share);
         if (r > best) {
             second = best;
             best = r;
@@ -1286,6 +1374,9 @@ static void sm_rules_observe(sm_brain *b, const int *ids, int n) {
                 r->coined = 0;
                 if (slot == b->meta.rule_count) b->meta.rule_count++;
                 sm_grow_params(b, 64 + b->meta.params / 200000);
+                /* A cause named for the first time is an insight, and the
+                 * deduction that produced it is cortex work. */
+                sm_anchor_route(b, ANCHOR_INSIGHT, 0.03f);
             }
         }
     }
@@ -4152,10 +4243,14 @@ int sm_perceive(sm_brain *b, const char *text, sm_result *out) {
         for (k = 0; out->reply[k]; k++)
             if (out->reply[k] == '.' || out->reply[k] == '?' || out->reply[k] == ';')
                 clauses++;
-        if (clauses > 1)
-            anchor_grow(b, ANCHOR_EXPRESSION,
-                        0.03f + 0.01f * (float)(clauses > 6 ? 6 : clauses - 1),
-                        SM_BRIDGE_HEART);
+        if (clauses > 1) {
+            float rich = 0.01f * (float)(clauses > 6 ? 6 : clauses - 1);
+            anchor_grow(b, ANCHOR_EXPRESSION, 0.03f + rich, SM_BRIDGE_HEART);
+            /* A sentence made of more than one clause is the grammar working,
+             * and the grammar is held in the cortex map: saying it is what
+             * fires the cortex half of the expression bridge. */
+            sm_anchor_route(b, ANCHOR_EXPRESSION, 0.02f + rich);
+        }
     }
     sm_anchor_integrate(b);
 
@@ -5012,6 +5107,9 @@ void sm_sleep(sm_brain *b, sm_result *out) {
         if (cid < 0) break;
         r->coined = 1;
         coined++;
+        /* Two concepts bound into one symbol is a synthesis, and synthesis is
+         * the canopy's faculty: the night reports it there. */
+        sm_anchor_route(b, ANCHOR_INTEGRATION, 0.03f);
         /* Show the first few in the dream; the rest are minted quietly. */
         if (coined <= 5) {
             sm_buf_printf(&dream, "%s ", b->lex[cid].glyph);
@@ -5075,6 +5173,10 @@ void sm_sleep(sm_brain *b, sm_result *out) {
                 cid = sm_lex_coin(b, gloss, members[0], members, nmem);
                 if (cid < 0) break;
                 coined++;
+                /* One symbol standing for several concepts is a synthesis:
+                 * that is the canopy's own faculty, so the night routes it
+                 * there rather than into the wedge that heard the passage. */
+                sm_anchor_route(b, ANCHOR_INTEGRATION, 0.04f + 0.03f * (float)nmem);
                 if (coined <= 5) {
                     sm_buf_printf(&dream, "%s ", b->lex[cid].glyph);
                     sm_buf_puts(&dream, gloss);
@@ -5110,7 +5212,10 @@ void sm_sleep(sm_brain *b, sm_result *out) {
         }
         b->meta.branch_count++;
         grown++;
-        sm_grow_params(b, 512ull + b->meta.params / 50000ull);
+        /* A surprising memory is worth more than a routine one: the branch it
+         * grows carries the weight of how much it surprised the seed. */
+        sm_grow_params(b, (uint64_t)((512.0 + (double)b->meta.params / 50000.0) *
+                                     (0.60 + 0.90 * (double)e->surprise)));
     }
 
     /* 3. First block: heavy replay and pruning. The night's total decay is one
@@ -5451,6 +5556,9 @@ const char *sm_world_action_name(int a) {
     case SM_ACT_TOUCH: return "touch";
     case SM_ACT_USE: return "use";
     case SM_ACT_CONVERSE: return "converse";
+    case SM_ACT_COMBINE: return "combine";
+    case SM_ACT_SPLIT: return "split";
+    case SM_ACT_OBSERVE: return "observe";
     default: return "rest";
     }
 }
@@ -5478,6 +5586,14 @@ int sm_world_choose_action(sm_brain *b, int n_objects, int n_exits, int *target)
     w[SM_ACT_TOUCH] = (0.18f + 0.80f * agency) * (n_objects ? 1.0f : 0.0f) * (0.50f + 0.50f * en);
     w[SM_ACT_USE] = (0.12f + 1.15f * agency) * (n_objects ? 1.0f : 0.0f) * (0.40f + 0.60f * mood);
     w[SM_ACT_CONVERSE] = (0.10f + 0.75f * mood) * (0.25f + bond) * (n_objects ? 1.0f : 0.5f);
+    /* Making and taking apart are agency's own acts, and they need something
+     * in hand - two things for a joining, one for a division. Watching is the
+     * patient form of curiosity: no hand, no wear, only a measurement. */
+    w[SM_ACT_COMBINE] = (0.05f + 0.60f * agency) * (n_objects >= 2 ? 1.0f : 0.0f) *
+                        (0.40f + 0.60f * mood);
+    w[SM_ACT_SPLIT] = (0.04f + 0.45f * agency) * (n_objects >= 1 ? 1.0f : 0.0f) *
+                      (0.40f + 0.60f * cur);
+    w[SM_ACT_OBSERVE] = (0.14f + 0.62f * cur) * (n_objects >= 1 ? 1.0f : 0.0f);
     /* An open question the seed set itself is a reason to go and look. */
     for (i = 0; i < (int)SM_INTENTIONS; i++)
         if (b->intentions[i].alive && !b->intentions[i].resolved) w[SM_ACT_INSPECT] += 0.45f;

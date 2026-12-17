@@ -729,7 +729,9 @@ class Seed:
         self.organs = organs.Organs(self.dir)
         self.web = organs.WEB
         self.world = world_room.WORLD
-        self.sim = world_sim.World(self.id)
+        # The room is the seed's own place, written down beside its brain: a
+        # companion that reopens its eyes tomorrow finds the work it did today.
+        self.sim = world_sim.World(self.id, path=self.dir / "world.bin")
         # A reloaded seed opens its eyes at the acuity its mass earned, not at
         # the newborn grid it was created with.
         self.sim.set_params(int(self.meta.get("params", 0) or 0), wide=self.vision_wide())
@@ -1669,11 +1671,36 @@ class Seed:
             r = self.core.call(cmd="rambudget", mb=want)  # type: ignore[union-attr]
         except CoreError:
             return None
+        cortex = self._scale_cortex(want)
         out = {"ok": True, "ram_mb": want, "previous_mb": have, "max_ram_mb": cap,
                "load": round(load, 3), "night_depth": round(night, 3),
-               "workspace": r.get("workspace", {})}
+               "workspace": r.get("workspace", {}), "cortex": cortex}
         BUS.emit(self.id, "workspace", out)
         return out
+
+    def _scale_cortex(self, ram_mb: int) -> dict:
+        """Let the memory organ follow the workspace it lives in.
+
+        The cortex is mmapped, so a larger budget costs disk, not RAM: a mind
+        that has been granted more room to think is also allowed to keep more
+        of what it thought. The budget never falls below the default and is
+        always clamped by the disk that actually exists, so no slider has to
+        be touched for the organ to grow with the workspace."""
+        now_budget = int(self.meta.get("cortex_max", DEFAULT_CORTEX_MAX))
+        want = max(DEFAULT_CORTEX_MAX, int(ram_mb) * 64 * 1024 * 1024)
+        try:
+            free = shutil.disk_usage(self.cortex_file.parent).free
+        except OSError:
+            free = 0
+        if free:
+            want = min(want, int(free * 0.5))
+        want = max(CORTEX_MIN_BUDGET, want)
+        if abs(want - now_budget) < max(CORTEX_MIN_BUDGET, int(now_budget * 0.125)):
+            return {"budget_bytes": now_budget, "changed": False}
+        self.meta["cortex_max"] = want
+        self._last_config = None
+        self.save()
+        return {"budget_bytes": want, "previous_bytes": now_budget, "changed": True}
 
     # -- autonomic digestion ---------------------------------------------
     def debt_view(self, st: dict | None = None) -> dict:
@@ -2364,7 +2391,13 @@ class Seed:
         spoken to the seed, judged by the seed's own free energy, and answered
         in the seed's own voice. No prompt of the parent's ever reaches the
         engine's mouth."""
-        st = st or self.status()
+        st = dict(st or self.status())
+        # The caregiver sees the body's room too: what is in reach, who is
+        # there, and what the seed's own hands have changed in it.
+        try:
+            st["room"] = self.room_brief()
+        except Exception:
+            st.setdefault("room", {})
         if not force and not PARENT.due(st, self.meta):
             return None
         # One turn at a time per seed, and never while the seed's own lock is
@@ -2653,7 +2686,7 @@ class Seed:
         except (TypeError, ValueError):
             conf = 0.0
         out = self.sim.apply(action, int(target if target is not None else -1), conf)
-        if out.get("felt"):
+        if out.get("felt") and int(out["felt"].get("kind", 0) or 0) > 0:
             felt = dict(out["felt"])
             r = self.core.call(cmd="touch", **felt)
             self.sync_from(r)
@@ -2674,6 +2707,15 @@ class Seed:
         view = self.sim.view(stage)
         view["seen"] = dict(self._sim_seen)
         return view
+
+    def room_brief(self) -> dict:
+        """The room, small enough to sit in a caregiver's snapshot."""
+        view = self.sim_view()
+        return {"name": view.get("name", ""), "location": view.get("location", ""),
+                "things": len(view.get("things") or []),
+                "people": len(view.get("residents") or []),
+                "deltas": list(view.get("deltas") or [])[-3:],
+                "persisted": bool(view.get("persisted"))}
 
     def world_step(self, st: dict) -> None:
         """Keep the world rolling and let the seed hear one contour, off-tick."""

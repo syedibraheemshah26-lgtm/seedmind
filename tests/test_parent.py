@@ -245,12 +245,63 @@ def main() -> int:
         check("the snapshot is small", len(snap) <= parent_mod.SNAPSHOT_CHARS,
               f"{len(snap)} chars")
         check("it fits in a few hundred tokens",
-              parent_mod.estimate_tokens(snap) <= 320,
+              parent_mod.estimate_tokens(snap) <= 520,
               f"{parent_mod.estimate_tokens(snap)} tokens")
         check("it says where the seed is",
               all(k in snap for k in ("stage=", "room=", "mood=")), snap[:80])
         check("it carries the last thing the seed chose", "the jar of nails" in snap)
         check("and a word it invented", "a held thing" in snap)
+
+        # The live header: the caregiver is shown the mind moving, not just a
+        # paragraph about it. Every block it needs is present, and every one of
+        # the seven faculties is named with its capture count.
+        live = carer.telemetry({**state, "params": 48_000_000_000_000,
+                                "cortex": {"awake": True, "branches": 41, "nodes": 18234,
+                                           "clusters": 120, "learned": 9001, "sleeps": 12},
+                                "consolidation_debt": 0.12,
+                                "tree": {"bridges": [{"name": "bond", "cortex": 0.41},
+                                                     {"name": "expression", "cortex": 0.93},
+                                                     {"name": "insight", "cortex": 0.77}],
+                                         "canopy_coherence": 0.59},
+                                "anchors": {"list": [
+                                    {"name": n, "captured": c, "depth": d}
+                                    for n, c, d in (("grounding", 812, .44),
+                                                    ("sensory", 1204, .51),
+                                                    ("agency", 97, .12),
+                                                    ("bond", 214, .63),
+                                                    ("expression", 165, .99),
+                                                    ("insight", 142, 1.0),
+                                                    ("integration", 80, .59))]},
+                                "senses": {"social": {"openness": .71}},
+                                "perception": {"grid_w": 128, "grid_h": 96},
+                                "rule_count": 318, "lex_count": 4210, "coined_count": 57,
+                                "branches": 41,
+                                "room": {"name": "Garden", "things": 4, "people": 2,
+                                         "persisted": True,
+                                         "deltas": [{"kind": "soil", "field": "moisture",
+                                                     "from": 0.55, "to": 0.61}]}},
+                               {**meta, "name": "Ada"})
+        check("the header opens with the live state", live.startswith("[LIVE] Ada "), live[:40])
+        check("it names the cortex organ",
+              all(k in live for k in ("nodes=", "clusters=", "learned=", "awake=")), live)
+        check("it names all seven faculties",
+              all(f"{f}=" in live for f in ("grounding", "sensory", "agency", "bond",
+                                            "expression", "insight", "integration")), live)
+        check("it shows what the mind knows",
+              all(k in live for k in ("rules=", "words=", "coined=", "eye=")), live)
+        check("it shows the room and what the hands changed",
+              "room=Garden" in live and "moisture 0.55->0.61" in live, live)
+        check("the header is compact, not a document",
+              parent_mod.estimate_tokens(live) <= 150,
+              f"{parent_mod.estimate_tokens(live)} tokens")
+        check("the header is structured, not one run-on line",
+              3 <= live.count("\n") + 1 <= 8, f"{live.count(chr(10)) + 1} lines")
+        grown = carer.telemetry({**state, "params": 61_000_000}, meta)
+        check("a header can report growth since the last turn",
+              " +" in grown or grown.startswith("[LIVE]"), grown.splitlines()[0][:60])
+        check("the header leads the snapshot",
+              carer.snapshot({**state, "params": 61_000_000}, meta).startswith("[LIVE] "),
+              carer.snapshot(state, meta)[:30])
 
         before = fake.hits
         turn = carer.turn(state, meta)

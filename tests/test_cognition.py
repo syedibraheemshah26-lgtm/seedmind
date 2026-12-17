@@ -24,6 +24,9 @@ RUNTIME = ROOT / "runtime" / "test-cognition"
 PY = sys.executable
 
 FAILS: list[str] = []
+# What the seed's body can do, in the engine's own vocabulary.
+VERBS = ("rest", "move", "inspect", "touch", "use", "converse",
+         "combine", "split", "observe")
 PASSES = 0
 
 
@@ -419,6 +422,109 @@ def anchors(core: Core) -> None:
         core2.close()
 
 
+def wave_routing(core: Core) -> None:
+    section("9b. every faculty hears: bands, phase and fair share")
+    core.call(cmd="config", x_params=50_000_000_000, y_params=1_000_000_000_000,
+              xy_params=5_000_000_000_000)
+    before = {w["name"]: int(w["captured"]) for w in core.call(cmd="anchors")["list"]}
+    # A corpus of very different passages: calm and concrete, conflicted and
+    # abstract, spoken and analytical. Between them they should reach every
+    # band, not just the two slowest.
+    corpus = [
+        "The kettle is on the table and the room is warm.",
+        "Stone, cup, lamp, rug; the same four things, again.",
+        "Why does the tide follow the moon, and where does the water go when it leaves?",
+        "If the proof holds then the conclusion follows, but the premise is unproven.",
+        "A kind friend listens before answering and the problem becomes smaller.",
+        "The engineer measures the pressure, then tests the valve before opening the pipe.",
+        "Draw a story about friendship and trust, and build a small tool that helps.",
+        "Honest reasoning means admitting what we do not know and checking the evidence.",
+        "The cartographer folded the map along the river's old course and waited.",
+        "Somebody stacked the crates behind the shop and nobody ever asked why.",
+        "Curiosity and empathy grow together when we listen before we answer.",
+        "The system buffers the stream, caches the frame, and then the kernel wakes.",
+    ]
+    for _ in range(3):
+        for text in corpus:
+            core.call(cmd="ingest", text=text, bias=0.25, salience=0.9)
+    core.call(cmd="practice")
+    after = core.call(cmd="anchors")
+    heard = {w["name"]: int(w["captured"]) for w in after["list"]}
+    took = {k: v - before.get(k, 0) for k, v in heard.items()}
+    total = sum(max(0, v) for v in took.values())
+    check("waves were taken in at all", total > 0, str(took))
+    starved = [k for k, v in took.items() if v <= 0]
+    check("every faculty takes waves", not starved, f"starved: {starved} of {took}")
+    check("no faculty monopolises the field",
+          max(took.values()) <= 0.62 * max(1, total),
+          f"max {max(took.values())} of {total}")
+    check("every wave is still accounted for",
+          int(after["captures"]) + int(after["uncaptured"]) == int(after["resonance_events"]),
+          f"{after['captures']} + {after['uncaptured']} vs {after['resonance_events']}")
+    check("a wave still lands inside the band range",
+          parent_omega_ok(after), f"omega {after['last_omega']:.2f}")
+    tree = after.get("tree") or {}
+    by = {b["name"]: b for b in tree.get("bridges") or []}
+    check("speaking fires the cortex half of expression",
+          by.get("expression", {}).get("cortex", 0) > 0.0,
+          str(by.get("expression")))
+    check("a named rule fires the cortex half of insight",
+          by.get("insight", {}).get("cortex", 0) > 0.0, str(by.get("insight")))
+    # A night that coins a symbol binding several concepts is a synthesis, and
+    # synthesis is the canopy's own faculty: the wedge it belongs to must hear
+    # about it even though no single passage ever resonated with it.
+    pre_int = int({w["name"]: w for w in after["list"]}["integration"]["captured"])
+    slept = core.call(cmd="sleep")
+    post_int = int({w["name"]: w for w in core.call(cmd="anchors")["list"]}
+                   ["integration"]["captured"])
+    coined = len(slept.get("coined_symbols") or [])
+    check("a night's synthesis is routed to integration",
+          post_int > pre_int or not coined,
+          f"{pre_int} -> {post_int}, {coined} coined")
+
+
+def growth_follows_learning() -> None:
+    section("9c. a night grows the mind the day earned")
+    docs = [
+        "The gardener waters the young tree and waits for the roots to settle in the soil.",
+        "A kind friend listens before answering, and the problem becomes smaller for everyone.",
+        "Careful reasoning checks the evidence before it trusts the story it was told.",
+        "The engineer measures the pressure, then tests the valve before opening the pipe.",
+        "Cooperation grows when people share the work and explain the reason for each step.",
+    ]
+    blank = Core(RUNTIME / "grow" / "blank.mmap")
+    learned = Core(RUNTIME / "grow" / "learned.mmap")
+    try:
+        for c in (blank, learned):
+            c.call(cmd="config", x_params=50_000_000_000,
+                   y_params=1_000_000_000_000, xy_params=5_000_000_000_000)
+            c.call(cmd="setparams", params=50_000_000_000)
+        for _ in range(10):
+            for text in docs:
+                learned.call(cmd="ingest", text=text, bias=0.3, salience=0.9)
+        learned.call(cmd="sleep")
+        b0 = int(blank.call(cmd="status")["params"])
+        l0 = int(learned.call(cmd="status")["params"])
+        for _ in range(4):
+            blank.call(cmd="mature", docs=1)
+            learned.call(cmd="mature", docs=1)
+        b1 = int(blank.call(cmd="status")["params"])
+        l1 = int(learned.call(cmd="status")["params"])
+        bg, lg = b1 - b0, l1 - l0
+        check("an empty mind still grows on a night", bg > 0, f"+{bg}")
+        check("a mind that learned compounds faster", lg > bg * 1.05,
+              f"blank +{bg} vs learned +{lg} ({lg / max(bg, 1):.2f}x)")
+        check("learning speeds growth without unbounding it", lg < bg * 2.0,
+              f"{lg / max(bg, 1):.2f}x")
+    finally:
+        blank.close()
+        learned.close()
+
+
+def parent_omega_ok(state: dict) -> bool:
+    return 0.15 <= float(state.get("last_omega", 0.0)) <= 2.4
+
+
 def budget(core: Core) -> None:
     section("10. the whole mind stays inside the RAM budget")
     st = core.call(cmd="status")
@@ -494,11 +600,18 @@ def tree_and_archive(core: Core) -> None:
     # A belief that is outgrown is set down, not deleted. This needs a clean
     # ledger, so it runs on its own seed: the main one has been talking all
     # morning and its rules already overlap with everything tried here.
-    deep = Core(RUNTIME / "stratum.mmap")
+    # Its own directory, and so its own cortex: the dormant archive is kept in
+    # the memory organ, and two brains never share one organ.
+    deep = Core(RUNTIME / "stratum" / "stratum.mmap")
     try:
-        for _ in range(3):
+        # The dormant stratum lives in the memory organ, and the organ only
+        # exists from childhood on: this brain has to be old enough to have one.
+        deep.call(cmd="config", x_params=50_000_000_000,
+                  y_params=1_000_000_000_000, xy_params=5_000_000_000_000)
+        deep.call(cmd="setparams", params=50_000_000_000)
+        for _ in range(6):
             deep.call(cmd="ingest", text="rain makes the garden grow", bias=0.3, salience=0.9)
-        for _ in range(4):
+        for _ in range(8):
             deep.call(cmd="ingest", text="rain makes the garden heal", bias=0.3, salience=0.9)
         arc = deep.call(cmd="archive", limit=8)
         check("the deep stratum holds what was superseded",
@@ -550,8 +663,8 @@ def tree_and_archive(core: Core) -> None:
 
         # Agency: the seed picks from what is within reach, and says how sure.
         act = deep.call(cmd="world_action", objects=4, exits=2)
-        check("the seed chooses an action", act.get("action") in
-              ("rest", "move", "inspect", "touch", "use", "converse"), str(act.get("action")))
+        check("the seed chooses an action", act.get("action") in VERBS,
+              str(act.get("action")))
         check("the choice carries a confidence",
               0.0 <= float(act.get("confidence", -1)) <= 1.0, str(act.get("confidence")))
         check("the choice points at something real",
@@ -561,8 +674,7 @@ def tree_and_archive(core: Core) -> None:
         check("the seed is not stuck on one action", len(set(picks)) > 1,
               str(sorted(set(picks))))
         check("every action it takes is one it could take",
-              set(picks) <= {"rest", "move", "inspect", "touch", "use", "converse"},
-              str(sorted(set(picks))))
+              set(picks) <= set(VERBS), str(sorted(set(picks))))
     finally:
         deep.close()
 
@@ -753,6 +865,8 @@ def main() -> int:
         working_memory(core)
         intentions(core)
         anchors(core)
+        wave_routing(core)
+        growth_follows_learning()
         tree_and_archive(core)
         budget(core)
     finally:

@@ -810,7 +810,14 @@
       ? `${a.action}${hasTarget ? " #" + a.target : ""} · ${a.note || ""} · confidence ${Math.round((a.confidence || 0) * 100)}%`
       : "no action yet";
     const c = sim.counts || {};
-    $("#sim-counts").textContent = `${fmt(c.actions || 0)} actions · ${fmt(c.moves || 0)} moves · ${fmt(c.touches || 0)} touches · ${fmt(c.spoken || 0)} words exchanged`;
+    // The room is written down beside the brain: say so, and name the last
+    // thing the seed's own hands changed for good.
+    const lastDelta = (sim.deltas || []).slice(-1)[0];
+    const kept = sim.persisted ? " · room kept" : "";
+    const moved = lastDelta
+      ? ` · ${lastDelta.kind} ${lastDelta.field} ${lastDelta.from}→${lastDelta.to}`
+      : "";
+    $("#sim-counts").textContent = `${fmt(c.actions || 0)} actions · ${fmt(c.moves || 0)} moves · ${fmt(c.touches || 0)} touches · ${fmt(c.spoken || 0)} words exchanged${kept}${moved}`;
 
     const log = $("#sim-log");
     const lkey = (sim.log || []).map((l) => [l.at, l.action, l.note]);

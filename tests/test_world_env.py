@@ -140,6 +140,48 @@ def main() -> int:
 
     X, Y, XY = 50_000_000_000, 1_000_000_000_000, 15_000_000_000_000
 
+    print("\n\033[1m0. the room is written down, not re-imagined\033[0m")
+    import world_sim as ws
+    room_file = RUNTIME / "rooms" / "world.bin"
+    room = ws.World("test-seed", rng_seed=5, clock=False, path=room_file)
+    check("a new world writes itself down", room_file.is_file(),
+          f"{room_file.stat().st_size if room_file.is_file() else 0} bytes")
+    check("the world view says it is kept", room.view(2).get("persisted") is True, "")
+    check("the file is small enough to write on every action",
+          room_file.stat().st_size < 64 * 1024, f"{room_file.stat().st_size} bytes")
+    home_before = [t.as_dict() for t in room.things[room.location]]
+    joined = room.apply("combine", 0)
+    check("two things can be joined", "joined" in joined.get("note", ""), joined.get("note"))
+    check("joining leaves one fewer thing",
+          len(room.things[room.location]) == len(home_before) - 1,
+          str(len(room.things[room.location])))
+    divided = room.apply("split", 0)
+    check("a thing can be divided", "divided" in divided.get("note", ""), divided.get("note"))
+    check("dividing leaves one more thing",
+          len(room.things[room.location]) == len(home_before), "")
+    watched = room.apply("observe", 1)
+    check("a thing can be watched without a hand on it",
+          watched.get("felt", {}).get("kind") == 0, str(watched.get("felt", {}).get("kind")))
+    check("the world remembers what changed", len(room.deltas) > 0, str(room.deltas[-1:]))
+    here, things = room.location, [t.as_dict() for t in room.things[room.location]]
+    counts = room.view(2)["counts"]
+    again = ws.World("test-seed", rng_seed=99, clock=False, path=room_file)
+    check("the room reopens where it was left", again.location == here, again.location)
+    check("the things are the same things", [t.as_dict() for t in again.things[here]] == things,
+          f"{len(again.things[here])} things")
+    check("the seed's own history is still counted",
+          again.view(2)["counts"] == counts, str(again.view(2)["counts"]))
+    check("the last permanent changes survive the night",
+          [d["field"] for d in again.deltas] == [d["field"] for d in room.deltas],
+          str([d["field"] for d in again.deltas]))
+    broken = RUNTIME / "rooms" / "broken.bin"
+    broken.write_bytes(b"not a world at all")
+    rescued = ws.World("test-seed", rng_seed=7, clock=False, path=broken)
+    check("a file this build cannot read is not fatal",
+          len(rescued.things[rescued.location]) > 0, str(rescued.location))
+    check("and it is replaced with a good one",
+          broken.read_bytes()[:4] == ws.WORLD_MAGIC, str(broken.read_bytes()[:4]))
+
     print("\n\033[1m1. a room knows what it is\033[0m")
     for room in ("nursery", "backyard", "open_world", "unbounded"):
         ctx = world_prose.room_context(room, 300_000_000_000, X, Y, XY, "counting")
