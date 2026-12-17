@@ -8,7 +8,7 @@ LDLIBS  := -lm
 PREFIX  ?= $(HOME)/.local
 
 SRC := core/seed_mentalese.c core/seed_brain.c core/seed_cortex.c core/seed_stream.c \
-       core/seed_audio.c core/seed_vision.c core/main.c
+       core/seed_audio.c core/seed_vision.c core/seed_scene.c core/main.c
 OBJ := $(SRC:.c=.o)
 BIN := bin/seedmind-core
 

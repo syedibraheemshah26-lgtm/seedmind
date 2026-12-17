@@ -384,6 +384,52 @@ def an_old_arena_is_lifted() -> None:
     check("it can still speak", bool(reply.get("reply")), str(reply.get("reply"))[:60])
 
 
+def the_retina_moves_out_of_the_arena() -> None:
+    section("6b. a brain from before the retina moved out is lifted too")
+    path = RUNTIME / "retina" / "brain.mmap"
+    core = Core(path)
+    layout = core.call(cmd="layout")
+    core.call(cmd="setparams", params=3_000_000_000)
+    for text in ["The lamp is warm and the rug is soft.",
+                 "A neighbour brings soup and stays to talk."]:
+        core.call(cmd="ingest", text=text, kind="warm")
+    core.call(cmd="vision", motion=0.2, presence=0.7, salience=0.5,
+              cell=[0.4, 0.6, 0.2, 0.8], edge=[0.1, 0.2, 0.3, 0.4], cell_w=2, cell_h=2)
+    before = core.call(cmd="status")
+    core.close()
+
+    size = int(layout["size"])
+    v21 = int(layout["retina"])          # the retina was the last thing appended
+    version_off = int(layout["version_off"])
+    check("the retina sits at the end of the arena", v21 <= size, f"{v21} of {size}")
+    raw = bytearray(path.read_bytes()[:v21])
+    struct.pack_into("<I", raw, version_off, 21)
+    path.write_bytes(bytes(raw))
+    check("the older checkpoint is a shorter file", path.stat().st_size == v21,
+          str(path.stat().st_size))
+
+    core = Core(path, fresh=False)
+    after = core.call(cmd="status")
+    lifted = core.call(cmd="layout")
+    look = core.call(cmd="vision", motion=0.1, presence=0.6, salience=0.4,
+                     cell=[0.5, 0.5, 0.5, 0.5], edge=[0.0, 0.0, 0.0, 0.0],
+                     cell_w=2, cell_h=2)
+    core.close()
+    check("the lifted brain reports the current version",
+          int(lifted.get("version", 0)) == 22, str(lifted.get("version")))
+    check("the file is extended back to the full arena",
+          path.stat().st_size == int(lifted["size"]), str(path.stat().st_size))
+    check("it keeps the words it had learned",
+          int(after.get("lex_count", 0)) == int(before.get("lex_count", -1)),
+          f"{before.get('lex_count')} -> {after.get('lex_count')}")
+    check("it keeps the mass it had grown", int(after.get("params", 0)) >= 3_000_000_000,
+          str(after.get("params")))
+    check("the retina starts empty and is grown on the next look",
+          int(lifted.get("retina_w", -1)) == 0
+          and int(look.get("perception", {}).get("retina_w", 0)) > 0,
+          f"{lifted.get('retina_w')} -> {look.get('perception', {}).get('retina_w')}")
+
+
 # --------------------------------------------------------------- 7. gitignore
 def runtime_stays_out_of_git() -> None:
     section("7. a seed's folder is never committed")
@@ -407,6 +453,7 @@ def main() -> int:
         an_emptied_shelf_stays_empty(dash)
         the_reply_is_spoken_english(dash)
         an_old_arena_is_lifted()
+        the_retina_moves_out_of_the_arena()
         runtime_stays_out_of_git()
     finally:
         dash.stop()

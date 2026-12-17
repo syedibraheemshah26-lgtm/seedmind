@@ -45,9 +45,12 @@ enum { SM_VALUE_CURIOSITY = 0, SM_VALUE_HONESTY, SM_VALUE_EMPATHY, SM_VALUE_CREA
 #define SM_ARENA_MAX (64u * 1024u * 1024u)
 
 #define SM_MAGIC 0x53454544u /* "SEED" */
-/* v20 grew the visual region grid from 16 cells to 16x12: the arena layout
- * changed, so a v19 brain.mmap is recreated rather than misread. */
-#define SM_VERSION 21u
+/* v20 grew the visual region grid from 16 cells to 16x12, v21 to 256x192.
+ * v22 moves the live eye out of the arena: the retina is heap-allocated at
+ * whatever the seed has grown into, and only a bounded 256x192 impression of
+ * what it saw is kept in the arena. Nothing before the appended sm_retina
+ * block moved, so a v21 brain keeps every offset and is lifted in place. */
+#define SM_VERSION 22u
 
 /* Milestones that leave a debt behind: crossing one asks for a consolidation,
  * it is not a badge. The bits live in sm_meta.flags, which nothing else uses,
@@ -530,6 +533,7 @@ typedef struct {
     float edge[SM_SEEN_MAX];      /* per-region contour energy 0..1 */
     int form;                     /* imagined shape id, -1 for a real frame */
     uint8_t source;               /* SM_SEEN_* */
+    int preloaded;                /* the retina already holds this frame */
 } sm_frame;
 
 /* The visual organ's own continuous state. Detail, grid and sampling rate are
@@ -791,6 +795,55 @@ typedef struct {
     uint8_t replay_count;
 } sm_anchor_field;
 
+/* ---- the live retina ----------------------------------------------------
+ * The eye of the moment: two float planes, heap-allocated at whatever the
+ * retina is now (4x3 in the womb, 1600x1200 on a workstation) and freed when
+ * the brain closes. Deliberately NOT in the arena: a 1600x1200 retina is
+ * 15 MB, and a seed that is not looking should not pay for one. What the seed
+ * *remembers* of a look is the bounded 256x192 impression in sm_seen, which
+ * is what sleep replays and the JSON poll carries. */
+#define SM_RETINA_MAX_W 1600u
+#define SM_RETINA_MAX_H 1200u
+#define SM_RETINA_MIN_W 4u
+
+typedef struct {
+    float *cell;              /* retina_w * retina_h, heap */
+    float *edge;              /* same, heap */
+    uint32_t w, h;            /* the eye of the moment, 0 before the first look */
+    uint32_t cap;             /* cells allocated */
+    uint32_t dumps;           /* retinas written out for the dashboard */
+    uint32_t loads;           /* frames loaded from a file (a real camera) */
+    uint32_t peak_w, peak_h;  /* the widest eye this seed has ever grown */
+} sm_retina;
+
+/* ---- one room, as the eye receives it -----------------------------------
+ * What the server knows about the place (positions, light, the physical
+ * state of each thing) and the engine does not: a handful of numbers, never
+ * an image. The engine rasterises them itself, so a 1600x1200 look costs a
+ * few milliseconds of C instead of a Python loop per cell. */
+#define SM_SCENE_MAX 16
+enum {
+    SM_SCENE_LAMP, SM_SCENE_RUG, SM_SCENE_TABLE, SM_SCENE_CUP, SM_SCENE_SOIL,
+    SM_SCENE_CAN, SM_SCENE_TREE, SM_SCENE_BENCH, SM_SCENE_VICE, SM_SCENE_TIMBER,
+    SM_SCENE_BOOK, SM_SCENE_LENS, SM_SCENE_STONE, SM_SCENE_OTHER
+};
+
+typedef struct {
+    int kind;                 /* SM_SCENE_* */
+    float x, y;               /* where it sits, 0..1 across the room */
+    float size;               /* how much of the eye it fills, 0.2..0.9 */
+    float lum;                /* albedo * light, 0..1 */
+    float wet, wear, grow, built;
+} sm_scene_thing;
+
+typedef struct {
+    float light, sky;         /* 0..1 */
+    int n_things;
+    sm_scene_thing things[SM_SCENE_MAX];
+    int n_people;
+    float people_x[4], people_y[4], people_h[4];
+} sm_scene;
+
 typedef struct {
     sm_meta meta;
     sm_lexeme lex[SM_MAX_LEXICON];
@@ -893,6 +946,10 @@ typedef struct {
      * to before it replays what merely passed by. */
     uint8_t episode_salience[SM_MAX_EPISODES];
     uint8_t episode_anchor[SM_MAX_EPISODES];
+    /* Appended in v22. The pointers are runtime only: they are zeroed when a
+     * brain is opened and re-allocated on the first look, so the arena never
+     * carries a stale address from another process. */
+    sm_retina retina;
 } sm_brain;
 
 /* ---- tiny bounded string builder ---------------------------------------- */
@@ -1179,7 +1236,23 @@ int sm_pron_lexicon_size(void);
 int sm_voice_ipa(sm_brain *b, const char *text, char *out, int cap);
 uint64_t sm_audio_timbre(const sm_brain *b);
 int sm_audio_synthesize(sm_brain *b, const char *text, int16_t *out, int max_samples, int *rate);
-void sm_vision_acuity(uint64_t params, uint32_t *w, uint32_t *h);
+/* The eye this seed has grown into: continuous in mass, capped only by the
+ * workspace ceiling. `ram_mb` 0 means "the eco floor". */
+void sm_vision_acuity(uint64_t params, uint64_t ram_mb, uint32_t *w, uint32_t *h);
+/* The widest retina a workspace of this size may allocate. */
+uint32_t sm_acuity_cap(uint64_t ram_mb);
+/* Make the live retina at least w x h. Returns 0 on success, -1 if the
+ * allocation failed (the old retina is left intact). */
+int sm_retina_ensure(sm_brain *b, uint32_t w, uint32_t h);
+void sm_retina_free(sm_brain *b);
+/* Write the retina as the dashboard reads it: a small header, one byte of
+ * luminance per cell, then one byte of contour energy per cell. */
+int sm_retina_dump(sm_brain *b, const char *path);
+/* Load a camera frame: w x h bytes of luminance, no image codec involved. */
+int sm_retina_load_file(sm_brain *b, const char *path, uint32_t w, uint32_t h);
+/* Rasterise a room into the retina. The caller then perceives it with a
+ * preloaded frame, so the eye and the mind see the same pixels. */
+int sm_scene_draw(sm_brain *b, const sm_scene *sc);
 void sm_vision_ingest(sm_brain *b, float motion, float presence, float salience, float dx,
                       float dy, uint64_t face);
 /* The single perceptual entry point: camera, screen or imagination all arrive

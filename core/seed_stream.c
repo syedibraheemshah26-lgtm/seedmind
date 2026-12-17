@@ -32,6 +32,9 @@ static void sm_brain_zero(sm_brain *b) {
  * memmove of the tail, so a seed is never thrown away to widen its eye. */
 #define SM_V19_CELLS 16u
 #define SM_V20_CELLS 192u
+/* v22 appended the live retina at the very end of the arena, so a v21 brain
+ * keeps every offset: the lift is "extend the file and accept". */
+#define SM_V21_SIZE (offsetof(sm_brain, retina))
 #define SM_EYE_GROWTH_V20 (2u * ((size_t)SM_V20_CELLS - SM_V19_CELLS) * sizeof(float))
 #define SM_EYE_GROWTH_V21 (2u * ((size_t)SM_SEEN_MAX - SM_V20_CELLS) * sizeof(float))
 
@@ -91,6 +94,9 @@ int sm_brain_open(sm_brain **out, const char *path, uint64_t seed, int create) {
     if (base == MAP_FAILED) return -1;
 
     b = (sm_brain *)base;
+    /* A mapped arena carries whatever the last process left in the retina
+     * fields: pointers are runtime only and must never be trusted from disk. */
+    memset(&b->retina, 0, sizeof(b->retina));
     if (fresh) {
         /* ftruncate guarantees a zero-filled arena: no need to touch every
          * page, which keeps startup RSS in the kilobytes. */
@@ -127,6 +133,17 @@ int sm_brain_open(sm_brain **out, const char *path, uint64_t seed, int create) {
         b->map_len = sizeof(sm_brain);
         snprintf(b->path, sizeof(b->path), "%s", path);
         msync(base, sizeof(sm_brain), MS_SYNC);
+    } else if (b->meta.magic == SM_MAGIC && b->meta.version == 21u &&
+               was <= (uint64_t)SM_V21_SIZE) {
+        /* The eye moved out of the arena and nothing before it moved: the
+         * mind, the lexicon, the rules and every parameter survive as they
+         * are, and the retina is simply allocated on the first look. */
+        b->meta.version = SM_VERSION;
+        b->mapped = 1;
+        b->map_base = base;
+        b->map_len = sizeof(sm_brain);
+        snprintf(b->path, sizeof(b->path), "%s", path);
+        msync(base, sizeof(sm_brain), MS_SYNC);
     } else if (b->meta.magic != SM_MAGIC || b->meta.version != SM_VERSION) {
         sm_brain_zero(b);
         sm_brain_setup(b, seed);
@@ -155,6 +172,7 @@ void sm_brain_sync(sm_brain *b) {
 void sm_brain_close(sm_brain *b) {
     if (!b) return;
     sm_brain_sync(b);
+    sm_retina_free(b);
     if (b->mapped && b->map_base) munmap(b->map_base, b->map_len);
 }
 

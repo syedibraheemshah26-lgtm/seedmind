@@ -422,8 +422,19 @@ def anchors(core: Core) -> None:
         core2.close()
 
 
-def wave_routing(core: Core) -> None:
+def wave_routing(_shared: Core) -> None:
     section("9b. every faculty hears: bands, phase and fair share")
+    # A brain of its own. The property under test is the coupling itself, and
+    # running it on a mind that has already been through vision, speech and
+    # practice would measure the history instead of the routing.
+    core = Core(RUNTIME / "waves.mmap")
+    try:
+        _wave_routing(core)
+    finally:
+        core.close()
+
+
+def _wave_routing(core: Core) -> None:
     core.call(cmd="config", x_params=50_000_000_000, y_params=1_000_000_000_000,
               xy_params=5_000_000_000_000)
     before = {w["name"]: int(w["captured"]) for w in core.call(cmd="anchors")["list"]}
@@ -444,7 +455,10 @@ def wave_routing(core: Core) -> None:
         "Curiosity and empathy grow together when we listen before we answer.",
         "The system buffers the stream, caches the frame, and then the kernel wakes.",
     ]
-    for _ in range(3):
+    # A wider sample: one passage is one wave, and a band is only heard when a
+    # wave actually lands in it. Six passes give every faculty a chance
+    # without changing what the corpus is.
+    for _ in range(6):
         for text in corpus:
             core.call(cmd="ingest", text=text, bias=0.25, salience=0.9)
     core.call(cmd="practice")
@@ -772,22 +786,34 @@ function grab(name) {
 const nodes = {};
 function node(id) {
   if (!nodes[id]) nodes[id] = { textContent: '', innerHTML: '', children: [], className: '',
-    draws: 0, width: 40, height: 30,
+    dataset: {}, hidden: true, draws: 0, width: 40, height: 30,
     append(...k) { this.children.push(...k); },
     getContext() { const self = this; return { fillRect() { self.draws++; }, strokeRect() {},
+      drawImage() { self.draws++; },
       createImageData(w, h) { return { data: new Uint8ClampedArray(w * h * 4), width: w, height: h }; },
       putImageData() { self.draws++; },
       set fillStyle(v) {}, set strokeStyle(v) {}, set lineWidth(v) {},
-      set imageSmoothingEnabled(v) {} }; } };
+      set imageSmoothingEnabled(v) {}, set imageSmoothingQuality(v) {} }; } };
   return nodes[id];
+}
+// A retina PNG load resolves at once in the harness, so the canvas blit is
+// exercised rather than mocked away.
+class Image {
+  set src(v) { this._src = v; if (this.onload) this.onload(); }
 }
 const $ = (sel) => node(sel.replace(/^#/, ''));
 const document = { createElement: () => ({ textContent: '', className: '', children: [],
   append(...k) { this.children.push(...k); } }) };
-const fn = new Function('$', 'document', 'changed', 'bar', 'fmt',
-  grab('drawRetina') + '\n' + grab('renderSim') + '; return renderSim;')($, document,
-  () => true, (label, v, text) => ({ label, v, text }), (n) => String(n));
-fn(JSON.parse(fs.readFileSync(payloadPath, 'utf8')));
+const payload = JSON.parse(fs.readFileSync(payloadPath, 'utf8'));
+// The room card reads the eye's own shape from the snapshot, exactly as the
+// dashboard does: the retina is drawn at native size, not pooled.
+const S = { snap: { retina: payload.retina || {}, acuity: payload.acuity || {} }, id: 'harness' };
+const fn = new Function('$', 'document', 'changed', 'bar', 'fmt', 'S', 'Image',
+  'let retinaAt = 0;\n' + grab('retinaShape') + '\n' + grab('drawRetinaImage') + '\n'
+  + grab('refreshRetina') + '\n' + grab('renderSim')
+  + '; return renderSim;')($, document, () => true,
+  (label, v, text) => ({ label, v, text }), (n) => String(n), S, Image);
+fn(payload);
 const out = {
   chip: (nodes['sim-chip'] || {}).textContent || '',
   rooms: ((nodes['sim-rooms'] || {}).children || []).length,
@@ -824,12 +850,15 @@ console.log(JSON.stringify(out));
                   and drew.get("rooms") == len(sim_live.get("locations") or [])
                   and drew.get("here") == 1,
                   json.dumps(drew)[:110])
-            # The retina is painted in one image blit at the eye's own grid,
-            # so the frame count is one and the canvas carries the acuity.
+            # The retina is blitted whole, so the canvas backing store is the
+            # eye's own size - never a 16x12 pool of it.
+            ret = sim_live.get("retina") or {}
             check("the room card renders what is in the room",
                   drew.get("things") == len(sim_live.get("things") or [])
                   and drew.get("cells", 0) >= 1
-                  and drew.get("eyes_w", 0) * drew.get("eyes_h", 0) >= 12,
+                  and drew.get("eyes_w") == int(ret.get("w") or 0)
+                  and drew.get("eyes_h") == int(ret.get("h") or 0)
+                  and int(ret.get("w") or 0) >= 4,
                   json.dumps(drew)[:110])
             check("the room card renders the body and the moment",
                   drew.get("hands", 0) >= 1 and drew.get("log", 0) >= 1

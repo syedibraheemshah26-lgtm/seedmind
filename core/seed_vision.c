@@ -9,6 +9,9 @@
 #include "seed_core.h"
 
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
 static float ema(float prev, float x, float alpha) {
@@ -74,33 +77,251 @@ static float adapt_detail(const sm_brain *b, const sm_frame *f) {
     return clamp01(0.34f * capacity_detail(b) + 0.42f * cue + 0.24f * clamp01(b->meta.curiosity));
 }
 
-/* Visual acuity is a read-out of mass, not a permission: the region grid the
- * eye samples widens as the seed grows, and nothing has to be unlocked.
+/* Visual acuity is a read-out of mass and of the workspace ceiling, and it is
+ * continuous in both: nothing here is a stage switch or a slider.
  *
- *   4x3   (12 cells)  womb, before the cortex wakes
- *   8x6   (48 cells)  childhood, silhouettes and movement
- *   16x12 (192 cells) academy and after, edges and contour detail
- */
-/* Acuity is a read-out of mass and nothing else: not of the graduation
- * slider, not of a stage flag. The grid doubles 4 -> 8 -> 16 across the womb,
- * 16 -> 32 -> 64 across childhood, and settles at 128 (eco) or 256 (wide)
- * from the academy on. A 15T seed therefore sees 128x96 even if its owner
- * stretched graduation to 100T. */
-void sm_vision_acuity(uint64_t params, uint32_t *w, uint32_t *h) {
-    const uint64_t womb = 50000000000ull;      /* 50B */
-    const uint64_t child = 2000000000000ull;   /* 2T */
-    int step;
-    if (params < womb) {
-        step = (int)((params * 2ull) / womb);            /* 0..1 */
-        if (step > 1) step = 1;
-    } else if (params < child) {
-        step = 2 + (int)(((params - womb) * 2ull) / (child - womb));   /* 2..3 */
-        if (step > 3) step = 3;
-    } else {
-        step = 5;                                        /* 128x96, eco */
+ *      1M -> 4      50B -> 64      2T -> 256     25T -> 512
+ *    100T -> 1024   1P -> 1600
+ *
+ * Between anchors the width moves in log2, so growth reads as doubling
+ * without ever jumping a whole tier, and the width is kept a multiple of four
+ * so every eye is exactly 4:3. The workspace ceiling is the only cap: a
+ * 120 MB eco phone sees 320 wide, a workstation 1600. */
+static const double SM_ACUITY_P[] = {0.0, 1.0e6, 5.0e10, 2.0e12, 2.5e13, 1.0e14, 1.0e15};
+static const double SM_ACUITY_W[] = {4.0, 4.0, 64.0, 256.0, 512.0, 1024.0, 1600.0};
+
+uint32_t sm_acuity_cap(uint64_t ram_mb) {
+    if (ram_mb == 0) ram_mb = 120;      /* the eco floor */
+    if (ram_mb < 256) return 320;
+    if (ram_mb < 512) return 512;
+    if (ram_mb < 1024) return 768;
+    if (ram_mb < 2048) return 1024;
+    if (ram_mb < 4096) return 1280;
+    return SM_RETINA_MAX_W;
+}
+
+void sm_vision_acuity(uint64_t params, uint64_t ram_mb, uint32_t *w, uint32_t *h) {
+    const size_t n = sizeof(SM_ACUITY_P) / sizeof(SM_ACUITY_P[0]);
+    double p = (double)params, t = 0.0, lw = 2.0;
+    uint32_t cap = sm_acuity_cap(ram_mb);
+    int width;
+    size_t i;
+    if (p >= SM_ACUITY_P[1]) {
+        for (i = 1; i + 1 < n; i++)
+            if (p <= SM_ACUITY_P[i + 1]) break;
+        if (i + 1 >= n) i = n - 2;
+        t = (log10(p) - log10(SM_ACUITY_P[i])) /
+            (log10(SM_ACUITY_P[i + 1]) - log10(SM_ACUITY_P[i]));
+        if (t < 0.0) t = 0.0;
+        if (t > 1.0) t = 1.0;
+        lw = log2(SM_ACUITY_W[i]) + t * (log2(SM_ACUITY_W[i + 1]) - log2(SM_ACUITY_W[i]));
     }
-    *w = 4u << step;
-    *h = 3u << step;
+    width = (int)(pow(2.0, lw) + 0.5);
+    width = (width / 4) * 4;                       /* exact 4:3 at every step */
+    if (width < (int)SM_RETINA_MIN_W) width = (int)SM_RETINA_MIN_W;
+    if (width > (int)cap) width = (int)cap;
+    if (width > (int)SM_RETINA_MAX_W) width = (int)SM_RETINA_MAX_W;
+    *w = (uint32_t)width;
+    *h = (uint32_t)(width / 4 * 3);
+}
+
+/* The retina is the eye of the moment: two float planes on the heap, sized
+ * to what the seed has grown into. It is not part of the arena, so a seed
+ * that is not looking costs nothing and a brain file never carries a pointer
+ * or 15 MB of pixels. Reallocating keeps the block when the eye only shrinks
+ * (a restarted brain re-grows into the same size). */
+int sm_retina_ensure(sm_brain *b, uint32_t w, uint32_t h) {
+    sm_retina *r;
+    size_t n;
+    float *cell;
+    if (!b) return -1;
+    r = &b->retina;
+    if (w < SM_RETINA_MIN_W) w = SM_RETINA_MIN_W;
+    if (h < 3u) h = 3u;
+    if (w > SM_RETINA_MAX_W) w = SM_RETINA_MAX_W;
+    if (h > SM_RETINA_MAX_H) h = SM_RETINA_MAX_H;
+    n = (size_t)w * (size_t)h;
+    if (r->cell && r->edge && r->cap >= n) {
+        r->w = w;
+        r->h = h;
+        return 0;
+    }
+    cell = (float *)realloc(r->cell, n * sizeof(float));
+    if (!cell) return -1;
+    r->cell = cell;
+    cell = (float *)realloc(r->edge, n * sizeof(float));
+    if (!cell) return -1;
+    r->edge = cell;
+    r->cap = (uint32_t)n;
+    r->w = w;
+    r->h = h;
+    if (w > r->peak_w) r->peak_w = w;
+    if (h > r->peak_h) r->peak_h = h;
+    return 0;
+}
+
+void sm_retina_free(sm_brain *b) {
+    if (!b) return;
+    free(b->retina.cell);
+    free(b->retina.edge);
+    b->retina.cell = NULL;
+    b->retina.edge = NULL;
+    b->retina.w = b->retina.h = b->retina.cap = 0;
+}
+
+/* Pool the live retina into the bounded impression the arena keeps. A small
+ * eye is copied whole; a larger one is averaged down to 256x192, with the
+ * sharpest contour in each block kept, so sleep replays a scene that still
+ * has its edges. */
+static void sm_retina_remember(sm_brain *b) {
+    sm_seen *s = &b->seen;
+    sm_retina *r = &b->retina;
+    uint32_t mw, mh, x, y;
+    if (!r->cell || !r->w || !r->h) return;
+    mw = r->w < SM_SEEN_COLS ? r->w : SM_SEEN_COLS;
+    mh = r->h < SM_SEEN_ROWS ? r->h : SM_SEEN_ROWS;
+    if (mw == r->w && mh == r->h) {
+        memcpy(s->cell, r->cell, (size_t)mw * mh * sizeof(float));
+        memcpy(s->edge, r->edge, (size_t)mw * mh * sizeof(float));
+    } else {
+        for (y = 0; y < mh; y++) {
+            uint32_t y0 = (uint32_t)((uint64_t)y * r->h / mh);
+            uint32_t y1 = (uint32_t)((uint64_t)(y + 1) * r->h / mh);
+            if (y1 <= y0) y1 = y0 + 1;
+            if (y1 > r->h) y1 = r->h;
+            for (x = 0; x < mw; x++) {
+                uint32_t x0 = (uint32_t)((uint64_t)x * r->w / mw);
+                uint32_t x1 = (uint32_t)((uint64_t)(x + 1) * r->w / mw);
+                double acc = 0.0;
+                float top = 0.0f;
+                uint32_t gx, gy, n = 0;
+                if (x1 <= x0) x1 = x0 + 1;
+                if (x1 > r->w) x1 = r->w;
+                for (gy = y0; gy < y1; gy++)
+                    for (gx = x0; gx < x1; gx++) {
+                        uint32_t i = gy * r->w + gx;
+                        acc += (double)r->cell[i];
+                        if (r->edge[i] > top) top = r->edge[i];
+                        n++;
+                    }
+                s->cell[y * mw + x] = n ? (float)(acc / (double)n) : 0.0f;
+                s->edge[y * mw + x] = top;
+            }
+        }
+    }
+    s->grid_w = mw;
+    s->grid_h = mh;
+    s->cells = mw * mh;
+}
+
+/* The dashboard's copy of the eye: a small header, then one byte of luminance
+ * per cell and one byte of contour energy. 1600x1200 is 3.8 MB, written only
+ * when a browser is actually watching. */
+int sm_retina_dump(sm_brain *b, const char *path) {
+    FILE *f;
+    uint8_t hdr[10];
+    uint8_t *row;
+    uint32_t i, n;
+    if (!b || !path || !*path) return -1;
+    if (!b->retina.cell || !b->retina.edge || !b->retina.w || !b->retina.h) return -1;
+    n = b->retina.w * b->retina.h;
+    row = (uint8_t *)malloc(n);
+    if (!row) return -1;
+    f = fopen(path, "wb");
+    if (!f) {
+        free(row);
+        return -1;
+    }
+    memcpy(hdr, "SMRT", 4);
+    hdr[4] = 1;
+    hdr[5] = 0;
+    hdr[6] = (uint8_t)(b->retina.w & 255u);
+    hdr[7] = (uint8_t)(b->retina.w >> 8);
+    hdr[8] = (uint8_t)(b->retina.h & 255u);
+    hdr[9] = (uint8_t)(b->retina.h >> 8);
+    fwrite(hdr, 1, sizeof(hdr), f);
+    for (i = 0; i < n; i++) row[i] = (uint8_t)(clamp01(b->retina.cell[i]) * 255.0f + 0.5f);
+    fwrite(row, 1, n, f);
+    for (i = 0; i < n; i++) row[i] = (uint8_t)(clamp01(b->retina.edge[i]) * 255.0f + 0.5f);
+    fwrite(row, 1, n, f);
+    free(row);
+    fclose(f);
+    b->retina.dumps++;
+    return 0;
+}
+
+/* A camera frame, already reduced to luminance by the browser: w x h bytes,
+ * or the same container sm_retina_dump writes. No image codec in the engine. */
+int sm_retina_load_file(sm_brain *b, const char *path, uint32_t w, uint32_t h) {
+    FILE *f;
+    uint8_t hdr[10];
+    uint8_t *raw = NULL;
+    long size;
+    uint32_t i, n, rw = w, rh = h, edge_at = 0;
+    int container = 0;
+    if (!b || !path || !*path) return -1;
+    f = fopen(path, "rb");
+    if (!f) return -1;
+    if (fseek(f, 0, SEEK_END) != 0 || (size = ftell(f)) < 0 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return -1;
+    }
+    if (size >= 10) {
+        if (fread(hdr, 1, sizeof(hdr), f) != sizeof(hdr)) {
+            fclose(f);
+            return -1;
+        }
+        if (!memcmp(hdr, "SMRT", 4)) {
+            container = 1;
+            rw = (uint32_t)hdr[6] | ((uint32_t)hdr[7] << 8);
+            rh = (uint32_t)hdr[8] | ((uint32_t)hdr[9] << 8);
+            size -= 10;
+        } else {
+            rewind(f);
+        }
+    }
+    if (!rw || !rh || rw > SM_RETINA_MAX_W || rh > SM_RETINA_MAX_H) {
+        fclose(f);
+        return -1;
+    }
+    n = rw * rh;
+    if (size < (long)n) {
+        fclose(f);
+        return -1;
+    }
+    raw = (uint8_t *)malloc((size_t)n * (container ? 2u : 1u));
+    if (!raw) {
+        fclose(f);
+        return -1;
+    }
+    if (fread(raw, 1, (size_t)n * (container ? 2u : 1u), f) < (size_t)n) {
+        free(raw);
+        fclose(f);
+        return -1;
+    }
+    fclose(f);
+    if (sm_retina_ensure(b, rw, rh) != 0) {
+        free(raw);
+        return -1;
+    }
+    for (i = 0; i < n; i++) b->retina.cell[i] = (float)raw[i] / 255.0f;
+    edge_at = container ? n : 0;
+    if (edge_at) {
+        for (i = 0; i < n; i++) b->retina.edge[i] = (float)raw[edge_at + i] / 255.0f;
+    } else {
+        uint32_t x, y;
+        for (y = 0; y < rh; y++)
+            for (x = 0; x < rw; x++) {
+                uint32_t i2 = y * rw + x;
+                float r = x + 1 < rw ? b->retina.cell[i2 + 1] : b->retina.cell[i2];
+                float d = y + 1 < rh ? b->retina.cell[i2 + rw] : b->retina.cell[i2];
+                b->retina.edge[i2] = clamp01(fabsf(b->retina.cell[i2] - r) +
+                                             fabsf(b->retina.cell[i2] - d));
+            }
+    }
+    free(raw);
+    b->retina.loads++;
+    return 0;
 }
 
 /* Where a frame's grid came from. A client that still sends 4x3 to a 256x192
@@ -251,24 +472,25 @@ static void learn_world(sm_brain *b, const sm_seen *s, int glyph_id, int contour
 
 void sm_see(sm_brain *b, const sm_frame *f) {
     sm_seen *s;
+    sm_retina *r;
     float detail, mean = 0.0f, var = 0.0f, depth, novelty, edge_mean = 0.0f;
     uint64_t pattern = 0;
-    uint32_t gw, gh;
-    int sw = 0, sh = 0, cells, src_n, i, contours = 0, glyph_id = 0;
+    uint32_t rw, rh, rcells, i, contours = 0;
+    int sw = 0, sh = 0, src_n, glyph_id = 0;
 
     if (!b || !f) return;
     s = &b->seen;
     detail = adapt_detail(b, f);
-    /* The eye is the one the seed has grown into. A client may name it (the
-     * server knows whether this machine runs the wide eye); without that it
-     * is a read-out of mass. Never a slider, never a stage flag. */
-    gw = f->eye_w > 0 ? (uint32_t)f->eye_w : 0u;
-    gh = f->eye_h > 0 ? (uint32_t)f->eye_h : 0u;
-    if (!gw || !gh || (uint64_t)gw * (uint64_t)gh > (uint64_t)SM_SEEN_MAX)
-        sm_vision_acuity(b->meta.params, &gw, &gh);
+    /* The eye is the one the seed has grown into: a continuous read-out of
+     * mass, capped only by the workspace ceiling. A client cannot ask for a
+     * different one, so the retina and the server's picture cannot disagree. */
+    sm_vision_acuity(b->meta.params, b->ram_budget_mb, &rw, &rh);
+    if (sm_retina_ensure(b, rw, rh) != 0) return;
+    r = &b->retina;
+    rw = r->w;
+    rh = r->h;
+    rcells = rw * rh;
     source_dims(f, &sw, &sh);
-
-    cells = (int)(gw * gh);
 
     /* A camera or a screen also feeds the social/face organ. Imagination does
      * not: a synthesised shape must never become, or erode, the companion's
@@ -278,35 +500,57 @@ void sm_see(sm_brain *b, const sm_frame *f) {
 
     /* Every frame is read at the eye's own acuity. A smaller grid is
      * upsampled into it, a larger one is sampled down, so the client never
-     * has to know what the seed has grown into. */
-    for (i = 0; i < cells; i++) {
-        if (sw <= 0 || sh <= 0) {
-            s->cell[i] = 0.0f;
-            s->edge[i] = 0.0f;
-        } else {
-            float fx = ((float)(i % (int)gw) + 0.5f) * (float)sw / (float)gw - 0.5f;
-            float fy = ((float)(i / (int)gw) + 0.5f) * (float)sh / (float)gh - 0.5f;
-            s->cell[i] = clamp01(sample_grid(f->cell, sw, sh, fx, fy));
-            s->edge[i] = clamp01(sample_grid(f->edge, sw, sh, fx, fy));
+     * has to know what the seed has grown into. A preloaded frame is already
+     * in the retina: the engine rasterised the room or loaded a camera frame
+     * there, and the eye must not sample its own picture again. */
+    if (!f->preloaded) {
+        for (i = 0; i < rcells; i++) {
+            if (sw <= 0 || sh <= 0) {
+                r->cell[i] = 0.0f;
+                r->edge[i] = 0.0f;
+            } else {
+                float fx = ((float)(i % (int)rw) + 0.5f) * (float)sw / (float)rw - 0.5f;
+                float fy = ((float)(i / (int)rw) + 0.5f) * (float)sh / (float)rh - 0.5f;
+                r->cell[i] = clamp01(sample_grid(f->cell, sw, sh, fx, fy));
+                r->edge[i] = clamp01(sample_grid(f->edge, sw, sh, fx, fy));
+            }
         }
     }
-    /* Depth reads the scene's own spread, at whatever resolution it was drawn
-     * at: a room is equally deep whether the eye samples it twelve times or
-     * a hundred and ninety-two. Contours below are read at the eye's own
-     * acuity instead, so a grown seed genuinely finds more of them. */
-    src_n = sw > 0 && sh > 0 ? sw * sh : 0;
-    if (src_n > f->cells) src_n = f->cells;
-    for (i = 0; i < src_n; i++) {
-        mean += clamp01(f->cell[i]);
-        edge_mean += clamp01(f->edge[i]);
+
+    /* Depth reads the scene's own spread. A frame that arrived as a grid is
+     * measured on that grid, so a room is equally deep whether the client drew
+     * it twelve times or a hundred and ninety-two; a preloaded retina has no
+     * other source, so it is measured on the retina itself. Contours below are
+     * always read at the retina's own acuity: a grown seed genuinely finds
+     * more of them. */
+    if (f->preloaded) {
+        src_n = (int)rcells;
+        for (i = 0; i < rcells; i++) {
+            mean += r->cell[i];
+            edge_mean += r->edge[i];
+        }
+    } else {
+        src_n = sw > 0 && sh > 0 ? sw * sh : 0;
+        if (src_n > f->cells) src_n = f->cells;
+        for (i = 0; i < (uint32_t)src_n; i++) {
+            mean += clamp01(f->cell[i]);
+            edge_mean += clamp01(f->edge[i]);
+        }
     }
     if (src_n > 0) {
         mean /= (float)src_n;
         edge_mean /= (float)src_n;
     }
-    for (i = 0; i < src_n; i++) {
-        float d = clamp01(f->cell[i]) - mean;
-        var += d * d;
+    if (f->preloaded) {
+        for (i = 0; i < rcells; i++) {
+            float d = r->cell[i] - mean;
+            var += d * d;
+        }
+    } else {
+        for (i = 0; i < (uint32_t)src_n; i++) {
+            float d = clamp01(f->cell[i]) - mean;
+            var += d * d;
+        }
     }
     if (src_n > 1) var /= (float)(src_n - 1);
     /* Spread of the regions plus how sharply they differ: a flat wall reads
@@ -314,29 +558,26 @@ void sm_see(sm_brain *b, const sm_frame *f) {
      * instead of clipping at 1 for every busy frame. */
     depth = clamp01(sqrtf(var) * 1.9f + 0.28f * edge_mean);
 
-    for (i = 0; i < cells; i++) {
-        int gx = i % (int)gw, gy = i / (int)gw;
-        if (gx + 1 < (int)gw && i + 1 < cells &&
-            fabsf(s->cell[i] - s->cell[i + 1]) > 0.12f)
-            contours++;
-        if (gy + 1 < (int)gh && i + (int)gw < cells &&
-            fabsf(s->cell[i] - s->cell[i + (int)gw]) > 0.12f)
-            contours++;
-        if (s->edge[i] > 0.30f) contours++;
+    for (i = 0; i < rcells; i++) {
+        uint32_t gx = i % rw, gy = i / rw;
+        if (gx + 1u < rw && fabsf(r->cell[i] - r->cell[i + 1u]) > 0.12f) contours++;
+        if (gy + 1u < rh && fabsf(r->cell[i] - r->cell[i + rw]) > 0.12f) contours++;
+        if (r->edge[i] > 0.30f) contours++;
     }
 
-    s->grid_w = gw;
-    s->grid_h = gh;
+    /* What the seed remembers of the look is the bounded impression, and the
+     * layout hash is read from it, so the same room reads the same at 4x3 and
+     * at 1600x1200. */
+    sm_retina_remember(b);
     pattern = layout_hash(s);
     novelty = pattern_novelty(pattern, s->pattern);
     if (novelty > 0.20f) s->pattern = pattern;
 
     s->detail = detail;
-    s->cells = (uint32_t)cells;
     s->depth = depth;
     s->novelty = novelty;
     s->rate = 2.0f + 26.0f * detail;
-    s->contours += (uint32_t)contours;
+    s->contours += contours;
     s->source = f->source;
     s->frames++;
     if (f->source == SM_SEEN_SCREEN) s->screen_frames++;
@@ -364,10 +605,10 @@ void sm_see(sm_brain *b, const sm_frame *f) {
     } else if (novelty > 0.45f && s->glyph[0]) {
         /* A layout the seed has not met before borrows the last visual name. */
         glyph_id = 0;
-        for (i = 1; i < (int)b->meta.lex_count; i++)
-            if (b->lex[i].alive && !strcmp(b->lex[i].glyph, s->glyph)) { glyph_id = i; break; }
+        for (i = 1; i < b->meta.lex_count; i++)
+            if (b->lex[i].alive && !strcmp(b->lex[i].glyph, s->glyph)) { glyph_id = (int)i; break; }
     }
-    if (glyph_id > 0 && novelty > 0.15f) learn_world(b, s, glyph_id, contours, f->form);
+    if (glyph_id > 0 && novelty > 0.15f) learn_world(b, s, glyph_id, (int)contours, f->form);
     /* What it is looking at, offered to the binding table every frame - a
      * sense that keeps recurring beside the same word is what fuses them. */
     if (s->glyph[0] && (f->source != SM_SEEN_PRACTICE || glyph_id > 0))
@@ -399,15 +640,22 @@ void sm_vision_practice(sm_brain *b) {
     form = (int)(seed % 12u);
     phase = (float)(b->meta.ticks % 1024u) * 0.0613f + (float)(seed % 97u) * 0.011f;
 
-    /* It imagines at the acuity it has grown into, so practice sharpens the
-     * same eye the world comes through. */
-    sm_vision_acuity(b->meta.params, &gw, &gh);
+    /* It imagines at the acuity it has grown into, capped at the size of the
+     * impression it can keep: a 1600x1200 daydream would be thrown away. */
+    sm_vision_acuity(b->meta.params, b->ram_budget_mb, &gw, &gh);
+    if (gw > SM_SEEN_COLS) {
+        gw = SM_SEEN_COLS;
+        gh = SM_SEEN_ROWS;
+    }
     cells = (int)(gw * gh);
     f.cells = cells;
     f.cell_w = (int)gw;
     f.cell_h = (int)gh;
-    f.eye_w = (int)gw;
-    f.eye_h = (int)gh;
+    /* No named eye: sm_see samples this shape into whatever retina the seed
+     * has now, so imagination sharpens the same eye the world comes through. */
+    f.eye_w = 0;
+    f.eye_h = 0;
+    f.preloaded = 0;
     for (i = 0; i < cells; i++) {
         float u = ((float)(i % (int)gw) + 0.5f) / (float)gw * 2.0f - 1.0f;
         float v = ((float)(i / (int)gw) + 0.5f) / (float)gh * 2.0f - 1.0f;

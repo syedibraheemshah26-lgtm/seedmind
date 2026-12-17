@@ -3720,6 +3720,12 @@ static void sm_say_thought(sm_brain *b, const uint32_t *cand, int nc, int age, i
         }
     }
 
+    /* A hello on its own is not a greeting. When every walk came back empty
+     * the seed still says how it is - the one line it can always say - so a
+     * thin lexicon never reduces a greeting to a bare word. */
+    if (intent == SM_INTENT_GREET && sm_marks_so_far(sb) <= marks0 + 1 && sm_say_room(sb, 2))
+        sm_say_state(b, sb);
+
     /* An adult always turns the thought outward: if nothing else asked back,
      * the question word closes the reply. */
     if (adult && sm_marks_so_far(sb) == marks0 + 1 && sb->len &&

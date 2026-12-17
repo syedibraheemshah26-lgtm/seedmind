@@ -638,26 +638,52 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   (the adaptive organ: region grid → `detail`, `contours`, `depth`, `rate`,
   Mentalese glyph). `sm_vision` is the old scene state; `sm_seen` (`b->seen`)
   is the new organ. Practice state lives in `b->seen`, not `b->vision`.
-* The browser sends a grid of mean luminance plus per-region edge motion.
-  Never send pixels. The server accepts up to `VISION_CELLS_MAX` (192) values
-  and forwards `cell_w`/`cell_h` when the client sends them.
-* **Acuity is discrete and mass-gated** (`sm_vision_acuity`): 4x3 and 8x6
-  inside the womb (50B), 16x12 -> 32x24 -> 64x48 across childhood (2T), then
-  128x96 on an eco machine and 256x192 on one with a 512 MB workspace or more.
-  The grid doubles, so the 4:3 aspect stays exact at every step. `sm_seen`
-  holds the full 256x192 field (`SM_SEEN_MAX` 49152); every frame is resampled
-  into the eye's own grid by `sample_grid()` (bilinear, exact pass-through when
-  the shapes agree). Keep `world_sim.acuity_for()` and `sm_vision_acuity()` in
-  lockstep — a test asserts the same tiers on both sides. Above 192 cells the
-  JSON pools the frame to 16x12 for transport (`pool_w`/`pool_h`) while still
-  reporting the native `grid_w`/`grid_h`: the dashboard draws the pool, never
-  the raw 49k values.
+* The browser reduces the video itself and sends either a coarse grid of mean
+  luminance plus per-region edge motion, or a real frame as `gray` (base64,
+  one byte per pixel, `w`/`h` at the retina size). Never send a JPEG/PNG: the
+  engine has no codec and `sm_retina_load_file()` reads raw bytes only.
+* **Acuity is continuous in mass, never a tier** (`sm_vision_acuity`):
+  anchors are 1M -> 4, 50B -> 64, 2T -> 256, 25T -> 512, 100T -> 1024,
+  1P -> 1600, interpolated in log2 between them, width a multiple of four so
+  every eye is exactly 4:3. The only cap is the workspace ceiling
+  (`sm_acuity_cap(ram_mb)`: 320 at the 120 MB floor, 512 at 256 MB, ... 1600
+  at 4 GB). Do not reintroduce stage switches, `if (params > X)` ladders or a
+  UI slider: growth must read as the eye opening a little at a time. Keep
+  `world_sim.acuity_for()` and `sm_vision_acuity()` in lockstep — a test
+  asserts the same numbers on both sides.
+* **The retina lives outside the arena.** `sm_brain.retina` is a pointer
+  (`sm_retina`, appended last so a v21 file lifts by extending the file:
+  `SM_V21_SIZE == offsetof(sm_brain, retina)`). It is grown on demand by
+  `sm_retina_ensure()` and freed by `sm_retina_free()`; the arena never holds
+  pixels, so a seed that is not looking costs nothing and the file stays
+  ~42 MB. A 1600x1200 eye is 15 MB of heap (RSS measured 29 MB with it live).
+* `sm_seen` (`b->seen`) is the bounded *impression* the arena keeps
+  (`SM_SEEN_MAX` 49152 = 256x192). `sm_retina_remember()` pools the live
+  retina into it (mean luminance, max contour per block), so sleep replays a
+  scene that still has its edges. Every frame is resampled into the eye's own
+  grid by `sample_grid()` (bilinear, exact pass-through when the shapes
+  agree). The JSON poll carries the impression, pooled to 16x12 above 192
+  cells (`pool_w`/`pool_h`) while still reporting `grid_w`/`grid_h` and the
+  true `retina_w`/`retina_h`.
+* **The dashboard draws the retina, not the pool.** `GET
+  /api/seeds/<id>/retina` serves a grayscale PNG at native size
+  (`server/retina.py`, stdlib `zlib`/`struct`, cached by mtime and size). The
+  engine writes `retina.bin` only while a browser is watching
+  (`Seed._watching_retina()`, 20 s window) or when `retina_dump` is asked
+  directly; `retina_png()` asks on demand so a first look is never empty. The
+  canvas backing store is set to the retina size and the PNG is blitted 1:1 —
+  never `image-rendering: pixelated`, which would throw the detail away.
 * `depth` is measured on the *source* grid, so a scene reads equally deep at
   every acuity; `contours` is measured on the eye's own grid, so it rises with
   acuity. Do not move `depth` back onto the resampled grid.
 * `detail`/`rate` are still continuous read-outs (`log2` of params vs the 50B
   cortex awakening). Do not add a stage gate or a ceiling to `detail`, `depth`,
   `contours` or `rate`.
+* `core/seed_scene.c` rasterises the physical room (luminance + contours from
+  the world's own lamps, daylight and geometry) into a grid of any size; the
+  camera path feeds it through `cmd="scene"` and the radar gets a 64x48
+  preview from `world_sim.light_field(w, h)`. Keep the scene independent of
+  acuity: the same room must read the same at 4x3 and at 1600x1200.
 * `depth` is `sqrt(var) * 1.9 + 0.28 * edge_mean`, deliberately not clipped
   for ordinary layouts; a 2.6 scale saturated every busy frame at 1.0.
 * `sm_vision_practice()` needs `params >= SM_CORTEX_AWAKE_PARAMS` and an awake

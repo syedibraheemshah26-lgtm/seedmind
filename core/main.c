@@ -555,6 +555,15 @@ static void put_perception(sm_buf *sb, const sm_brain *b) {
     json_escape(sb, s->scene);
     sm_buf_puts(sb, ",\"glyph\":");
     json_escape(sb, s->glyph);
+    /* The eye of the moment, and the bounded impression the arena keeps. A
+     * 1024x768 retina is 786k cells: it is never sent as JSON, only as the
+     * PNG the dashboard draws, so the poll carries its shape and not its
+     * pixels. */
+    sm_buf_printf(sb,
+                  ",\"retina_w\":%u,\"retina_h\":%u,\"retina_cap\":%u,"
+                  "\"retina_dumps\":%u,\"retina_loads\":%u,\"peak_w\":%u,\"peak_h\":%u",
+                  b->retina.w, b->retina.h, b->retina.cap, b->retina.dumps,
+                  b->retina.loads, b->retina.peak_w, b->retina.peak_h);
     /* The status carries the eye itself when it is small enough to read, and
      * a 16x12 pool of it when it is not: a 256x192 eye would otherwise put
      * 400 KB of numbers into every poll. The frame's own size is `grid_w`. */
@@ -1468,6 +1477,7 @@ static void cmd_vision(sm_buf *sb, sm_brain *b, const char *line) {
     f.face = (uint64_t)face;
     f.form = -1;
     f.source = SM_SEEN_CAMERA;
+    f.preloaded = 0;
     if (json_get_str(line, "source", src, sizeof(src)) && !strcmp(src, "screen"))
         f.source = SM_SEEN_SCREEN;
     f.cells = json_get_floats(line, "cell", f.cell, SM_SEEN_MAX);
@@ -1508,6 +1518,159 @@ static void cmd_vision(sm_buf *sb, sm_brain *b, const char *line) {
     sm_buf_puts(sb, "{\"ok\":true,");
     put_senses(sb, b);
     sm_buf_puts(sb, "}");
+}
+
+/* ---- the retina: a room rasterised here, or a camera frame loaded here ----
+ * Both arrive as pixels already in the eye, and from this point the mind
+ * perceives them identically. Nothing image-like crosses the JSON bridge: the
+ * room is a handful of numbers and the camera is a raw luminance file. */
+static float clamp01f(float x) {
+    return x < 0.0f ? 0.0f : x > 1.0f ? 1.0f : x;
+}
+
+static int scene_kind(const char *s, int len) {
+    static const char *const names[] = {"lamp", "rug", "table", "cup", "soil", "can", "tree",
+                                        "bench", "vice", "timber", "book", "lens", "stone"};
+    int i;
+    for (i = 0; i < 13; i++) {
+        if ((int)strlen(names[i]) == len && !strncmp(names[i], s, (size_t)len)) return i;
+    }
+    return SM_SCENE_OTHER;
+}
+
+static void see_retina(sm_buf *sb, sm_brain *b, const char *line) {
+    /* A frame is two 256x192 grids even when only a few cells are used, so it
+     * lives in static storage rather than on the stack. */
+    static sm_frame f;
+    double motion = 0, presence = 0, face = 0, trust = 0;
+    char src[16];
+    uint32_t i, n = b->retina.w * b->retina.h;
+    float edge_mean = 0.0f;
+    memset(&f, 0, sizeof(f));
+    for (i = 0; i < n; i++) edge_mean += b->retina.edge[i];
+    if (n) edge_mean /= (float)n;
+    json_get_num(line, "motion", &motion);
+    json_get_num(line, "presence", &presence);
+    json_get_num(line, "face", &face);
+    f.motion = (float)motion;
+    f.presence = presence > 0 ? (float)presence : 0.35f;
+    f.face = (uint64_t)face;
+    /* Salience is read off the picture the eye actually holds: how much
+     * contour there is, plus what moved. */
+    f.salience = clamp01f(0.55f * edge_mean + 0.45f * f.motion + 0.1f);
+    f.form = -1;
+    f.source = SM_SEEN_CAMERA;
+    if (json_get_str(line, "source", src, sizeof(src)) && !strcmp(src, "screen"))
+        f.source = SM_SEEN_SCREEN;
+    f.preloaded = 1;
+    f.eye_w = (int)b->retina.w;
+    f.eye_h = (int)b->retina.h;
+    sm_see(b, &f);
+    if (json_get_num(line, "trust", &trust) && trust > 0 && b->vision.face) {
+        b->vision.known = b->vision.face;
+        b->vision.match = 1.0f;
+        b->vision.recognized = 1;
+        b->vision.stranger = 0;
+        b->vision.stranger_frames = 0;
+        b->vision.hold = 0;
+        b->proprio.stranger = 0;
+        sm_social_update(b);
+    }
+    b->proprio.vision_spike = (b->vision.salience > 0.35f) ? 1u : 0u;
+    sm_buf_puts(sb, "{\"ok\":true,");
+    put_senses(sb, b);
+    sm_buf_puts(sb, "}");
+}
+
+static void cmd_scene(sm_buf *sb, sm_brain *b, const char *line) {
+    static sm_scene sc;
+    static float xs[SM_SCENE_MAX], ys[SM_SCENE_MAX], sizes[SM_SCENE_MAX];
+    static float lums[SM_SCENE_MAX], wet[SM_SCENE_MAX], wear[SM_SCENE_MAX];
+    static float grow[SM_SCENE_MAX], built[SM_SCENE_MAX], people[12];
+    static const char *const keys[8] = {"xs", "ys", "sizes", "lums", "wet", "wear", "grow",
+                                        "built"};
+    float *fields[8];
+    char kinds[256], dump[512];
+    double v;
+    int n = 0, i, np;
+    fields[0] = xs;
+    fields[1] = ys;
+    fields[2] = sizes;
+    fields[3] = lums;
+    fields[4] = wet;
+    fields[5] = wear;
+    fields[6] = grow;
+    fields[7] = built;
+    memset(&sc, 0, sizeof(sc));
+    if (json_get_num(line, "light", &v)) sc.light = (float)v;
+    if (json_get_num(line, "sky", &v)) sc.sky = (float)v;
+    if (json_get_str(line, "kinds", kinds, sizeof(kinds))) {
+        const char *p = kinds;
+        while (*p && n < SM_SCENE_MAX) {
+            const char *comma = strchr(p, ',');
+            int len = comma ? (int)(comma - p) : (int)strlen(p);
+            sc.things[n].kind = scene_kind(p, len);
+            n++;
+            if (!comma) break;
+            p = comma + 1;
+        }
+    }
+    for (i = 0; i < 8; i++) json_get_floats(line, keys[i], fields[i], SM_SCENE_MAX);
+    for (i = 0; i < n; i++) {
+        sc.things[i].x = clamp01f(xs[i]);
+        sc.things[i].y = clamp01f(ys[i]);
+        sc.things[i].size = clamp01f(sizes[i] > 0 ? sizes[i] : 0.5f);
+        sc.things[i].lum = clamp01f(lums[i]);
+        sc.things[i].wet = clamp01f(wet[i]);
+        sc.things[i].wear = clamp01f(wear[i]);
+        sc.things[i].grow = clamp01f(grow[i]);
+        sc.things[i].built = clamp01f(built[i]);
+    }
+    sc.n_things = n;
+    np = json_get_floats(line, "people", people, 12) / 3;
+    if (np > 4) np = 4;
+    for (i = 0; i < np; i++) {
+        sc.people_x[i] = clamp01f(people[i * 3]);
+        sc.people_y[i] = clamp01f(people[i * 3 + 1]);
+        sc.people_h[i] = people[i * 3 + 2] > 0 ? people[i * 3 + 2] : 0.8f;
+    }
+    sc.n_people = np;
+    if (sm_scene_draw(b, &sc) != 0) {
+        sm_buf_puts(sb, "{\"ok\":false,\"error\":\"retina allocation failed\"}");
+        return;
+    }
+    if (json_get_str(line, "dump", dump, sizeof(dump))) sm_retina_dump(b, dump);
+    see_retina(sb, b, line);
+}
+
+static void cmd_retina_load(sm_buf *sb, sm_brain *b, const char *line) {
+    char path[512], dump[512];
+    double w = 0, h = 0;
+    path[0] = '\0';
+    json_get_str(line, "path", path, sizeof(path));
+    json_get_num(line, "w", &w);
+    json_get_num(line, "h", &h);
+    if (sm_retina_load_file(b, path, (uint32_t)w, (uint32_t)h) != 0) {
+        sm_buf_puts(sb, "{\"ok\":false,\"error\":\"cannot read frame\"}");
+        return;
+    }
+    if (json_get_str(line, "dump", dump, sizeof(dump))) sm_retina_dump(b, dump);
+    see_retina(sb, b, line);
+}
+
+static void cmd_retina_dump(sm_buf *sb, sm_brain *b, const char *line) {
+    char path[512];
+    path[0] = '\0';
+    json_get_str(line, "path", path, sizeof(path));
+    if (sm_retina_dump(b, path) != 0) {
+        sm_buf_puts(sb, "{\"ok\":false,\"error\":\"no retina to write\"}");
+        return;
+    }
+    sm_buf_printf(sb,
+                  "{\"ok\":true,\"retina\":{\"w\":%u,\"h\":%u,\"cells\":%u,\"dumps\":%u,"
+                  "\"loads\":%u}}",
+                  b->retina.w, b->retina.h, b->retina.w * b->retina.h, b->retina.dumps,
+                  b->retina.loads);
 }
 
 /* One imagination cycle, on demand. The growth tick runs the same call. */
@@ -1599,11 +1762,15 @@ static int serve(sm_brain *b) {
             /* Where the arena's organs sit, so a tool can lift an old
              * checkpoint or read a field without guessing an offset. */
             sm_buf_printf(&sb, "{\"ok\":true,\"size\":%zu,\"seen\":%zu,\"cell\":%zu,"
-                               "\"edge\":%zu,\"seen_max\":%d,\"version\":%u}",
+                               "\"edge\":%zu,\"seen_max\":%d,\"version\":%u,"
+                               "\"retina\":%zu,\"version_off\":%zu,\"retina_w\":%u,"
+                               "\"retina_h\":%u}",
                           sizeof(sm_brain), offsetof(sm_brain, seen),
                           offsetof(sm_brain, seen) + offsetof(sm_seen, cell),
                           offsetof(sm_brain, seen) + offsetof(sm_seen, edge),
-                          SM_SEEN_MAX, SM_VERSION);
+                          SM_SEEN_MAX, SM_VERSION, offsetof(sm_brain, retina),
+                          offsetof(sm_brain, meta) + offsetof(sm_meta, version),
+                          b->retina.w, b->retina.h);
         } else if (!strcmp(cmd, "setparams")) {
             double v = 0;
             json_get_num(line, "params", &v);
@@ -1633,6 +1800,12 @@ static int serve(sm_brain *b) {
             cmd_voice(&sb, b, line);
         } else if (!strcmp(cmd, "vision")) {
             cmd_vision(&sb, b, line);
+        } else if (!strcmp(cmd, "scene")) {
+            cmd_scene(&sb, b, line);
+        } else if (!strcmp(cmd, "retina_load")) {
+            cmd_retina_load(&sb, b, line);
+        } else if (!strcmp(cmd, "retina_dump")) {
+            cmd_retina_dump(&sb, b, line);
         } else if (!strcmp(cmd, "vision_practice")) {
             double n = 1;
             json_get_num(line, "cycles", &n);

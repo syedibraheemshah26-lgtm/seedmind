@@ -58,7 +58,7 @@ class Client:
     def __init__(self, base: str) -> None:
         self.base = base
 
-    def req(self, method: str, path: str, body: dict | None = None):
+    def req(self, method: str, path: str, body: dict | None = None, raw: bool = False):
         data = json.dumps(body).encode("utf-8") if body is not None else None
         request = urllib.request.Request(
             self.base + path, data=data, method=method,
@@ -66,7 +66,8 @@ class Client:
         )
         try:
             with urllib.request.urlopen(request, timeout=30) as res:
-                return res.status, json.loads(res.read() or b"{}")
+                payload = res.read()
+                return res.status, (payload if raw else json.loads(payload or b"{}"))
         except urllib.error.HTTPError as exc:
             payload = exc.read()
             try:
@@ -791,8 +792,11 @@ def main() -> int:
         check("practice answers without a camera", code == 200 and r.get("ok") is True)
         check("forty imagination cycles ran", int(per.get("practice_cycles", 0)) >= 40,
               str(per.get("practice_cycles")))
-        check("practice costs well under a millisecond",
-              0 <= float(per.get("practice_ms", 1) or 0) < 0.3, f"{per.get('practice_ms')} ms")
+        # A cycle now draws at the impression size and samples it into the
+        # seed's own retina, so it is measured in fractions of a millisecond,
+        # not microseconds - still far below the growth tick it rides on.
+        check("practice costs well under two milliseconds",
+              0 <= float(per.get("practice_ms", 9) or 0) < 2.0, f"{per.get('practice_ms')} ms")
         check("the seed invented visual glyphs", int(per.get("glyphs", 0)) >= 6,
               f"{per.get('glyphs')} shapes named")
         check("imagined frames are counted", int(per.get("frames", 0)) >= 40,
@@ -821,7 +825,7 @@ def main() -> int:
               float(r.get("vision", {}).get("match", 0)) >= 0.86,
               str(r.get("vision", {}).get("match")))
 
-        print("\n\033[1m25. visual acuity sharpens with mass: 4x3 -> 16x12 -> 128x96+\033[0m")
+        print("\n\033[1m25. the retina scales continuously, 4x3 -> 1600x1200\033[0m")
         cells = [0.92, 0.18, 0.20, 0.88, 0.52, 0.48, 0.10, 0.84, 0.30, 0.22, 0.70, 0.12]
         edges = [0.62, 0.10, 0.22, 0.55, 0.12, 0.18, 0.08, 0.44, 0.20, 0.12, 0.52, 0.10]
 
@@ -837,11 +841,13 @@ def main() -> int:
 
         client.req("POST", f"/api/seeds/{sidv}/sensors",
                    {"cam_permission": 1, "screen_live": True})
-        client.req("POST", f"/api/seeds/{sidv}/advance", {"params": 10**9})
+        client.req("POST", f"/api/seeds/{sidv}/rambudget", {"mb": 4096})
+        client.req("POST", f"/api/seeds/{sidv}/advance", {"params": 10 ** 6})
         per = look()
-        check("a womb seed samples a 4x3 eye",
-              (per.get("grid_w"), per.get("grid_h"), per.get("cells")) == (4, 3, 12),
-              f"{per.get('grid_w')}x{per.get('grid_h')} = {per.get('cells')}")
+        check("a newborn sees a 4x3 retina",
+              (per.get("retina_w"), per.get("retina_h")) == (4, 3)
+              and (per.get("grid_w"), per.get("grid_h")) == (4, 3),
+              f"{per.get('retina_w')}x{per.get('retina_h')}")
         womb_mean, womb_depth = mean_of(per), float(per.get("depth", 0) or 0)
         womb_contours = int(per.get("contours", 0))
         check("the frame is read as a screen", str(per.get("scene", "")).startswith("screen"),
@@ -851,53 +857,73 @@ def main() -> int:
         check("the organ publishes its sampling rate",
               float(per.get("rate", 0) or 0) > 0, f"{per.get('rate')} fps")
 
-        client.req("POST", f"/api/seeds/{sidv}/advance", {"params": 60 * 10**9})
-        per = look()
-        check("childhood grows a 16x12 eye",
-              (per.get("grid_w"), per.get("grid_h"), per.get("cells")) == (16, 12, 192),
-              f"{per.get('grid_w')}x{per.get('grid_h')} = {per.get('cells')}")
-        check("a 4x3 frame is upsampled into it cleanly",
-              abs(mean_of(per) - womb_mean) < 0.02,
-              f"{womb_mean:.3f} -> {mean_of(per):.3f}")
-        check("the same room reads as deep at any acuity",
-              abs(float(per.get("depth", 0) or 0) - womb_depth) < 0.02,
-              f"{womb_depth:.3f} -> {per.get('depth')}")
-        check("a finer eye finds at least as many contours",
-              int(per.get("contours", 0)) >= womb_contours,
-              f"{womb_contours} -> {per.get('contours')}")
-        child_contours = int(per.get("contours", 0))
+        # The four anchors the dashboard names, checked against the engine's
+        # own read-out rather than a ladder of fixed steps.
+        for params, want in ((50 * 10 ** 9, (64, 48)), (2 * 10 ** 12, (256, 192)),
+                             (25 * 10 ** 12, (512, 384)), (10 ** 14, (1024, 768)),
+                             (10 ** 15, (1600, 1200))):
+            client.req("POST", f"/api/seeds/{sidv}/advance", {"params": params})
+            per = look()
+            got = (int(per.get("retina_w") or 0), int(per.get("retina_h") or 0))
+            check(f"{params:.0e} params grows a {want[0]}x{want[1]} retina", got == want,
+                  f"{got[0]}x{got[1]}")
+            check("the impression stays bounded at 256x192",
+                  int(per.get("grid_w") or 0) <= 256 and int(per.get("grid_h") or 0) <= 192,
+                  f"{per.get('grid_w')}x{per.get('grid_h')}")
+            check("a coarse frame is upsampled without changing its brightness",
+                  abs(mean_of(per) - womb_mean) < 0.02,
+                  f"{womb_mean:.3f} -> {mean_of(per):.3f}")
+            check("the same room reads as deep at any acuity",
+                  abs(float(per.get("depth", 0) or 0) - womb_depth) < 0.02,
+                  f"{womb_depth:.3f} -> {per.get('depth')}")
+            check("a finer eye finds at least as many contours",
+                  int(per.get("contours", 0)) >= womb_contours,
+                  f"{womb_contours} -> {per.get('contours')}")
+            womb_contours = int(per.get("contours", 0))
 
-        client.req("POST", f"/api/seeds/{sidv}/advance", {"params": 2 * 10**12})
+        # A phone-sized workspace caps the same mass: the eye never asks for
+        # memory the machine does not have.
+        client.req("POST", f"/api/seeds/{sidv}/rambudget", {"mb": 120})
         per = look()
-        gw, gh = int(per.get("grid_w") or 0), int(per.get("grid_h") or 0)
-        check("the academy grows a wide eye",
-              (gw, gh) in ((128, 96), (256, 192)) and int(per.get("cells") or 0) == gw * gh,
-              f"{gw}x{gh} = {per.get('cells')}")
-        check("the upsampled eye keeps the scene's brightness",
-              abs(mean_of(per) - womb_mean) < 0.02, f"{mean_of(per):.3f}")
-        check("the finest eye resolves the most contours",
-              int(per.get("contours", 0)) >= child_contours,
-              f"{child_contours} -> {per.get('contours')}")
+        check("the eco ceiling caps the widest eye",
+              (int(per.get("retina_w") or 0), int(per.get("retina_h") or 0)) == (320, 240),
+              f"{per.get('retina_w')}x{per.get('retina_h')}")
+        client.req("POST", f"/api/seeds/{sidv}/rambudget", {"mb": 4096})
+        client.req("POST", f"/api/seeds/{sidv}/advance", {"params": 10 ** 15})
+        per = look()
+        gw, gh = int(per.get("retina_w") or 0), int(per.get("retina_h") or 0)
+        check("the grown retina is 1600x1200", (gw, gh) == (1600, 1200), f"{gw}x{gh}")
 
         code, r = client.req("POST", f"/api/seeds/{sidv}/vision",
                              {"source": "screen", "motion": 0.10,
-                              "cell": [0.5] * (gw * gh), "edge": [0.0] * (gw * gh),
-                              "cell_w": gw, "cell_h": gh})
+                              "cell": [0.5] * 192, "edge": [0.0] * 192,
+                              "cell_w": 16, "cell_h": 12})
         seen = r.get("perception", {})
         flat = seen.get("cell") or []
-        # A grown eye is pooled for transport, never blurred away: the frame
-        # arrives at the dashboard size with the native grid still reported.
-        check(f"a native {gw}x{gh} frame arrives pooled for the dashboard",
+        # The JSON poll carries the bounded impression, pooled to the radar's
+        # 16x12; the full retina is fetched as a PNG from /api/seeds/<id>/retina.
+        check("the poll carries the bounded impression, not the retina",
               len(flat) == int(seen.get("pool_w", 0)) * int(seen.get("pool_h", 0))
               and len(flat) == 192
-              and (int(seen.get("grid_w") or 0), int(seen.get("grid_h") or 0)) == (gw, gh)
+              and (int(seen.get("grid_w") or 0), int(seen.get("grid_h") or 0)) == (256, 192)
               and all(abs(v - 0.5) < 1e-6 for v in flat),
               f"{len(flat)} cells of {seen.get('pool_w')}x{seen.get('pool_h')} "
               f"from {seen.get('grid_w')}x{seen.get('grid_h')}")
 
+        # The dashboard draws the retina itself, so the bytes must be the eye's
+        # own size - not a preview scaled up.
+        code, png = client.req("GET", f"/api/seeds/{sidv}/retina", raw=True)
+        check("the retina arrives as a PNG", code == 200 and png[:8] == b"\x89PNG\r\n\x1a\n",
+              f"{len(png) if isinstance(png, bytes) else png} bytes")
+        pw = ph = 0
+        if isinstance(png, bytes) and png[:8] == b"\x89PNG\r\n\x1a\n":
+            pw, ph = struct.unpack(">II", png[16:24])
+        check("the PNG is the retina's own size", (pw, ph) == (1600, 1200), f"{pw}x{ph}")
+
         code, r = client.req("POST", f"/api/seeds/{sidv}/vision_practice", {"cycles": 24})
         prac = r.get("perception", {})
-        check("imagination runs at the eye's own acuity", int(prac.get("cells", 0)) == gw * gh,
+        check("imagination runs at the impression's acuity",
+              int(prac.get("cells", 0)) == min(gw, 256) * min(gh, 192),
               f"{prac.get('cells')} of {gw * gh}")
         check("imagination continues into graduation",
               int(prac.get("practice_cycles", 0)) >= 64, str(prac.get("practice_cycles")))

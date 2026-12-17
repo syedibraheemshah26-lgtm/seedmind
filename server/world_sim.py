@@ -25,12 +25,16 @@ from pathlib import Path
 GRID_W = 4
 GRID_H = 3
 CELLS = GRID_W * GRID_H
-# The finest eye a body can grow into. Acuity doubles 4 -> 8 -> ... -> 256
-# wide, so the grid is always 4:3 and never depends on a slider.
-GRID_MAX_W = 256
-GRID_MAX_H = 192
-# At or above this workspace budget the seed runs the wide eye (256x192);
-# below it, the eco eye (128x96) keeps a small phone comfortable.
+# The finest eye a body can grow into. Acuity is continuous and capped only by
+# the workspace ceiling, so the widest eye a workstation grows is 1600x1200.
+GRID_MAX_W = 1600
+GRID_MAX_H = 1200
+# The Python preview (the dashboard radar, the legacy frame path) never
+# renders wider than this: the engine rasterises the real retina in C.
+PREVIEW_MAX_W = 256
+PREVIEW_MAX_H = 192
+# Kept for callers that still ask "is this a wide machine?"; the ceiling below
+# is what actually decides how wide the eye may grow.
 VISION_WIDE_RAM_MB = 512
 SAMPLE_RATE = 16000
 
@@ -40,24 +44,63 @@ DAY_LENGTH = 240.0
 DAY_ORIGIN = 0.35
 
 
-def acuity_for(params: int, wide: bool = False) -> tuple[int, int]:
-    """The grid this seed's eyes have grown into.
+# The anchors the dashboard names, and the widths they stand for. Between two
+# anchors the width moves in log2 of the mass, so growth reads as doubling
+# without ever jumping a whole tier. Kept in lockstep with sm_vision_acuity().
+ACUITY_P = (0.0, 1.0e6, 5.0e10, 2.0e12, 2.5e13, 1.0e14, 1.0e15)
+ACUITY_W = (4.0, 4.0, 64.0, 256.0, 512.0, 1024.0, 1600.0)
 
-    The same read-out the engine makes (`sm_vision_acuity`), and a function of
-    mass alone: 4x3 -> 8x6 -> 16x12 across the womb, 16x12 -> 32x24 -> 64x48
-    across childhood, then 128x96 (eco) or 256x192 (wide) from the academy on.
-    Graduation is never consulted, so stretching the XY slider to 100T cannot
-    leave a 15T seed with a blurry 4x3 eye.
+
+def acuity_cap(ram_mb: int) -> int:
+    """The widest retina a workspace of this size may allocate.
+
+    A policy, not a measurement: an eco phone (the 120 MB floor) keeps 320
+    wide, a workstation 1600. The engine allocates exactly this much and the
+    server names the same eye, so the two cannot disagree.
     """
-    womb, child = 50_000_000_000, 2_000_000_000_000
-    params = max(0, int(params or 0))
-    if params < womb:
-        step = min(1, (params * 2) // womb)
-    elif params < child:
-        step = 2 + min(1, ((params - womb) * 2) // (child - womb))
-    else:
-        step = 6 if wide else 5
-    return (4 << step, 3 << step)
+    mb = int(ram_mb or 0) or 120
+    if mb < 256:
+        return 320
+    if mb < 512:
+        return 512
+    if mb < 1024:
+        return 768
+    if mb < 2048:
+        return 1024
+    if mb < 4096:
+        return 1280
+    return GRID_MAX_W
+
+
+def acuity_for(params: int, ram_mb: int = 0) -> tuple[int, int]:
+    """The retina this seed's eyes have grown into.
+
+    The same read-out the engine makes (`sm_vision_acuity`): continuous in
+    mass, capped only by the workspace ceiling, and exactly 4:3 at every step
+    because the width is kept a multiple of four.
+
+        1M -> 4      50B -> 64      2T -> 256     25T -> 512
+      100T -> 1024   1P -> 1600
+
+    Graduation is never consulted, so stretching the XY slider cannot leave a
+    grown seed with a blurry eye.
+    """
+    p = float(max(0, int(params or 0)))
+    lw = 2.0
+    if p >= ACUITY_P[1]:
+        i = 1
+        while i + 1 < len(ACUITY_P) and p > ACUITY_P[i + 1]:
+            i += 1
+        if i + 1 >= len(ACUITY_P):
+            i = len(ACUITY_P) - 2
+        span = math.log10(ACUITY_P[i + 1]) - math.log10(ACUITY_P[i])
+        t = (math.log10(p) - math.log10(ACUITY_P[i])) / span if span else 0.0
+        t = min(1.0, max(0.0, t))
+        lw = math.log2(ACUITY_W[i]) + t * (math.log2(ACUITY_W[i + 1]) - math.log2(ACUITY_W[i]))
+    w = int(2.0 ** lw + 0.5)
+    w = (w // 4) * 4
+    w = max(GRID_W, min(w, acuity_cap(ram_mb), GRID_MAX_W))
+    return (w, w // 4 * 3)
 
 # Rooms unlock as the seed grows: a womb has no observatory.
 LOCATIONS = {
@@ -554,6 +597,43 @@ class World:
         del self.deltas[:-8]
 
     # -- physics ----------------------------------------------------------
+    def scene(self) -> dict:
+        """The room as the eye needs it: numbers, not a picture.
+
+        The engine rasterises this itself (hard edges, horizon, shadows, a
+        light cone), so a 1600x1200 look costs a few milliseconds of C. The
+        parallel arrays are what the JSON bridge carries; nothing image-like
+        ever crosses it.
+        """
+        with self.lock:
+            room = LOCATIONS[self.location]
+            light = self.room_light()
+            things = self.things[self.location]
+            people: list[float] = []
+            names: list[str] = []
+            for i, p in enumerate(self.residents[self.location][:4]):
+                people += [round(0.24 + 0.20 * i, 3), 0.60, 0.85]
+                names.append(p.name)
+            return {
+                "light": round(light, 3),
+                "sky": round(float(room.get("sky", 0.3)), 3),
+                "kinds": ",".join(t.kind for t in things),
+                "xs": [round(t.x, 3) for t in things],
+                "ys": [round(t.y, 3) for t in things],
+                "sizes": [round(0.28 + 0.30 * (1.0 - t.hardness), 3) for t in things],
+                "lums": [round(t.luminance(light), 3) for t in things],
+                "wet": [round(t.moisture, 3) for t in things],
+                "wear": [round(t.wear, 3) for t in things],
+                "grow": [round(t.growth, 3) for t in things],
+                "built": [round(t.built, 3) for t in things],
+                "people": people,
+                "presence": 1.0 if names else 0.35,
+                "face": _face_id(names[0]) if names else 0,
+                "known": bool(names),
+                "motion": round(self.motion, 4),
+                "activity": round(self.activity, 3),
+            }
+
     def set_acuity(self, w: int, h: int) -> None:
         """The eye the seed has grown into. A different eye is not a moved scene."""
         with self.lock:
@@ -565,15 +645,18 @@ class World:
             self.last_grid = None
             self.last_vision = {}
 
-    def set_params(self, params: int, wide: bool | None = None) -> None:
-        """Let mass decide the acuity, exactly as the engine does.
-
-        `wide` names the machine: a workspace of 512 MB or more grows the
-        256x192 eye, a phone-sized one the 128x96 eye. It is a capacity
-        read-out, never a stage, and it never touches a slider."""
+    def set_params(self, params: int, ram_mb: int | None = None,
+                   wide: bool | None = None) -> None:
+        """Let mass and the workspace decide the acuity, exactly as the engine
+        does. A capacity read-out, never a stage, and it never touches a
+        slider."""
+        if ram_mb is not None:
+            self.ram_mb = int(ram_mb or 0)
+        elif not hasattr(self, "ram_mb"):
+            self.ram_mb = 0
         if wide is not None:
             self.wide = bool(wide)
-        self.set_acuity(*acuity_for(int(params or 0), getattr(self, "wide", False)))
+        self.set_acuity(*acuity_for(int(params or 0), getattr(self, "ram_mb", 0)))
 
     def climate(self) -> dict:
         """The day's rhythm and the weather over it, from the clock alone.
@@ -837,14 +920,16 @@ class World:
             self._delta(t.kind, field, before[field], getattr(t, field))
 
     # -- perception -------------------------------------------------------
-    def light_field(self) -> dict:
-        """What the eye would receive right now, without advancing the eye.
+    def light_field(self, w: int | None = None, h: int | None = None) -> dict:
+        """A cheap preview of the room, for the radar and the legacy frame path.
 
-        The dashboard may ask before the seed has looked, and a blank retina
-        is not the truth: the room already has light, objects and edges.
+        The real retina is rasterised by the engine (`cmd:"scene"`), which is
+        the only thing fast enough for 1600x1200. Python never renders wider
+        than PREVIEW_MAX_W here: a poll must stay a millisecond, not a second.
         """
         with self.lock:
-            gw, gh = self.grid_w, self.grid_h
+            gw = int(w or min(self.grid_w, 64))
+            gh = int(h or min(self.grid_h, 48))
             cells = gw * gh
             light = self.room_light()
             cl = self.climate()
@@ -903,9 +988,14 @@ class World:
             }
 
     def vision(self) -> dict:
-        """One look: the light field, plus what moved since the last look."""
+        """One look at the preview grid: the light field, plus what moved.
+
+        The engine's own retina is drawn from `scene()`; this path remains for
+        clients that still send a coarse frame, and for the tests that read the
+        room without an engine."""
         with self.lock:
-            frame = self.light_field()
+            frame = self.light_field(min(self.grid_w, PREVIEW_MAX_W),
+                                     min(self.grid_h, PREVIEW_MAX_H))
             cells = len(frame["cell"])
             if self.last_grid is None or len(self.last_grid) != cells:
                 # The first frame, or a different eye: nothing was there to move.
@@ -1005,7 +1095,11 @@ class World:
         with self.lock:
             room = LOCATIONS[self.location]
             open_rooms = self.unlocked(stage)
-            stale = (self.last_vision or {}).get("grid_w") != self.grid_w
+            # The radar is 16x12; rendering it from a 64x48 field costs a
+            # millisecond and looks the same as rendering it from the retina.
+            pw = min(self.grid_w, 64)
+            ph = min(self.grid_h, 48)
+            stale = (self.last_vision or {}).get("grid_w") != pw
             return {
                 "location": self.location,
                 "name": room["name"],
@@ -1015,6 +1109,11 @@ class World:
                 "temp": round(self.room_temp(), 1),
                 "climate": self.climate(),
                 "acuity": {"grid_w": self.grid_w, "grid_h": self.grid_h},
+                # The eye itself, and the preview the radar draws: two
+                # different numbers, never confused on the dashboard.
+                "retina": {"w": self.grid_w, "h": self.grid_h,
+                           "preview_w": min(self.grid_w, PREVIEW_MAX_W),
+                           "preview_h": min(self.grid_h, PREVIEW_MAX_H)},
                 "echo": room["echo"],
                 "exits": [{"id": e, "name": LOCATIONS[e]["name"]} for e in room["exits"]
                           if e in open_rooms],
@@ -1031,7 +1130,8 @@ class World:
                                "busy": round(p.busy, 2), "line": p.last_line}
                               for p in self.residents[self.location]],
                 "activity": round(self.activity, 3),
-                "vision": pooled_frame(self.light_field() if (not self.last_vision or stale)
+                "vision": pooled_frame(self.light_field(pw, ph)
+                                       if (not self.last_vision or stale)
                                        else self.last_vision),
                 "voice": self.last_voice,
                 "touch": self.last_touch,

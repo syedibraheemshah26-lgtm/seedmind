@@ -1300,8 +1300,36 @@ body.seed-asleep #radar {
   font-size: 10px; letter-spacing: .10em; text-transform: uppercase; color: var(--muted);
 }
 #sim-eyes {
-  width: 192px; height: 144px; border-radius: 6px;
-  border: 1px solid var(--line); background: #05070b; image-rendering: pixelated;
+  width: 100%; max-width: 260px; aspect-ratio: 4 / 3; height: auto;
+  border-radius: 6px; border: 1px solid var(--line); background: #05070b;
+  /* The retina is drawn at its own resolution and scaled by the browser with
+     smoothing on: the frame is already sharp, and pixelated scaling would
+     throw the detail away again. */
+  image-rendering: auto;
+}
+#sim-eyes-full { text-decoration: none; }
+#sim-eyes-full:hover { color: var(--text); text-decoration: underline; }
+.retina-modal {
+  position: fixed; inset: 0; z-index: 90; display: flex;
+  align-items: center; justify-content: center; padding: 18px;
+  background: rgba(3, 5, 9, .82); backdrop-filter: blur(2px);
+}
+.retina-modal[hidden] { display: none; }
+.retina-modal-inner {
+  display: flex; flex-direction: column; gap: 8px; max-width: 96vw; max-height: 94vh;
+  background: var(--panel); border: 1px solid var(--line);
+  border-radius: var(--r-card); padding: 10px;
+}
+.retina-modal-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.retina-modal-bar span { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+.retina-modal-bar button {
+  font: inherit; font-size: 11px; padding: 4px 10px; border-radius: 6px;
+  border: 1px solid var(--line); background: var(--panel-2); color: var(--text); cursor: pointer;
+}
+#retina-full {
+  max-width: 92vw; max-height: 82vh; width: auto; height: auto;
+  border-radius: 6px; border: 1px solid var(--line); background: #05070b;
+  image-rendering: auto;
 }
 .sim-bars { display: flex; flex-direction: column; gap: 3px; }
 .sim-bar { display: grid; grid-template-columns: 62px 1fr 42px; gap: 6px; align-items: center; }

@@ -32,6 +32,7 @@ import fsutil  # noqa: E402
 import invention  # noqa: E402
 import organs  # noqa: E402
 import parent as parent_mod  # noqa: E402
+import retina as retina_mod  # noqa: E402
 import pathway  # noqa: E402
 import sensors  # noqa: E402
 import world_prose  # noqa: E402
@@ -39,6 +40,7 @@ import world_room  # noqa: E402
 import world_sim  # noqa: E402
 
 PARENT = parent_mod.Parent(pool=world_room.llm_pool())
+RETINA_CACHE = retina_mod.Cache()
 
 ROOT = Path(__file__).resolve().parent.parent
 WEB = ROOT / "web"
@@ -110,6 +112,8 @@ PREV4_X, PREV4_XY = 50_000_000_000, 5_000_000_000_000
 # RAM slider: a workspace floor, and a ceiling that is simply the host's RAM.
 RAM_FLOOR_MB = 120
 DEFAULT_RAM_MB = 120
+# How long a retina request keeps the engine writing frames to disk.
+RETINA_WATCH_S = 20.0
 # The optional adaptive ceiling. A seed whose owner grants one (max_ram_mb)
 # scales its own workspace between the floor and that ceiling as its working
 # memory fills and its nights deepen. Zero means: stay on the floor, which is
@@ -1300,8 +1304,20 @@ class Seed:
                     "social": sensors.telemetry(r.get("social", {}), audio,
                                                 r.get("vision", {}))}
 
+    def _watching_retina(self) -> bool:
+        """Is a dashboard drawing the retina right now?
+
+        Writing a 1024x768 retina is 786 KB of disk. It happens only while
+        somebody is actually looking, and stops a few seconds after they close
+        the tab."""
+        return (now() - float(getattr(self, "_retina_seen", 0.0))) < RETINA_WATCH_S
+
     def see(self, payload: dict) -> dict:
-        """One frame. The client reduces what it sees; nothing image-like lands."""
+        """One frame. Either a full-resolution luminance frame (`gray`, base64)
+        at the seed's own retina size, or the legacy coarse grid."""
+        gray = payload.get("gray")
+        if gray:
+            return self._see_retina(payload, gray)
         cells = payload.get("cell") or []
         edges = payload.get("edge") or []
         try:
@@ -1337,6 +1353,54 @@ class Seed:
                 cell_h=cell_h,
                 eye_w=eye_w,
                 eye_h=eye_h,
+            )  # type: ignore[union-attr]
+            vision = r.get("vision", {})
+            if vision.get("stranger") and not self._stranger_announced:
+                self._stranger_announced = True
+                BUS.emit(self.id, "visitor", {"stranger": True, "scene": vision.get("scene", "")})
+            elif not vision.get("stranger"):
+                self._stranger_announced = False
+            return {"ok": True, "vision": vision, "audio": r.get("audio", {}),
+                    "perception": r.get("perception", {}),
+                    "social": sensors.telemetry(r.get("social", {}), r.get("audio", {}),
+                                                vision)}
+
+    def _see_retina(self, payload: dict, gray: str) -> dict:
+        """A real camera frame, at the eye's own resolution.
+
+        The browser reduces the video to one luminance byte per pixel and
+        sends it base64-encoded; nothing image-like is decoded here and the
+        engine never sees a codec. The frame lands in the retina at the size
+        it was drawn, so a 1024x768 eye gets 1024x768 of real detail.
+        """
+        try:
+            raw = base64.b64decode(str(gray), validate=False)
+        except Exception:
+            raw = b""
+        try:
+            w = int(payload.get("w") or 0)
+            h = int(payload.get("h") or 0)
+        except (TypeError, ValueError):
+            w = h = 0
+        eye_w, eye_h = self.vision_acuity()
+        if w <= 0 or h <= 0:
+            w, h = eye_w, eye_h
+        if not raw or len(raw) < w * h or w > eye_w or h > eye_h:
+            return {"ok": False, "error": "frame does not fit the retina"}
+        source = "screen" if str(payload.get("source", "")) == "screen" else "camera"
+        frame_path = self.retina_path().with_name("frame.bin")
+        frame_path.write_bytes(raw[:w * h])
+        with self.lock:
+            self.start()
+            self.sync_proprio()
+            r = self.core.call(
+                cmd="retina_load", path=str(frame_path), w=w, h=h,
+                motion=float(payload.get("motion", 0) or 0),
+                presence=float(payload.get("presence", 0) or 0),
+                face=int(payload.get("face", 0) or 0),
+                trust=1 if payload.get("trust") else 0,
+                source=source,
+                dump=str(self.retina_path()) if self._watching_retina() else "",
             )  # type: ignore[union-attr]
             vision = r.get("vision", {})
             if vision.get("stranger") and not self._stranger_announced:
@@ -2631,9 +2695,39 @@ class Seed:
             mb = DEFAULT_RAM_MB
         return mb >= world_sim.VISION_WIDE_RAM_MB
 
+    def ram_mb(self) -> int:
+        try:
+            return int(self.meta.get("ram_mb", DEFAULT_RAM_MB) or DEFAULT_RAM_MB)
+        except (TypeError, ValueError):
+            return DEFAULT_RAM_MB
+
     def vision_acuity(self) -> tuple[int, int]:
-        """The eye this seed has grown into right now: a read-out of mass."""
-        return world_sim.acuity_for(int(self.meta.get("params", 0) or 0), self.vision_wide())
+        """The eye this seed has grown into right now: a read-out of mass,
+        capped only by the workspace ceiling. The engine computes the same
+        numbers from the same two inputs, so the two cannot disagree."""
+        return world_sim.acuity_for(int(self.meta.get("params", 0) or 0), self.ram_mb())
+
+    def retina_path(self) -> Path:
+        return self.dir / "retina.bin"
+
+    def retina_png(self) -> tuple[bytes, int, int] | None:
+        """The seed's own retina as a PNG, at its native size.
+
+        The engine writes it after every look (when a browser is watching);
+        asking here refreshes it on demand, so the picture is never a stale
+        frame from a room the seed has left."""
+        path = self.retina_path()
+        got = RETINA_CACHE.png(path)
+        if got:
+            return got
+        if self.core and self.core.alive():
+            try:
+                self.core.call(cmd="retina_dump", path=str(path))
+            except CoreError:
+                return None
+            RETINA_CACHE.forget(path)
+            return RETINA_CACHE.png(path)
+        return None
 
     def sim_step(self, st: dict | None = None, force: bool = False) -> dict:
         """One lived moment in the world, off the feeding path.
@@ -2651,17 +2745,17 @@ class Seed:
             return {}
         stage = int(self.meta.get("stage", 0))
         self.sim.stage = stage
-        self.sim.set_params(int(self.meta.get("params", 0)), wide=self.vision_wide())
-        frame = self.sim.vision()
+        self.sim.set_params(int(self.meta.get("params", 0)), ram_mb=self.ram_mb())
+        # The room as the eye needs it: numbers, not a picture. The engine
+        # rasterises its own retina at whatever size it has grown into, and
+        # writes it out only while a browser is watching.
+        scene = self.sim.scene()
         # A household face is a known face. Without this the seed reads the
         # people it lives beside as intruders and grows wary of its own room.
-        known = 1 if frame.get("known") else 0
-        self.core.call(cmd="vision", motion=frame["motion"], presence=frame["presence"],
-                       salience=frame["salience"], source="camera", trust=known,
-                       face=frame.get("face", 0),
-                       cell=frame["cell"], edge=frame["edge"],
-                       cell_w=frame.get("grid_w", 0), cell_h=frame.get("grid_h", 0),
-                       eye_w=frame.get("grid_w", 0), eye_h=frame.get("grid_h", 0))
+        self.core.call(cmd="scene", source="camera",
+                       trust=1 if scene.get("known") else 0,
+                       dump=str(self.retina_path()) if self._watching_retina() else "",
+                       **scene)
         # The room tone is a steady state, not news: re-hearing the same hum
         # every step would keep the liquid state stirred for no information.
         # The ear samples the room now and then and listens to a person when
@@ -3158,6 +3252,9 @@ class Seed:
         xy = max(y + 1, int(self.meta["xy_params"]))
         params = int(self.meta.get("params", 0))
         progress = max(0.0, min(1.0, (params - 0) / float(xy)))
+        _per = st.get("perception") or {}
+        ret_w = int(_per.get("retina_w") or 0) or self.vision_acuity()[0]
+        ret_h = int(_per.get("retina_h") or 0) or self.vision_acuity()[1]
         return {
             "id": self.id,
             "name": self.meta.get("name", "seed"),
@@ -3278,9 +3375,15 @@ class Seed:
                 "protest": bool(st.get("protest", 0)),
             },
             "perception": st.get("perception", {}),
-            "acuity": {"grid_w": self.vision_acuity()[0], "grid_h": self.vision_acuity()[1],
-                       "wide": self.vision_wide(),
-                       "cells": self.vision_acuity()[0] * self.vision_acuity()[1]},
+            # The eye, at its true size, and where the browser can fetch the
+            # pixels it is made of. `preview_*` is the radar only; the retina
+            # itself is never downsampled for the dashboard.
+            "acuity": {"grid_w": ret_w, "grid_h": ret_h, "wide": self.vision_wide(),
+                       "cells": ret_w * ret_h, "ram_mb": self.ram_mb(),
+                       "cap_w": world_sim.acuity_cap(self.ram_mb())},
+            "retina": {"w": ret_w, "h": ret_h, "url": f"/api/seeds/{self.id}/retina",
+                       "full": True, "preview_w": min(ret_w, world_sim.PREVIEW_MAX_W),
+                       "preview_h": min(ret_h, world_sim.PREVIEW_MAX_H)},
             "voice": self.voice_view(),
             "practice": self.meta.get("practice", {}),
             "sensors": self.sensor_view(),
@@ -3761,7 +3864,7 @@ class Handler(BaseHTTPRequestHandler):
                     "script-src 'unsafe-inline'; img-src data: blob:; font-src data:")
             self._send(200, path_file.read_bytes(), ctype, extra)
             return
-        m = re.fullmatch(r"/api/seeds/([0-9a-f]+)/(state|lexicon|events|export|creations)(?:/(.+))?", path)
+        m = re.fullmatch(r"/api/seeds/([0-9a-f]+)/(state|lexicon|events|export|creations|retina)(?:/(.+))?", path)
         if not m:
             self._json(404, {"error": "not found"})
             return
@@ -3769,6 +3872,19 @@ class Handler(BaseHTTPRequestHandler):
         seed = MANAGER.get(sid)
         if not seed:
             self._json(404, {"error": "no such seed"})
+            return
+        if action == "retina":
+            # The eye itself: the exact pixels the seed perceived, at their
+            # native size, as a PNG. Polled only while a browser is watching.
+            seed._retina_seen = now()
+            got = seed.retina_png()
+            if not got:
+                self._json(404, {"ok": False, "error": "no retina yet"})
+                return
+            blob, rw, rh = got
+            self._send(200, blob, "image/png",
+                       {"Cache-Control": "no-store", "X-Retina-W": str(rw),
+                        "X-Retina-H": str(rh)})
             return
         if action == "state":
             snap = seed.snapshot()

@@ -751,28 +751,11 @@
       }
     }
 
-    // The eye draws at whatever acuity the seed has grown into: 4x3 in the
-    // womb, 8x6 in childhood, 16x12 from the academy on. The grid comes from
-    // the server, never from a constant here.
-    const eyes = $("#sim-eyes");
-    const v = sim.vision || {};
-    const gw = Math.max(1, Number(v.pool_w || v.grid_w || (sim.acuity || {}).grid_w || 4));
-    const gh = Math.max(1, Number(v.pool_h || v.grid_h || (sim.acuity || {}).grid_h || 3));
-    const n = gw * gh;
-    if (eyes && (v.cell || []).length >= n) {
-      const label = $("#sim-eyes-label");
-      const eyeW = Number(v.grid_w || gw), eyeH = Number(v.grid_h || gh);
-      if (label) {
-        label.textContent = eyeW === gw && eyeH === gh
-          ? `eyes · ${gw}×${gh} luminance`
-          : `eyes · ${eyeW}×${eyeH} luminance (${gw}×${gh} shown)`;
-      }
-      drawRetina(eyes, v.cell, v.edge, gw, gh);
-      const cl = v.climate || sim.climate || {};
-      $("#sim-eyes-note").textContent =
-        `motion ${Math.round((v.motion || 0) * 100)}% · salience ${Math.round((v.salience || 0) * 100)}%`
-        + (cl.label ? ` · ${cl.label}` : "");
-    }
+    // The eye draws its own retina, at its own size. The dashboard used to
+    // show a 16x12 pool of a 256x192 eye, which threw away everything the
+    // seed had actually resolved; now the engine writes the pixels it
+    // perceived and the canvas draws them at native resolution.
+    refreshRetina(sim);
 
     const ears = $("#sim-ears");
     if (ears) {
@@ -1687,29 +1670,84 @@
     renderSenses();
   }
 
-  /* The retina, drawn at the eye's own resolution and scaled by the browser
-   * with nearest-neighbour filtering. No blurry upscaling, no smoothing: the
-   * user sees exactly the cells the seed sees, at 4x3 or at 256x192. */
-  function drawRetina(canvas, cell, edge, gw, gh) {
-    if (!canvas || !cell || !cell.length) return;
-    gw = Math.max(1, Number(gw) || 1);
-    gh = Math.max(1, Number(gh) || 1);
-    if (canvas.width !== gw) canvas.width = gw;
-    if (canvas.height !== gh) canvas.height = gh;
-    const g = canvas.getContext("2d");
-    const img = g.createImageData(gw, gh);
-    const d = img.data;
-    for (let i = 0; i < gw * gh && i < cell.length; i++) {
-      const lum = Math.max(0, Math.min(1, Number(cell[i]) || 0));
-      const e = Math.max(0, Math.min(1, Number((edge || [])[i]) || 0));
-      const base = 12 + lum * 240;
-      d[i * 4] = Math.min(255, Math.round(base + e * 26));
-      d[i * 4 + 1] = Math.min(255, Math.round(base * 0.97 + e * 16));
-      d[i * 4 + 2] = Math.min(255, Math.round(base * 0.86 + e * 54));
-      d[i * 4 + 3] = 255;
+  /* ---- the retina, at its own size -----------------------------------
+   * The engine writes what it saw; this fetches that PNG and draws it into a
+   * canvas whose backing store is the retina itself, so a 1024x768 eye is
+   * 1024x768 pixels on screen rather than sixteen blurred blocks. */
+  let retinaAt = 0;
+
+  function retinaShape(sim) {
+    const snap = S.snap || {};
+    const ret = snap.retina || (sim && sim.retina) || {};
+    const ac = (snap.acuity || (sim && sim.acuity) || {});
+    const w = Number(ret.w || ac.grid_w || 0);
+    const h = Number(ret.h || ac.grid_h || 0);
+    return { w, h, url: ret.url || (S.id ? `/api/seeds/${S.id}/retina` : "") };
+  }
+
+  function drawRetinaImage(canvas, w, h, url, force) {
+    if (!canvas || !url || !w || !h) return;
+    if (canvas.width !== w) canvas.width = w;
+    if (canvas.height !== h) canvas.height = h;
+    const stamp = Math.floor(Date.now() / 900);
+    if (!force && canvas.dataset.stamp === String(stamp)) return;
+    const img = new Image();
+    img.onload = () => {
+      const g = canvas.getContext("2d");
+      g.imageSmoothingEnabled = true;
+      g.imageSmoothingQuality = "high";
+      g.drawImage(img, 0, 0, w, h);
+      canvas.dataset.stamp = String(stamp);
+      canvas.dataset.live = "1";
+    };
+    img.onerror = () => { canvas.dataset.live = ""; };
+    img.src = `${url}?t=${Date.now()}`;
+  }
+
+  function refreshRetina(sim) {
+    const canvas = $("#sim-eyes");
+    if (!canvas) return;
+    const { w, h, url } = retinaShape(sim);
+    const label = $("#sim-eyes-label");
+    if (label) {
+      label.textContent = w && h ? `retina ${w}×${h} · full frame` : "retina · waiting for a look";
     }
-    g.imageSmoothingEnabled = false;
-    g.putImageData(img, 0, 0);
+    if (!w || !h) return;
+    const now = Date.now();
+    if (now - retinaAt > 900) {
+      retinaAt = now;
+      drawRetinaImage(canvas, w, h, url, true);
+    }
+    const note = $("#sim-eyes-note");
+    const v = (sim && sim.vision) || {};
+    const cl = v.climate || (sim && sim.climate) || {};
+    if (note) {
+      note.textContent =
+        `motion ${Math.round((v.motion || 0) * 100)}% · salience ${Math.round((v.salience || 0) * 100)}%`
+        + (cl.label ? ` · ${cl.label}` : "");
+    }
+    const full = $("#retina-full");
+    if (full && !$("#retina-modal").hidden) drawRetinaImage(full, w, h, url, true);
+  }
+
+  function openRetina() {
+    const modal = $("#retina-modal");
+    const canvas = $("#retina-full");
+    if (!modal || !canvas) return;
+    const { w, h, url } = retinaShape(S.snap && S.snap.world && S.snap.world.sim);
+    const label = $("#retina-modal-label");
+    if (label) {
+      label.textContent = w && h
+        ? `retina ${w}×${h} · the exact frame the seed perceived`
+        : "retina · no frame yet";
+    }
+    if (w && h) drawRetinaImage(canvas, w, h, url, true);
+    modal.hidden = false;
+  }
+
+  function closeRetina() {
+    const modal = $("#retina-modal");
+    if (modal) modal.hidden = true;
   }
 
   /* Frame deltas: 64x48 luminance, 8x8 blocks, one 48-bit face hash. */
@@ -1767,13 +1805,16 @@
         n++;
       }
     }
-    /* The retina the engine reads contours and depth from: one cell per
-     * region of the eye the seed has grown into, so a 15T seed samples
-     * 256x192 instead of a blurry 4x3. The browser does the reduction; no
-     * image ever leaves the page. */
+    /* The retina the engine reads: the video reduced to one luminance byte
+     * per cell of the eye the seed has grown into. A 1024x768 eye gets
+     * 1024x768 of real detail; the browser does the reduction and no image
+     * ever leaves the page. The upload is capped at 1024 wide so a phone's
+     * camera loop stays light - the engine accepts any frame up to its eye. */
     const ac = (S.snap && S.snap.acuity) || {};
-    const GW = Math.max(4, Math.min(256, Number(ac.grid_w) || 4));
-    const GH = Math.max(3, Math.min(192, Number(ac.grid_h) || 3));
+    const eyeW = Math.max(4, Number(ac.grid_w) || 4);
+    const eyeH = Math.max(3, Number(ac.grid_h) || 3);
+    const GW = Math.min(eyeW, 1024);
+    const GH = Math.max(3, Math.round(GW * eyeH / eyeW));
     if (!S.gridWork) {
       S.gridWork = document.createElement("canvas");
     }
@@ -1781,29 +1822,25 @@
     S.gridWork.height = GH;
     const gctx = S.gridWork.getContext("2d", { willReadFrequently: true });
     gctx.imageSmoothingEnabled = true;
+    gctx.imageSmoothingQuality = "high";
     gctx.drawImage(video, 0, 0, GW, GH);
     const gpx = gctx.getImageData(0, 0, GW, GH).data;
-    const cell = new Array(GW * GH);
-    for (let i = 0; i < cell.length; i++) {
-      cell[i] = (gpx[i * 4] * 0.299 + gpx[i * 4 + 1] * 0.587 + gpx[i * 4 + 2] * 0.114) / 255;
+    const gray = new Uint8Array(GW * GH);
+    for (let i = 0; i < gray.length; i++) {
+      gray[i] = Math.round(gpx[i * 4] * 0.299 + gpx[i * 4 + 1] * 0.587 + gpx[i * 4 + 2] * 0.114);
     }
-    /* Contour energy is the spatial gradient of the retina itself, the same
-     * measurement the room's own light field carries. */
-    const edge = new Array(GW * GH);
-    for (let gy = 0; gy < GH; gy++) {
-      for (let gx = 0; gx < GW; gx++) {
-        const i = gy * GW + gx;
-        const right = gx + 1 < GW ? cell[i + 1] : cell[i];
-        const down = gy + 1 < GH ? cell[i + GW] : cell[i];
-        edge[i] = Math.min(1, Math.abs(cell[i] - right) + Math.abs(cell[i] - down));
-      }
-    }
-    grid = { gw: GW, gh: GH };
-
-    S.prevLum = lum;
-    S.prevMean = mean;
     return { motion, presence: clamp((mean - 0.05) * 1.4, 0, 1), salience, dx, dy, face,
-             cell, edge, cell_w: GW, cell_h: GH, grid };
+             gray: b64Bytes(gray), w: GW, h: GH };
+  }
+
+  /* A Uint8Array as base64, in chunks small enough for fromCharCode. */
+  function b64Bytes(u8) {
+    let out = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < u8.length; i += chunk) {
+      out += String.fromCharCode.apply(null, u8.subarray(i, i + chunk));
+    }
+    return btoa(out);
   }
 
   /* The engine publishes the sampling rate it wants, so the organ sharpens by
@@ -1820,7 +1857,15 @@
     if (!stats) return;
     try {
       const preview = $("#cam-preview");
-      if (preview && stats.grid) drawRetina(preview, stats.cell, stats.edge, stats.grid.gw, stats.grid.gh);
+      if (preview && S.gridWork) {
+        const pw = Math.min(256, S.gridWork.width);
+        const ph = Math.max(3, Math.round(pw * S.gridWork.height / S.gridWork.width));
+        if (preview.width !== pw) preview.width = pw;
+        if (preview.height !== ph) preview.height = ph;
+        const pctx = preview.getContext("2d");
+        pctx.imageSmoothingEnabled = true;
+        pctx.drawImage(S.gridWork, 0, 0, pw, ph);
+      }
       const r = await post(`/api/seeds/${S.id}/vision`, { ...stats, source });
       if (r.vision) {
         const v = r.vision;
@@ -2770,6 +2815,26 @@
         await selectSeed(r.id, true);
       } catch (e) { toast("create failed: " + e.message); }
     };
+
+    // The eye opens the retina at full size; the modal is the same pixels,
+    // drawn as large as the screen allows.
+    const eye = $("#sim-eyes");
+    if (eye) {
+      eye.onclick = openRetina;
+      eye.style.cursor = "zoom-in";
+      eye.title = "open the full retina";
+    }
+    const eyeFull = $("#sim-eyes-full");
+    if (eyeFull) {
+      eyeFull.onclick = (e) => { e.preventDefault(); openRetina(); };
+    }
+    const eyeClose = $("#retina-modal-close");
+    if (eyeClose) eyeClose.onclick = closeRetina;
+    const modal = $("#retina-modal");
+    if (modal) {
+      modal.addEventListener("click", (e) => { if (e.target === modal) closeRetina(); });
+    }
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeRetina(); });
 
     $("#export-seed").onclick = exportSeed;
     $("#import-seed").onclick = () => $("#import-file").click();

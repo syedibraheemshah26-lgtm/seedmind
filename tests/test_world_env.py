@@ -489,24 +489,33 @@ def main() -> int:
 
         print("\n\033[1m8b. the eye sharpens with the seed, in every room\033[0m")
         eye = world_sim.World("acuity", clock=False)
-        check("a womb eye is 4x3", (eye.grid_w, eye.grid_h) == (4, 3),
+        check("a newborn eye is 4x3", (eye.grid_w, eye.grid_h) == (4, 3),
               f"{eye.grid_w}x{eye.grid_h}")
         f4 = eye.vision()
         check("a 4x3 frame carries twelve cells", len(f4["cell"]) == 12, str(len(f4["cell"])))
-        eye.set_params(60 * 10 ** 9)
-        check("childhood is 16x12", (eye.grid_w, eye.grid_h) == (16, 12),
+        # Acuity is continuous in mass, not a ladder of four fixed steps: the
+        # anchors are the ones the dashboard names.
+        anchors = [(10 ** 9, 120, (20, 15)), (50 * 10 ** 9, 120, (64, 48)),
+                   (2 * 10 ** 12, 512, (256, 192)), (25 * 10 ** 12, 2048, (512, 384)),
+                   (100 * 10 ** 12, 2048, (1024, 768)), (10 ** 15, 4096, (1600, 1200))]
+        for params, ram, want in anchors:
+            eye.set_params(params, ram_mb=ram)
+            got = (eye.grid_w, eye.grid_h)
+            check(f"{params:.0e} params on {ram} MB grows a {want[0]}x{want[1]} eye",
+                  got == want, f"{got[0]}x{got[1]}")
+        # A phone-sized workspace caps the same mass at 320 wide.
+        eye.set_params(10 ** 15, ram_mb=120)
+        check("the eco ceiling caps the widest eye", (eye.grid_w, eye.grid_h) == (320, 240),
               f"{eye.grid_w}x{eye.grid_h}")
-        f16 = eye.vision()
-        check("a 16x12 frame carries a hundred and ninety-two cells",
-              len(f16["cell"]) == 192, str(len(f16["cell"])))
+        eye.set_params(2 * 10 ** 12, ram_mb=512)
+        f256 = eye.vision()
+        check("a 256x192 frame carries its cells",
+              len(f256["cell"]) == 256 * 192, str(len(f256["cell"])))
         check("the frame names its own grid",
-              f16.get("grid_w") == 16 and f16.get("grid_h") == 12,
-              f"{f16.get('grid_w')}x{f16.get('grid_h')}")
-        check("a new eye is not a moved scene", f16["motion"] < 0.2, f"{f16['motion']:.2f}")
-        eye.set_params(2 * 10 ** 12)
+              f256.get("grid_w") == 256 and f256.get("grid_h") == 192,
+              f"{f256.get('grid_w')}x{f256.get('grid_h')}")
+        check("a new eye is not a moved scene", f256["motion"] < 0.2, f"{f256['motion']:.2f}")
         wide = (eye.grid_w, eye.grid_h)
-        check("the academy grows a wide eye", wide in ((128, 96), (256, 192)),
-              f"{wide[0]}x{wide[1]}")
         rooms_ok = []
         for loc in world_sim.LOCATIONS:
             eye.location = loc
@@ -522,6 +531,11 @@ def main() -> int:
         check("the eye never returns a darker frame than the room's own light",
               all(0.0 < l <= 1.0 for *_, l in rooms_ok),
               str([(r[0], r[5]) for r in rooms_ok]))
+        # The engine's retina is unbounded by anything but the workspace, and
+        # the preview it renders for the radar stays cheap.
+        check("the preview never exceeds the transport cap",
+              world_sim.PREVIEW_MAX_W == 256 and world_sim.PREVIEW_MAX_H == 192,
+              f"{world_sim.PREVIEW_MAX_W}x{world_sim.PREVIEW_MAX_H}")
 
         print("\n\033[1m8c. the day turns, the weather is gentle\033[0m")
         eye.location = "garden"

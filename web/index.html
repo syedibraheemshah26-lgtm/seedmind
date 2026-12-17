@@ -262,9 +262,10 @@
             </div>
             <div class="sim-senses">
               <div class="sim-sense">
-                <label id="sim-eyes-label">eyes · 4×3 luminance</label>
+                <label id="sim-eyes-label">retina · waiting for a look</label>
                 <canvas id="sim-eyes" width="192" height="144"></canvas>
                 <span class="muted small" id="sim-eyes-note">no frame yet</span>
+                <a href="#" id="sim-eyes-full" class="muted small">open the full retina ⤢</a>
               </div>
               <div class="sim-sense">
                 <label>ears · room tone and voices</label>
@@ -649,5 +650,14 @@
 </div>
 <div id="toast" class="toast"></div>
 <script src="app.js"></script>
+<div id="retina-modal" class="retina-modal" hidden>
+  <div class="retina-modal-inner">
+    <div class="retina-modal-bar">
+      <span id="retina-modal-label">retina</span>
+      <button id="retina-modal-close" type="button">close</button>
+    </div>
+    <canvas id="retina-full" width="1024" height="768"></canvas>
+  </div>
+</div>
 </body>
 </html>

@@ -618,24 +618,42 @@ region, and a **region grid** of mean luminance plus per-region edge motion.
 `still room` and so on, recognises the companion's face and mints a glyph per
 scene.
 
-**Acuity is a read-out of mass.** The eye holds a 16x12 field of 192 cells
-(`SM_SEEN_MAX`) and samples as much of it as the seed has grown into — no
-permission, no stage switch, just `sm_vision_acuity(params)`:
+**Acuity is continuous in mass.** There is no acuity ladder and no stage
+switch: `sm_vision_acuity(params, ram_mb)` interpolates in log2 mass between
+four anchors and is capped only by the workspace ceiling the owner granted.
 
-| mass | grid | what it resolves |
-|------|------|------------------|
-| `< 50B` (womb) | **4x3** (12) | coarse light, shadow and motion blocks |
-| `50B .. 1T` (childhood) | **8x6** (48) | silhouettes and movement tracking |
-| `>= 1T` (academy, adult) | **16x12** (192) | edges, contours and spatial detail |
+| mass | retina | what it resolves |
+|------|--------|------------------|
+| `1M` (a newborn) | **4x3** | coarse light, shadow and motion blocks |
+| `50B` (womb exit) | **64x48** | silhouettes and movement tracking |
+| `2T` (academy) | **256x192** | edges, contours and spatial detail |
+| `100T` and up | **1024x768 … 1600x1200** | a true photographic frame |
 
-A client that still draws a 4x3 grid keeps working: `sm_see()` reads the
+Every step in between is a real size (4, 8, 20, 64, 160, 512 …), always 4:3 and
+always a multiple of four wide, so the eye sharpens the way an eye does — a
+little at a time, with no tier to cross. A phone-sized budget (`ram_mb` 120)
+caps the same mass at 320x240; 2 GB reaches 512x384. The retina lives *outside*
+the arena (`sm_brain.retina`, a pointer into a block the engine grows on
+demand), so the arena stays a fixed 42 MB whatever the eye becomes, and a
+v21 brain lifts cleanly by extending the file.
+
+The retina itself is two float grids — luminance and contour energy — at the
+eye's own size. The JSON poll never carries it: it carries the *impression*
+(`grid_w`/`grid_h`, bounded at 256x192 and pooled to the radar's 16x12), while
+`GET /api/seeds/<id>/retina` serves the true-resolution frame as a grayscale
+PNG, cached by mtime and written by the engine only while a browser is
+actually looking. The dashboard draws that PNG into a canvas whose backing
+store is the retina itself, so a 1024x768 eye is 1024x768 pixels on screen.
+
+A client that still sends a coarse grid keeps working: `sm_see()` reads the
 layout from `cell_w`/`cell_h` when they are sent and from the cell count when
 they are not, then resamples bilinearly into the eye's own acuity — an exact
-pass-through when the two agree, a clean upsample when they do not. The scene
-is the same scene at every acuity: `depth` is measured on the *source* grid, so
-a room does not become flatter as the eye sharpens, while `contours` is
-measured on the eye's own grid, so it genuinely rises (12 cells find ~16
-contours where 192 find ~150).
+pass-through when the two agree, a clean upsample when they do not. A client
+that sends a real frame posts `gray` (base64 luminance at the retina size) and
+the engine loads it byte for byte. The scene is the same scene at every
+acuity: `depth` is measured on the *source* grid, so a room does not become
+flatter as the eye sharpens, while `contours` is measured on the eye's own
+grid, so it genuinely rises.
 
 The same grid gives it *space*: region spread and contour transitions produce
 `detail`, `contours`, `depth` and the sampling rate it asks the browser for.
@@ -649,11 +667,11 @@ grid in.
 
 **Visual self-practice** — the eye also trains itself. From cortex awakening
 (50B) upward, `sm_vision_practice()` draws one of twelve shapes into its own
-region grid *at its own acuity*, looks at it, and coins a Mentalese glyph the first time it meets
-it, so the seed has an internal visual vocabulary before it ever opens a
-camera. Each cycle costs microseconds (`practice_ms` is reported), it pauses
-while a real stream is feeding the organ, and it never touches the companion
-face anchor.
+impression grid *at its own acuity*, looks at it, and coins a Mentalese glyph the
+first time it meets it, so the seed has an internal visual vocabulary before it
+ever opens a camera. Each cycle costs well under a millisecond (`practice_ms` is
+reported), it pauses while a real stream is feeding the organ, and it never
+touches the companion face anchor.
 
 **Voice** — there is no text-to-speech stage and no audio model on disk. A reply
 is compiled into Mentalese glyphs, each glyph's **English gloss is mapped to
@@ -997,9 +1015,10 @@ open to the sky. Nothing is drawn from a random seed, so the same hour replays
 identically.
 
 The eye in the room is the seed's own. `World.set_params(params)` calls
-`acuity_for(params)` — the same three tiers as `sm_vision_acuity` in C — so a
-womb seed receives a 4x3 frame, a child 8x6, and an adult all 192 cells of a
-16x12 room, in all six locations. The frame names its own `grid_w`/`grid_h`, and
+`acuity_for(params, ram_mb)` — the same continuous function as
+`sm_vision_acuity` in C — so a newborn receives a 4x3 frame and a grown seed
+every cell of a 256x192 room, in all six locations. The frame names its own
+`grid_w`/`grid_h`, and
 the dashboard draws exactly that grid, so what the panel shows is what the
 engine saw.
 
@@ -1248,7 +1267,8 @@ Three views, all fed by one SSE stream:
 | POST | `/api/seeds/<id>/pace` | `{pace}` 0.25 … 5 growth speed |
 | POST | `/api/seeds/<id>/organs/trust` | `{sandbox, workspace, external}` trust scopes |
 | POST | `/api/seeds/<id>/audio` | `{pcm, rate}` raw PCM → Mentalese hearing |
-| POST | `/api/seeds/<id>/vision` | `{motion, presence, salience, dx, dy, face, cell?, edge?, cell_w?, cell_h?, source?}` frame deltas + region grid (4x3, 8x6 or 16x12; coarser grids are upsampled) |
+| POST | `/api/seeds/<id>/vision` | `{motion, presence, salience, dx, dy, face, gray?, w?, h?, cell?, edge?, cell_w?, cell_h?, source?}` frame deltas + either a real luminance frame (`gray`, base64) or a coarse region grid (upsampled into the retina) |
+| GET | `/api/seeds/<id>/retina` | the seed's retina as a grayscale PNG at its native size (`X-Retina-W`/`X-Retina-H`), no-store |
 | POST | `/api/seeds/<id>/vision_practice` | `{cycles}` → let the visual cortex imagine `n` shapes now |
 | POST | `/api/seeds/<id>/voice` | `{text}` → whole utterance `pcm` (drained from the tract) |
 | POST | `/api/seeds/<id>/speech` | `{text}` → `plan` words, `ipa` phonemes, `artic`, `frame_ms: 40` |
