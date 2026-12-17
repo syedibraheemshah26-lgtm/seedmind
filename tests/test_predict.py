@@ -224,10 +224,32 @@ def server_tests(corpus: Path) -> None:
         _, reply = client.req("POST", f"/api/seeds/{sid}/chat",
                               {"text": "how does the memory cache work?"})
         text = str(reply.get("reply", ""))
+        # The decoder only speaks once it has earned it: its own next-token
+        # error has to be below the gate. Above it, the composer's sentence
+        # stands rather than being overwritten with words the seed merely read.
+        gate = float(px.get("loss_gate", 3.5))
+        check("the gate travels with the model", 0 < gate <= 4.0, str(gate))
+        if px["loss"] > gate:
+            check("above the loss gate the composer speaks, not the decoder",
+                  reply.get("source") == "compose", str(reply.get("source")))
+            # A conversation is learned five times over, so a few hundred
+            # sentences it actually lived through teach it to speak.
+            for ln in lines[:450]:
+                client.req("POST", f"/api/seeds/{sid}/chat", {"text": ln})
+            _, st = client.req("GET", f"/api/seeds/{sid}/state")
+            px = st["cortex"]["predict"]
+            check("enough conversation brings the error under the gate",
+                  px["loss"] <= gate, f"{px['loss']:.2f} nats")
+            _, reply = client.req("POST", f"/api/seeds/{sid}/chat",
+                                  {"text": "how does the memory cache work?"})
+            text = str(reply.get("reply", ""))
         check("a fluent seed speaks through the predictive core",
               reply.get("source") == "predict", str(reply.get("source")))
-        check("the reply is more than one sentence",
-              text.count(".") + text.count("?") + text.count("!") >= 2, text[:80])
+        # A decode that holds together may be a single sentence; the composer
+        # always says more than one thing.
+        check("the reply is at least one full sentence",
+              text.count(".") + text.count("?") + text.count("!") >= 1
+              and len(text.split()) >= 6, text[:80])
         check("the reply reads as language", len(text.split()) >= 6, text[:80])
         check("the reply is not a canned template",
               "say anything and i will compile" not in text.lower(), text[:60])

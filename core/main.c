@@ -711,15 +711,24 @@ static void cmd_status(sm_buf *sb, sm_brain *b) {
 }
 
 static void cmd_perceive(sm_buf *sb, sm_brain *b, const char *text, int with_reply,
-                         const char *domain) {
+                         const char *domain, int weight) {
     sm_result r;
-    sm_perceive_as(b, text, domain, &r);
+    sm_perceive_as(b, text, domain, weight, &r);
     sm_buf_puts(sb, "{\"ok\":true,");
     put_result_fields(sb, &r);
     if (with_reply) {
         sm_buf_puts(sb, ",\"reply\":");
         json_escape(sb, r.reply);
-        sm_buf_printf(sb, ",\"source\":\"%s\"", r.reply_src[0] ? r.reply_src : "compose");
+        sm_buf_printf(sb, ",\"source\":\"%s\",\"held\":%s",
+                      r.reply_src[0] ? r.reply_src : "compose",
+                      sm_last_reply_held() ? "true" : "false");
+    }
+    /* The passage just changed the cortex, so the dashboard is handed the
+     * state it produced rather than the one from the last status call. */
+    if (b->cortex) {
+        char cstats[16384];
+        sm_cortex_stats((sm_cortex *)b->cortex, b, cstats, sizeof(cstats));
+        sm_buf_printf(sb, ",\"cortex\":%s", cstats);
     }
     sm_buf_puts(sb, ",\"lex_count\":");
     sm_buf_printf(sb, "%u,\"coined_count\":%u,\"rule_count\":%u,\"stage_name\":\"%s\"}",
@@ -1774,11 +1783,18 @@ static int serve(sm_brain *b) {
             cmd_status(&sb, b);
         } else if (!strcmp(cmd, "perceive") || !strcmp(cmd, "nurture")) {
             /* `domain` names the trunk the passage is filed under. A tutor
-             * exchange arrives as a dialogue whatever its words look like. */
+             * exchange arrives as a dialogue whatever its words look like.
+             * `weight` is how much more it counts than an ordinary read. */
             char domain[32];
+            double wv = 1.0;
+            int weight;
+            json_get_num(line, "weight", &wv);
+            weight = (int)wv;
             if (!json_get_str(line, "text", text, sizeof(text))) text[0] = '\0';
             if (!json_get_str(line, "domain", domain, sizeof(domain))) domain[0] = '\0';
-            cmd_perceive(&sb, b, text, cmd[0] == 'p', domain);
+            if (weight < 1) weight = 1;
+            if (weight > 8) weight = 8;
+            cmd_perceive(&sb, b, text, cmd[0] == 'p', domain, weight);
         } else if (!strcmp(cmd, "contemplate")) {
             cmd_contemplate(&sb, b);
         } else if (!strcmp(cmd, "mature")) {

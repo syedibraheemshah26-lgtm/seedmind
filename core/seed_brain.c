@@ -7,6 +7,7 @@
 
 #include "seed_core.h"
 #include "seed_cortex.h"
+#include "seed_predict.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -4145,8 +4146,69 @@ static void sm_speak_surface(sm_brain *b, char *s) {
  * read enough to be worth listening to; the composer is the fallback, never a
  * cage. Returns 1 when it produced a reply of its own. */
 static int sm_reply_source = 0; /* 1 when the last reply came from the core */
+static int sm_reply_held = 0;   /* 1 when a decoded reply was judged not worth saying */
 
 int sm_last_reply_source(void) { return sm_reply_source; }
+int sm_last_reply_held(void) { return sm_reply_held; }
+
+/* A decoded sentence is worth speaking when it reads as a sentence: enough
+ * words to carry a subject and a predicate, at least one word the user did
+ * not just supply, and never the user's own greeting handed back with a
+ * question mark. `min_words` is 3 for an answer and 2 for a follow-up
+ * question. */
+static int sm_reply_holds(const char *reply, const char *said, int min_words) {
+    char w[48][32], s2[64][32];
+    int n = sm_tokenize(reply ? reply : "", w, 48);
+    int ns = sm_tokenize(said ? said : "", s2, 64);
+    int i, j, content = 0, fresh = 0, verbs = 0;
+    if (n < min_words) return 0;
+    for (i = 0; i < n; i++) {
+        int echoed = 0;
+        if (sm_stopword(w[i])) continue;
+        content++;
+        for (j = 0; j < ns; j++)
+            if (!strcmp(w[i], s2[j])) {
+                echoed = 1;
+                break;
+            }
+        if (!echoed) fresh++;
+        /* A copula or a common verb is what makes the rest of the words a
+         * statement rather than a list. */
+        if (!strcmp(w[i], "is") || !strcmp(w[i], "are") || !strcmp(w[i], "was") ||
+            !strcmp(w[i], "has") || !strcmp(w[i], "have") || !strcmp(w[i], "can") ||
+            !strcmp(w[i], "does") || !strcmp(w[i], "means") || !strcmp(w[i], "works") ||
+            !strcmp(w[i], "keeps") || !strcmp(w[i], "stores") || !strcmp(w[i], "maps") ||
+            !strcmp(w[i], "grows") || !strcmp(w[i], "learns") || !strcmp(w[i], "reads") ||
+            !strcmp(w[i], "needs") || !strcmp(w[i], "makes") || !strcmp(w[i], "takes") ||
+            !strcmp(w[i], "gives") || !strcmp(w[i], "shows") || !strcmp(w[i], "holds") ||
+            !strcmp(w[i], "moves") || !strcmp(w[i], "turns") || !strcmp(w[i], "adds") ||
+            !strcmp(w[i], "solves") || !strcmp(w[i], "writes") || !strcmp(w[i], "finds"))
+            verbs++;
+    }
+    /* The same words back, with a question mark, is not a thought, and a
+     * list of content words with no verb is not a sentence. */
+    if (content < 2 || fresh < 1) return 0;
+    if (verbs == 0 && content < 3) return 0;
+    return 1;
+}
+
+/* A closing question is judged by a looser rule than a statement: it needs a
+ * question mark (already forced on), a word that carries meaning, and it must
+ * not be the prompt handed back. "Why cache?" is a real thing for a young
+ * mind to ask; requiring a verb would throw it away. */
+static int sm_reply_asks(const char *second, const char *said) {
+    char w[48][32];
+    int n, i, content = 0;
+    if (!second || !*second) return 0;
+    if (second[strlen(second) - 1] != '?') return 0;
+    n = sm_tokenize(second, w, 48);
+    if (n < 2 || n > 24) return 0;
+    for (i = 0; i < n; i++)
+        if (!sm_stopword(w[i])) content++;
+    if (content < 1) return 0;
+    /* The prompt handed back with a question mark is not a question. */
+    return !(said && *said && sm_echoes(second, said));
+}
 
 /* What the seed has actually retrieved about the thought it is answering:
  * the concepts in focus, the strongest causal rule among them, and the value
@@ -4206,6 +4268,12 @@ static int sm_predictive_reply(sm_brain *b, const char *said, int age, char *out
     const char *p;
     if (!cx || !sm_cortex_predict_ready(cx)) return 0;
     if (age < SM_AGE_CHILD) return 0;
+    /* The composer already says something coherent. Until the decoder's own
+     * error is low, a decode of encyclopedic prose is not an improvement on
+     * it, and preferring it would replace a reply with noise. */
+    /* Below this error the decoder's sentences hold together; above it they
+     * are a bag of the words it read last ("Differential hey?"). */
+    if (sm_cortex_predict_loss(cx) > (double)SM_PX_LOSS_GATE) return 0;
     if (said && *said) {
         conf = sm_cortex_predict_confidence(cx, said);
         if (conf < 0.20f) return 0;
@@ -4219,7 +4287,20 @@ static int sm_predictive_reply(sm_brain *b, const char *said, int age, char *out
                                        1, 0.80f);
     }
     if (!n1) return 0;
+    if (!sm_reply_holds(first, said, 3)) return 0;
     for (p = said ? said : ""; *p; p++) h = h * 31u + (unsigned char)*p;
+    /* A reply is capped at two sentences, so a first sentence that already
+     * said two things leaves no room for the question. */
+    {
+        int marks = 0;
+        for (p = first; *p; p++)
+            if (*p == '.' || *p == '?' || *p == '!') marks++;
+        if (marks >= 2) {
+            if (age >= SM_AGE_FLUENT) return 0;
+            snprintf(out, cap, "%s", first);
+            return out[0] ? 1 : 0;
+        }
+    }
     if (age >= SM_AGE_CHILD) {
         /* A child says more than one thing: the second sentence continues the
          * first. From fluent on it is the model's own question - seeded with
@@ -4240,14 +4321,24 @@ static int sm_predictive_reply(sm_brain *b, const char *said, int age, char *out
                     second[k] = '\0';
                 }
             }
-            /* A second sentence that says the first one again is not a
-             * second thought: draw another. */
-            if (sm_reply_overlap(first, second) <= 0.5f) break;
+            /* A second sentence that says the first one again, or that is
+             * not a sentence at all, is not a second thought: draw another.
+             * From fluent on the second sentence is the question the reply
+             * closes with, so it is judged as a question. */
+            if (age >= SM_AGE_FLUENT) {
+                if (sm_reply_asks(second, said) &&
+                    sm_reply_overlap(first, second) <= 0.5f) break;
+            } else if (sm_reply_holds(second, said, 2) &&
+                       sm_reply_overlap(first, second) <= 0.5f) break;
             second[0] = '\0';
             n2 = 0;
         }
     }
     if (n2 && sm_reply_overlap(first, second) > 0.5f) n2 = 0;
+    /* An adult's reply closes with a question. A decode that cannot get
+     * there is not a reply the decoder is ready to give, so the composer
+     * speaks instead rather than the shape being broken. */
+    if (age >= SM_AGE_FLUENT && !n2) return 0;
     if (n2)
         snprintf(out, cap, "%s %s", first, second);
     else
@@ -4260,6 +4351,7 @@ static void sm_reply(sm_brain *b, const int *ids, int n, int accepted, float fe,
     char tmp[SM_REPLY_CAP];
     int salt, direct = sm_direct_question(said);
     tmp[0] = '\0';
+    sm_reply_held = 0;
     if (sm_predictive_reply(b, said, sm_speech_age(b), tmp, sizeof(tmp))) {
         sm_utf8_trim(tmp);
         sm_dedupe_words(tmp);
@@ -4272,6 +4364,7 @@ static void sm_reply(sm_brain *b, const int *ids, int n, int accepted, float fe,
             return;
         }
         tmp[0] = '\0';
+        sm_reply_held = 1;
     }
     sm_reply_source = 0;
     for (salt = 0; salt < 10; salt++) {
@@ -4304,10 +4397,11 @@ static void sm_reply(sm_brain *b, const int *ids, int n, int accepted, float fe,
 
 /* ------------------------------------------------------------- perceive */
 int sm_perceive(sm_brain *b, const char *text, sm_result *out) {
-    return sm_perceive_as(b, text, NULL, out);
+    return sm_perceive_as(b, text, NULL, 1, out);
 }
 
-int sm_perceive_as(sm_brain *b, const char *text, const char *domain, sm_result *out) {
+int sm_perceive_as(sm_brain *b, const char *text, const char *domain, int weight,
+                   sm_result *out) {
     int ids[SM_MAX_TRACE_IDS];
     int neg[SM_MAX_TRACE_IDS] = {0};
     char words[128][32];
@@ -4360,7 +4454,7 @@ int sm_perceive_as(sm_brain *b, const char *text, const char *domain, sm_result 
     }
     sm_episode_record(b, ids, n, fe, harmony);
     if (accepted && b->cortex)
-        sm_cortex_learn_as((sm_cortex *)b->cortex, text, ids, n, domain);
+        sm_cortex_learn_as((sm_cortex *)b->cortex, text, ids, n, domain, weight);
 
     b->meta.free_energy = 0.72f * b->meta.free_energy + 0.28f * fe;
     b->meta.curiosity += 0.05f * ((float)novel / (float)n) - 0.0015f;

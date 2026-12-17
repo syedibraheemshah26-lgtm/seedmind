@@ -502,6 +502,7 @@
     if (streamNote) {
       streamNote.textContent =
         `${fmt(st.docs_in || 0)} documents in · ${fmt(st.docs_deduped || 0)} repeats dropped` +
+        ` · ${fmt(st.urls_seen || 0)} pages read once` +
         ` · ${fmt(st.tokens_in || 0)} tokens (${Number(st.tokens_per_sec || 0).toFixed(1)}/s)` +
         ` · fed ${fmt(st.fed_total || 0)} · declined ${fmt(st.declined_total || 0)}`;
     }

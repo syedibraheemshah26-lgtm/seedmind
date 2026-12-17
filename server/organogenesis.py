@@ -84,8 +84,12 @@ SOLVER = '''
 """Organ: a small arithmetic and linear solver.
 
 Written by the seed during a night, because numbers kept turning up in what it
-read and it had nothing to work them with.
+read and it had nothing to work them with. It reads three shapes: a bare
+arithmetic expression ("2 * (3 + 4)"), a linear expression ("3x + 6"), and a
+linear equation ("3x + 6 = 0").
 """
+
+import ast
 
 
 def gcd(a, b):
@@ -102,18 +106,36 @@ def lcm(a, b):
     return a // gcd(a, b) * b
 
 
+def _coefficient(head):
+    head = head.replace("*", "")
+    if head in ("", "+"):
+        return 1.0
+    if head == "-":
+        return -1.0
+    return float(head)
+
+
 def parse_linear(expr):
-    """'3x + 6' -> (3, 6); a bare number is a constant term."""
-    s = str(expr).replace(" ", "").replace("-", "+-")
+    """'3x + 6 = 0' -> (3.0, 6.0), the a and b of a*x + b = 0.
+
+    A bare expression is read as equal to zero, and the right-hand side is
+    moved across the '=' with its sign flipped, so an equation the seed meets
+    in a passage is solved the same way as one it writes itself.
+    """
+    s = str(expr).replace(" ", "").replace("**", "")
+    if s.count("=") > 1:
+        raise ValueError("more than one =")
+    left, right = s.split("=", 1) if "=" in s else (s, "0")
     a = b = 0.0
-    for term in s.split("+"):
-        if not term:
-            continue
-        if "x" in term:
-            head = term.replace("x", "")
-            a += -1.0 if head == "-" else (float(head) if head else 1.0)
-        else:
-            b += float(term)
+    for side, sign in ((left, 1.0), (right, -1.0)):
+        side = side.replace("-", "+-")
+        for term in side.split("+"):
+            if not term:
+                continue
+            if "x" in term:
+                a += sign * _coefficient(term.replace("x", ""))
+            else:
+                b += sign * float(term)
     return a, b
 
 
@@ -123,17 +145,64 @@ def solve_linear(a, b):
     return -b / a
 
 
+def _walk(node):
+    """Evaluate an arithmetic tree without eval: numbers, + - * / // % **."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        return float(node.value)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        value = _walk(node.operand)
+        return -value if isinstance(node.op, ast.USub) else value
+    if isinstance(node, ast.BinOp):
+        left, right = _walk(node.left), _walk(node.right)
+        if isinstance(node.op, ast.Add):
+            return left + right
+        if isinstance(node.op, ast.Sub):
+            return left - right
+        if isinstance(node.op, ast.Mult):
+            return left * right
+        if isinstance(node.op, ast.Div):
+            return left / right
+        if isinstance(node.op, ast.FloorDiv):
+            return left // right
+        if isinstance(node.op, ast.Mod):
+            return left % right
+        if isinstance(node.op, ast.Pow):
+            return left ** right
+    raise ValueError("not an arithmetic expression")
+
+
+def evaluate(expr):
+    """'2 * (3 + 4)' -> 14.0, using a tree walk rather than eval."""
+    src = str(expr).replace("^", "**").replace("x", "*").replace("\u00d7", "*")
+    src = src.replace("\u00f7", "/")
+    return _walk(ast.parse(src, mode="eval").body)
+
+
 def run(text):
-    a, b = parse_linear(text)
-    return {"a": a, "b": b, "x": solve_linear(a, b)}
+    s = str(text).strip()
+    try:
+        if "x" in s.lower():
+            a, b = parse_linear(s)
+            return {"a": a, "b": b, "x": solve_linear(a, b)}
+        return {"value": evaluate(s)}
+    except (ValueError, SyntaxError, ZeroDivisionError, OverflowError) as exc:
+        return {"error": str(exc)[:80]}
 
 
 def self_test():
     assert gcd(12, 18) == 6
     assert lcm(4, 6) == 12
     assert parse_linear("3x + 6") == (3.0, 6.0)
+    assert parse_linear("3x + 6 = 0") == (3.0, 6.0)
+    assert parse_linear("2x - 10 = 4") == (2.0, -14.0)
+    assert parse_linear("-x + 3 = 0") == (-1.0, 3.0)
     assert solve_linear(2, -8) == 4.0
+    assert solve_linear(0, 5) is None
     assert run("2x-10")["x"] == 5.0
+    assert run("3x + 6 = 0")["x"] == -2.0
+    assert run("2 * (3 + 4)")["value"] == 14.0
+    assert run("10 / 4")["value"] == 2.5
+    assert run("7 + 5")["value"] == 12.0
     return "OK"
 
 
@@ -339,6 +408,8 @@ prediction error stayed high and it wanted a second opinion about what
 comes next.
 """
 
+import math
+
 
 def train(pairs):
     table = {}
@@ -363,7 +434,7 @@ def entropy(table, ctx):
     out = 0.0
     for count in row.values():
         p = count / total
-        out -= p * (p and __import__("math").log(p))
+        out -= p * (math.log(p) if p else 0.0)
     return out
 
 

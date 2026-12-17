@@ -816,16 +816,20 @@ static int cx_node_insert(sm_cortex *cx, int cluster, uint32_t lex, uint64_t has
 }
 
 int sm_cortex_learn(sm_cortex *cx, const char *text, const int *ids, int n) {
-    return sm_cortex_learn_as(cx, text, ids, n, NULL);
+    return sm_cortex_learn_as(cx, text, ids, n, NULL, 1);
 }
 
 /* `domain` names the trunk the passage is filed under. It is used when the
  * caller knows the shape of the text better than the word list does: a tutor
  * exchange is a dialogue whether or not it happens to use dialogue words.
  * A trunk that does not exist yet is grown on demand, so the map keeps the
- * shape of what the seed actually lives through. */
+ * shape of what the seed actually lives through.
+ *
+ * `weight` is how much more this passage counts than an ordinary read. A
+ * conversation the seed took part in is worth several pages it merely
+ * skimmed, which is how a few greetings teach it to greet. */
 int sm_cortex_learn_as(sm_cortex *cx, const char *text, const int *ids, int n,
-                       const char *domain) {
+                       const char *domain, int weight) {
     char w[64];
     size_t k = 0;
     const char *p;
@@ -870,7 +874,7 @@ int sm_cortex_learn_as(sm_cortex *cx, const char *text, const int *ids, int n,
     /* The same passage trains the predictive core: the next-token error at
      * every word moves the vectors it came from, so language sharpens on
      * every sentence the organ files. */
-    if (cx->predict) sm_predict_learn(cx->predict, text);
+    if (cx->predict) sm_predict_learn_weighted(cx->predict, text, weight);
     cx->h->learned += learned;
     cx->h->tick++;
     if (learned) {

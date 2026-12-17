@@ -1134,7 +1134,8 @@ int sm_perceive(sm_brain *b, const char *text, sm_result *out);
 /* The same perception, filed under a named trunk instead of the one the
  * classifier would choose. A tutor exchange is a dialogue by construction,
  * so it is filed as one even though its words look like ordinary language. */
-int sm_perceive_as(sm_brain *b, const char *text, const char *domain, sm_result *out);
+int sm_perceive_as(sm_brain *b, const char *text, const char *domain, int weight,
+                   sm_result *out);
 /* Subconscious absorption: the same reading, at an energy too low to spike.
  * Grammar, lexicon and phrase statistics grow; no episode, no free-energy
  * surge, no reply. Used for the broad background of everyday language. */
@@ -1202,6 +1203,9 @@ int sm_speech_age(const sm_brain *b);
 /* 1 when the last reply was decoded by the predictive core rather than
  * composed from the lexicon. */
 int sm_last_reply_source(void);
+/* 1 when a decoded reply was produced and then judged not worth saying, so the
+ * composer spoke instead. */
+int sm_last_reply_held(void);
 const char *sm_speech_age_name(int age);
 
 /* ---- senses -------------------------------------------------------------- */
@@ -1300,7 +1304,7 @@ int sm_cortex_awake(const sm_cortex *cx);
 int sm_cortex_activate(sm_cortex *cx);
 int sm_cortex_learn(sm_cortex *cx, const char *text, const int *ids, int n);
 int sm_cortex_learn_as(sm_cortex *cx, const char *text, const int *ids, int n,
-                       const char *domain);
+                       const char *domain, int weight);
 int sm_cortex_sleep(sm_cortex *cx);
 int sm_cortex_set_max(sm_cortex *cx, uint64_t max_bytes);
 int sm_cortex_save(sm_cortex *cx);

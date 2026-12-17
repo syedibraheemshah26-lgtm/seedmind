@@ -25,6 +25,8 @@
 #define SM_PX_ORDER 4       /* n-gram orders remembered in the bucket table */
 #define SM_PX_VOCAB 16384   /* token slots (hashed, open addressing) */
 #define SM_PX_NEXT 8        /* continuations remembered per context bucket */
+#define SM_PX_WEIGHT_MAX 8  /* most a lived passage is counted over a read one */
+#define SM_PX_LOSS_GATE 3.5 /* nats below which the decoder is worth speaking through */
 #define SM_PX_MIN_BYTES (8ull << 20)
 #define SM_PX_MAX_BYTES (40ull << 20)
 
@@ -42,6 +44,12 @@ void sm_predict_detach(sm_predict *px);
 
 /* Train on one passage: context counts and the prediction gradient. */
 void sm_predict_learn(sm_predict *px, const char *text);
+
+/* The same, counted `weight` times (1..8). A conversation the seed actually
+ * had is weighted more than a passage it merely read, so a handful of
+ * greetings and answers can outweigh a shelf of encyclopedic prose. The loss
+ * still measures each token once. */
+void sm_predict_learn_weighted(sm_predict *px, const char *text, int weight);
 
 /* The running mean of the next-token loss (nats), and how many tokens that
  * mean covers. */

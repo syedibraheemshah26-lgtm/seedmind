@@ -17,6 +17,7 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 import time
 import urllib.parse
 import urllib.request
@@ -293,7 +294,32 @@ class Organs:
         return self.summary(params, x_params, z_params, upper)
 
     # -- invocation -------------------------------------------------------
+    @staticmethod
+    def _python() -> str:
+        """The interpreter this process is running under.
+
+        A hard-coded "python3" plus a fixed PATH cannot find the interpreter
+        on a Termux phone ($PREFIX/bin), a Homebrew mac (/opt/homebrew/bin) or
+        inside a virtualenv, so every organ failed its own test with "python3:
+        not found". Whatever runs the server is by definition able to run a
+        sandboxed script.
+        """
+        return sys.executable or shutil.which("python3") or "python3"
+
+    @staticmethod
+    def _sandbox_env() -> dict:
+        """A small, explicit environment: the host's PATH so the interpreter
+        is found, and nothing that would let the script inherit secrets."""
+        keep = ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "SYSTEMROOT")
+        env = {k: os.environ[k] for k in keep if k in os.environ}
+        env.setdefault("PATH", "/usr/bin:/bin:/usr/local/bin")
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        return env
+
     def _exec(self, argv: list[str], stdin_text: str = "") -> tuple[int, str]:
+        if argv and argv[0] == "python3":
+            argv = [self._python()] + argv[1:]
         try:
             proc = subprocess.run(
                 argv,
@@ -302,7 +328,7 @@ class Organs:
                 text=True,
                 timeout=TIMEOUT,
                 cwd=str(self.dir),
-                env={"PATH": "/usr/bin:/bin:/usr/local/bin", "PYTHONIOENCODING": "utf-8"},
+                env=self._sandbox_env(),
             )
             out = (proc.stdout or "") + (proc.stderr or "")
             return proc.returncode, out[:8000]
@@ -489,7 +515,12 @@ class Organs:
         rc, out = self._exec(["python3", "-I", str(path)])
         if rc != 0 or "OK" not in out:
             path.unlink(missing_ok=True)
-            return {"ok": False, "error": "organ failed its automated tests", "output": out[:2000]}
+            # The exit code and the last line of stderr are what makes a
+            # failure diagnosable; "failed its tests" on its own hides a
+            # missing interpreter behind a broken organ.
+            tail = (out or "").strip().splitlines()[-1:] or [""]
+            return {"ok": False, "error": "organ failed its automated tests",
+                    "rc": rc, "detail": tail[0][:200], "output": out[:2000]}
         entry = {
             "name": name,
             "kind": "forged",

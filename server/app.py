@@ -140,6 +140,9 @@ GRADUATE_TAPER_TICKS = 40
 DESK_AREAS = ("work", "play")
 CHOICE_LOG_CAP = 500  # rolling UI log, not a learning limit
 CORE_TIMEOUT = float(os.environ.get("SEEDMIND_CORE_TIMEOUT", "30"))
+# A lived exchange counts five times as much as a passage merely read, so a
+# handful of greetings and answers can outweigh a shelf of encyclopedic prose.
+DIALOGUE_WEIGHT = max(1, min(8, int(os.environ.get("SEEDMIND_DIALOGUE_WEIGHT", "5"))))
 # Cortex disk budget: 10 GB by default, custom above that, bounded only by the
 # free space of the drive the user picks.
 DEFAULT_CORTEX_MAX = int(os.environ.get("SEEDMIND_CORTEX_MAX", "10000000000"))
@@ -2091,7 +2094,11 @@ class Seed:
             self._apply_config()
             self.sync_proprio()
             self.sync_bond()
-            r = self.core.call(cmd="perceive", text=text)  # type: ignore[union-attr]
+            # A conversation is learned five times over: the dialogue trunk
+            # and the predictive core see the greeting, the question and the
+            # answer as lived language, not as one more page of prose.
+            r = self.core.call(cmd="perceive", text=text, domain="dialogue",  # type: ignore[union-attr]
+                               weight=DIALOGUE_WEIGHT)
             # The engine already speaks in words; this is the boundary that
             # makes sure no invented symbol ever opens a sentence.
             r["reply"] = spoken_reply(r.get("reply", ""))
@@ -2484,7 +2491,8 @@ class Seed:
         if len(text.strip()) < 24:
             return
         try:
-            r = self.core.call(cmd="nurture", text=text[:1600], domain="dialogue")  # type: ignore[union-attr]
+            r = self.core.call(cmd="nurture", text=text[:1600], domain="dialogue",  # type: ignore[union-attr]
+                               weight=DIALOGUE_WEIGHT)
             self.sync_from(r)
             self.meta["dialogue_turns"] = int(self.meta.get("dialogue_turns", 0) or 0) + 1
         except Exception as exc:  # a conversation that cannot be filed is still a conversation

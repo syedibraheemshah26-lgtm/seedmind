@@ -714,7 +714,7 @@ void sm_predict_detach(sm_predict *px) { free(px); }
  * as the width grows. */
 static uint32_t px_grad_stride(uint32_t dim) { return dim >= 128 ? 32u : 8u; }
 
-void sm_predict_learn(sm_predict *px, const char *text) {
+static void px_learn(sm_predict *px, const char *text, int weight) {
     px_tok toks[PX_TOKENS];
     int n, i;
     if (!px || !px->h || !text) return;
@@ -733,7 +733,10 @@ void sm_predict_learn(sm_predict *px, const char *text) {
             bk[nb] = px_bucket_find(px, keys[nb], 0);
             nb++;
         }
-        if (px->h->loss_n < 2000 || (px->h->loss_n & 3u) == 0) {
+        /* The sample decision rides on the token counter, not on the sample
+         * counter: the sample counter only advances inside this block, so
+         * gating on it froze the loss for good once it reached 2001. */
+        if (px->h->loss_n < 2000 || (px->h->tokens & 3u) == 0) {
             double p = px_unigram(px, toks[i].id), loss;
             for (k = 0; k < nb; k++) p = px_bucket_p(bk[k], toks[i].id, p);
             if (p < 1e-9) p = 1e-9;
@@ -745,7 +748,13 @@ void sm_predict_learn(sm_predict *px, const char *text) {
                     (1.0 - PX_LOSS_ALPHA * 4.0) * px->h->loss_sum + PX_LOSS_ALPHA * 4.0 * loss;
             px->h->loss_n++;
         }
-        for (k = 0; k < nb; k++) px_bucket_bump_at(px, keys[k], bk[k], toks[i].id);
+        /* A passage the seed lived through (a conversation) is counted more
+         * than once, so a handful of greetings can outweigh a shelf of
+         * encyclopedic prose. The loss still measures each token once. */
+        for (k = 0; k < nb; k++) {
+            int w;
+            for (w = 0; w < weight; w++) px_bucket_bump_at(px, keys[k], bk[k], toks[i].id);
+        }
         /* The counts move on every token; the projection is corrected on a
          * stride that grows with its own width, so a wide model on a big
          * machine costs no more per passage than a narrow one on a phone. */
@@ -753,6 +762,14 @@ void sm_predict_learn(sm_predict *px, const char *text) {
         px->h->tokens++;
         px->h->total_words++;
     }
+}
+
+void sm_predict_learn(sm_predict *px, const char *text) { px_learn(px, text, 1); }
+
+void sm_predict_learn_weighted(sm_predict *px, const char *text, int weight) {
+    if (weight < 1) weight = 1;
+    if (weight > SM_PX_WEIGHT_MAX) weight = SM_PX_WEIGHT_MAX;
+    px_learn(px, text, weight);
 }
 
 double sm_predict_loss(const sm_predict *px) {
@@ -1338,16 +1355,21 @@ void sm_predict_stats(const sm_predict *px, char *out, size_t cap) {
     if (!out || !cap) return;
     if (!px || !px->h) {
         snprintf(out, cap, "{\"on\":false,\"tokens\":0,\"vocab\":0,\"contexts\":0,"
-                           "\"loss\":0,\"ready\":false,\"bytes\":0}");
+                           "\"loss\":0,\"ready\":false,\"bytes\":0,\"loss_gate\":%.1f,"
+                           "\"speaks\":false}", SM_PX_LOSS_GATE);
         return;
     }
     snprintf(out, cap,
              "{\"on\":true,\"tokens\":%llu,\"passages\":%llu,\"updates\":%llu,\"vocab\":%u,"
-             "\"contexts\":%llu,\"loss\":%.3f,\"ready\":%s,\"bytes\":%zu,\"dim\":%u,"
-             "\"window\":%u,\"order\":%u,\"migrated\":%s}",
+             "\"contexts\":%llu,\"loss\":%.3f,\"loss_n\":%llu,\"ready\":%s,\"bytes\":%zu,"
+             "\"dim\":%u,"
+             "\"window\":%u,\"order\":%u,\"migrated\":%s,\"loss_gate\":%.1f,"
+             "\"speaks\":%s}",
              (unsigned long long)px->h->tokens, (unsigned long long)px->h->passages,
              (unsigned long long)px->h->updates, px->h->vocab_used,
              (unsigned long long)px->h->buckets_used, px->h->loss_sum,
-             sm_predict_ready(px) ? "true" : "false", px->len, px->h->dim, px->h->window,
-             px->h->order, px->h->migrated ? "true" : "false");
+             (unsigned long long)px->h->loss_n, sm_predict_ready(px) ? "true" : "false",
+             px->len, px->h->dim, px->h->window,
+             px->h->order, px->h->migrated ? "true" : "false", SM_PX_LOSS_GATE,
+             (sm_predict_ready(px) && px->h->loss_sum < SM_PX_LOSS_GATE) ? "true" : "false");
 }

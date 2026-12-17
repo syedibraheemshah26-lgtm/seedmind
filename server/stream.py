@@ -228,6 +228,41 @@ TOPIC_SEEDS = (
     "cell biology", "linguistics", "history of science", "cryptography", "graph theory",
 )
 
+# What the crawler reaches for once it has read its way through the seeds. The
+# mix is deliberate: general knowledge, coding, mathematics and the plain
+# question-and-answer prose a companion needs to hold a conversation.
+TOPIC_POOL = (
+    "how do plants make food", "why does the sky look blue", "what is a prime number",
+    "how does a computer store a file", "what is recursion", "how do vaccines work",
+    "what causes the seasons", "how do birds navigate", "what is an algorithm",
+    "how does the internet work", "what is a function in programming", "what is a variable",
+    "how do you solve a quadratic equation", "what is a fraction", "what is a percentage",
+    "how does memory work in the brain", "what is photosynthesis", "what is gravity",
+    "how do people learn to read", "what is a conversation", "how do you ask a good question",
+    "what is kindness", "how do teams cooperate", "what is a fair decision",
+    "how do you debug a program", "what is a loop in code", "what is a database table",
+    "what is a proof in mathematics", "how do you estimate a sum", "what is an average",
+    "what is electricity", "how does a battery work", "what is a chemical reaction",
+    "what is evolution", "how do maps work", "what is a poem", "how do you write clearly",
+    "what is a country", "how do laws get made", "what is a language",
+    "what is sorting in computing", "how do you find the greatest common divisor",
+    "what is a coordinate", "how do you read a graph", "what is probability",
+    "how does sound travel", "what is a cell", "how do you keep food safe",
+    "what is trust", "how do you apologise well",
+)
+TOPIC_FLOOR = 10       # topics kept on the queue so the crawler never runs dry
+
+# arXiv is a preprint archive for mathematics, physics and computing. Asking it
+# about kindness returns a paper about something else entirely, so the archive
+# is only consulted for topics that belong there.
+TECHNICAL_TOPICS = (
+    "algorithm", "linear", "probability", "compiler", "database", "machine",
+    "thermodynamics", "cryptography", "graph", "prime", "equation", "math",
+    "physics", "computing", "programming", "recursion", "sorting", "proof",
+    "fraction", "percentage", "coordinate", "average", "cell", "evolution",
+    "electricity", "gravity", "photosynthesis", "energy", "network", "memory",
+)
+
 
 def _now() -> float:
     return time.time()
@@ -247,21 +282,90 @@ def strip_html(raw: str) -> str:
 
 
 class Crawler:
-    """A polite crawler over an allowlist, with link discovery and backoff."""
+    """A polite crawler over an allowlist, with link discovery and backoff.
 
-    def __init__(self, fixtures: bool = False) -> None:
+    Every URL it fetches is remembered in `seen_urls.db`, a small sqlite file
+    beside the stream state, together with the title it found there. The
+    queue is a suggestion; the seen-set is the rule. A page that has been read
+    is never fetched again, however it was reached - from a queued link, from
+    an article's own links, or from a topic search that would otherwise ask
+    the same question every night.
+    """
+
+    def __init__(self, fixtures: bool = False, db_path=None) -> None:
         self.fixtures = fixtures or bool(os.environ.get("SEEDMIND_WEB_FIXTURES", ""))
         self.urls: collections.deque[str] = collections.deque()
         self.topics: collections.deque[str] = collections.deque()
-        self.visited: set[str] = set()
         self.backoff = 0.0
         self.failures = 0
         self.pages = 0
         self.bytes = 0
         self.last_error = ""
         self.last_fetch = 0.0
+        self.skipped = 0          # targets dropped because they were already read
         self._rotor = 0
         self._lock = threading.Lock()
+        self._db = None
+        self._db_path = Path(db_path) if db_path else None
+        self._seen: set[str] = set()
+        self._open_db()
+
+    # -- the seen-set ----------------------------------------------------
+    def _open_db(self) -> None:
+        if not self._db_path:
+            return
+        try:
+            self._db_path.parent.mkdir(parents=True, exist_ok=True)
+            import sqlite3  # noqa: PLC0415 - only needed once a crawler exists
+            self._db = sqlite3.connect(str(self._db_path), check_same_thread=False,
+                                       timeout=10.0)
+            self._db.execute("CREATE TABLE IF NOT EXISTS seen ("
+                             "url TEXT PRIMARY KEY, title TEXT, first REAL, last REAL, "
+                             "hits INTEGER DEFAULT 1)")
+            self._db.commit()
+            for (url,) in self._db.execute("SELECT url FROM seen"):
+                self._seen.add(url)
+        except Exception as exc:  # a disk that will not hold it must not stop the crawl
+            self.last_error = f"seen-set: {type(exc).__name__}: {exc}"[:160]
+            self._db = None
+
+    def seen_count(self) -> int:
+        return len(self._seen)
+
+    def _remember(self, url: str, title: str = "") -> None:
+        """Record a URL as read. Returns False when it was already there."""
+        url = str(url or "")
+        if not url:
+            return False
+        if url in self._seen:
+            if self._db:
+                try:
+                    with self._lock:
+                        self._db.execute("UPDATE seen SET last=?, hits=hits+1 WHERE url=?",
+                                         (_now(), url))
+                        self._db.commit()
+                except Exception:
+                    pass
+            return False
+        self._seen.add(url)
+        if self._db:
+            try:
+                with self._lock:
+                    self._db.execute(
+                        "INSERT OR REPLACE INTO seen(url,title,first,last,hits) "
+                        "VALUES(?,?,?,?,1)", (url, str(title or "")[:160], _now(), _now()))
+                    self._db.commit()
+            except Exception:
+                pass
+        return True
+
+    def close(self) -> None:
+        if self._db:
+            try:
+                self._db.close()
+            except Exception:
+                pass
+            self._db = None
 
     # -- queue -----------------------------------------------------------
     def add_url(self, url: str) -> bool:
@@ -273,7 +377,7 @@ class Crawler:
         if urllib.parse.urlsplit(url).netloc not in WEB_HOSTS:
             return False
         with self._lock:
-            if url in self.visited or url in self.urls:
+            if url in self._seen or url in self.urls:
                 return False
             self.urls.append(url)
         return True
@@ -294,36 +398,98 @@ class Crawler:
             self.topics = collections.deque(t for t in self.topics if t != topic)
             return len(self.topics) != before
 
+    def _top_up_topics(self) -> None:
+        """Keep the topic queue full from the diverse pool.
+
+        A crawler that only ever asks the same ten questions reads the same
+        ten pages forever. When the queue thins, topics are drawn from the
+        pool that have not been asked yet; once the pool is spent the seeds
+        come round again, and the seen-set is what stops a repeat from being
+        fetched a second time.
+        """
+        if len(self.topics) >= TOPIC_FLOOR:
+            return
+        for topic in TOPIC_POOL:
+            if len(self.topics) >= TOPIC_FLOOR:
+                return
+            if topic not in self.topics:
+                self.topics.append(topic)
+        for topic in TOPIC_SEEDS:
+            if len(self.topics) >= TOPIC_FLOOR:
+                return
+            if topic not in self.topics:
+                self.topics.append(topic)
+
     def next_target(self) -> str:
-        """A URL to fetch: a queued link first, else a search built from a topic."""
-        with self._lock:
-            while self.urls:
-                url = self.urls.popleft()
-                if url not in self.visited:
-                    return url
-            if not self.topics:
-                return ""
-            topic = self.topics[0]
-            self.topics.rotate(-1)
+        """A URL to fetch that has not been read before.
+
+        A queued link comes first; when the queue is empty a search is built
+        from the topic rotor. Each topic is asked with a different page offset
+        and a different host, and a search URL that has already been used is
+        skipped, so a long night keeps finding new articles instead of
+        re-reading the same three.
+        """
         if self.fixtures:
             for url in FIXTURE_PAGES:
-                if url not in self.visited:
+                if url not in self._seen:
                     return url
             return ""
-        kind = self._rotor % 3
-        self._rotor += 1
+        with self._lock:
+            for _ in range(256):
+                if self.urls:
+                    url = self.urls.popleft()
+                    if url in self._seen:
+                        self.skipped += 1
+                        continue
+                    return url
+                self._top_up_topics()
+                if not self.topics:
+                    return ""
+                topic = self.topics[0]
+                self.topics.rotate(-1)
+                url = self._search_url(topic, self._rotor)
+                self._rotor += 1
+                if url in self._seen:
+                    self.skipped += 1
+                    continue
+                return url
+        return ""
+
+    @staticmethod
+    def _query(topic: str) -> str:
+        """The subject of a topic, without the grammar around it.
+
+        A search engine matches nouns, not questions: "how do plants make
+        food" asks for "plants make food", and asking it in full is what
+        returned an article about the philosophy of religion.
+        """
+        drop = {"how", "why", "what", "which", "who", "when", "where", "does", "do",
+                "did", "is", "are", "was", "were", "can", "could", "would", "should",
+                "the", "a", "an", "you", "your", "it", "its", "in", "of", "to", "and",
+                "for", "with", "on", "at", "by", "from", "that", "this"}
+        kept = [w for w in re.split(r"\s+", str(topic).strip().lower())
+                if w and w not in drop]
+        return " ".join(kept) or str(topic)
+
+    def _search_url(self, topic: str, rotor: int) -> str:
+        """One search URL for a topic, varied so the same topic keeps paying."""
+        kind = rotor % 3
+        offset = (rotor // 3) % 12
+        q = urllib.parse.quote(self._query(topic))
+        if kind == 2 and not any(t in str(topic).lower() for t in TECHNICAL_TOPICS):
+            kind, offset = 0, (offset + 6) % 24
         if kind == 0:
             return ("https://en.wikipedia.org/w/api.php?action=query&format=json"
                     "&generator=search&gsrlimit=3&prop=extracts|info&inprop=url"
-                    "&explaintext=1&exlimit=3&redirects=1&gsrsearch="
-                    + urllib.parse.quote(topic))
+                    "&explaintext=1&exlimit=3&redirects=1&gsroffset="
+                    + str(offset) + "&gsrsearch=" + q)
         if kind == 1:
             return ("https://en.wikibooks.org/w/api.php?action=query&format=json"
                     "&generator=search&gsrlimit=2&prop=extracts|info&inprop=url"
-                    "&explaintext=1&exlimit=2&redirects=1&gsrsearch="
-                    + urllib.parse.quote(topic))
+                    "&explaintext=1&exlimit=2&redirects=1&gsroffset="
+                    + str(offset) + "&gsrsearch=" + q)
         return ("https://export.arxiv.org/api/query?search_query=all:"
-                + urllib.parse.quote(topic) + "&max_results=2")
+                + q + "&start=" + str(offset) + "&max_results=2")
 
     # -- fetching --------------------------------------------------------
     @staticmethod
@@ -348,9 +514,10 @@ class Crawler:
             return []
         with self._lock:
             for link in page.get("links") or []:
-                if link not in self.visited and link not in self.urls:
+                if link not in self._seen and link not in self.urls:
                     self.urls.append(link)
         self.pages += 1
+        self._remember(url, page["title"])
         return [{"title": page["title"], "url": url, "text": page["text"],
                  "source": "web"}]
 
@@ -366,8 +533,10 @@ class Crawler:
             link = str(page.get("fullurl") or
                        "https://en.wikipedia.org/wiki/" + urllib.parse.quote(title.replace(" ", "_")))
             out.append({"title": title, "url": link, "text": text, "source": "wikipedia"})
-            # Discovery: the article's own related pages keep the queue fed.
-            for back in re.findall(r"https://en\.wikipedia\.org/wiki/[A-Za-z0-9_()%.,-]+", text)[:2]:
+            self._remember(link, title)
+            # Discovery: the article's own links keep the queue fed, so the
+            # crawl walks the graph instead of re-asking the same question.
+            for back in re.findall(r"https://en\.wikipedia\.org/wiki/[A-Za-z0-9_()%.,-]+", text)[:6]:
                 self.add_url(back)
         return out
 
@@ -388,9 +557,6 @@ class Crawler:
         url = self.next_target()
         if not url:
             return []
-        with self._lock:
-            self.visited.add(url)
-            self.visited = set(list(self.visited)[-4000:])
         if self.fixtures:
             self.last_fetch = _now()
             return self._fixture_docs(url)
@@ -404,6 +570,10 @@ class Crawler:
         self.backoff = 0.0
         self.failures = 0
         self.last_fetch = _now()
+        # A target that answered is a target that has been read. A target that
+        # failed is not remembered, so a night with a broken network retries it
+        # instead of silently losing the page.
+        self._remember(url)
         try:
             if "api.php" in url:
                 docs = self._wiki_docs(url, raw)
@@ -418,8 +588,10 @@ class Crawler:
                 docs = ([{"title": _clean(title.group(1)) if title else url,
                           "url": url, "text": text, "source": "web"}]
                         if len(text) > 400 else [])
-                for link in re.findall(r'href="(/wiki/[A-Za-z0-9_()%.,-]+)"', raw)[:2]:
-                    self.add_url("https://" + urllib.parse.urlsplit(url).netloc + link)
+                self._remember(url, docs[0]["title"] if docs else "")
+                host = "https://" + urllib.parse.urlsplit(url).netloc
+                for link in re.findall(r'href="(/wiki/[A-Za-z0-9_()%.,-]+)"', raw)[:8]:
+                    self.add_url(host + link)
         except (ValueError, TypeError) as exc:
             self.last_error = f"parse: {type(exc).__name__}: {exc}"[:160]
             return []
@@ -438,7 +610,7 @@ class Stream:
         self.seen_path = self.dir / "seen.bin"
         self.library = library
         self.lock = threading.RLock()
-        self.crawler = Crawler()
+        self.crawler = Crawler(db_path=self.dir / "seen_urls.db")
         self.queues: dict[str, collections.deque] = {d: collections.deque() for d in DOMAINS}
         self.replay: collections.deque = collections.deque(maxlen=REPLAY_SIZE)
         self.paths: list[str] = []
@@ -751,6 +923,8 @@ class Stream:
                 "tokens_per_sec": tps,
                 "clauses_per_sec": cps,
                 "seen": len(self._seen),
+                "urls_seen": self.crawler.seen_count(),
+                "urls_skipped": self.crawler.skipped,
                 "backoff": round(self.crawler.backoff, 1),
                 "last_error": self.crawler.last_error,
                 "batches": self.batches,
