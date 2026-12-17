@@ -3145,9 +3145,19 @@ static const char *sm_mood_concept(int mood_id) {
 static int sm_marks_so_far(const sm_buf *sb) {
     size_t i;
     int n = 0;
+    /* A run of marks is one sentence: a reflective "..." is not three. */
     for (i = 0; i < sb->len; i++)
-        if (sb->buf[i] == '.' || sb->buf[i] == '!' || sb->buf[i] == '?') n++;
+        if ((sb->buf[i] == '.' || sb->buf[i] == '!' || sb->buf[i] == '?') &&
+            (i == 0 || (sb->buf[i - 1] != '.' && sb->buf[i - 1] != '!' &&
+                        sb->buf[i - 1] != '?')))
+            n++;
     return n;
+}
+
+/* Room for another sentence: a reply never runs past two. The adult spends
+ * its second sentence on the question it asks back. */
+static int sm_say_room(const sm_buf *sb, int limit) {
+    return sm_marks_so_far(sb) < limit;
 }
 
 /* Count the words in [seg, sb->len). */
@@ -3299,7 +3309,9 @@ static void sm_compose_yesno(sm_brain *b, const uint32_t *cand, int nc, float fe
     if (id > 0) sm_emit_word(b, (uint32_t)id, 0, sb);
     else sm_buf_puts(sb, word);
     sm_buf_puts(sb, ". ");
-    if (age >= SM_AGE_TODDLER) sm_say_state(b, sb);
+    /* A child reads its dials aloud; from fluent on, the verdict and the one
+     * clause about its subject are the whole answer. Two clauses, no more. */
+    if (age >= SM_AGE_TODDLER && age < SM_AGE_CHILD) sm_say_state(b, sb);
     /* A verdict is about something: the subject is walked, so the same yes
      * asked about the rain and about the dark does not come out identical. */
     if (age >= SM_AGE_CHILD && nc > 0) {
@@ -3312,8 +3324,92 @@ static void sm_compose_yesno(sm_brain *b, const uint32_t *cand, int nc, float fe
     }
 }
 
+/* The word a question is about: the candidate nearest the thought's anchor
+ * that can lead a clause. An answer to a concrete question opens on this, so
+ * asking about a wall gets an answer about a wall. */
+static uint32_t sm_subject_word(const sm_brain *b, const sm_point *topic, const uint32_t *cand,
+                                int nc) {
+    uint32_t best = 0;
+    float best_score = -1e9f;
+    int i;
+    for (i = 0; i < nc; i++) {
+        uint32_t id = cand[i];
+        float score;
+        if (!sm_word_ok(b, id) || b->lex[id].coined) continue;
+        if (strlen(b->lex[id].gloss) < 2 || sm_stopword(b->lex[id].gloss)) continue;
+        if (sm_lex_role(b, id) == SM_ROLE_HUB) continue;
+        /* Nearest the thought's anchor wins: the encoding lifts exactly the
+         * words it was asked with. A verb is what the answer says about the
+         * subject, not the subject itself. */
+        score = 2.0f * expf(-sm_dist(&b->lex[id].pos, topic)) + 0.3f * b->lex[id].energy;
+        if (sm_lex_role(b, id) == SM_ROLE_VERB) score -= 0.35f;
+        if (score > best_score) {
+            best_score = score;
+            best = id;
+        }
+    }
+    return best;
+}
+
+/* A direct question about something concrete: yes/no, what, which, how, when,
+ * where, who, why, or a verb-first question. These deserve an attempt at a
+ * grounded answer even when nothing in memory matches, so the seed reads its
+ * own room or its own rules instead of falling back to silence. */
+static int sm_direct_question(const char *text) {
+    static const char *const lead[] = {"what", "which", "how", "when", "where", "who", "why",
+                                       "is",   "are",   "was",  "were", "do",    "does", "did",
+                                       "can",  "could", "would", "will", "should", "have", "has"};
+    char words[128][32];
+    int nw, i, j;
+    if (!text) return 0;
+    nw = sm_tokenize(text, words, 128);
+    for (i = 0; i < nw && i < 2; i++)
+        for (j = 0; j < (int)(sizeof(lead) / sizeof(lead[0])); j++)
+            if (!strcmp(words[i], lead[j])) return 1;
+    return strchr(text, '?') != NULL;
+}
+
+/* One sentence, grounded in what the body measured or what the seed has
+ * learned to be true: the strongest rule it holds, else the room as its eyes
+ * and ears report it. Used when a concrete question leaves nothing to recall,
+ * so a question is answered rather than met with silence. */
+static void sm_grounded_answer(sm_brain *b, const uint32_t *cand, int nc, sm_buf *sb) {
+    uint32_t rc = 0, re = 0, rs = 0;
+    const char *pred = NULL;
+    int pid, subj = 0;
+    size_t seg = sb->len;
+
+    if (b->meta.rule_count && sm_best_rule(b, (const int *)cand, nc, &rc, &re, &rs) &&
+        sm_word_ok(b, rc)) {
+        sm_emit_word(b, rc, 1, sb);
+        sm_buf_putc(sb, ' ');
+        sm_emit_word(b, re, 1, sb);
+        sm_punct(b, sb, seg, 0);
+        return;
+    }
+    if (b->vision.stranger) pred = "strange";
+    else if (b->audio.energy < 0.22f) pred = "quiet";
+    else if (b->audio.energy > 0.72f) pred = "loud";
+    else if (b->seen.depth > 0.45f) pred = "deep";
+    else if (b->seen.novelty > 0.32f) pred = "new";
+    else pred = b->seen.detail > 0.50f ? "bright" : "dim";
+    if (nc > 0 && cand[0] > 0 && cand[0] < b->meta.lex_count && b->lex[cand[0]].gloss[0])
+        subj = (int)cand[0];
+    if (subj > 0) {
+        sm_buf_puts(sb, "The ");
+        sm_emit_word(b, (uint32_t)subj, 0, sb);
+    } else {
+        sm_buf_puts(sb, "It");
+    }
+    sm_buf_puts(sb, " is ");
+    pid = sm_gloss_id(b, pred);
+    if (pid > 0) sm_emit_word(b, (uint32_t)pid, 0, sb);
+    else sm_buf_puts(sb, pred);
+    sm_punct(b, sb, seg, 0);
+}
+
 static void sm_say_thought(sm_brain *b, const uint32_t *cand, int nc, int age, int intent,
-                           uint32_t salt, sm_buf *sb) {
+                           uint32_t salt, int direct, sm_buf *sb) {
     sm_point topic;
     float gate, coh_acc = 0.0f;
     int coh_n = 0;
@@ -3322,6 +3418,12 @@ static void sm_say_thought(sm_brain *b, const uint32_t *cand, int nc, int age, i
     uint32_t last = 0, s = 0, conn = 0;
     size_t seg;
     int maxw = adult ? 10 : 7;
+    /* A greeting is a hello plus one warm line, whatever the age. */
+    int body_room = intent == SM_INTENT_GREET ? 2 : (adult ? 1 : 2);
+    /* A reply is one thought said once: at most two sentences after whatever
+     * the caller already wrote, each anchored to the question's own subject.
+     * The adult spends its second sentence on the question it asks back. */
+    int marks0 = sm_marks_so_far(sb);
 
     sm_utter_reset(b);
     sm_recent_snapshot(b);
@@ -3329,19 +3431,24 @@ static void sm_say_thought(sm_brain *b, const uint32_t *cand, int nc, int age, i
     gate = sm_topic_gate(b, cand, nc, &topic);
 
     /* A greeting, in the seed's own word for it, when it has read one. */
-    if (intent == SM_INTENT_GREET) {
+    if (intent == SM_INTENT_GREET && sm_say_room(sb, 2)) {
         int hi = sm_gloss_id(b, "hello");
         if (!hi) hi = sm_gloss_id(b, "morning");
         if (hi > 0 && !sm_used_has(used, nused, (uint32_t)hi)) {
             seg = sb->len;
-            if (sm_say_clause(b, &topic, gate, (uint32_t)hi, 4, 0, sb, used, &nused, &last) > 0)
+            /* A hello is never one dry word: it is walked to at least two. */
+            sm_clause(b, cand, nc, (uint32_t)hi, 2, 5, 0, salt + 41u, sb, used, &nused);
+            if (sb->len > seg) {
+                last = (uint32_t)hi;
+                if (nused < 16) used[nused++] = (uint32_t)hi;
                 sm_clause_done(b, sb, seg, 1, 0);
+            }
         }
     }
 
     /* A question it carried across a night, or one the night answered: the
      * seed brings it up itself, in its own words, when you come back. */
-    if (intent == SM_INTENT_GREET && b->meta.params >= 1000000000000ull) {
+    if (intent == SM_INTENT_GREET && b->meta.params >= 1000000000000ull && sm_say_room(sb, 2)) {
         uint32_t q = 0;
         if (sm_intention_pick(b, &q)) {
             sm_point qp;
@@ -3367,7 +3474,7 @@ static void sm_say_thought(sm_brain *b, const uint32_t *cand, int nc, int age, i
     /* A feeling question is answered from the live dials: "Feel <state> ...",
      * where the descriptor is read off energy, free energy, harmony and
      * curiosity, and the rest of the clause is a walk the seed has read. */
-    if (intent == SM_INTENT_FEELING) {
+    if (intent == SM_INTENT_FEELING && sm_say_room(sb, 2)) {
         int sid = sm_gloss_id(b, sm_state_word(b));
         sm_say_state(b, sb);
         if (sid > 0 && nused < 16) used[nused++] = (uint32_t)sid;
@@ -3377,8 +3484,10 @@ static void sm_say_thought(sm_brain *b, const uint32_t *cand, int nc, int age, i
     /* Its own state, in the concept it has for that mood. A feeling question
      * gets it too: "feel good" is a dial reading, the mood concept is what
      * that reading means to the seed. */
-    if (intent == SM_INTENT_PERSONAL || intent == SM_INTENT_FEELING ||
-        (adult && sm_variant(b, salt + 53u, 2u) == 0)) {
+    if (sm_say_room(sb, 2) &&
+        (intent == SM_INTENT_FEELING || intent == SM_INTENT_GREET ||
+         (!direct && (intent == SM_INTENT_PERSONAL ||
+                      (adult && sm_variant(b, salt + 53u, 2u) == 0))))) {
         int mc = sm_gloss_id(b, sm_mood_concept((int)b->meta.mood_id));
         if (mc > 0 && !sm_used_has(used, nused, (uint32_t)mc) &&
             !sm_same_word(b, last, (uint32_t)mc)) {
@@ -3392,31 +3501,40 @@ static void sm_say_thought(sm_brain *b, const uint32_t *cand, int nc, int age, i
                 sm_emit_word(b, (uint32_t)mc, 0, sb);
                 sm_punct(b, sb, seg, 0);
             }
+        } else if (intent == SM_INTENT_GREET && sm_say_room(sb, 2)) {
+            /* No concept for this mood yet: the greeting still says how it is. */
+            sm_say_state(b, sb);
         }
     }
 
     /* The thought's subject, then what it does, in one clause. */
-    s = sm_open_clause(b, &topic, gate, SM_ROLE_ENTITY, cand, nc, used, nused, salt, last);
-    if (s) {
-        seg = sb->len;
-        if (sm_say_clause(b, &topic, gate, s, maxw, 0, sb, used, &nused, &last) > 0)
+    if (sm_say_room(sb, body_room)) {
+        s = sm_open_clause(b, &topic, gate, SM_ROLE_ENTITY, cand, nc, used, nused, salt, last);
+        if (direct && intent != SM_INTENT_FEELING) {
+            uint32_t subj = sm_subject_word(b, &topic, cand, nc);
+            if (subj && subj != s) s = subj;
+        }
+        if (s) {
+            seg = sb->len;
+            sm_say_clause(b, &topic, gate, s, maxw, 0, sb, used, &nused, &last);
             sm_clause_done(b, sb, seg, 3, 0);
+        }
     }
 
     /* The causal rule the seed holds, opened by a connector it has read at the
      * head of a clause, so the second sentence reasons instead of listing. */
-    if (b->meta.rule_count) {
+    if (sm_say_room(sb, body_room) && b->meta.rule_count) {
         uint32_t rc = 0, re = 0, rs = 0;
         if (sm_best_rule(b, (const int *)cand, nc, &rc, &re, &rs)) {
             conn = sm_pick_connector(b, &topic, used, nused, salt + 3u, last);
             seg = sb->len;
-            if (conn) {
-                if (sm_say_clause(b, &topic, gate, conn, 5 + (int)sm_variant(b, salt + 5u, 4u), 0,
-                                  sb, used, &nused, &last) > 0)
-                    sm_clause_done(b, sb, seg, 3, 0);
+            if (conn && sm_say_room(sb, body_room)) {
+                sm_say_clause(b, &topic, gate, conn, 5 + (int)sm_variant(b, salt + 5u, 4u), 0, sb,
+                              used, &nused, &last);
+                sm_clause_done(b, sb, seg, 3, 0);
             }
-            if (rc && !sm_used_has(used, nused, rc) && !sm_same_word(b, last, rc) &&
-                sm_utter_opened(b, rc) != 2) {
+            if (sm_say_room(sb, body_room) && rc && !sm_used_has(used, nused, rc) &&
+                !sm_same_word(b, last, rc) && sm_utter_opened(b, rc) != 2) {
                 seg = sb->len;
                 if (sm_say_clause(b, &topic, gate, rc, 5 + (int)sm_variant(b, salt + 7u, 4u), 0, sb,
                                   used, &nused, &last) > 0) {
@@ -3433,7 +3551,7 @@ static void sm_say_thought(sm_brain *b, const uint32_t *cand, int nc, int age, i
 
     /* The settled inner monologue, said out loud: the last steps it worked
      * through are what the thought turned into. */
-    if (b->wm_len >= 3) {
+    if (sm_say_room(sb, body_room) && b->wm_len >= 3) {
         uint32_t k;
         int said = 0, pass;
         /* The settled inner monologue, said aloud. Its steps stay closer to
@@ -3459,7 +3577,7 @@ static void sm_say_thought(sm_brain *b, const uint32_t *cand, int nc, int age, i
     }
 
     /* A cortex memory, woven as a clause instead of appended as a label. */
-    if (b->cortex && sm_cortex_awake((sm_cortex *)b->cortex)) {
+    if (sm_say_room(sb, body_room) && b->cortex && sm_cortex_awake((sm_cortex *)b->cortex)) {
         char label[24];
         uint32_t cids[4];
         int cn = sm_cortex_pick((sm_cortex *)b->cortex, salt + 23u, label, sizeof(label), cids, 4);
@@ -3484,9 +3602,9 @@ static void sm_say_thought(sm_brain *b, const uint32_t *cand, int nc, int age, i
         }
     }
 
-    /* A grown seed reasons to a question of its own; a fluent one sometimes,
-     * and any seed whose answer came out thin enough to need one. */
-    if (adult || sm_marks_so_far(sb) < 2 || sm_variant(b, salt + 31u, 2u) == 0) {
+    /* A grown seed reasons to a question of its own; a fluent one only when
+     * its answer came out thin. Never a third sentence. */
+    if (sm_say_room(sb, 2) && (adult || sm_variant(b, salt + 31u, 2u) == 0)) {
         int wh = sm_gloss_id(b, "why");
         if (!wh) wh = sm_gloss_id(b, "how");
         if (!wh) wh = sm_gloss_id(b, "what");
@@ -3511,6 +3629,25 @@ static void sm_say_thought(sm_brain *b, const uint32_t *cand, int nc, int age, i
         }
     }
 
+    /* An adult always turns the thought outward: if nothing else asked back,
+     * the question word closes the reply. */
+    if (adult && sm_marks_so_far(sb) == marks0 + 1 && sb->len &&
+        sb->buf[sb->len - 1] != '?') {
+        int wh = sm_gloss_id(b, "why");
+        if (!wh) wh = sm_gloss_id(b, "how");
+        if (!wh) wh = sm_gloss_id(b, "what");
+        if (wh > 0) {
+            seg = sb->len;
+            sm_buf_putc(sb, ' ');
+            sm_emit_word(b, (uint32_t)wh, 0, sb);
+            sm_punct(b, sb, seg, 1);
+        }
+    }
+
+    /* A concrete question with nothing recalled still gets a grounded
+     * sentence rather than the silence of a symbol that decodes to nothing. */
+    if (sm_marks_so_far(sb) == marks0 && direct) sm_grounded_answer(b, cand, nc, sb);
+
     /* Coherence: how tightly the words said sat around the thought's anchor. */
     for (i = 0; i < nused; i++) {
         uint32_t id = used[i];
@@ -3525,7 +3662,7 @@ static void sm_say_thought(sm_brain *b, const uint32_t *cand, int nc, int age, i
 }
 
 static void sm_compose_age(sm_brain *b, const int *ids, int n, int accepted, float fe,
-                           float harmony, int intent, uint32_t salt, sm_buf *sb) {
+                           float harmony, int intent, uint32_t salt, int direct, sm_buf *sb) {
     uint32_t cand[12];
     int nc = sm_candidates(b, ids, n, cand, 12);
     int age = sm_speech_age(b);
@@ -3568,6 +3705,12 @@ static void sm_compose_age(sm_brain *b, const int *ids, int n, int accepted, flo
         }
     }
     if (nc == 0) {
+        /* Nothing to recall. A concrete question still gets an answer built
+         * from the room and the rules; anything else stays quiet. */
+        if (direct) {
+            sm_grounded_answer(b, cand, nc, sb);
+            return;
+        }
         if (sb->len == seg0) sm_buf_puts(sb, "\xe2\x9f\x82");
         return;
     }
@@ -3607,6 +3750,15 @@ static void sm_compose_age(sm_brain *b, const int *ids, int n, int accepted, flo
             if (i) sm_buf_putc(sb, ' ');
             sm_emit_word(b, cand[idx], 1, sb);
             if (nused < 12) used[nused++] = cand[idx];
+        }
+        /* A coined symbol may gloss as a whole phrase: the infant still says
+         * at most eight words, so the babble is cut at a word boundary. */
+        while (sm_words_in(sb, start) > 8) {
+            size_t e = sb->len;
+            while (e > start && sb->buf[e - 1] == ' ') e--;
+            while (e > start && sb->buf[e - 1] != ' ') e--;
+            sb->len = e > start ? e - 1 : start;
+            sb->buf[sb->len] = '\0';
         }
         sm_punct(b, sb, start, 1);
         return;
@@ -3664,7 +3816,7 @@ static void sm_compose_age(sm_brain *b, const int *ids, int n, int accepted, flo
      * and the live mood, then each slot is realized as a clause whose words
      * and glue come from the syntax this seed induced by reading. Age only
      * widens the room and adds the closing question. */
-    sm_say_thought(b, cand, nc, age, intent, salt, sb);
+    sm_say_thought(b, cand, nc, age, intent, salt, direct, sb);
 }
 
 static void sm_text_norm(const char *in, char *out, size_t cap) {
@@ -3871,7 +4023,7 @@ static void sm_speak_surface(sm_brain *b, char *s) {
 static void sm_reply(sm_brain *b, const int *ids, int n, int accepted, float fe, float harmony,
                      int intent, const char *said, char *out, size_t cap) {
     char tmp[SM_REPLY_CAP];
-    int salt;
+    int salt, direct = sm_direct_question(said);
     tmp[0] = '\0';
     for (salt = 0; salt < 10; salt++) {
         sm_buf sb;
@@ -3881,7 +4033,7 @@ static void sm_reply(sm_brain *b, const int *ids, int n, int accepted, float fe,
          * phrases again, so a seed that has nothing new to say still has
          * another way to say it - and never repeats itself word for word. */
         sm_surface_mode = (salt & 1u) == 0;
-        sm_compose_age(b, ids, n, accepted, fe, harmony, intent, (uint32_t)salt, &sb);
+        sm_compose_age(b, ids, n, accepted, fe, harmony, intent, (uint32_t)salt, direct, &sb);
         if (!tmp[0]) continue;
         /* Judge the sentence the way it will be spoken, not the symbols it
          * was composed from: two replies that read the same are the same

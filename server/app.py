@@ -631,9 +631,10 @@ def human_params(n: int) -> str:
 
 # What travels in a portable seed archive, and what a seed owns on disk.
 ARCHIVE_ROOT_FILES = ("brain.mmap", "mentalese.lex", "bond_state.json", "seed_meta.json")
-# The finest region grid the eye grows into: 16x12. Anything coarser is
-# upsampled by the engine, so an older client keeps working.
-VISION_CELLS_MAX = 192
+# The finest region grid the eye grows into: 256x192 on a wide workspace,
+# 128x96 on a phone-sized one. Anything coarser is upsampled by the engine, so
+# an older client keeps working.
+VISION_CELLS_MAX = 256 * 192
 ARCHIVE_DIRS = ("creations", "library", "organs", "desk")
 # An import is streamed to disk, so this bounds the archive, not the RAM.
 IMPORT_MAX_BYTES = int(os.environ.get("SEEDMIND_IMPORT_MAX", str(4 * 1024**3)))
@@ -729,6 +730,9 @@ class Seed:
         self.web = organs.WEB
         self.world = world_room.WORLD
         self.sim = world_sim.World(self.id)
+        # A reloaded seed opens its eyes at the acuity its mass earned, not at
+        # the newborn grid it was created with.
+        self.sim.set_params(int(self.meta.get("params", 0) or 0), wide=self.vision_wide())
         self._last_sim = 0.0
         self._sim_seen = {"actions": 0, "moves": 0, "spoken": 0}
         self._last_contour = 0.0
@@ -1311,6 +1315,7 @@ class Seed:
         except (TypeError, ValueError):
             cell_w = cell_h = 0
         source = "screen" if str(payload.get("source", "")) == "screen" else "camera"
+        eye_w, eye_h = self.vision_acuity()
         with self.lock:
             self.start()
             self.sync_proprio()
@@ -1328,6 +1333,8 @@ class Seed:
                 edge=edges,
                 cell_w=cell_w,
                 cell_h=cell_h,
+                eye_w=eye_w,
+                eye_h=eye_h,
             )  # type: ignore[union-attr]
             vision = r.get("vision", {})
             if vision.get("stranger") and not self._stranger_announced:
@@ -2579,6 +2586,22 @@ class Seed:
         return r
 
     # -- the physical world ------------------------------------------------
+    def vision_wide(self) -> bool:
+        """Does this machine run the wide eye?
+
+        The workspace budget is the only input: 512 MB or more grows the
+        256x192 retina, a phone-sized budget keeps 128x96. Capacity, never a
+        stage and never the graduation slider."""
+        try:
+            mb = int(self.meta.get("ram_mb", DEFAULT_RAM_MB))
+        except (TypeError, ValueError):
+            mb = DEFAULT_RAM_MB
+        return mb >= world_sim.VISION_WIDE_RAM_MB
+
+    def vision_acuity(self) -> tuple[int, int]:
+        """The eye this seed has grown into right now: a read-out of mass."""
+        return world_sim.acuity_for(int(self.meta.get("params", 0) or 0), self.vision_wide())
+
     def sim_step(self, st: dict | None = None, force: bool = False) -> dict:
         """One lived moment in the world, off the feeding path.
 
@@ -2595,7 +2618,7 @@ class Seed:
             return {}
         stage = int(self.meta.get("stage", 0))
         self.sim.stage = stage
-        self.sim.set_params(int(self.meta.get("params", 0)))
+        self.sim.set_params(int(self.meta.get("params", 0)), wide=self.vision_wide())
         frame = self.sim.vision()
         # A household face is a known face. Without this the seed reads the
         # people it lives beside as intruders and grows wary of its own room.
@@ -2604,7 +2627,8 @@ class Seed:
                        salience=frame["salience"], source="camera", trust=known,
                        face=frame.get("face", 0),
                        cell=frame["cell"], edge=frame["edge"],
-                       cell_w=frame.get("grid_w", 0), cell_h=frame.get("grid_h", 0))
+                       cell_w=frame.get("grid_w", 0), cell_h=frame.get("grid_h", 0),
+                       eye_w=frame.get("grid_w", 0), eye_h=frame.get("grid_h", 0))
         # The room tone is a steady state, not news: re-hearing the same hum
         # every step would keep the liquid state stirred for no information.
         # The ear samples the room now and then and listens to a person when
@@ -3212,6 +3236,9 @@ class Seed:
                 "protest": bool(st.get("protest", 0)),
             },
             "perception": st.get("perception", {}),
+            "acuity": {"grid_w": self.vision_acuity()[0], "grid_h": self.vision_acuity()[1],
+                       "wide": self.vision_wide(),
+                       "cells": self.vision_acuity()[0] * self.vision_acuity()[1]},
             "voice": self.voice_view(),
             "practice": self.meta.get("practice", {}),
             "sensors": self.sensor_view(),

@@ -47,7 +47,7 @@ enum { SM_VALUE_CURIOSITY = 0, SM_VALUE_HONESTY, SM_VALUE_EMPATHY, SM_VALUE_CREA
 #define SM_MAGIC 0x53454544u /* "SEED" */
 /* v20 grew the visual region grid from 16 cells to 16x12: the arena layout
  * changed, so a v19 brain.mmap is recreated rather than misread. */
-#define SM_VERSION 20u
+#define SM_VERSION 21u
 
 /* Milestones that leave a debt behind: crossing one asks for a consolidation,
  * it is not a badge. The bits live in sm_meta.flags, which nothing else uses,
@@ -503,10 +503,12 @@ typedef struct {
  * A frame is a handful of measurements plus a coarse luminance/edge grid.
  * Nothing here is a picture: the client reduces what it sees before anything
  * leaves the browser, and the engine never stores an image. */
-/* The eye's own finest grid: 16x12. Acuity is a read-out of mass, so a womb
- * seed samples 4x3 of these cells, a child 8x6, and an adult all 192. */
-#define SM_SEEN_COLS 16u
-#define SM_SEEN_ROWS 12u
+/* The eye's own finest grid: 256x192. Acuity is a read-out of mass, so a
+ * newborn samples 4x3 of these cells and a grown seed sees all of them. The
+ * grid grows by doubling (4, 8, 16, 32, 64, 128, 256 wide), which keeps the
+ * 4:3 aspect exact at every step and never ties the eye to a slider. */
+#define SM_SEEN_COLS 256u
+#define SM_SEEN_ROWS 192u
 #define SM_SEEN_MAX ((int)(SM_SEEN_COLS * SM_SEEN_ROWS))
 #define SM_SEEN_CAMERA 0u
 #define SM_SEEN_SCREEN 1u
@@ -522,6 +524,8 @@ typedef struct {
     int cells;                    /* region cells supplied, 0..SM_SEEN_MAX */
     int cell_w;                   /* grid the client drew, 0 = infer from cells */
     int cell_h;
+    int eye_w;                    /* the eye this seed has grown into, 0 = ask mass */
+    int eye_h;
     float cell[SM_SEEN_MAX];      /* per-region luminance 0..1 */
     float edge[SM_SEEN_MAX];      /* per-region contour energy 0..1 */
     int form;                     /* imagined shape id, -1 for a real frame */
@@ -1198,7 +1202,10 @@ int sm_cortex_learn(sm_cortex *cx, const char *text, const int *ids, int n);
 int sm_cortex_sleep(sm_cortex *cx);
 int sm_cortex_set_max(sm_cortex *cx, uint64_t max_bytes);
 int sm_cortex_save(sm_cortex *cx);
-void sm_cortex_stats(const sm_cortex *cx, char *out, size_t cap);
+void sm_cortex_stats(const sm_cortex *cx, const sm_brain *b, char *out, size_t cap);
+/* Branches that have grown inside the seven trunks, read from where the
+ * concepts sit in the ball. Returns the total and fills `per_trunk`. */
+int sm_cortex_branches(const sm_cortex *cx, const sm_brain *b, int *per_trunk, int n);
 void sm_cortex_debt_counts(const sm_cortex *cx, uint32_t *nodes, uint64_t *learned,
                            uint64_t *pruned);
 int sm_cortex_cluster_count(const sm_cortex *cx);

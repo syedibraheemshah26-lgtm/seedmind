@@ -821,7 +821,7 @@ def main() -> int:
               float(r.get("vision", {}).get("match", 0)) >= 0.86,
               str(r.get("vision", {}).get("match")))
 
-        print("\n\033[1m25. visual acuity sharpens with mass: 4x3 -> 8x6 -> 16x12\033[0m")
+        print("\n\033[1m25. visual acuity sharpens with mass: 4x3 -> 16x12 -> 128x96+\033[0m")
         cells = [0.92, 0.18, 0.20, 0.88, 0.52, 0.48, 0.10, 0.84, 0.30, 0.22, 0.70, 0.12]
         edges = [0.62, 0.10, 0.22, 0.55, 0.12, 0.18, 0.08, 0.44, 0.20, 0.12, 0.52, 0.10]
 
@@ -853,8 +853,8 @@ def main() -> int:
 
         client.req("POST", f"/api/seeds/{sidv}/advance", {"params": 60 * 10**9})
         per = look()
-        check("childhood grows an 8x6 eye",
-              (per.get("grid_w"), per.get("grid_h"), per.get("cells")) == (8, 6, 48),
+        check("childhood grows a 16x12 eye",
+              (per.get("grid_w"), per.get("grid_h"), per.get("cells")) == (16, 12, 192),
               f"{per.get('grid_w')}x{per.get('grid_h')} = {per.get('cells')}")
         check("a 4x3 frame is upsampled into it cleanly",
               abs(mean_of(per) - womb_mean) < 0.02,
@@ -869,9 +869,10 @@ def main() -> int:
 
         client.req("POST", f"/api/seeds/{sidv}/advance", {"params": 2 * 10**12})
         per = look()
-        check("the academy grows a 16x12 eye",
-              (per.get("grid_w"), per.get("grid_h"), per.get("cells")) == (16, 12, 192),
-              f"{per.get('grid_w')}x{per.get('grid_h')} = {per.get('cells')}")
+        gw, gh = int(per.get("grid_w") or 0), int(per.get("grid_h") or 0)
+        check("the academy grows a wide eye",
+              (gw, gh) in ((128, 96), (256, 192)) and int(per.get("cells") or 0) == gw * gh,
+              f"{gw}x{gh} = {per.get('cells')}")
         check("the upsampled eye keeps the scene's brightness",
               abs(mean_of(per) - womb_mean) < 0.02, f"{mean_of(per):.3f}")
         check("the finest eye resolves the most contours",
@@ -880,17 +881,24 @@ def main() -> int:
 
         code, r = client.req("POST", f"/api/seeds/{sidv}/vision",
                              {"source": "screen", "motion": 0.10,
-                              "cell": [0.5] * 192, "edge": [0.0] * 192,
-                              "cell_w": 16, "cell_h": 12})
-        flat = r.get("perception", {}).get("cell") or []
-        check("a native 16x12 frame passes through untouched",
-              len(flat) == 192 and all(abs(v - 0.5) < 1e-6 for v in flat),
-              f"{len(flat)} cells")
+                              "cell": [0.5] * (gw * gh), "edge": [0.0] * (gw * gh),
+                              "cell_w": gw, "cell_h": gh})
+        seen = r.get("perception", {})
+        flat = seen.get("cell") or []
+        # A grown eye is pooled for transport, never blurred away: the frame
+        # arrives at the dashboard size with the native grid still reported.
+        check(f"a native {gw}x{gh} frame arrives pooled for the dashboard",
+              len(flat) == int(seen.get("pool_w", 0)) * int(seen.get("pool_h", 0))
+              and len(flat) == 192
+              and (int(seen.get("grid_w") or 0), int(seen.get("grid_h") or 0)) == (gw, gh)
+              and all(abs(v - 0.5) < 1e-6 for v in flat),
+              f"{len(flat)} cells of {seen.get('pool_w')}x{seen.get('pool_h')} "
+              f"from {seen.get('grid_w')}x{seen.get('grid_h')}")
 
         code, r = client.req("POST", f"/api/seeds/{sidv}/vision_practice", {"cycles": 24})
         prac = r.get("perception", {})
-        check("imagination runs at the eye's own acuity", int(prac.get("cells", 0)) == 192,
-              str(prac.get("cells")))
+        check("imagination runs at the eye's own acuity", int(prac.get("cells", 0)) == gw * gh,
+              f"{prac.get('cells')} of {gw * gh}")
         check("imagination continues into graduation",
               int(prac.get("practice_cycles", 0)) >= 64, str(prac.get("practice_cycles")))
         check("all twelve imagined forms get a name",

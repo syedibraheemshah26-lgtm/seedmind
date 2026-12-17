@@ -110,6 +110,17 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   whichever comes first; `sm_reply` re-rolls against `history[]` /
   `last_variant[]` and `sm_echoes()` rejects any reply that repeats a
   four-word run of the prompt. Adding a canned sentence back is a regression.
+* A reply is **one thought said once: one or two sentences, never three**.
+  Every block in `sm_say_thought` is gated by `sm_say_room(sb, limit)`, and
+  `sm_marks_so_far` counts a run of marks ("...") as one sentence. The adult
+  keeps one statement sentence and spends the second on the question it asks
+  back; a greeting is a hello plus one warm line. Do not add an ungated
+  emitter: a block that appends a clause without asking for room is what
+  turned replies into trigram soup.
+* A direct question opens on **its own subject** (`sm_subject_word`): the
+  candidate nearest the thought's anchor, minus the verb penalty, so asking
+  about a wall is answered about a wall. Keep the subject clause first for
+  `direct` questions; a mood clause ahead of it buries the subject.
 
 ## The autonomic rhythm and the companion desk
 
@@ -591,12 +602,17 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
 * The browser sends a grid of mean luminance plus per-region edge motion.
   Never send pixels. The server accepts up to `VISION_CELLS_MAX` (192) values
   and forwards `cell_w`/`cell_h` when the client sends them.
-* **Acuity is discrete and mass-gated** (`sm_vision_acuity`): 4x3 below 50B,
-  8x6 from 50B, 16x12 from 1T. `sm_seen` holds the full 16x12 field
-  (`SM_SEEN_MAX` 192); every frame is resampled into the eye's own grid by
-  `sample_grid()` (bilinear, exact pass-through when the shapes agree). Keep
-  `world_sim.acuity_for()` and `sm_vision_acuity()` in lockstep — a test
-  asserts the same tiers on both sides.
+* **Acuity is discrete and mass-gated** (`sm_vision_acuity`): 4x3 and 8x6
+  inside the womb (50B), 16x12 -> 32x24 -> 64x48 across childhood (2T), then
+  128x96 on an eco machine and 256x192 on one with a 512 MB workspace or more.
+  The grid doubles, so the 4:3 aspect stays exact at every step. `sm_seen`
+  holds the full 256x192 field (`SM_SEEN_MAX` 49152); every frame is resampled
+  into the eye's own grid by `sample_grid()` (bilinear, exact pass-through when
+  the shapes agree). Keep `world_sim.acuity_for()` and `sm_vision_acuity()` in
+  lockstep — a test asserts the same tiers on both sides. Above 192 cells the
+  JSON pools the frame to 16x12 for transport (`pool_w`/`pool_h`) while still
+  reporting the native `grid_w`/`grid_h`: the dashboard draws the pool, never
+  the raw 49k values.
 * `depth` is measured on the *source* grid, so a scene reads equally deep at
   every acuity; `contours` is measured on the eye's own grid, so it rises with
   acuity. Do not move `depth` back onto the resampled grid.

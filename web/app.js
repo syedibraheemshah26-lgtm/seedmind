@@ -756,31 +756,18 @@
     // the server, never from a constant here.
     const eyes = $("#sim-eyes");
     const v = sim.vision || {};
-    const gw = Math.max(1, Number(v.grid_w || (sim.acuity || {}).grid_w || 4));
-    const gh = Math.max(1, Number(v.grid_h || (sim.acuity || {}).grid_h || 3));
+    const gw = Math.max(1, Number(v.pool_w || v.grid_w || (sim.acuity || {}).grid_w || 4));
+    const gh = Math.max(1, Number(v.pool_h || v.grid_h || (sim.acuity || {}).grid_h || 3));
     const n = gw * gh;
     if (eyes && (v.cell || []).length >= n) {
       const label = $("#sim-eyes-label");
-      if (label) label.textContent = `eyes · ${gw}×${gh} luminance`;
-      const g = eyes.getContext("2d");
-      const cw = eyes.width / gw;
-      const ch = eyes.height / gh;
-      g.fillStyle = "#05070b";
-      g.fillRect(0, 0, eyes.width, eyes.height);
-      for (let i = 0; i < n; i++) {
-        const lum = Math.max(0, Math.min(1, v.cell[i] || 0));
-        const edge = Math.max(0, Math.min(1, (v.edge || [])[i] || 0));
-        const x = (i % gw) * cw;
-        const y = Math.floor(i / gw) * ch;
-        const shade = Math.round(18 + lum * 210);
-        g.fillStyle = `rgb(${shade},${Math.round(shade * 0.96)},${Math.round(shade * 0.84)})`;
-        g.fillRect(x + 0.5, y + 0.5, cw - 1, ch - 1);
-        if (edge > 0.05) {
-          g.strokeStyle = `rgba(120,220,255,${Math.min(0.85, edge)})`;
-          g.lineWidth = 1;
-          g.strokeRect(x + 0.5, y + 0.5, cw - 1, ch - 1);
-        }
+      const eyeW = Number(v.grid_w || gw), eyeH = Number(v.grid_h || gh);
+      if (label) {
+        label.textContent = eyeW === gw && eyeH === gh
+          ? `eyes · ${gw}×${gh} luminance`
+          : `eyes · ${eyeW}×${eyeH} luminance (${gw}×${gh} shown)`;
       }
+      drawRetina(eyes, v.cell, v.edge, gw, gh);
       const cl = v.climate || sim.climate || {};
       $("#sim-eyes-note").textContent =
         `motion ${Math.round((v.motion || 0) * 100)}% · salience ${Math.round((v.salience || 0) * 100)}%`
@@ -1693,6 +1680,31 @@
     renderSenses();
   }
 
+  /* The retina, drawn at the eye's own resolution and scaled by the browser
+   * with nearest-neighbour filtering. No blurry upscaling, no smoothing: the
+   * user sees exactly the cells the seed sees, at 4x3 or at 256x192. */
+  function drawRetina(canvas, cell, edge, gw, gh) {
+    if (!canvas || !cell || !cell.length) return;
+    gw = Math.max(1, Number(gw) || 1);
+    gh = Math.max(1, Number(gh) || 1);
+    if (canvas.width !== gw) canvas.width = gw;
+    if (canvas.height !== gh) canvas.height = gh;
+    const g = canvas.getContext("2d");
+    const img = g.createImageData(gw, gh);
+    const d = img.data;
+    for (let i = 0; i < gw * gh && i < cell.length; i++) {
+      const lum = Math.max(0, Math.min(1, Number(cell[i]) || 0));
+      const e = Math.max(0, Math.min(1, Number((edge || [])[i]) || 0));
+      const base = 12 + lum * 240;
+      d[i * 4] = Math.min(255, Math.round(base + e * 26));
+      d[i * 4 + 1] = Math.min(255, Math.round(base * 0.97 + e * 16));
+      d[i * 4 + 2] = Math.min(255, Math.round(base * 0.86 + e * 54));
+      d[i * 4 + 3] = 255;
+    }
+    g.imageSmoothingEnabled = false;
+    g.putImageData(img, 0, 0);
+  }
+
   /* Frame deltas: 64x48 luminance, 8x8 blocks, one 48-bit face hash. */
   function frameStats() {
     const video = $("#cam-video");
@@ -1748,30 +1760,43 @@
         n++;
       }
     }
-    /* The multi-region grid the engine reads contours and depth from: 4x3
-     * cells of mean luminance plus how much each cell moved since last frame. */
-    const GW = 4, GH = 3;
-    const cell = [], edge = [];
+    /* The retina the engine reads contours and depth from: one cell per
+     * region of the eye the seed has grown into, so a 15T seed samples
+     * 256x192 instead of a blurry 4x3. The browser does the reduction; no
+     * image ever leaves the page. */
+    const ac = (S.snap && S.snap.acuity) || {};
+    const GW = Math.max(4, Math.min(256, Number(ac.grid_w) || 4));
+    const GH = Math.max(3, Math.min(192, Number(ac.grid_h) || 3));
+    if (!S.gridWork) {
+      S.gridWork = document.createElement("canvas");
+    }
+    S.gridWork.width = GW;
+    S.gridWork.height = GH;
+    const gctx = S.gridWork.getContext("2d", { willReadFrequently: true });
+    gctx.imageSmoothingEnabled = true;
+    gctx.drawImage(video, 0, 0, GW, GH);
+    const gpx = gctx.getImageData(0, 0, GW, GH).data;
+    const cell = new Array(GW * GH);
+    for (let i = 0; i < cell.length; i++) {
+      cell[i] = (gpx[i * 4] * 0.299 + gpx[i * 4 + 1] * 0.587 + gpx[i * 4 + 2] * 0.114) / 255;
+    }
+    /* Contour energy is the spatial gradient of the retina itself, the same
+     * measurement the room's own light field carries. */
+    const edge = new Array(GW * GH);
     for (let gy = 0; gy < GH; gy++) {
       for (let gx = 0; gx < GW; gx++) {
-        let sum = 0, dsum = 0, n = 0;
-        for (let y = gy * 16; y < (gy + 1) * 16; y++) {
-          for (let x = gx * 16; x < (gx + 1) * 16; x++) {
-            const i = y * 64 + x;
-            sum += lum[i];
-            if (S.prevLum) dsum += Math.abs(lum[i] - S.prevLum[i]);
-            n++;
-          }
-        }
-        cell.push(sum / n);
-        edge.push(S.prevLum ? Math.min(1, (dsum / n) * 4) : 0);
+        const i = gy * GW + gx;
+        const right = gx + 1 < GW ? cell[i + 1] : cell[i];
+        const down = gy + 1 < GH ? cell[i + GW] : cell[i];
+        edge[i] = Math.min(1, Math.abs(cell[i] - right) + Math.abs(cell[i] - down));
       }
     }
+    grid = { gw: GW, gh: GH };
 
     S.prevLum = lum;
     S.prevMean = mean;
     return { motion, presence: clamp((mean - 0.05) * 1.4, 0, 1), salience, dx, dy, face,
-             cell, edge };
+             cell, edge, cell_w: GW, cell_h: GH, grid };
   }
 
   /* The engine publishes the sampling rate it wants, so the organ sharpens by
@@ -1787,6 +1812,8 @@
     const stats = frameStats();
     if (!stats) return;
     try {
+      const preview = $("#cam-preview");
+      if (preview && stats.grid) drawRetina(preview, stats.cell, stats.edge, stats.grid.gw, stats.grid.gh);
       const r = await post(`/api/seeds/${S.id}/vision`, { ...stats, source });
       if (r.vision) {
         const v = r.vision;
@@ -2102,10 +2129,23 @@
     $("#cx-status").textContent = awake ? "awake" : "dormant";
     $("#cx-status").classList.toggle("ok", awake);
     $("#cx-note").textContent = awake
-      ? `Attached at womb exit. ${c.clusters || 0} clusters stream from cortex.mmap.`
+      ? `Attached at womb exit. ${c.clusters || 0} clusters, ${c.trunks || 7} trunks and ${c.branches || 0} sub-clusters stream from cortex.mmap.`
       : `Dormant until Womb Exit (${fmt(s?.x_params || 0)}). Only the Heart runs before that.`;
     $("#cx-clusters").textContent = c.clusters || 0;
     $("#cx-nodes").textContent = c.nodes || 0;
+    /* Trunks are the seven domains; sub-clusters are the neighbourhoods that
+     * have grown inside them, read off where their concepts sit in the ball. */
+    const trunks = Number(c.trunks || 7);
+    const branches = Number(c.branches || 0);
+    const map = Array.isArray(c.branch_map) ? c.branch_map : [];
+    $("#cx-trunks").textContent = trunks;
+    $("#cx-branches").textContent = branches;
+    const mapEl = $("#cx-branch-map");
+    if (mapEl) mapEl.textContent = map.length ? map.join("·") : "—";
+    if (mapEl) mapEl.title = map.length
+      ? ["language", "values", "code", "logic", "facts", "systems", "world"]
+          .map((n, i) => `${n} ${map[i] || 0}`).join(" · ")
+      : "no branches grown yet";
     $("#cx-disk").textContent = fmtBytes(c.disk_bytes || 0);
     $("#cx-learned").textContent = `${c.learned || 0} learned · ${c.pruned || 0} pruned · ${c.sleeps || 0} sleeps`;
     const budget = Number(c.budget_bytes || c.max_bytes || 10e9);

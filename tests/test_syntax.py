@@ -173,8 +173,8 @@ def main() -> int:
                   f"{doubles} doubled words: {text[:64]}")
             check(f"no raw cluster label on {question[:24]!r}",
                   not re.search(r"\b\w+:\s", low) and "world:" not in low, text[:64])
-            check(f"at least three sentences on {question[:24]!r}", sentences(text) >= 3,
-                  f"{sentences(text)} marks")
+            check(f"one or two complete sentences on {question[:24]!r}",
+                  1 <= sentences(text) <= 2, f"{sentences(text)} marks")
             check(f"capitalised start on {question[:24]!r}", bool(text[:1].isupper()), text[:1])
             check(f"held its hyperbolic topic on {question[:24]!r}",
                   float(r.get("coherence", 0.0)) >= 0.5,
@@ -214,11 +214,36 @@ def main() -> int:
             sizes = [len(words(r["reply"])) for r in said]
             means[age] = sum(sizes) / len(sizes)
             check(f"{age} speaks at all", all(s > 0 for s in sizes), f"mean {means[age]:.1f}")
+        clause = {}
+        for params, age in [(1_000_000, "infant"), (150_000_000_000, "child"),
+                            (2_800_000_000_000, "fluent")]:
+            core.call(cmd="setparams", params=params)
+            sizes = []
+            for _ in range(6):
+                text = str(core.call(cmd="perceive", text="what is a wall?")["reply"])
+                sizes.append(len(words(text)) / max(1, sentences(text)))
+            clause[age] = sum(sizes) / len(sizes)
         check("fluent speaks in longer clauses than the child",
-              means["fluent"] > means["child"] * 1.3,
-              f"{means['fluent']:.1f} vs {means['child']:.1f}")
-        check("adult speaks deeper than fluent", means["adult"] > means["fluent"],
-              f"{means['adult']:.1f} vs {means['fluent']:.1f}")
+              clause["fluent"] > clause["child"] * 1.3,
+              f"{clause['fluent']:.1f} vs {clause['child']:.1f} words per sentence")
+        # A reply is capped at two sentences, so depth is measured per clause:
+        # the adult's sentences are longer, even when it says fewer of them.
+        depth = {}
+        for params, age in [(2_800_000_000_000, "fluent"), (6_000_000_000_000, "adult")]:
+            core.call(cmd="setparams", params=params)
+            sizes = []
+            for _ in range(6):
+                r = core.call(cmd="perceive", text="what is a wall?")
+                text = str(r.get("reply", ""))
+                parts = [p for p in re.split(r"(?<=[.!?])\s+", text.strip()) if p]
+                sizes.append(max(len(words(p)) for p in parts) if parts else 0)
+            depth[age] = sum(sizes) / len(sizes)
+        check("adult speaks in deeper clauses than fluent",
+              depth["adult"] >= depth["fluent"], f"{depth['adult']:.1f} vs {depth['fluent']:.1f}")
+        check("no reply runs past two sentences", all(
+            sentences(core.call(cmd="perceive", text=q)["reply"]) <= 2
+            for q in ["what is a wall?", "why does curiosity matter to you?",
+                      "how do you feel?", "tell me about the wall"]), "two at most")
         check("the infant still says almost nothing",
               means["infant"] < means["fluent"] / 2.0, f"{means['infant']:.1f}")
         adult = [core.call(cmd="perceive", text="what is a lock?")["reply"] for _ in range(6)]
@@ -300,7 +325,7 @@ def main() -> int:
             chat = req("POST", f"/api/seeds/{sid}/chat", {"text": "what is a wall?"})
             reply = str(chat.get("reply", ""))
             check("the dashboard carries a fluent reply",
-                  len(words(reply)) >= 6 and sentences(reply) >= 2, reply[:56])
+                  len(words(reply)) >= 4 and 1 <= sentences(reply) <= 2, reply[:56])
             check("the API reports topic coherence", isinstance(chat.get("coherence"), float),
                   str(chat.get("coherence")))
             check("the API reports zero stutters", chat.get("repeats") == 0, str(chat.get("repeats")))

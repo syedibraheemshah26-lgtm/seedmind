@@ -647,12 +647,15 @@ def server_and_ui() -> None:
 const fs = require('fs');
 const [appPath, payloadPath] = process.argv.slice(2);
 const src = fs.readFileSync(appPath, 'utf8');
-const start = src.indexOf('function renderSim(');
-if (start < 0) { console.log('no renderSim'); process.exit(1); }
-let depth = 0, end = start;
-for (let i = start; i < src.length; i++) {
-  if (src[i] === '{') depth++;
-  else if (src[i] === '}') { depth--; if (depth === 0) { end = i + 1; break; } }
+function grab(name) {
+  const at = src.indexOf('function ' + name + '(');
+  if (at < 0) throw new Error('no ' + name);
+  let depth = 0;
+  for (let i = at; i < src.length; i++) {
+    if (src[i] === '{') depth++;
+    else if (src[i] === '}') { depth--; if (depth === 0) return src.slice(at, i + 1); }
+  }
+  throw new Error('unbalanced ' + name);
 }
 const nodes = {};
 function node(id) {
@@ -660,15 +663,18 @@ function node(id) {
     draws: 0, width: 40, height: 30,
     append(...k) { this.children.push(...k); },
     getContext() { const self = this; return { fillRect() { self.draws++; }, strokeRect() {},
-      set fillStyle(v) {}, set strokeStyle(v) {}, set lineWidth(v) {} }; } };
+      createImageData(w, h) { return { data: new Uint8ClampedArray(w * h * 4), width: w, height: h }; },
+      putImageData() { self.draws++; },
+      set fillStyle(v) {}, set strokeStyle(v) {}, set lineWidth(v) {},
+      set imageSmoothingEnabled(v) {} }; } };
   return nodes[id];
 }
 const $ = (sel) => node(sel.replace(/^#/, ''));
 const document = { createElement: () => ({ textContent: '', className: '', children: [],
   append(...k) { this.children.push(...k); } }) };
 const fn = new Function('$', 'document', 'changed', 'bar', 'fmt',
-  src.slice(start, end) + '; return renderSim;')($, document, () => true,
-  (label, v, text) => ({ label, v, text }), (n) => String(n));
+  grab('drawRetina') + '\n' + grab('renderSim') + '; return renderSim;')($, document,
+  () => true, (label, v, text) => ({ label, v, text }), (n) => String(n));
 fn(JSON.parse(fs.readFileSync(payloadPath, 'utf8')));
 const out = {
   chip: (nodes['sim-chip'] || {}).textContent || '',
@@ -676,6 +682,8 @@ const out = {
   here: ((nodes['sim-rooms'] || {}).children || []).filter((c) => /home/.test(c.className)).length,
   things: ((nodes['sim-things'] || {}).children || []).length,
   cells: (nodes['sim-eyes'] || {}).draws || 0,
+  eyes_w: (nodes['sim-eyes'] || {}).width || 0,
+  eyes_h: (nodes['sim-eyes'] || {}).height || 0,
   ears: ((nodes['sim-ears'] || {}).children || []).length,
   hands: ((nodes['sim-hands'] || {}).children || []).length,
   act: (nodes['sim-act'] || {}).textContent || '',
@@ -693,6 +701,8 @@ console.log(JSON.stringify(out));
                                       payload_path], capture_output=True, text=True)
             Path(script_path).unlink(missing_ok=True)
             Path(payload_path).unlink(missing_ok=True)
+            if proc_ui.returncode:
+                print("NODE ERR:", proc_ui.stderr[:600])
             try:
                 drew = json.loads(proc_ui.stdout.strip().splitlines()[-1])
             except Exception:
@@ -702,9 +712,12 @@ console.log(JSON.stringify(out));
                   and drew.get("rooms") == len(sim_live.get("locations") or [])
                   and drew.get("here") == 1,
                   json.dumps(drew)[:110])
+            # The retina is painted in one image blit at the eye's own grid,
+            # so the frame count is one and the canvas carries the acuity.
             check("the room card renders what is in the room",
                   drew.get("things") == len(sim_live.get("things") or [])
-                  and drew.get("cells") >= 13,
+                  and drew.get("cells", 0) >= 1
+                  and drew.get("eyes_w", 0) * drew.get("eyes_h", 0) >= 12,
                   json.dumps(drew)[:110])
             check("the room card renders the body and the moment",
                   drew.get("hands", 0) >= 1 and drew.get("log", 0) >= 1

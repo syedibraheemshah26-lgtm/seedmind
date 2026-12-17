@@ -816,7 +816,8 @@ def main() -> int:
               f"{len(snap.get('choices', []))} choices")
 
         code, greet = client.req("POST", f"/api/seeds/{sid}/greet")
-        check("seed initiates a greeting", code == 200 and len(greet.get("reply", "")) > 20,
+        check("seed initiates a greeting",
+              code == 200 and len(greet.get("reply", "").strip()) > 8,
               greet.get("reply", "")[:70])
         _, gstate = client.req("GET", f"/api/seeds/{sid}/state")
         check("greeting persisted", bool(gstate.get("last_greeting")))

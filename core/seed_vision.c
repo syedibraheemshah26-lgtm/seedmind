@@ -81,23 +81,34 @@ static float adapt_detail(const sm_brain *b, const sm_frame *f) {
  *   8x6   (48 cells)  childhood, silhouettes and movement
  *   16x12 (192 cells) academy and after, edges and contour detail
  */
+/* Acuity is a read-out of mass and nothing else: not of the graduation
+ * slider, not of a stage flag. The grid doubles 4 -> 8 -> 16 across the womb,
+ * 16 -> 32 -> 64 across childhood, and settles at 128 (eco) or 256 (wide)
+ * from the academy on. A 15T seed therefore sees 128x96 even if its owner
+ * stretched graduation to 100T. */
 void sm_vision_acuity(uint64_t params, uint32_t *w, uint32_t *h) {
-    if (params >= 1000000000000ull) {       /* 1T */
-        *w = 16u;
-        *h = 12u;
-    } else if (params >= 50000000000ull) {  /* 50B */
-        *w = 8u;
-        *h = 6u;
+    const uint64_t womb = 50000000000ull;      /* 50B */
+    const uint64_t child = 2000000000000ull;   /* 2T */
+    int step;
+    if (params < womb) {
+        step = (int)((params * 2ull) / womb);            /* 0..1 */
+        if (step > 1) step = 1;
+    } else if (params < child) {
+        step = 2 + (int)(((params - womb) * 2ull) / (child - womb));   /* 2..3 */
+        if (step > 3) step = 3;
     } else {
-        *w = 4u;
-        *h = 3u;
+        step = 5;                                        /* 128x96, eco */
     }
+    *w = 4u << step;
+    *h = 3u << step;
 }
 
-/* Where a frame's grid came from. A client that still sends 4x3 to a 16x12
- * eye is understood: the count alone names the layout it was drawn at. */
+/* Where a frame's grid came from. A client that still sends 4x3 to a 256x192
+ * eye is understood: the count alone names the layout it was drawn at, and
+ * every grid this engine draws is 4:3, so the width is n * 4/3. */
 static void source_dims(const sm_frame *f, int *sw, int *sh) {
     int n = f->cells;
+    int w;
     if (n < 0) n = 0;
     if (n > SM_SEEN_MAX) n = SM_SEEN_MAX;
     if (f->cell_w > 0 && f->cell_h > 0 && f->cell_w * f->cell_h >= n) {
@@ -106,9 +117,12 @@ static void source_dims(const sm_frame *f, int *sw, int *sh) {
         return;
     }
     if (n == 0) { *sw = 0; *sh = 0; return; }
-    if (n == 12) { *sw = 4; *sh = 3; return; }
-    if (n == 48) { *sw = 8; *sh = 6; return; }
-    if (n == SM_SEEN_MAX) { *sw = (int)SM_SEEN_COLS; *sh = (int)SM_SEEN_ROWS; return; }
+    w = (int)(sqrtf((float)n * 4.0f / 3.0f) + 0.5f);
+    if (w > 0 && n % w == 0 && w * 3 == (n / w) * 4) {
+        *sw = w;
+        *sh = n / w;
+        return;
+    }
     *sw = (int)ceilf(sqrtf((float)n));
     *sh = (n + *sw - 1) / *sw;
 }
@@ -245,7 +259,13 @@ void sm_see(sm_brain *b, const sm_frame *f) {
     if (!b || !f) return;
     s = &b->seen;
     detail = adapt_detail(b, f);
-    sm_vision_acuity(b->meta.params, &gw, &gh);
+    /* The eye is the one the seed has grown into. A client may name it (the
+     * server knows whether this machine runs the wide eye); without that it
+     * is a read-out of mass. Never a slider, never a stage flag. */
+    gw = f->eye_w > 0 ? (uint32_t)f->eye_w : 0u;
+    gh = f->eye_h > 0 ? (uint32_t)f->eye_h : 0u;
+    if (!gw || !gh || (uint64_t)gw * (uint64_t)gh > (uint64_t)SM_SEEN_MAX)
+        sm_vision_acuity(b->meta.params, &gw, &gh);
     source_dims(f, &sw, &sh);
 
     cells = (int)(gw * gh);
@@ -370,7 +390,10 @@ void sm_vision_practice(sm_brain *b) {
     if (b->cortex && !sm_cortex_awake((sm_cortex *)b->cortex)) return;
 
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    memset(&f, 0, sizeof(f));
+    f.motion = f.presence = f.salience = f.dx = f.dy = 0.0f;
+    f.face = 0;
+    f.form = -1;
+    f.source = SM_SEEN_PRACTICE;
     seed = (uint32_t)(b->meta.rng ^ (b->meta.ticks * 2654435761u) ^
                       ((uint32_t)b->seen.practice_cycles * 40503u));
     form = (int)(seed % 12u);
@@ -383,6 +406,8 @@ void sm_vision_practice(sm_brain *b) {
     f.cells = cells;
     f.cell_w = (int)gw;
     f.cell_h = (int)gh;
+    f.eye_w = (int)gw;
+    f.eye_h = (int)gh;
     for (i = 0; i < cells; i++) {
         float u = ((float)(i % (int)gw) + 0.5f) / (float)gw * 2.0f - 1.0f;
         float v = ((float)(i / (int)gw) + 0.5f) / (float)gh * 2.0f - 1.0f;

@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef char sm_arena_fits[(sizeof(sm_brain) <= SM_ARENA_MAX) ? 1 : -1];
@@ -20,28 +21,42 @@ static void sm_brain_zero(sm_brain *b) {
     memset(b, 0, sizeof(*b));
 }
 
-/* v19 kept sixteen region cells; v20 keeps 192. The eye's grid sits inside the
- * arena, so lifting an old file means moving everything behind it up by the
- * two arrays that grew, and zero-filling the cells the old eye never had. The
- * twelve values it did hold stay in the top-left of the finer grid, exactly
- * where the same room lands when it is seen again. */
+/* The eye's grid sits inside the arena, so growing it means moving everything
+ * behind it up by the two arrays that grew, and zero-filling the cells the old
+ * eye never had. The few values it did hold stay at the head of the finer
+ * grid, where the same room lands the next time it is seen. Nothing else in
+ * the arena moves: lexicon, rules, values, parameters and the cortex survive
+ * a lift untouched.
+ *
+ * v19 kept 16 region cells, v20 kept 192, v21 keeps 256x192. Each lift is one
+ * memmove of the tail, so a seed is never thrown away to widen its eye. */
 #define SM_V19_CELLS 16u
-#define SM_EYE_GROWTH (2u * ((size_t)SM_SEEN_MAX - SM_V19_CELLS) * sizeof(float))
+#define SM_V20_CELLS 192u
+#define SM_EYE_GROWTH_V20 (2u * ((size_t)SM_V20_CELLS - SM_V19_CELLS) * sizeof(float))
+#define SM_EYE_GROWTH_V21 (2u * ((size_t)SM_SEEN_MAX - SM_V20_CELLS) * sizeof(float))
 
-static int sm_brain_lift_v19(sm_brain *b) {
+static int sm_brain_lift_eye(sm_brain *b, size_t old_cells) {
     size_t off = offsetof(sm_brain, seen) + offsetof(sm_seen, cell);
-    size_t old_tail = off + 2u * SM_V19_CELLS * sizeof(float);
+    size_t old_tail = off + 2u * old_cells * sizeof(float);
     size_t new_tail = off + 2u * (size_t)SM_SEEN_MAX * sizeof(float);
-    size_t bytes = sizeof(sm_brain) - SM_EYE_GROWTH - old_tail;
-    float cell[SM_V19_CELLS], edge[SM_V19_CELLS];
+    size_t bytes = sizeof(sm_brain) - new_tail;
+    float *cell = (float *)malloc(old_cells * sizeof(float));
+    float *edge = (float *)malloc(old_cells * sizeof(float));
 
-    if (old_tail >= sizeof(sm_brain) - SM_EYE_GROWTH) return -1;
-    memcpy(cell, (char *)b + off, sizeof(cell));
-    memcpy(edge, (char *)b + off + sizeof(cell), sizeof(edge));
+    if (!cell || !edge || old_tail >= new_tail) {
+        free(cell);
+        free(edge);
+        return -1;
+    }
+    memcpy(cell, (char *)b + off, old_cells * sizeof(float));
+    memcpy(edge, (char *)b + off + old_cells * sizeof(float), old_cells * sizeof(float));
     memmove((char *)b + new_tail, (char *)b + old_tail, bytes);
     memset((char *)b + off, 0, new_tail - off);
-    memcpy((char *)b + off, cell, sizeof(cell));
-    memcpy((char *)b + off + (size_t)SM_SEEN_MAX * sizeof(float), edge, sizeof(edge));
+    memcpy((char *)b + off, cell, old_cells * sizeof(float));
+    memcpy((char *)b + off + (size_t)SM_SEEN_MAX * sizeof(float), edge,
+           old_cells * sizeof(float));
+    free(cell);
+    free(edge);
     b->meta.version = SM_VERSION;
     return 0;
 }
@@ -85,8 +100,26 @@ int sm_brain_open(sm_brain **out, const char *path, uint64_t seed, int create) {
         b->map_len = sizeof(sm_brain);
         snprintf(b->path, sizeof(b->path), "%s", path);
         msync(base, sizeof(sm_meta), MS_SYNC);
+    } else if (b->meta.magic == SM_MAGIC && b->meta.version == 21u) {
+        /* Already this layout. */
+        b->mapped = 1;
+        b->map_base = base;
+        b->map_len = sizeof(sm_brain);
+        snprintf(b->path, sizeof(b->path), "%s", path);
+    } else if (b->meta.magic == SM_MAGIC && b->meta.version == 20u &&
+               (was + SM_EYE_GROWTH_V21 == (uint64_t)sizeof(sm_brain) ||
+                was == (uint64_t)sizeof(sm_brain)) &&
+               sm_brain_lift_eye(b, SM_V20_CELLS) == 0) {
+        /* The 192-cell eye becomes a 256x192 one; the mind is untouched. */
+        b->mapped = 1;
+        b->map_base = base;
+        b->map_len = sizeof(sm_brain);
+        snprintf(b->path, sizeof(b->path), "%s", path);
+        msync(base, sizeof(sm_brain), MS_SYNC);
     } else if (b->meta.magic == SM_MAGIC && b->meta.version == 19u &&
-               was + SM_EYE_GROWTH == (uint64_t)sizeof(sm_brain) && sm_brain_lift_v19(b) == 0) {
+               (was + SM_EYE_GROWTH_V20 + SM_EYE_GROWTH_V21 == (uint64_t)sizeof(sm_brain) ||
+                was == (uint64_t)sizeof(sm_brain)) &&
+               sm_brain_lift_eye(b, SM_V19_CELLS) == 0) {
         /* Lifted in place: the lexicon, the rules, the value basins and the
          * parameters all survive, and the finer eye starts half-blind. */
         b->mapped = 1;

@@ -23,8 +23,13 @@ import time
 GRID_W = 4
 GRID_H = 3
 CELLS = GRID_W * GRID_H
-GRID_MAX_W = 16
-GRID_MAX_H = 12
+# The finest eye a body can grow into. Acuity doubles 4 -> 8 -> ... -> 256
+# wide, so the grid is always 4:3 and never depends on a slider.
+GRID_MAX_W = 256
+GRID_MAX_H = 192
+# At or above this workspace budget the seed runs the wide eye (256x192);
+# below it, the eco eye (128x96) keeps a small phone comfortable.
+VISION_WIDE_RAM_MB = 512
 SAMPLE_RATE = 16000
 
 # One day of world time, and where a fresh world starts in it: mid-morning,
@@ -33,18 +38,24 @@ DAY_LENGTH = 240.0
 DAY_ORIGIN = 0.35
 
 
-def acuity_for(params: int) -> tuple[int, int]:
+def acuity_for(params: int, wide: bool = False) -> tuple[int, int]:
     """The grid this seed's eyes have grown into.
 
-    The same read-out the engine makes (`sm_vision_acuity`): 4x3 in the womb,
-    8x6 in childhood, 16x12 from the academy on. Nothing here switches on a
-    stage flag; the grid is a function of mass.
+    The same read-out the engine makes (`sm_vision_acuity`), and a function of
+    mass alone: 4x3 -> 8x6 -> 16x12 across the womb, 16x12 -> 32x24 -> 64x48
+    across childhood, then 128x96 (eco) or 256x192 (wide) from the academy on.
+    Graduation is never consulted, so stretching the XY slider to 100T cannot
+    leave a 15T seed with a blurry 4x3 eye.
     """
-    if params >= 1_000_000_000_000:
-        return (16, 12)
-    if params >= 50_000_000_000:
-        return (8, 6)
-    return (4, 3)
+    womb, child = 50_000_000_000, 2_000_000_000_000
+    params = max(0, int(params or 0))
+    if params < womb:
+        step = min(1, (params * 2) // womb)
+    elif params < child:
+        step = 2 + min(1, ((params - womb) * 2) // (child - womb))
+    else:
+        step = 6 if wide else 5
+    return (4 << step, 3 << step)
 
 # Rooms unlock as the seed grows: a womb has no observatory.
 LOCATIONS = {
@@ -298,6 +309,45 @@ class Resident:
         return rng.choice(openers)
 
 
+def pooled_frame(frame: dict, pw: int = 16, ph: int = 12) -> dict:
+    """A frame small enough for the dashboard, keeping the true eye's shape.
+
+    The engine reads every cell; the browser only needs to show them. A grown
+    eye is pooled to 16x12 for transport, with `grid_w`/`grid_h` still naming
+    the eye that produced it, so a 256x192 seed costs a poll what a 16x12 one
+    does.
+    """
+    gw, gh = int(frame.get("grid_w") or 0), int(frame.get("grid_h") or 0)
+    cell, edge = frame.get("cell") or [], frame.get("edge") or []
+    if gw <= 0 or gh <= 0 or gw * gh <= pw * ph or len(cell) < gw * gh:
+        return frame
+
+    def pool(src, top: bool) -> list[float]:
+        out = []
+        for py in range(ph):
+            y0, y1 = py * gh // ph, max(py * gh // ph + 1, (py + 1) * gh // ph)
+            for px in range(pw):
+                x0, x1 = px * gw // pw, max(px * gw // pw + 1, (px + 1) * gw // pw)
+                acc = n = 0
+                hi = 0.0
+                for y in range(y0, min(y1, gh)):
+                    row = y * gw
+                    for x in range(x0, min(x1, gw)):
+                        v = src[row + x]
+                        acc += v
+                        n += 1
+                        if v > hi:
+                            hi = v
+                mean = acc / n if n else 0.0
+                out.append(round(0.5 * mean + 0.5 * hi if top else mean, 4))
+        return out
+
+    out = dict(frame)
+    out["pool_w"], out["pool_h"] = pw, ph
+    out["cell"], out["edge"] = pool(cell, False), pool(edge, True)
+    return out
+
+
 class World:
     """One seed's place. Physics runs on its own clock; perception is read."""
 
@@ -315,6 +365,7 @@ class World:
             self.residents[loc] = [Resident(*p) for p in people]
         self.stage = 0
         self.grid_w, self.grid_h = GRID_W, GRID_H
+        self.wide = False
         self.last_grid: list[float] | None = None
         self.motion = 0.0
         self.activity = 0.25
@@ -369,9 +420,15 @@ class World:
             self.last_grid = None
             self.last_vision = {}
 
-    def set_params(self, params: int) -> None:
-        """Let mass decide the acuity, exactly as the engine does."""
-        self.set_acuity(*acuity_for(int(params or 0)))
+    def set_params(self, params: int, wide: bool | None = None) -> None:
+        """Let mass decide the acuity, exactly as the engine does.
+
+        `wide` names the machine: a workspace of 512 MB or more grows the
+        256x192 eye, a phone-sized one the 128x96 eye. It is a capacity
+        read-out, never a stage, and it never touches a slider."""
+        if wide is not None:
+            self.wide = bool(wide)
+        self.set_acuity(*acuity_for(int(params or 0), getattr(self, "wide", False)))
 
     def climate(self) -> dict:
         """The day's rhythm and the weather over it, from the clock alone.
@@ -561,26 +618,39 @@ class World:
             # shape of what is there, which is how the room reads at night.
             cell = [0.05 + 0.04 * light] * cells
             edge = [0.0] * cells
+            # The room is measured in room units, not cells, so the same thing
+            # lands in the same place on a finer eye. Each thing only touches
+            # the cells inside its reach, which keeps a 256x192 eye cheap.
+            ux = GRID_W / float(gw)
+            uy = GRID_H / float(gh)
             for t in self.things[self.location]:
                 lum = t.luminance(light)
                 size = _clamp(0.28 + 0.30 * (1.0 - t.hardness))
+                reach = 1.4 + size
                 gx = _clamp(t.x, 0.0, 0.999) * (gw - 1)
                 gy = _clamp(t.y, 0.0, 0.999) * (gh - 1)
-                # The room is measured in room units, not cells, so the same
-                # thing lands in the same place on a finer eye.
-                for gyi in range(gh):
-                    for gxi in range(gw):
-                        d = math.hypot((gxi - gx) * (GRID_W / float(gw)),
-                                       (gyi - gy) * (GRID_H / float(gh)))
-                        w = max(0.0, 1.0 - d / (1.4 + size))
+                x0 = max(0, int(gx - reach / ux))
+                x1 = min(gw - 1, int(gx + reach / ux) + 1)
+                y0 = max(0, int(gy - reach / uy))
+                y1 = min(gh - 1, int(gy + reach / uy) + 1)
+                dx2 = [((gxi - gx) * ux) ** 2 for gxi in range(x0, x1 + 1)]
+                for gyi in range(y0, y1 + 1):
+                    dy2 = ((gyi - gy) * uy) ** 2
+                    base = gyi * gw
+                    for k, gxi in enumerate(range(x0, x1 + 1)):
+                        d = math.sqrt(dx2[k] + dy2)
+                        w = 1.0 - d / reach
                         if w > 0.0:
-                            cell[gyi * gw + gxi] = _clamp(cell[gyi * gw + gxi] + lum * w * 0.75)
+                            i = base + gxi
+                            cell[i] = _clamp(cell[i] + lum * w * 0.75)
             for gyi in range(gh):
+                base = gyi * gw
+                row = cell[base:base + gw]
+                down = cell[base + gw:base + 2 * gw] if gyi + 1 < gh else row
                 for gxi in range(gw):
-                    i = gyi * gw + gxi
-                    right = cell[gyi * gw + min(gw - 1, gxi + 1)]
-                    down = cell[min(gh - 1, gyi + 1) * gw + gxi]
-                    edge[i] = _clamp(0.5 * (abs(cell[i] - right) + abs(cell[i] - down)) * 2.0)
+                    v = row[gxi]
+                    right = row[gxi + 1] if gxi + 1 < gw else v
+                    edge[base + gxi] = _clamp(abs(v - right) + abs(v - down[gxi]))
             present = self.residents[self.location]
             known = next((p for p in present if p.known), None)
             return {
@@ -727,8 +797,8 @@ class World:
                                "busy": round(p.busy, 2), "line": p.last_line}
                               for p in self.residents[self.location]],
                 "activity": round(self.activity, 3),
-                "vision": self.light_field() if (not self.last_vision or stale)
-                          else self.last_vision,
+                "vision": pooled_frame(self.light_field() if (not self.last_vision or stale)
+                                       else self.last_vision),
                 "voice": self.last_voice,
                 "touch": self.last_touch,
                 "action": self.last_action,

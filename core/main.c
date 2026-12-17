@@ -325,7 +325,8 @@ static void put_state_fields(sm_buf *sb, const sm_brain *b) {
     json_escape(sb, b->meta.dream);
     {
         char cstats[512];
-        if (b->cortex) sm_cortex_stats((sm_cortex *)b->cortex, cstats, sizeof(cstats));
+        if (b->cortex)
+            sm_cortex_stats((sm_cortex *)b->cortex, b, cstats, sizeof(cstats));
         else
             snprintf(cstats, sizeof(cstats),
                      "{\"awake\":false,\"clusters\":0,\"nodes\":0,\"cap_bytes\":0,"
@@ -484,9 +485,63 @@ static void put_syntax(sm_buf *sb, const sm_brain *b) {
                   (double)b->syntax.last_coherence);
 }
 
+/* The eye as the dashboard reads it. Small eyes are sent whole; a grown eye
+ * is pooled to 16x12 so a poll stays cheap while the shape of the scene -
+ * where the light is, where the edges run - is still exact. */
+#define SM_POOL_W 16
+#define SM_POOL_H 12
+
+static void put_seen_grid(sm_buf *sb, const sm_seen *s) {
+    int i;
+    if ((int)s->cells <= SM_POOL_W * SM_POOL_H) {
+        sm_buf_printf(sb, ",\"pool_w\":%u,\"pool_h\":%u,\"cell\":[", s->grid_w, s->grid_h);
+        for (i = 0; i < (int)s->cells && i < SM_SEEN_MAX; i++)
+            sm_buf_printf(sb, "%s%.3f", i ? "," : "", (double)s->cell[i]);
+        sm_buf_puts(sb, "],\"edge\":[");
+        for (i = 0; i < (int)s->cells && i < SM_SEEN_MAX; i++)
+            sm_buf_printf(sb, "%s%.3f", i ? "," : "", (double)s->edge[i]);
+        sm_buf_puts(sb, "]");
+        return;
+    }
+    sm_buf_printf(sb, ",\"pool_w\":%d,\"pool_h\":%d,\"cell\":[", SM_POOL_W, SM_POOL_H);
+    for (i = 0; i < SM_POOL_W * SM_POOL_H; i++) {
+        int px = i % SM_POOL_W, py = i / SM_POOL_W;
+        int x0 = px * (int)s->grid_w / SM_POOL_W, x1 = (px + 1) * (int)s->grid_w / SM_POOL_W;
+        int y0 = py * (int)s->grid_h / SM_POOL_H, y1 = (py + 1) * (int)s->grid_h / SM_POOL_H;
+        double acc = 0.0;
+        int gx, gy, n = 0;
+        if (x1 <= x0) x1 = x0 + 1;
+        if (y1 <= y0) y1 = y0 + 1;
+        for (gy = y0; gy < y1; gy++)
+            for (gx = x0; gx < x1; gx++) {
+                acc += (double)s->cell[gy * (int)s->grid_w + gx];
+                n++;
+            }
+        sm_buf_printf(sb, "%s%.3f", i ? "," : "", n ? acc / n : 0.0);
+    }
+    sm_buf_puts(sb, "],\"edge\":[");
+    for (i = 0; i < SM_POOL_W * SM_POOL_H; i++) {
+        int px = i % SM_POOL_W, py = i / SM_POOL_W;
+        int x0 = px * (int)s->grid_w / SM_POOL_W, x1 = (px + 1) * (int)s->grid_w / SM_POOL_W;
+        int y0 = py * (int)s->grid_h / SM_POOL_H, y1 = (py + 1) * (int)s->grid_h / SM_POOL_H;
+        double acc = 0.0, top = 0.0;
+        int gx, gy, n = 0;
+        if (x1 <= x0) x1 = x0 + 1;
+        if (y1 <= y0) y1 = y0 + 1;
+        for (gy = y0; gy < y1; gy++)
+            for (gx = x0; gx < x1; gx++) {
+                double e = (double)s->edge[gy * (int)s->grid_w + gx];
+                acc += e;
+                if (e > top) top = e;
+                n++;
+            }
+        sm_buf_printf(sb, "%s%.3f", i ? "," : "", n ? (0.5 * acc / n + 0.5 * top) : 0.0);
+    }
+    sm_buf_puts(sb, "]");
+}
+
 static void put_perception(sm_buf *sb, const sm_brain *b) {
     const sm_seen *s = &b->seen;
-    int i;
     sm_buf_printf(sb,
                   "\"perception\":{\"detail\":%.3f,\"depth\":%.3f,\"novelty\":%.3f,"
                   "\"rate\":%.2f,\"grid_w\":%u,\"grid_h\":%u,\"cells\":%u,"
@@ -500,13 +555,11 @@ static void put_perception(sm_buf *sb, const sm_brain *b) {
     json_escape(sb, s->scene);
     sm_buf_puts(sb, ",\"glyph\":");
     json_escape(sb, s->glyph);
-    sm_buf_puts(sb, ",\"cell\":[");
-    for (i = 0; i < (int)s->cells && i < SM_SEEN_MAX; i++)
-        sm_buf_printf(sb, "%s%.3f", i ? "," : "", (double)s->cell[i]);
-    sm_buf_puts(sb, "],\"edge\":[");
-    for (i = 0; i < (int)s->cells && i < SM_SEEN_MAX; i++)
-        sm_buf_printf(sb, "%s%.3f", i ? "," : "", (double)s->edge[i]);
-    sm_buf_puts(sb, "]}");
+    /* The status carries the eye itself when it is small enough to read, and
+     * a 16x12 pool of it when it is not: a 256x192 eye would otherwise put
+     * 400 KB of numbers into every poll. The frame's own size is `grid_w`. */
+    put_seen_grid(sb, s);
+    sm_buf_puts(sb, "}");
 }
 
 /* The five systems, as the dashboard reads them. */
@@ -1392,9 +1445,15 @@ static void cmd_glottal(sm_buf *sb, const char *line) {
 
 static void cmd_vision(sm_buf *sb, sm_brain *b, const char *line) {
     double motion = 0, presence = 0, salience = 0, dx = 0, dy = 0, face = 0;
-    sm_frame f;
+    /* The frame carries two 256x192 grids, so it lives in static storage
+     * rather than on the stack; only the cells the client sent are read. */
+    static sm_frame f;
     char src[16];
-    memset(&f, 0, sizeof(f));
+    f.cells = 0;
+    f.cell_w = 0;
+    f.cell_h = 0;
+    f.eye_w = 0;
+    f.eye_h = 0;
     json_get_num(line, "motion", &motion);
     json_get_num(line, "presence", &presence);
     json_get_num(line, "salience", &salience);
@@ -1421,6 +1480,13 @@ static void cmd_vision(sm_buf *sb, sm_brain *b, const char *line) {
             f.cell_w = (int)cw;
         if (json_get_num(line, "cell_h", &ch) || json_get_num(line, "grid_h", &ch))
             f.cell_h = (int)ch;
+    }
+    {
+        /* The eye the seed has grown into, named by the server. Absent, the
+         * engine reads it off mass. */
+        double ew = 0, eh = 0;
+        if (json_get_num(line, "eye_w", &ew)) f.eye_w = (int)ew;
+        if (json_get_num(line, "eye_h", &eh)) f.eye_h = (int)eh;
     }
     sm_see(b, &f);
     {
@@ -1472,8 +1538,10 @@ static void cmd_sensors(sm_buf *sb, sm_brain *b, const char *line) {
 
 /* ------------------------------------------------------------------ serve */
 static int serve(sm_brain *b) {
-    char line[65536];
-    char text[32768];
+    /* A vision line carries two 256x192 grids of floats: about 700 KB at the
+     * widest eye. Static, because it is far too large for a stack frame. */
+    static char line[2097152];
+    static char text[32768];
     /* Voice replies carry base64 PCM, so the line buffer is larger than the
      * text protocol needs; a truncated line would never see its newline. */
     static char outbuf[524288];

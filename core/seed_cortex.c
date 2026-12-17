@@ -545,22 +545,91 @@ void sm_cortex_debt_counts(const sm_cortex *cx, uint32_t *nodes, uint64_t *learn
     if (pruned) *pruned = (cx && cx->h) ? cx->h->pruned : 0;
 }
 
-void sm_cortex_stats(const sm_cortex *cx, char *out, size_t cap) {
+/* The seven trunks, in the order they are specialised. A trunk is a cluster
+ * whose label is one of these; everything else is a specialised child. */
+static const char *const CX_TRUNKS[CX_NDOMAINS + 1] = {"language", "values", "code",
+                                                       "logic",    "facts",  "systems",
+                                                       "world"};
+#define CX_NTRUNKS ((int)(sizeof(CX_TRUNKS) / sizeof(CX_TRUNKS[0])))
+
+/* Branches: neighbourhoods inside a trunk. Each concept node carries the
+ * lexeme it names, and that lexeme has a place in the Poincare ball, so the
+ * trunk is divided into eight angular sectors and four radial bands and any
+ * bucket holding two or more concepts is a branch that grew there. Nothing is
+ * stored: a branch appears when memories consolidate into it, which is what
+ * makes the count a read-out of structure rather than a counter. */
+int sm_cortex_branches(const sm_cortex *cx, const sm_brain *b, int *per_trunk, int n) {
+    uint64_t trunk_hash[CX_NTRUNKS];
+    int trunk_slot[CX_NTRUNKS];
+    uint8_t count[CX_NTRUNKS][32];
+    uint64_t i;
+    int t, total = 0;
+
+    if (!cx || !cx->h || !b) return 0;
+    for (t = 0; t < CX_NTRUNKS; t++) {
+        trunk_hash[t] = sm_hash64(CX_TRUNKS[t], strlen(CX_TRUNKS[t]));
+        trunk_slot[t] = -1;
+    }
+    for (i = 0; i < SM_CX_CLUSTERS; i++) {
+        if (!cx->clusters[i].alive) continue;
+        for (t = 0; t < CX_NTRUNKS; t++)
+            if (cx->clusters[i].hash == trunk_hash[t]) trunk_slot[t] = (int)i;
+    }
+    memset(count, 0, sizeof(count));
+    for (i = 0; i < cx->node_cap; i++) {
+        const sm_cx_node *nd = &cx->nodes[i];
+        const sm_point *p;
+        float ang, r;
+        int slot = -1, sec, band;
+        if (!nd->used || nd->lex == 0 || nd->lex >= b->meta.lex_count) continue;
+        for (t = 0; t < CX_NTRUNKS; t++)
+            if (trunk_slot[t] == (int)nd->cluster) { slot = t; break; }
+        if (slot < 0) continue;
+        p = &b->lex[nd->lex].pos;
+        ang = atan2f(p->p[1], p->p[0]);
+        r = sqrtf(p->p[0] * p->p[0] + p->p[1] * p->p[1] + p->p[2] * p->p[2]);
+        sec = (int)((ang + 3.14159265f) / 6.28318531f * 8.0f);
+        band = (int)(r * 4.0f);
+        if (sec < 0) sec = 0;
+        if (sec > 7) sec = 7;
+        if (band < 0) band = 0;
+        if (band > 3) band = 3;
+        if (count[slot][sec * 4 + band] < 255) count[slot][sec * 4 + band]++;
+    }
+    for (t = 0; t < CX_NTRUNKS; t++) {
+        int branches = 0, k;
+        for (k = 0; k < 32; k++)
+            if (count[t][k] >= 2) branches++;
+        if (per_trunk && t < n) per_trunk[t] = branches;
+        total += branches;
+    }
+    return total;
+}
+
+void sm_cortex_stats(const sm_cortex *cx, const sm_brain *b, char *out, size_t cap) {
+    int per[CX_NTRUNKS];
+    int branches = 0, t;
     if (!cx || !cx->h) {
         snprintf(out, cap,
                  "{\"awake\":false,\"clusters\":0,\"nodes\":0,\"cap_bytes\":0,"
                  "\"max_bytes\":0,\"disk_bytes\":0,\"learned\":0,\"pruned\":0,"
-                 "\"sleeps\":0,\"path\":\"\"}");
+                 "\"sleeps\":0,\"path\":\"\",\"trunks\":%d,\"branches\":0,"
+                 "\"branch_map\":[]}",
+                 CX_NTRUNKS);
         return;
     }
+    for (t = 0; t < CX_NTRUNKS; t++) per[t] = 0;
+    if (b) branches = sm_cortex_branches(cx, b, per, CX_NTRUNKS);
     snprintf(out, cap,
              "{\"awake\":%s,\"clusters\":%u,\"nodes\":%u,\"cap_bytes\":%llu,"
              "\"max_bytes\":%llu,\"disk_bytes\":%llu,\"learned\":%llu,\"pruned\":%llu,"
-             "\"sleeps\":%llu,\"path\":\"%s\"}",
+             "\"sleeps\":%llu,\"path\":\"%s\",\"trunks\":%d,\"branches\":%d,"
+             "\"branch_map\":[%d,%d,%d,%d,%d,%d,%d]}",
              cx->h->awake ? "true" : "false", cx->h->cluster_count, cx->h->node_count,
              (unsigned long long)cx->cap_bytes, (unsigned long long)cx->max_bytes,
              (unsigned long long)cx->cap_bytes, (unsigned long long)cx->h->learned,
-             (unsigned long long)cx->h->pruned, (unsigned long long)cx->h->sleeps, cx->path);
+             (unsigned long long)cx->h->pruned, (unsigned long long)cx->h->sleeps, cx->path,
+             CX_NTRUNKS, branches, per[0], per[1], per[2], per[3], per[4], per[5], per[6]);
 }
 
 /* ------------------------------------------------------------ basal ganglia

@@ -452,26 +452,28 @@ def main() -> int:
         f4 = eye.vision()
         check("a 4x3 frame carries twelve cells", len(f4["cell"]) == 12, str(len(f4["cell"])))
         eye.set_params(60 * 10 ** 9)
-        check("childhood is 8x6", (eye.grid_w, eye.grid_h) == (8, 6),
+        check("childhood is 16x12", (eye.grid_w, eye.grid_h) == (16, 12),
               f"{eye.grid_w}x{eye.grid_h}")
-        f8 = eye.vision()
-        check("an 8x6 frame carries forty-eight cells", len(f8["cell"]) == 48,
-              str(len(f8["cell"])))
-        check("the frame names its own grid", f8.get("grid_w") == 8 and f8.get("grid_h") == 6,
-              f"{f8.get('grid_w')}x{f8.get('grid_h')}")
-        check("a new eye is not a moved scene", f8["motion"] < 0.2, f"{f8['motion']:.2f}")
+        f16 = eye.vision()
+        check("a 16x12 frame carries a hundred and ninety-two cells",
+              len(f16["cell"]) == 192, str(len(f16["cell"])))
+        check("the frame names its own grid",
+              f16.get("grid_w") == 16 and f16.get("grid_h") == 12,
+              f"{f16.get('grid_w')}x{f16.get('grid_h')}")
+        check("a new eye is not a moved scene", f16["motion"] < 0.2, f"{f16['motion']:.2f}")
         eye.set_params(2 * 10 ** 12)
-        check("the academy is 16x12", (eye.grid_w, eye.grid_h) == (16, 12),
-              f"{eye.grid_w}x{eye.grid_h}")
+        wide = (eye.grid_w, eye.grid_h)
+        check("the academy grows a wide eye", wide in ((128, 96), (256, 192)),
+              f"{wide[0]}x{wide[1]}")
         rooms_ok = []
         for loc in world_sim.LOCATIONS:
             eye.location = loc
             eye.last_grid = None
             f = eye.vision()
-            rooms_ok.append((loc, len(f["cell"]) == 192, f["grid_w"], f["grid_h"],
-                             max(f["edge"]), f["light"]))
+            rooms_ok.append((loc, len(f["cell"]) == wide[0] * wide[1], f["grid_w"],
+                             f["grid_h"], max(f["edge"]), f["light"]))
         check("all six rooms render at the seed's acuity",
-              all(ok and gw == 16 and gh == 12 for _, ok, gw, gh, _, _ in rooms_ok),
+              all(ok and (gw, gh) == wide for _, ok, gw, gh, _, _ in rooms_ok),
               str([(r[0], r[1]) for r in rooms_ok]))
         check("every room has edges to find", all(e > 0 for *_, e, _ in rooms_ok),
               str(round(min(r[4] for r in rooms_ok), 3)))
