@@ -1996,7 +1996,8 @@ static void usage(void) {
     printf("seedmind-core — developmental seed brain\n"
            "usage: seedmind-core [--state PATH] [--seed N] [--serve]\n"
            "                     [--cortex PATH] [--cortex-max BYTES]\n"
-           "                     [--selftest] [--bench N [--scale PARAMS]] [--body]\n");
+           "                     [--selftest] [--bench N [--scale PARAMS]] [--body]\n"
+           "                     [--cortexbench N [--cortex-max BYTES]]\n");
 }
 
 static void derive_cortex_path(const char *state, char *out, size_t cap) {
@@ -2007,10 +2008,54 @@ static void derive_cortex_path(const char *state, char *out, size_t cap) {
         snprintf(out, cap, "cortex.mmap");
 }
 
+/* A scale probe for the organ alone: feed N synthetic sentences straight into
+ * the cortex and report what it built, so a multi-GB budget can be exercised
+ * without a server, a browser or a corpus on disk. */
+static int cortexbench(int rounds, uint64_t budget) {
+    static const char *const words[] = {
+        "system", "memory", "thread", "server", "kernel", "cache", "stream", "buffer",
+        "def", "class", "return", "loop", "array", "pointer", "struct", "import",
+        "because", "therefore", "proof", "implies", "logic", "valid", "premise",
+        "measured", "evidence", "fact", "observed", "experiment", "result", "data",
+        "care", "kind", "honest", "gentle", "trust", "curious"};
+    char path[512], text[256], stats[2048];
+    sm_cortex *cx;
+    struct timespec t0, t1;
+    double secs;
+    int i, r;
+    snprintf(path, sizeof(path), "%s/cortexbench.%ld.mmap", "/tmp", (long)getpid());
+    unlink(path);
+    cx = sm_cortex_open(path, 1, budget, 1);
+    if (!cx) {
+        printf("{\"ok\":false,\"error\":\"open\"}\n");
+        return 1;
+    }
+    sm_cortex_activate(cx);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (i = 0; i < rounds; i++) {
+        int k, n = 10 + (i % 7), pos = 0;
+        for (k = 0; k < n && pos < (int)sizeof(text) - 32; k++)
+            pos += snprintf(text + pos, sizeof(text) - (size_t)pos, "%s%s",
+                            k ? " " : "",
+                            words[(i * 13 + k * 7) % (int)(sizeof(words) / sizeof(*words))]);
+        snprintf(text + pos, sizeof(text) - (size_t)pos, " w%d", i);
+        r = sm_cortex_learn(cx, text, NULL, 0);
+        if (r <= 0) break;
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    secs = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+    sm_cortex_stats(cx, NULL, stats, sizeof(stats));
+    printf("{\"ok\":true,\"rounds\":%d,\"secs\":%.3f,\"per_sec\":%.0f,\"cortex\":%s}\n", i, secs,
+           secs > 0 ? (double)i / secs : 0.0, stats);
+    sm_cortex_close(cx);
+    unlink(path);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *state = "runtime/state/brain.mmap";
     uint64_t seed = 1;
-    int do_serve = 0, do_self = 0, do_body = 0, do_bench = 0;
+    int do_serve = 0, do_self = 0, do_body = 0, do_bench = 0, do_cortexbench = 0;
     uint64_t scale = 0;
     const char *cortex_path = NULL;
     uint64_t cortex_max = 10ull * 1000000000ull;
@@ -2027,6 +2072,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--body")) do_body = 1;
         else if (!strcmp(argv[i], "--bench") && i + 1 < argc) {
             do_bench = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--cortexbench") && i + 1 < argc) {
+            do_cortexbench = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--scale") && i + 1 < argc) {
             scale = strtoull(argv[++i], NULL, 10);
         } else if (!strcmp(argv[i], "--cortex") && i + 1 < argc) {
@@ -2040,6 +2087,7 @@ int main(int argc, char **argv) {
     }
     if (do_self) return selftest();
     if (do_bench) return bench(do_bench, scale);
+    if (do_cortexbench) return cortexbench(do_cortexbench, cortex_max);
 
     if (sm_brain_open(&b, state, seed, 1) != 0) {
         fprintf(stderr, "seedmind-core: cannot open state '%s': %s\n", state, strerror(errno));

@@ -156,10 +156,11 @@ def main() -> int:
     check("dissonance closes the readiness gate",
           pathway.readiness(XY, Y, XY, 0.9) < pathway.readiness(XY, Y, XY, 0.2))
     hard = "It is unclear which of the two competing designs survives the audit, and both costs must be named aloud."
-    held = pathway.filter_doc(hard, 2, 0.0, readiness_level=0.0)
-    open_ = pathway.filter_doc(hard, 2, 0.0, readiness_level=1.0)
-    check("the academy holds material it cannot carry yet",
-          held["verdict"] in ("held", "open") and open_["verdict"] == "open", held["verdict"])
+    hard_now = pathway.filter_doc(hard, 2, 0.0)
+    hard_later = pathway.filter_doc(hard, 2, 0.0)
+    check("difficulty is never held back from the seed",
+          hard_now["verdict"] == "open" and hard_later["verdict"] == "open",
+          hard_now["verdict"])
     check("graduation gates nothing",
           pathway.filter_doc("A violent war destroys everything the village built.",
                              3, 0.0)["verdict"] == "open")

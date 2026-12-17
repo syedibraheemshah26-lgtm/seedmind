@@ -329,7 +329,8 @@ def main() -> int:
                    {"text": "the function should compile a buffer in the code system"})
         _, c2 = client.req("GET", f"/api/seeds/{sid3}/state")
         check("cortex indexes nodes", c2["cortex"]["nodes"] > 0, str(c2["cortex"]["nodes"]))
-        check("cortex reports a disk footprint", c2["cortex"]["disk_bytes"] >= 10 * 1024 * 1024,
+        check("cortex reports its real disk footprint",
+              0 < c2["cortex"]["disk_bytes"] <= c2["cortex"]["max_bytes"],
               f"{c2['cortex']['disk_bytes'] / 1048576:.1f} MB")
         check("engine RSS under 120 MB", 0 < c2["rss_kb"] < 120 * 1024,
               f"{c2['rss_kb'] / 1024:.1f} MB")

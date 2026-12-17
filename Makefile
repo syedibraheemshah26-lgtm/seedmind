@@ -53,6 +53,7 @@ test: $(BIN)
 	$(PYTHON) tests/test_cognition.py
 	$(PYTHON) tests/test_persistence.py
 	$(PYTHON) tests/test_portability.py
+	$(PYTHON) tests/test_scale.py
 
 selftest: $(BIN)
 	./$(BIN) --selftest

@@ -11,6 +11,8 @@
 
 #include "seed_core.h"
 
+/* Cluster capacity is sized at open from the granted budget (8192..65536);
+ * this is only the floor a phone-sized cortex starts with. */
 #define SM_CX_CLUSTERS 8192
 /* The deep stratum. Superseded beliefs are set down here, not deleted: they
  * keep their coordinates, their stage, and what they cost, and any of them can

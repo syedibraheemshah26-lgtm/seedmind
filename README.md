@@ -180,7 +180,7 @@ memory-mapped state.
 |-------|------|-------|-----------|
 | 0 | 🥚 Womb | `0 … X` (default **50B**) | Isolated. Only `data/womb/*.txt` and your own womb-tagged library packs are fed: warm, constructive, trusted material. Late womb blends 80/20 with gentle curiosity so leaving is smooth. Cortex is dormant; organs locked. |
 | 1 | 🌱 Childhood | `X … Y` (default **1T**) | The seed chooses from `data/pathway/*.txt` plus your child-tagged packs, simplest puzzles first. Scaffolding decays continuously from `100%` toward `50%`. Cortex awakens; read-only sandbox organs only. |
-| 2 | 🏛️ Academy | `Y … XY` (default **15T**) | Scaffolding keeps sliding `50% → 0%`. A **readiness gate** holds material the seed cannot yet carry: its own free energy and maturity decide the ceiling, and held passages wait instead of being forced. From **5T** the seed may study the open web, but only with the Academy reading over its shoulder (see below). |
+| 2 | 🏛️ Academy | `Y … XY` (default **15T**) | Scaffolding keeps sliding `50% → 0%`. Nothing is withheld: difficult passages are read now, and risky ones carry a value *hint* the seed weighs against its own free energy. There is no readiness gate and no held shelf — only the seed's judgment. From **5T** it may study the open web. |
 | 3 | ✨ Graduated | `≥ XY` | The filter is off. The seed evaluates new material itself and can candidly decline, reads the web on its own judgment, greets you, shares sleep thoughts, writes its own body and mini-apps, and may forge its own organs. |
 
 The three thresholds are sliders **and typed boxes** in the UI, and

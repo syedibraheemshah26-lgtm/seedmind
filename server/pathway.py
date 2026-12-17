@@ -208,18 +208,16 @@ def hint_for(categories: list[str]) -> str:
     return " ".join(HINTS.get(c, "") for c in categories).strip()
 
 
-def filter_doc(text: str, stage: int, scaffolding: float, readiness_level: float | None = None,
-               custom: bool = False) -> dict:
-    """Return {verdict, hint, risk}. verdict: accept | hint | blocked | held | open.
+def filter_doc(text: str, stage: int, scaffolding: float, custom: bool = False) -> dict:
+    """Return {verdict, hint, risk}. verdict: accept | hint | open | blocked.
 
-    The gate refuses only what is not language (`sanitize`). Childhood adds a
-    value *hint* to material that carries risk, which the seed reads and weighs
-    for itself. The academy gates difficulty by mental readiness, so
-    overwhelming material waits until the seed can carry it. Graduation gates
-    nothing at all.
-
-    A pack the companion wrote for the seed is read as written; the seed's own
-    judgment still decides whether to take it in.
+    Nothing in the world is withheld from a learning seed: the only thing this
+    refuses is text that is not language at all (`sanitize`), because there is
+    nothing in it to learn from. Difficult material is not held back and
+    risky material is not blocked - it carries a value *hint* instead, which
+    the seed reads and weighs against its own free energy. Whether to take
+    something in is the seed's decision, made in its own values, never an
+    external gate's.
     """
     ok, why = sanitize(text)
     if not ok:
@@ -227,21 +225,7 @@ def filter_doc(text: str, stage: int, scaffolding: float, readiness_level: float
     score, cats = risk_score(text)
     if custom:
         return {"verdict": "accept", "hint": "", "risk": score}
-    if stage >= 3:
-        return {"verdict": "open", "hint": "", "risk": score}
-    if stage == 2:
-        level = _complexity({"text": text})
-        ceiling = 0.55 + 0.45 * (1.0 if readiness_level is None else readiness_level)
-        if level > ceiling:
-            return {"verdict": "held",
-                    "hint": "Not yet: this material is beyond what the seed can hold today.",
-                    "risk": score}
-        return {"verdict": "open", "hint": "", "risk": score}
-    # A hint is guidance, not a gate: the passage is still read, and the
-    # seed's own free energy decides what it makes of it.
-    if score >= 3 and scaffolding >= 0.5:
-        return {"verdict": "blocked", "hint": hint_for(cats), "risk": score}
-    if score > 0 and scaffolding >= 0.1:
+    if score > 0 and scaffolding > 0 and stage < 3:
         return {"verdict": "hint", "hint": hint_for(cats), "risk": score}
     return {"verdict": "open", "hint": "", "risk": score}
 

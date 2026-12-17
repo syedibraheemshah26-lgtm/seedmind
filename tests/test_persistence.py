@@ -294,8 +294,8 @@ def the_reply_is_spoken_english(dash: Dashboard) -> None:
     check("an ordinary sentence is left alone",
           spoken_reply("The sun is warm.") == "The sun is warm.",
           spoken_reply("The sun is warm."))
-    check("a reply that is nothing but symbols still says something",
-          spoken_reply("Voaℓe.") == "Hmm.", spoken_reply("Voaℓe."))
+    check("a reply that is nothing but symbols is still spoken, never silenced",
+          spoken_reply("Voaℓe.") == "Voaℓe.", spoken_reply("Voaℓe."))
 
     brain = RUNTIME / "speech" / "brain.mmap"
     core = Core(brain)

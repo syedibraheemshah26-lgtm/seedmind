@@ -1,4 +1,7 @@
 /* Cortex memory organ: sparse mmap, hashed neuron clusters, sleep pruning. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE
 #endif
@@ -14,19 +17,46 @@
 #include <unistd.h>
 
 #define CX_MAGIC 0x534d4358u /* "SMCX" */
-#define CX_VERSION 4u
+#define CX_VERSION 5u
 #define CX_HEADER_BYTES 4096u
-#define CX_CLUSTER_OFF CX_HEADER_BYTES
-#define CX_CLUSTER_BYTES (SM_CX_CLUSTERS * sizeof(sm_cx_cluster))
-#define CX_SKILL_OFF ((CX_CLUSTER_OFF + CX_CLUSTER_BYTES + 7u) & ~(size_t)7u)
-#define CX_SKILL_BYTES (SM_SKILL_SLOTS * sizeof(sm_skill_seq))
-#define CX_DORMANT_OFF ((CX_SKILL_OFF + CX_SKILL_BYTES + 4095u) & ~(size_t)4095u)
-#define CX_DORMANT_BYTES (SM_CX_DORMANT * sizeof(sm_dormant_node))
-#define CX_NODE_OFF ((CX_DORMANT_OFF + CX_DORMANT_BYTES + 4095u) & ~(size_t)4095u)
+
+/* The v4 layout, kept only so an older cortex can be lifted into v5 without
+ * losing a single word. It is never written again. */
+#define CX4_VERSION 4u
+#define CX4_CLUSTERS 8192u
+#define CX4_CLUSTER_OFF CX_HEADER_BYTES
+#define CX4_CLUSTER_BYTES (CX4_CLUSTERS * 176u)
+#define CX4_SKILL_OFF ((CX4_CLUSTER_OFF + CX4_CLUSTER_BYTES + 7u) & ~(size_t)7u)
+#define CX4_SKILL_BYTES (SM_SKILL_SLOTS * sizeof(sm_skill_seq))
+#define CX4_DORMANT_OFF ((CX4_SKILL_OFF + CX4_SKILL_BYTES + 4095u) & ~(size_t)4095u)
+#define CX4_DORMANT_BYTES (SM_CX_DORMANT * sizeof(sm_dormant_node))
+#define CX4_NODE_OFF ((CX4_DORMANT_OFF + CX4_DORMANT_BYTES + 4095u) & ~(size_t)4095u)
+
+/* Clusters are the organ's index, not its memory: one per node neighbourhood.
+ * The table is sized from the granted budget (a 10 GB cortex carries 65536 of
+ * them) and never evicts a live cluster to make room - a full table recycles
+ * the weakest *empty* one instead, and splitting keeps filling them. */
+#define CX_CLUSTER_MIN 8192u
+#define CX_CLUSTER_MAX 65536u
+/* A trunk this full starts splitting: every new word lands in a child cluster
+ * keyed by its own coordinates, so a busy domain grows thousands of
+ * neighbourhoods instead of one hot bucket. */
+#define CX_SPLIT_AT 512u
+#define CX_CELLS 64u          /* per axis; 64 x 64 = 4096 children per trunk */
+#define CX_NO_PARENT 0xffffffffu
+/* A night visits this many slots before it stops; a recall looks this far
+ * from its hashed start before settling for fewer ids. Both keep the organ
+ * bounded in time no matter how large the table is. */
+#define SM_CX_NODE_SEED (1ull << 17) /* 131072 slots: 8 MB of first table */
+#define SM_CX_SHARD 512ull        /* nodes per shard: 32 KB, one page run */
+#define SM_CX_SHARD_PROBES 16ull  /* shards a single word may spill into */
+#define SM_CX_SLEEP_WINDOW (4ull << 20)
+#define SM_CX_PICK_WINDOW 65536ull
 
 typedef struct {
     uint64_t hash;
     uint32_t node_count;
+    uint32_t parent;      /* trunk slot, or CX_NO_PARENT for a trunk itself */
     float strength;
     sm_point centroid;
     char label[24];
@@ -37,20 +67,23 @@ typedef struct {
 typedef struct {
     uint64_t hash;
     uint32_t lex;
-    uint16_t cluster;
+    uint32_t cluster;
     uint8_t kind;
     uint8_t used;
     float w;
     char text[40];
+    uint8_t pad[2];
 } sm_cx_node;
 
 typedef struct {
     uint32_t magic;
     uint32_t version;
     uint32_t awake;
-    uint32_t cluster_count;
+    uint32_t cluster_count;   /* live clusters, trunks and children */
     uint32_t node_count;
     uint32_t next_node;
+    uint32_t cluster_cap;
+    uint32_t live_count;
     uint64_t cap_bytes;
     uint64_t max_bytes;
     uint64_t seed;
@@ -63,6 +96,13 @@ typedef struct {
     uint64_t dormant_count;
     uint64_t dormant_archived;   /* every belief ever set down */
     uint64_t dormant_surfaced;   /* times one has come back up */
+    uint64_t splits;             /* sub-clusters grown by splitting */
+    uint64_t sleep_cursor;       /* where the next night starts its sweep */
+    uint64_t cluster_off;
+    uint64_t live_off;
+    uint64_t node_off;
+    uint64_t node_cap;           /* slots in the current node region */
+    uint64_t node_span;          /* node bytes ever laid out, for the budget */
 } sm_cx_header;
 
 struct sm_cortex {
@@ -73,15 +113,19 @@ struct sm_cortex {
     uint64_t max_bytes;
     sm_cx_header *h;
     sm_cx_cluster *clusters;
+    uint32_t *live;
     sm_skill_seq *skills;
     sm_dormant_node *dormant;
     sm_cx_node *nodes;
     uint64_t node_cap;
+    void *old_base;
+    size_t old_len;
     char path[512];
 };
 
 /* Domain seeds: single labels used to specialise clusters, never sentences. */
-static const char *const CX_DOMAINS[] = {"language", "values", "code", "logic", "facts", "systems"};
+static const char *const CX_DOMAINS[] = {"language", "values", "code", "logic",
+                                         "facts",    "systems", "world"};
 #define CX_NDOMAINS ((int)(sizeof(CX_DOMAINS) / sizeof(CX_DOMAINS[0])))
 
 static const char *const CX_CODE_WORDS[] = {"def", "class", "return", "function", "compile",
@@ -163,18 +207,64 @@ static uint64_t cx_mix(uint64_t h) {
     return h;
 }
 
+/* The skill and dormant strata sit between the cluster index and the nodes.
+ * Every offset is a function of the cluster capacity, which is fixed at
+ * creation from the granted budget, so the node base never moves: growing the
+ * organ only makes the node table bigger at the same address. */
+#define CX_SKILL_BYTES (SM_SKILL_SLOTS * sizeof(sm_skill_seq))
+#define CX_DORMANT_BYTES (SM_CX_DORMANT * sizeof(sm_dormant_node))
+#define CX_SKILL_OFF(h) (((h)->live_off + (uint64_t)(h)->cluster_cap * 4ull + 7ull) & ~7ull)
+#define CX_DORMANT_OFF(h) ((CX_SKILL_OFF(h) + CX_SKILL_BYTES + 4095ull) & ~4095ull)
+#define CX_NODE_OFF(h) ((CX_DORMANT_OFF(h) + CX_DORMANT_BYTES + 4095ull) & ~4095ull)
+
 static void cx_bind(sm_cortex *cx) {
     cx->h = (sm_cx_header *)cx->base;
-    cx->clusters = (sm_cx_cluster *)((char *)cx->base + CX_CLUSTER_OFF);
-    cx->skills = (sm_skill_seq *)((char *)cx->base + CX_SKILL_OFF);
-    cx->dormant = (sm_dormant_node *)((char *)cx->base + CX_DORMANT_OFF);
-    cx->nodes = (sm_cx_node *)((char *)cx->base + CX_NODE_OFF);
-    cx->node_cap =
-        cx->cap_bytes > CX_NODE_OFF ? (cx->cap_bytes - CX_NODE_OFF) / sizeof(sm_cx_node) : 0;
+    cx->clusters = (sm_cx_cluster *)((char *)cx->base + cx->h->cluster_off);
+    cx->live = (uint32_t *)((char *)cx->base + cx->h->live_off);
+    cx->skills = (sm_skill_seq *)((char *)cx->base + CX_SKILL_OFF(cx->h));
+    cx->dormant = (sm_dormant_node *)((char *)cx->base + CX_DORMANT_OFF(cx->h));
+    cx->nodes = (sm_cx_node *)((char *)cx->base + cx->h->node_off);
+    cx->node_cap = cx->h->node_cap;
+}
+
+/* Size the index from the budget: one cluster per 128 KB granted, between
+ * 8192 and 65536. The node table takes everything else. */
+static void cx_layout(sm_cx_header *h, uint64_t max_bytes) {
+    uint64_t cc = max_bytes / (128ull * 1024ull);
+    if (cc < CX_CLUSTER_MIN) cc = CX_CLUSTER_MIN;
+    if (cc > CX_CLUSTER_MAX) cc = CX_CLUSTER_MAX;
+    h->cluster_cap = (uint32_t)cc;
+    h->cluster_off = CX_HEADER_BYTES;
+    h->live_off = (h->cluster_off + (uint64_t)cc * sizeof(sm_cx_cluster) + 7ull) & ~7ull;
+    h->node_off = CX_NODE_OFF(h);
+    {
+        uint64_t room = max_bytes > h->node_off ? max_bytes - h->node_off : 0;
+        uint64_t cap = room / sizeof(sm_cx_node);
+        /* Start dense and double: a small cortex writes small, contiguous
+         * pages, and the table only grows when the words actually need it. */
+        if (cap > SM_CX_NODE_SEED) cap = SM_CX_NODE_SEED;
+        h->node_cap = cap;
+        h->node_span = cap * sizeof(sm_cx_node);
+    }
+}
+
+/* The smallest map that carries the index and a working node table. The
+ * cluster table is sized from the budget, so on a big grant this is larger
+ * than SM_CX_MIN_BYTES: mapping less would put the nodes outside the map. */
+static uint64_t cx_initial_bytes(uint64_t max_bytes) {
+    sm_cx_header probe;
+    uint64_t want;
+    memset(&probe, 0, sizeof(probe));
+    cx_layout(&probe, max_bytes);
+    want = probe.node_off + probe.node_cap * sizeof(sm_cx_node) + (4ull << 20);
+    if (want < SM_CX_MIN_BYTES) want = SM_CX_MIN_BYTES;
+    if (want > max_bytes) want = max_bytes;
+    return want;
 }
 
 static int cx_map(sm_cortex *cx, uint64_t bytes) {
     void *base;
+    if (bytes > cx->max_bytes) bytes = cx->max_bytes;
     if (ftruncate(cx->fd, (off_t)bytes) != 0) return -1;
     base = mmap(NULL, (size_t)bytes, PROT_READ | PROT_WRITE, MAP_SHARED, cx->fd, 0);
     if (base == MAP_FAILED) return -1;
@@ -186,56 +276,146 @@ static int cx_map(sm_cortex *cx, uint64_t bytes) {
     return 0;
 }
 
-/* Grow without losing entries: map the larger view at a fresh address while
- * the old view is still mapped, rehash across, then drop the old view. */
-static int cx_grow(sm_cortex *cx, uint64_t want) {
-    sm_cx_node *old_nodes;
-    void *old_base;
-    size_t old_len;
-    uint64_t old_cap, i;
-
-    if (want <= cx->cap_bytes) return 0;
-    if (want > cx->max_bytes) want = cx->max_bytes;
-    if (want <= cx->cap_bytes) return 0;
-    if (ftruncate(cx->fd, (off_t)want) != 0) return -1;
-    {
-        void *nb = mmap(NULL, (size_t)want, PROT_READ | PROT_WRITE, MAP_SHARED, cx->fd, 0);
-        if (nb == MAP_FAILED) return -1;
-        old_nodes = cx->nodes;
-        old_cap = cx->node_cap;
-        old_base = cx->base;
-        old_len = cx->map_len;
-        cx->base = nb;
-        cx->map_len = (size_t)want;
-        cx->cap_bytes = want;
-        cx_bind(cx);
-        cx->h->cap_bytes = want;
-    }
-    for (i = 0; i < old_cap; i++) {
-        sm_cx_node e;
-        uint64_t home, slot;
-        if (!old_nodes[i].used) continue;
-        e = old_nodes[i];
-        home = cx_mix(e.hash ^ ((uint64_t)e.cluster * 0x9e3779b97f4a7c15ull)) % cx->node_cap;
-        slot = home;
-        while (cx->nodes[slot].used && slot + 1 < cx->node_cap) slot++;
-        cx->nodes[slot] = e;
-    }
-    munmap(old_base, old_len);
-    return 0;
-}
-
 static void cx_init(sm_cortex *cx, uint64_t seed) {
     memset(cx->h, 0, CX_HEADER_BYTES);
-    memset(cx->clusters, 0, CX_CLUSTER_BYTES);
-    memset(cx->skills, 0, CX_SKILL_BYTES);
-    memset(cx->dormant, 0, CX_DORMANT_BYTES);
     cx->h->magic = CX_MAGIC;
     cx->h->version = CX_VERSION;
     cx->h->seed = seed;
     cx->h->hash_seed = cx_mix(seed ^ 0x9e3779b97f4a7c15ull);
-    cx->h->cap_bytes = cx->cap_bytes;
     cx->h->max_bytes = cx->max_bytes;
+    cx_layout(cx->h, cx->max_bytes);
+    cx->h->cap_bytes = cx->cap_bytes;
+    cx_bind(cx);
+}
+
+static int cx_cluster_get(sm_cortex *cx, const char *label, int create, uint32_t parent);
+static int cx_node_insert(sm_cortex *cx, int cluster, uint32_t lex, uint64_t hash,
+                          const char *text);
+
+/* ------------------------------------------------------------ migration
+ * A v4 cortex kept its clusters in a fixed 8192-slot table at a fixed offset.
+ * The words, the nodes and the beliefs are what matter, so they are carried
+ * across into a v5 organ by hash, never by offset: every live cluster is
+ * recreated by label and every used node is reinserted under it. */
+/* The v4 header, read through its own shape: v5 added fields in the middle,
+ * so the old one is never reinterpreted as the new one. */
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t awake;
+    uint32_t cluster_count;
+    uint32_t node_count;
+    uint32_t next_node;
+    uint64_t cap_bytes;
+    uint64_t max_bytes;
+    uint64_t seed;
+    uint64_t learned;
+    uint64_t pruned;
+    uint64_t cluster_evictions;
+    uint64_t sleeps;
+    uint64_t tick;
+    uint64_t hash_seed;
+    uint64_t dormant_count;
+    uint64_t dormant_archived;
+    uint64_t dormant_surfaced;
+} cx4_header;
+
+typedef struct {
+    uint64_t hash;
+    uint32_t node_count;
+    float strength;
+    sm_point centroid;
+    char label[24];
+    uint8_t alive;
+    uint8_t pad[3];
+} cx4_cluster;
+
+typedef struct {
+    uint64_t hash;
+    uint32_t lex;
+    uint16_t cluster;
+    uint8_t kind;
+    uint8_t used;
+    float w;
+    char text[40];
+} cx4_node;
+
+static int cx_migrate_v4(int oldfd, uint64_t old_len, const char *path, uint64_t seed,
+                         uint64_t max_bytes) {
+    char tmp[520];
+    cx4_cluster *oc;
+    cx4_node *on;
+    cx4_header *oh;
+    sm_cortex nw;
+    int slot_map[CX4_CLUSTERS];
+    uint64_t i, old_cap;
+    int t, rc = -1;
+
+    snprintf(tmp, sizeof(tmp), "%.500s.v5", path);
+    if (old_len < CX4_NODE_OFF + sizeof(cx4_node)) return -1;
+    {
+        void *ob = mmap(NULL, (size_t)old_len, PROT_READ, MAP_SHARED, oldfd, 0);
+        if (ob == MAP_FAILED) return -1;
+        oh = (cx4_header *)ob;
+        oc = (cx4_cluster *)((char *)ob + CX4_CLUSTER_OFF);
+        on = (cx4_node *)((char *)ob + CX4_NODE_OFF);
+        old_cap = (old_len - CX4_NODE_OFF) / sizeof(cx4_node);
+
+        memset(&nw, 0, sizeof(nw));
+        nw.fd = open(tmp, O_RDWR | O_CREAT | O_TRUNC, 0644);
+        if (nw.fd >= 0) {
+            nw.max_bytes = max_bytes;
+            snprintf(nw.path, sizeof(nw.path), "%.500s", tmp);
+            if (cx_map(&nw, cx_initial_bytes(max_bytes)) == 0) {
+                cx_init(&nw, seed ? seed : oh->seed);
+                nw.h->awake = oh->awake;
+                nw.h->learned = oh->learned;
+                nw.h->pruned = oh->pruned;
+                nw.h->sleeps = oh->sleeps;
+                nw.h->tick = oh->tick;
+                nw.h->hash_seed = oh->hash_seed;
+                nw.h->dormant_count = oh->dormant_count;
+                nw.h->dormant_archived = oh->dormant_archived;
+                nw.h->dormant_surfaced = oh->dormant_surfaced;
+                for (t = 0; t < (int)CX4_CLUSTERS; t++) slot_map[t] = -1;
+                for (i = 0; i < CX4_CLUSTERS; i++) {
+                    int s;
+                    if (!oc[i].alive || !oc[i].label[0]) continue;
+                    s = cx_cluster_get(&nw, oc[i].label, 1, CX_NO_PARENT);
+                    if (s < 0) continue;
+                    slot_map[i] = s;
+                    nw.clusters[s].strength = oc[i].strength;
+                    nw.clusters[s].centroid = oc[i].centroid;
+                    nw.clusters[s].node_count = 0;
+                }
+                for (i = 0; i < old_cap; i++) {
+                    int s;
+                    if (!on[i].used) continue;
+                    s = slot_map[on[i].cluster];
+                    if (s < 0) continue;
+                    if (cx_node_insert(&nw, s, on[i].lex, on[i].hash, on[i].text) >= 0)
+                        nw.clusters[s].node_count++;
+                }
+                /* The deep stratum and the habits come across verbatim. */
+                memcpy(nw.dormant, (char *)ob + CX4_DORMANT_OFF, CX4_DORMANT_BYTES);
+                memcpy(nw.skills, (char *)ob + CX4_SKILL_OFF, CX4_SKILL_BYTES);
+                msync(nw.base, nw.map_len, MS_SYNC);
+                rc = 0;
+            }
+            if (nw.base) munmap(nw.base, nw.map_len);
+            close(nw.fd);
+        }
+        munmap(ob, (size_t)old_len);
+    }
+    if (rc == 0) {
+        if (rename(tmp, path) != 0) {
+            unlink(tmp);
+            return -1;
+        }
+    } else {
+        unlink(tmp);
+    }
+    return rc;
 }
 
 sm_cortex *sm_cortex_open(const char *path, uint64_t seed, uint64_t max_bytes, int create) {
@@ -259,27 +439,71 @@ sm_cortex *sm_cortex_open(const char *path, uint64_t seed, uint64_t max_bytes, i
     }
     cx->max_bytes = max_bytes;
     snprintf(cx->path, sizeof(cx->path), "%s", path);
-    if ((uint64_t)st.st_size < CX_NODE_OFF + 4096ull * sizeof(sm_cx_node)) {
-        uint64_t initial = SM_CX_MIN_BYTES;
-        if (initial > max_bytes) initial = max_bytes;
-        if (cx_map(cx, initial) != 0) {
+    if ((uint64_t)st.st_size >= CX_HEADER_BYTES) {
+        sm_cx_header probe;
+        ssize_t got = pread(cx->fd, &probe, sizeof(probe), 0);
+        if (got == (ssize_t)sizeof(probe) && probe.magic == CX_MAGIC &&
+            probe.version == CX4_VERSION) {
+            if (cx_migrate_v4(cx->fd, (uint64_t)st.st_size, path, seed, max_bytes) != 0) {
+                close(cx->fd);
+                free(cx);
+                return NULL;
+            }
             close(cx->fd);
-            free(cx);
-            return NULL;
+            cx->fd = open(path, O_RDWR, 0644);
+            if (cx->fd < 0 || fstat(cx->fd, &st) != 0) {
+                if (cx->fd >= 0) close(cx->fd);
+                free(cx);
+                return NULL;
+            }
         }
-        fresh = 1;
-    } else {
-        if (cx_map(cx, (uint64_t)st.st_size) != 0) {
-            close(cx->fd);
-            free(cx);
-            return NULL;
+    }
+    {
+        uint64_t want;
+        int usable = 0;
+        if ((uint64_t)st.st_size >= CX_HEADER_BYTES + 4096ull) {
+            sm_cx_header probe;
+            ssize_t got = pread(cx->fd, &probe, sizeof(probe), 0);
+            usable = got == (ssize_t)sizeof(probe) && probe.magic == CX_MAGIC &&
+                     probe.version == CX_VERSION;
         }
-        if (cx->h->magic != CX_MAGIC || cx->h->version != CX_VERSION) fresh = 1;
+        if (!usable) {
+            /* A blank or foreign file: start a new organ. The whole grant is
+             * mapped at once - sparse, so it costs nothing until written -
+             * and the node modulus never changes again. */
+            if (ftruncate(cx->fd, 0) != 0) {
+                close(cx->fd);
+                free(cx);
+                return NULL;
+            }
+            want = cx_initial_bytes(max_bytes);
+            fresh = 1;
+        } else {
+            want = (uint64_t)st.st_size;
+        }
+        if (cx_map(cx, want) != 0) {
+            uint64_t fallback = fresh ? cx_initial_bytes(max_bytes) : (uint64_t)st.st_size;
+            if (fallback == want || cx_map(cx, fallback) != 0) {
+                close(cx->fd);
+                free(cx);
+                return NULL;
+            }
+        }
     }
     if (fresh) {
         cx_init(cx, seed);
     } else {
+        uint64_t need;
         cx->h->max_bytes = max_bytes;
+        /* A file written by a build that reserved the whole grant is trimmed
+         * back to the region that actually holds its words. */
+        need = cx->h->node_off + cx->h->node_cap * sizeof(sm_cx_node);
+        if (need > CX_HEADER_BYTES && need < (uint64_t)st.st_size) {
+            if (ftruncate(cx->fd, (off_t)need) == 0 && cx_map(cx, need) == 0)
+                cx_bind(cx);
+        } else if (cx->h->cap_bytes > cx->map_len) {
+            cx->h->cap_bytes = cx->map_len;
+        }
     }
     return cx;
 }
@@ -303,46 +527,56 @@ int sm_cortex_save(sm_cortex *cx) {
 int sm_cortex_awake(const sm_cortex *cx) { return cx && cx->h && cx->h->awake ? 1 : 0; }
 
 static int cx_cluster_slot(const sm_cortex *cx, uint64_t hash) {
-    uint64_t home = cx_mix(hash ^ cx->h->hash_seed) % SM_CX_CLUSTERS;
+    uint64_t cap = cx->h->cluster_cap;
+    uint64_t home = cx_mix(hash ^ cx->h->hash_seed) % cap;
     uint64_t i;
-    for (i = 0; i < SM_CX_CLUSTERS; i++) {
-        uint64_t s = (home + i) % SM_CX_CLUSTERS;
+    for (i = 0; i < cap; i++) {
+        uint64_t s = (home + i) % cap;
         if (!cx->clusters[s].alive || cx->clusters[s].hash == hash) return (int)s;
     }
     return -1;
 }
 
-/* The table is a hardware bound: when every slot is taken the weakest cluster
- * (fewest nodes, then lowest strength) is folded away to make room. */
+/* When every slot is taken the organ does not drop a live neighbourhood to
+ * make room: it recycles the weakest *empty* one, and if there is none it
+ * simply declines to index more, which the caller reads as a full index. */
 static int cx_cluster_evict(sm_cortex *cx) {
     uint64_t i, best = 0;
-    for (i = 1; i < SM_CX_CLUSTERS; i++) {
-        if (cx->clusters[i].node_count < cx->clusters[best].node_count ||
-            (cx->clusters[i].node_count == cx->clusters[best].node_count &&
-             cx->clusters[i].strength < cx->clusters[best].strength))
-            best = i;
+    uint64_t cap = cx->h->cluster_cap;
+    int found = 0;
+    for (i = 0; i < cap; i++) {
+        if (cx->clusters[i].alive) continue;
+        if (!found || cx->clusters[i].node_count < cx->clusters[best].node_count) best = i;
+        found = 1;
     }
+    if (!found) return -1;
     memset(&cx->clusters[best], 0, sizeof(cx->clusters[best]));
     cx->h->cluster_evictions++;
     return (int)best;
 }
 
-static int cx_cluster_get(sm_cortex *cx, const char *label, int create) {
+static int cx_cluster_get(sm_cortex *cx, const char *label, int create, uint32_t parent) {
     uint64_t hash = sm_hash64(label, strlen(label));
     int slot = cx_cluster_slot(cx, hash);
     sm_cx_cluster *c;
     if (slot < 0 && create) slot = cx_cluster_evict(cx);
     if (slot < 0) return -1;
     c = &cx->clusters[slot];
-    if (c->alive) return slot;
+    if (c->alive) {
+        if (parent != CX_NO_PARENT && c->parent == CX_NO_PARENT) c->parent = parent;
+        return slot;
+    }
     if (!create) return -1;
     memset(c, 0, sizeof(*c));
     c->alive = 1;
     c->hash = hash;
+    c->parent = parent;
     c->strength = 0.15f;
     snprintf(c->label, sizeof(c->label), "%s", label);
     sm_point_from_hash(hash, &c->centroid);
     cx->h->cluster_count++;
+    if (cx->h->live_count < cx->h->cluster_cap) cx->live[cx->h->live_count++] = (uint32_t)slot;
+    if (parent != CX_NO_PARENT) cx->h->splits++;
     return slot;
 }
 
@@ -351,39 +585,141 @@ int sm_cortex_activate(sm_cortex *cx) {
     if (!cx) return -1;
     if (cx->h->awake) return 0;
     cx->h->awake = 1;
-    for (i = 0; i < CX_NDOMAINS; i++) cx_cluster_get(cx, CX_DOMAINS[i], 1);
+    for (i = 0; i < CX_NDOMAINS; i++) cx_cluster_get(cx, CX_DOMAINS[i], 1, CX_NO_PARENT);
     return 0;
 }
 
+/* Once a trunk holds CX_SPLIT_AT nodes it starts dividing: the next word is
+ * filed in a child neighbourhood keyed by its own coordinates, so a domain
+ * that keeps learning grows thousands of sub-clusters instead of one hot
+ * bucket. The child keeps the trunk as its parent, which is how the
+ * sub-cluster count is read back per trunk. */
+static int cx_cluster_for(sm_cortex *cx, int trunk, const char *text) {
+    sm_cx_cluster *t;
+    uint64_t h;
+    uint32_t cell;
+    char label[32];
+    int child;
+    if (trunk < 0) return -1;
+    t = &cx->clusters[trunk];
+    if (t->node_count < CX_SPLIT_AT) return trunk;
+    h = sm_hash64(text, strlen(text));
+    cell = (uint32_t)(cx_mix(h ^ 0x51ed270b1u) % (CX_CELLS * CX_CELLS));
+    snprintf(label, sizeof(label), "%.12s#%u", t->label, cell);
+    child = cx_cluster_get(cx, label, 1, (uint32_t)trunk);
+    return child < 0 ? trunk : child;
+}
+
+/* Growth lays a new, larger node region after the current one and rehashes
+ * into it. Regions never overlap, so nothing is read after it has been
+ * overwritten; the old region's blocks are punched back to holes, which is
+ * what keeps the disk cost proportional to the words actually held. */
+static int cx_grow_nodes(sm_cortex *cx) {
+    uint64_t old_off = cx->h->node_off, old_cap = cx->h->node_cap;
+    uint64_t new_cap = old_cap ? old_cap * 2 : SM_CX_NODE_SEED;
+    uint64_t new_off, want, i;
+    sm_cx_node *old_nodes = cx->nodes;
+
+    new_off = (old_off + old_cap * sizeof(sm_cx_node) + 4095ull) & ~4095ull;
+    if (new_off + new_cap * sizeof(sm_cx_node) > cx->max_bytes) {
+        uint64_t room = cx->max_bytes > new_off ? cx->max_bytes - new_off : 0;
+        new_cap = room / sizeof(sm_cx_node);
+        if (new_cap <= old_cap) return -1;
+    }
+    want = new_off + new_cap * sizeof(sm_cx_node);
+    if (want > cx->max_bytes) return -1;
+    {
+        /* Map the larger view while the old one stays live: the rehash reads
+         * the old region and writes the new one, which never overlap. */
+        void *old_base = cx->base;
+        size_t old_len = cx->map_len;
+        void *nb;
+        if (ftruncate(cx->fd, (off_t)want) != 0) return -1;
+        nb = mmap(NULL, (size_t)want, PROT_READ | PROT_WRITE, MAP_SHARED, cx->fd, 0);
+        if (nb == MAP_FAILED) return -1;
+        cx->h->node_off = new_off;
+        cx->h->node_cap = new_cap;
+        cx->h->node_span += new_cap * sizeof(sm_cx_node);
+        cx->h->cap_bytes = want;
+        cx->base = nb;
+        cx->map_len = (size_t)want;
+        cx->cap_bytes = want;
+        cx_bind(cx);
+        cx->node_cap = new_cap;
+        cx->old_base = old_base;
+        cx->old_len = old_len;
+    }
+    for (i = 0; i < old_cap; i++) {
+        sm_cx_node e;
+        uint64_t shards, shard, k, j;
+        if (!old_nodes[i].used) continue;
+        e = old_nodes[i];
+        shards = new_cap / SM_CX_SHARD;
+        shard = cx_mix(e.hash ^ ((uint64_t)e.cluster * 0x9e3779b97f4a7c15ull)) % shards;
+        for (k = 0; k < SM_CX_SHARD_PROBES && k < shards; k++) {
+            uint64_t base = ((shard + k) % shards) * SM_CX_SHARD;
+            int placed = 0;
+            for (j = 0; j < SM_CX_SHARD; j++) {
+                if (cx->nodes[base + j].used) continue;
+                cx->nodes[base + j] = e;
+                placed = 1;
+                break;
+            }
+            if (placed) break;
+        }
+    }
+    if (cx->old_base) {
+        munmap(cx->old_base, cx->old_len);
+        cx->old_base = NULL;
+        cx->old_len = 0;
+    }
+#ifdef __linux__
+    if (old_off && old_cap) {
+        /* Give the old blocks back: the file keeps its size, the disk does not. */
+        (void)fallocate(cx->fd, 0x03 /* PUNCH_HOLE|KEEP_SIZE */, (off_t)old_off,
+                        (off_t)(old_cap * sizeof(sm_cx_node)));
+    }
+#endif
+    return 0;
+}
+
+/* Nodes are filed in shards: the hash picks one 32 KB shard and the probe
+ * stays inside it before moving on. A write therefore lands next to the
+ * words it belongs with instead of scattering a fresh page across a 10 GB
+ * sparse map, which is the difference between megabytes and gigabytes of
+ * page traffic per million words. */
 static int cx_node_insert(sm_cortex *cx, int cluster, uint32_t lex, uint64_t hash,
                           const char *text) {
-    uint64_t home, slot, i;
+    uint64_t shards, shard, k, i;
     sm_cx_node *n;
-    if (cx->node_cap == 0) return -1;
-    if ((double)cx->h->node_count > 0.85 * (double)cx->node_cap) {
-        if (cx_grow(cx, cx->cap_bytes * 2) != 0) return -1;
+    if (cx->node_cap < SM_CX_SHARD) return -1;
+    if ((double)cx->h->node_count > 0.75 * (double)cx->node_cap) {
+        if (cx_grow_nodes(cx) != 0) return -1;
     }
-    home = cx_mix(hash ^ ((uint64_t)cluster * 0x9e3779b97f4a7c15ull)) % cx->node_cap;
-    for (i = 0; i < cx->node_cap; i++) {
-        slot = (home + i) % cx->node_cap;
-        n = &cx->nodes[slot];
-        if (!n->used) {
-            n->used = 1;
-            n->hash = hash;
-            n->lex = lex;
-            n->cluster = (uint16_t)cluster;
-            n->kind = 0;
-            n->w = 0.55f;
-            snprintf(n->text, sizeof(n->text), "%s", text);
-            cx->h->next_node++;
-            cx->h->node_count++;
-            return (int)slot;
-        }
-        if (n->hash == hash && n->cluster == (uint16_t)cluster) {
-            n->w += 0.05f;
-            if (n->w > 1.5f) n->w = 1.5f;
-            if (lex) n->lex = lex;
-            return (int)slot;
+    shards = cx->node_cap / SM_CX_SHARD;
+    shard = cx_mix(hash ^ ((uint64_t)cluster * 0x9e3779b97f4a7c15ull)) % shards;
+    for (k = 0; k < SM_CX_SHARD_PROBES && k < shards; k++) {
+        uint64_t base = ((shard + k) % shards) * SM_CX_SHARD;
+        for (i = 0; i < SM_CX_SHARD; i++) {
+            n = &cx->nodes[base + i];
+            if (!n->used) {
+                n->used = 1;
+                n->hash = hash;
+                n->lex = lex;
+                n->cluster = (uint32_t)cluster;
+                n->kind = 0;
+                n->w = 0.55f;
+                snprintf(n->text, sizeof(n->text), "%s", text);
+                cx->h->next_node++;
+                cx->h->node_count++;
+                return (int)(base + i);
+            }
+            if (n->hash == hash && n->cluster == (uint32_t)cluster) {
+                n->w += 0.05f;
+                if (n->w > 1.5f) n->w = 1.5f;
+                if (lex) n->lex = lex;
+                return (int)(base + i);
+            }
         }
     }
     return -1;
@@ -393,12 +729,13 @@ int sm_cortex_learn(sm_cortex *cx, const char *text, const int *ids, int n) {
     char w[64];
     size_t k = 0;
     const char *p;
-    int cluster;
+    int trunk, cluster;
     uint32_t learned = 0;
     if (!cx || !cx->h->awake) return 0;
     if (!text) text = "";
-    cluster = cx_cluster_get(cx, cx_classify(text), 1);
-    if (cluster < 0) return 0;
+    trunk = cx_cluster_get(cx, cx_classify(text), 1, CX_NO_PARENT);
+    if (trunk < 0) return 0;
+    cluster = cx_cluster_for(cx, trunk, text);
     p = text;
     for (;;) {
         unsigned char c = (unsigned char)*p;
@@ -449,7 +786,7 @@ uint64_t sm_cortex_pin(sm_cortex *cx, uint64_t bytes) {
     /* The node table is written front to back, so the live part is the header,
      * the clusters and the nodes up to next_node. Pinning past that would pull
      * empty pages into RAM for nothing. */
-    live = (uint64_t)CX_NODE_OFF + ((uint64_t)cx->h->next_node + 1) * sizeof(sm_cx_node);
+    live = cx->h->node_off + ((uint64_t)cx->h->next_node + 1) * sizeof(sm_cx_node);
     if (live > cx->map_len) live = cx->map_len;
     want = bytes && bytes < live ? bytes : live;
     want = (want + (uint64_t)page - 1) & ~((uint64_t)page - 1);
@@ -458,31 +795,54 @@ uint64_t sm_cortex_pin(sm_cortex *cx, uint64_t bytes) {
     return want;
 }
 
+/* A night sweeps the whole mapped table once: weights fade, nodes that have
+ * faded out are released, and the cluster they lived in loses the count. The
+ * live index is compacted at the same time, so empty sub-clusters leave the
+ * pick rotation without ever costing a full-table scan. */
 int sm_cortex_sleep(sm_cortex *cx) {
-    uint64_t i;
-    uint32_t counts[SM_CX_CLUSTERS];
-    uint32_t pruned = 0;
-    int c;
+    uint64_t i, cap, span, start, budget;
+    uint32_t pruned = 0, live_n = 0;
     if (!cx || !cx->h->awake) return 0;
-    memset(counts, 0, sizeof(counts));
-    for (i = 0; i < cx->node_cap; i++) {
-        sm_cx_node *n = &cx->nodes[i];
+    cap = cx->node_cap;
+    /* A night sweeps a bounded window and remembers where it stopped, so a
+     * multi-GB table is visited in passes instead of being dragged into RAM
+     * whole. Every slot is reached within a few nights. */
+    span = cap;
+    budget = SM_CX_SLEEP_WINDOW;
+    if (budget > span) budget = span;
+    start = span ? cx->h->sleep_cursor % span : 0;
+    for (i = 0; i < budget; i++) {
+        uint64_t k = (start + i) % span;
+        sm_cx_node *n = &cx->nodes[k];
         if (!n->used) continue;
         n->w *= 0.982f;
         if (n->w < 0.05f) {
+            uint32_t c = n->cluster;
             n->used = 0;
             pruned++;
             cx->h->node_count--;
+            if (c < cx->h->cluster_cap && cx->clusters[c].alive &&
+                cx->clusters[c].node_count)
+                cx->clusters[c].node_count--;
             continue;
         }
-        if (n->cluster < SM_CX_CLUSTERS) counts[n->cluster]++;
     }
-    for (c = 0; c < SM_CX_CLUSTERS; c++) {
-        sm_cx_cluster *cl = &cx->clusters[c];
+    cx->h->sleep_cursor = span ? (start + budget) % span : 0;
+    for (i = 0; i < cx->h->live_count; i++) {
+        uint32_t s = cx->live[i];
+        sm_cx_cluster *cl;
+        if (s >= cx->h->cluster_cap) continue;
+        cl = &cx->clusters[s];
         if (!cl->alive) continue;
-        cl->node_count = counts[c];
         cl->strength *= 0.985f;
+        if (cl->node_count == 0 && cl->parent != CX_NO_PARENT) {
+            cl->alive = 0;
+            cx->h->cluster_count--;
+            continue;
+        }
+        cx->live[live_n++] = s;
     }
+    cx->h->live_count = live_n;
     cx->h->pruned += pruned;
     cx->h->sleeps++;
     return (int)pruned;
@@ -493,12 +853,6 @@ int sm_cortex_set_max(sm_cortex *cx, uint64_t max_bytes) {
     if (max_bytes < SM_CX_MIN_BUDGET) max_bytes = SM_CX_MIN_BUDGET;
     cx->max_bytes = max_bytes;
     cx->h->max_bytes = max_bytes;
-    if (max_bytes <= cx->cap_bytes) return 0;
-    if ((double)cx->h->node_count > 0.5 * (double)cx->node_cap) {
-        uint64_t want = cx->cap_bytes * 2;
-        if (want > max_bytes) want = max_bytes;
-        return cx_grow(cx, want);
-    }
     return 0;
 }
 
@@ -517,18 +871,25 @@ int sm_cortex_pick(const sm_cortex *cx, uint32_t salt, char *label, size_t cap, 
     uint64_t i, start;
     int got = 0;
     if (label && cap) label[0] = '\0';
-    if (!cx || !cx->h->awake || cx->h->cluster_count == 0) return 0;
-    start = cx_mix(cx->h->hash_seed ^ ((uint64_t)salt * 0x9e3779b97f4a7c15ull)) % SM_CX_CLUSTERS;
-    for (i = 0; i < SM_CX_CLUSTERS; i++) {
-        uint64_t s = (start + i) % SM_CX_CLUSTERS;
-        const sm_cx_cluster *c = &cx->clusters[s];
+    if (!cx || !cx->h->awake || cx->h->live_count == 0) return 0;
+    start = cx_mix(cx->h->hash_seed ^ ((uint64_t)salt * 0x9e3779b97f4a7c15ull)) % cx->h->live_count;
+    for (i = 0; i < cx->h->live_count; i++) {
+        uint32_t s = cx->live[(start + i) % cx->h->live_count];
+        const sm_cx_cluster *c;
         uint64_t j, off;
+        if (s >= cx->h->cluster_cap) continue;
+        c = &cx->clusters[s];
         if (!c->alive || c->node_count == 0) continue;
         if (label && cap) snprintf(label, cap, "%s", c->label);
-        off = cx_mix(cx->h->hash_seed ^ ((uint64_t)salt * 0x2545f4914f6cdd1dull)) % cx->node_cap;
-        for (j = 0; j < cx->node_cap && got < max_ids; j++) {
-            const sm_cx_node *n = &cx->nodes[(off + j) % cx->node_cap];
-            if (!n->used || n->cluster != (uint16_t)s || n->lex == 0) continue;
+        {
+            uint64_t shards = cx->node_cap / SM_CX_SHARD;
+            if (shards == 0) return 0;
+            off = (cx_mix(cx->h->hash_seed ^ ((uint64_t)salt * 0x2545f4914f6cdd1dull)) % shards) *
+                  SM_CX_SHARD;
+        }
+        for (j = 0; j < SM_CX_PICK_WINDOW && j < SM_CX_SHARD && got < max_ids; j++) {
+            const sm_cx_node *n = &cx->nodes[off + j];
+            if (!n->used || n->cluster != s || n->lex == 0) continue;
             if (ids) ids[got] = n->lex;
             got++;
         }
@@ -547,63 +908,57 @@ void sm_cortex_debt_counts(const sm_cortex *cx, uint32_t *nodes, uint64_t *learn
 
 /* The seven trunks, in the order they are specialised. A trunk is a cluster
  * whose label is one of these; everything else is a specialised child. */
-static const char *const CX_TRUNKS[CX_NDOMAINS + 1] = {"language", "values", "code",
-                                                       "logic",    "facts",  "systems",
-                                                       "world"};
+static const char *const CX_TRUNKS[CX_NDOMAINS] = {"language", "values", "code", "logic",
+                                                   "facts",    "systems", "world"};
 #define CX_NTRUNKS ((int)(sizeof(CX_TRUNKS) / sizeof(CX_TRUNKS[0])))
 
-/* Branches: neighbourhoods inside a trunk. Each concept node carries the
- * lexeme it names, and that lexeme has a place in the Poincare ball, so the
- * trunk is divided into eight angular sectors and four radial bands and any
- * bucket holding two or more concepts is a branch that grew there. Nothing is
- * stored: a branch appears when memories consolidate into it, which is what
- * makes the count a read-out of structure rather than a counter. */
+/* Branches: the sub-clusters a trunk has grown. Every child carries the slot
+ * of the trunk that split it, so the count is a read-out of real structure -
+ * one per neighbourhood the seed actually built - and it keeps rising past the
+ * seven trunks for as long as the domain keeps learning. */
 int sm_cortex_branches(const sm_cortex *cx, const sm_brain *b, int *per_trunk, int n) {
     uint64_t trunk_hash[CX_NTRUNKS];
     int trunk_slot[CX_NTRUNKS];
-    uint8_t count[CX_NTRUNKS][32];
     uint64_t i;
     int t, total = 0;
 
-    if (!cx || !cx->h || !b) return 0;
+    (void)b;
+    if (!cx || !cx->h) return 0;
     for (t = 0; t < CX_NTRUNKS; t++) {
         trunk_hash[t] = sm_hash64(CX_TRUNKS[t], strlen(CX_TRUNKS[t]));
         trunk_slot[t] = -1;
+        if (per_trunk && t < n) per_trunk[t] = 0;
     }
-    for (i = 0; i < SM_CX_CLUSTERS; i++) {
-        if (!cx->clusters[i].alive) continue;
+    for (i = 0; i < cx->h->live_count; i++) {
+        uint32_t s = cx->live[i];
+        if (s >= cx->h->cluster_cap || !cx->clusters[s].alive) continue;
+        if (cx->clusters[s].parent != CX_NO_PARENT) continue;
         for (t = 0; t < CX_NTRUNKS; t++)
-            if (cx->clusters[i].hash == trunk_hash[t]) trunk_slot[t] = (int)i;
+            if (cx->clusters[s].hash == trunk_hash[t]) trunk_slot[t] = (int)s;
     }
-    memset(count, 0, sizeof(count));
-    for (i = 0; i < cx->node_cap; i++) {
-        const sm_cx_node *nd = &cx->nodes[i];
-        const sm_point *p;
-        float ang, r;
-        int slot = -1, sec, band;
-        if (!nd->used || nd->lex == 0 || nd->lex >= b->meta.lex_count) continue;
-        for (t = 0; t < CX_NTRUNKS; t++)
-            if (trunk_slot[t] == (int)nd->cluster) { slot = t; break; }
-        if (slot < 0) continue;
-        p = &b->lex[nd->lex].pos;
-        ang = atan2f(p->p[1], p->p[0]);
-        r = sqrtf(p->p[0] * p->p[0] + p->p[1] * p->p[1] + p->p[2] * p->p[2]);
-        sec = (int)((ang + 3.14159265f) / 6.28318531f * 8.0f);
-        band = (int)(r * 4.0f);
-        if (sec < 0) sec = 0;
-        if (sec > 7) sec = 7;
-        if (band < 0) band = 0;
-        if (band > 3) band = 3;
-        if (count[slot][sec * 4 + band] < 255) count[slot][sec * 4 + band]++;
-    }
-    for (t = 0; t < CX_NTRUNKS; t++) {
-        int branches = 0, k;
-        for (k = 0; k < 32; k++)
-            if (count[t][k] >= 2) branches++;
-        if (per_trunk && t < n) per_trunk[t] = branches;
-        total += branches;
+    for (i = 0; i < cx->h->live_count; i++) {
+        uint32_t s = cx->live[i];
+        uint32_t p;
+        if (s >= cx->h->cluster_cap || !cx->clusters[s].alive) continue;
+        p = cx->clusters[s].parent;
+        if (p == CX_NO_PARENT) continue;
+        for (t = 0; t < CX_NTRUNKS; t++) {
+            if (trunk_slot[t] != (int)p) continue;
+            if (per_trunk && t < n) per_trunk[t]++;
+            total++;
+            break;
+        }
     }
     return total;
+}
+
+/* Real allocation, not the sparse file's nominal size: what the organ
+ * actually costs the disk. */
+static uint64_t cx_disk_bytes(const sm_cortex *cx) {
+    struct stat st;
+    if (!cx || cx->fd < 0) return 0;
+    if (fstat(cx->fd, &st) != 0) return 0;
+    return (uint64_t)st.st_blocks * 512ull;
 }
 
 void sm_cortex_stats(const sm_cortex *cx, const sm_brain *b, char *out, size_t cap) {
@@ -611,25 +966,33 @@ void sm_cortex_stats(const sm_cortex *cx, const sm_brain *b, char *out, size_t c
     int branches = 0, t;
     if (!cx || !cx->h) {
         snprintf(out, cap,
-                 "{\"awake\":false,\"clusters\":0,\"nodes\":0,\"cap_bytes\":0,"
+                 "{\"awake\":false,\"version\":%u,\"clusters\":0,\"nodes\":0,\"cap_bytes\":0,"
                  "\"max_bytes\":0,\"disk_bytes\":0,\"learned\":0,\"pruned\":0,"
                  "\"sleeps\":0,\"path\":\"\",\"trunks\":%d,\"branches\":0,"
+                 "\"splits\":0,\"cluster_cap\":0,\"node_cap\":0,\"node_cap_max\":0,"
                  "\"branch_map\":[]}",
-                 CX_NTRUNKS);
+                 CX_VERSION, CX_NTRUNKS);
         return;
     }
     for (t = 0; t < CX_NTRUNKS; t++) per[t] = 0;
-    if (b) branches = sm_cortex_branches(cx, b, per, CX_NTRUNKS);
+    branches = sm_cortex_branches(cx, b, per, CX_NTRUNKS);
     snprintf(out, cap,
-             "{\"awake\":%s,\"clusters\":%u,\"nodes\":%u,\"cap_bytes\":%llu,"
+             "{\"awake\":%s,\"version\":%u,\"clusters\":%u,\"nodes\":%u,\"cap_bytes\":%llu,"
              "\"max_bytes\":%llu,\"disk_bytes\":%llu,\"learned\":%llu,\"pruned\":%llu,"
              "\"sleeps\":%llu,\"path\":\"%s\",\"trunks\":%d,\"branches\":%d,"
+             "\"splits\":%llu,\"cluster_cap\":%u,\"node_cap\":%llu,\"node_cap_max\":%llu,"
              "\"branch_map\":[%d,%d,%d,%d,%d,%d,%d]}",
-             cx->h->awake ? "true" : "false", cx->h->cluster_count, cx->h->node_count,
+             cx->h->awake ? "true" : "false", CX_VERSION, cx->h->cluster_count,
+             cx->h->node_count,
              (unsigned long long)cx->cap_bytes, (unsigned long long)cx->max_bytes,
-             (unsigned long long)cx->cap_bytes, (unsigned long long)cx->h->learned,
+             (unsigned long long)cx_disk_bytes(cx), (unsigned long long)cx->h->learned,
              (unsigned long long)cx->h->pruned, (unsigned long long)cx->h->sleeps, cx->path,
-             CX_NTRUNKS, branches, per[0], per[1], per[2], per[3], per[4], per[5], per[6]);
+             CX_NTRUNKS, branches, (unsigned long long)cx->h->splits, cx->h->cluster_cap,
+             (unsigned long long)cx->h->node_cap,
+             (unsigned long long)(cx->max_bytes > cx->h->node_off
+                                      ? (cx->max_bytes - cx->h->node_off) / sizeof(sm_cx_node)
+                                      : 0),
+             per[0], per[1], per[2], per[3], per[4], per[5], per[6]);
 }
 
 /* ------------------------------------------------------------ basal ganglia

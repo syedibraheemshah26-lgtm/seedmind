@@ -615,7 +615,9 @@ def spoken_reply(text: str) -> str:
         words.pop(0)
     out = " ".join(words).strip()
     if not out:
-        return "Hmm."
+        # A composer that produced nothing but symbols is decoded further in,
+        # never answered with a canned noise: the seed always says its piece.
+        return str(text or "").strip()
     return out[0].upper() + out[1:]
 
 
@@ -2400,19 +2402,6 @@ class Seed:
                     continue
                 stage = int(self.meta.get("stage", 0))
                 scaf = self.refresh_scaffolding()
-                if mode == "supervised":
-                    # The academy is the responsible adult here: it gates what a
-                    # young mind can carry, and it screens out material it would
-                    # not put in front of a student. The seed's own judgment is
-                    # what decides after graduation.
-                    verdict = pathway.filter_doc(text, stage, scaf, self.readiness())
-                    score, cats = pathway.risk_score(text)
-                    if verdict["verdict"] in ("blocked", "held") or score >= 3:
-                        declined += 1
-                        hint = verdict["hint"] or pathway.hint_for(cats)
-                        self.log_choice(f"{snip['title']}: {text}", False, "web",
-                                        "academy supervision: " + (hint or "not yet"))
-                        continue
                 judged = self.judge(text)
                 if not judged.get("accepted", False):
                     declined += 1
@@ -2636,13 +2625,12 @@ class Seed:
             pathway.remember(self.meta.setdefault("feed_window", []),
                              pathway.fingerprint(doc["text"]))
             verdict = pathway.filter_doc(doc["text"], int(self.meta.get("stage", 0)),
-                                         self.refresh_scaffolding(), self.readiness(),
-                                         custom=True)
-            if verdict["verdict"] in ("blocked", "held"):
+                                         self.refresh_scaffolding(), custom=True)
+            if verdict["verdict"] == "blocked":
                 self.log_choice(doc["text"], False, "world:" + region,
-                                verdict["hint"] or "held")
+                                verdict["hint"] or "not language")
                 self.save()
-                return {"ok": False, "reason": verdict["hint"] or "held",
+                return {"ok": False, "reason": verdict["hint"] or "not language",
                         "world": self.world_view(st)}
             r = self._ingest(doc, "world:" + region, bias=0.10)
             self.save()
@@ -2870,9 +2858,7 @@ class Seed:
                 fed += 1
                 self.sync_from(r)
                 reason = verdict["hint"] or (
-                    "own judgment" if stage >= 3
-                    else "academy readiness" if stage == 2
-                    else ("scaffolded" if scaf > 0 else "")
+                    "own judgment" if stage >= 3 else ("scaffolded" if scaf > 0 else "")
                 )
                 if not r["accepted"]:
                     declined += 1
@@ -2888,7 +2874,7 @@ class Seed:
         it toward a topic, and the 250-passage window guarantees it never
         rereads the same experience back to back.
         """
-        fed = blocked = declined = held = 0
+        fed = blocked = declined = 0
         with self.lock:
             self.start()
             st = self.core.call(cmd="status")  # type: ignore[union-attr]
@@ -2939,15 +2925,12 @@ class Seed:
                 pathway.remember(window, pathway.fingerprint(doc["text"]))
                 stage = int(self.meta.get("stage", 0))
                 scaf = self.refresh_scaffolding()
-                verdict = pathway.filter_doc(doc["text"], stage, scaf, self.readiness(),
+                verdict = pathway.filter_doc(doc["text"], stage, scaf,
                                              custom=bool(doc.get("custom")))
                 source = ("world:" + doc["region"]) if doc.get("region") else doc.get("source", "auto")
-                if verdict["verdict"] in ("blocked", "held"):
-                    if verdict["verdict"] == "blocked":
-                        blocked += 1
-                    else:
-                        held += 1
-                    self.log_choice(doc["text"], False, source, verdict["hint"] or "held")
+                if verdict["verdict"] == "blocked":
+                    blocked += 1
+                    self.log_choice(doc["text"], False, source, verdict["hint"] or "not language")
                     continue
                 # The engine decides whether this passage deserves a spike or
                 # only the background stream; a dialogue inside the seed's depth
@@ -2993,9 +2976,7 @@ class Seed:
                 if doc.get("region"):
                     self.meta["world_home"] = doc["region"]
                 reason = verdict["hint"] or (
-                    "own judgment" if stage >= 3
-                    else "academy readiness" if stage == 2
-                    else ("scaffolded" if scaf > 0 else "")
+                    "own judgment" if stage >= 3 else ("scaffolded" if scaf > 0 else "")
                 )
                 if r.get("mode") != "focus":
                     reason = (reason + " / background absorption").strip(" /")
@@ -3016,7 +2997,7 @@ class Seed:
                               "after": fed})
                     break
             self.save()
-        return {"fed": fed, "blocked": blocked, "declined": declined, "held": held,
+        return {"fed": fed, "blocked": blocked, "declined": declined,
                 "level": pathway.curriculum_level(state["params"], state["x_params"],
                                                   state["y_params"], state["xy_params"],
                                                   state["lex_count"]),
