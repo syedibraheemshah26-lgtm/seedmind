@@ -551,6 +551,10 @@ def seed_meta_defaults(sid: str, name: str = "Seed") -> dict:
         "organogenesis_nights": 0,
         "organs_self": [],
         "auto_pause_offline": True,
+        # Growth stops before the disk is full, not after: 500 MB is enough for
+        # a night of consolidation on a phone.
+        "auto_pause_disk": True,
+        "min_free_disk_mb": 500,
         "ram_mb": DEFAULT_RAM_MB,
         "last_active": 0.0,
     }
@@ -574,12 +578,13 @@ def normalize_meta(meta: dict, sid: str) -> tuple[dict, bool]:
     meta["name"] = name or "Seed"
     for key in ("params", "x_params", "y_params", "xy_params", "z_params", "coined",
                 "lex_count", "cursor_womb", "cursor_pathway", "cortex_max",
-                "milestone_stage", "seed_value"):
+                "milestone_stage", "seed_value", "min_free_disk_mb"):
         try:
             meta[key] = int(meta.get(key) or base[key])
         except (TypeError, ValueError):
             meta[key] = base[key]
             changed = True
+    meta["min_free_disk_mb"] = max(0, min(1_000_000, int(meta.get("min_free_disk_mb") or 0)))
     try:
         meta["stage"] = max(0, min(len(STAGE_META) - 1, int(meta.get("stage") or 0)))
     except (TypeError, ValueError):
@@ -760,6 +765,8 @@ class Seed:
         self._last_config = None
         self._offline_paused = False
         self._offline_since = 0.0
+        self._disk_paused = False
+        self._disk_since = 0.0
         self._idle_probe_at = 0.0
         self._idle_probe_new = 0
         self._last_sleep_emit = 0.0
@@ -2837,11 +2844,47 @@ class Seed:
     def auto_step(self) -> None:
         if not AUTO_GROW or self.meta.get("paused"):
             return
+        # A full disk is worse than a paused seed: the tick stops while there
+        # is still room to write the night's consolidation, and starts again by
+        # itself as soon as the room comes back.
+        if self.disk_low():
+            self._note_disk_pause(True)
+            return
+        self._note_disk_pause(False)
         if self.meta.get("auto_pause_offline", True) and self.offline_idle():
             self._note_offline_pause(True)
             return
         self._note_offline_pause(False)
         self.step()
+
+    # -- auto-pause before the disk fills ---------------------------------
+    def free_disk_mb(self) -> int:
+        try:
+            return int(shutil.disk_usage(self.dir).free / 1048576)
+        except OSError:
+            return 1 << 30
+
+    def disk_floor_mb(self) -> int:
+        try:
+            return max(0, int(self.meta.get("min_free_disk_mb", 500)))
+        except (TypeError, ValueError):
+            return 500
+
+    def disk_low(self) -> bool:
+        if not self.meta.get("auto_pause_disk", True):
+            return False
+        return self.free_disk_mb() < self.disk_floor_mb()
+
+    def _note_disk_pause(self, paused: bool) -> None:
+        if paused == self._disk_paused:
+            return
+        self._disk_paused = paused
+        self._disk_since = now() if paused else 0.0
+        BUS.emit(self.id, "disk", {"paused": paused, "free_mb": self.free_disk_mb(),
+                                   "min_mb": self.disk_floor_mb(), "at": now()})
+        if paused:
+            log(f"seed {self.id}: paused growth (free disk below "
+                f"{self.disk_floor_mb()} MB)")
 
     # -- auto-pause when offline and idle --------------------------------
     def offline_idle(self) -> bool:
@@ -3093,6 +3136,18 @@ class Seed:
             "paused": bool(self.meta.get("paused", False)),
             "running": bool(AUTO_GROW and not self.meta.get("paused", False)),
             # The seed's own pause: offline, debt paid, nothing queued.
+            # The disk guard: free space, the floor the user chose, and
+            # whether growth is stopped because of it.
+            "disk": {
+                "free_mb": self.free_disk_mb(),
+                "min_mb": self.disk_floor_mb(),
+                "auto": bool(self.meta.get("auto_pause_disk", True)),
+                # The condition, not the last tick's memory of it: a paused
+                # seed is paused whether or not a tick has run since.
+                "paused": self.disk_low(),
+                "since": round(max(0.0, now() - self._disk_since), 1)
+                if self._disk_since else 0.0,
+            },
             "offline": {
                 "paused": bool(self._offline_paused),
                 "online": bool(online_now(probe=False)),
@@ -3836,6 +3891,13 @@ class Handler(BaseHTTPRequestHandler):
             z = body.get("z_params")
             if z is not None:
                 seed.meta["z_params"] = max(2_000_000, min(parse_count(z, DEFAULT_Z), ARC_CEILING))
+            if "min_free_disk_mb" in body:
+                seed.meta["min_free_disk_mb"] = max(
+                    0, min(1_000_000, parse_count(body.get("min_free_disk_mb"), 500)))
+            if "auto_pause_disk" in body:
+                seed.meta["auto_pause_disk"] = bool(body.get("auto_pause_disk"))
+                if not seed.meta["auto_pause_disk"]:
+                    seed._note_disk_pause(False)
             if "auto_pause_offline" in body:
                 seed.meta["auto_pause_offline"] = bool(body.get("auto_pause_offline"))
                 if not seed.meta["auto_pause_offline"]:
@@ -3849,7 +3911,9 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"ok": True, "x_params": seed.meta["x_params"],
                              "y_params": seed.meta["y_params"],
                              "xy_params": seed.meta["xy_params"],
-                             "z_params": seed.meta.get("z_params", DEFAULT_Z)})
+                             "z_params": seed.meta.get("z_params", DEFAULT_Z),
+                             "min_free_disk_mb": seed.disk_floor_mb(),
+                             "auto_pause_disk": bool(seed.meta.get("auto_pause_disk", True))})
             return
         if action == "rambudget":
             result = seed.set_ram(body.get("mb", DEFAULT_RAM_MB),

@@ -9,7 +9,7 @@ Python-stdlib server, and a vanilla-JS dashboard on 127.0.0.1:8430.
 make                 # -O3 -Wall -Wextra -std=c11, no external deps
 make test            # every suite: smoke, cortex, syntax, sensors, voice,
                      # sleep_biphasic, ui, cognition, persistence, portability,
-                     # scale
+                     # scale, predict, organs, tutor, evolution, hardening
 make selftest        # C-level womb -> coinage -> graduation check
 make bench           # speed + peak RSS
 bash install.sh      # builds, installs the global `seedmind` launcher
@@ -780,11 +780,22 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
 * A region written by the old bucket model cannot be read by a net, so it is
   **rebuilt in place** (same offset, same size, trained from the cortex memories
   the next sleep replays). `cortex.predict.migrated` says so.
+* **The region stores bfloat16 weights** (`PX_FLAG_HALF`): `px->hw` is the
+  16-bit copy inside the map, `px->w/m/v` are float32 and live on the heap.
+  `px_w_alloc(px, load)` is the only place those buffers are (re)allocated;
+  call it with `load=0` before writing and `1` to read the region back.
+  `sm_predict_flush()` writes `w` into `hw` — after birth, after growth, on
+  detach, and every 8 passages. A float32 region is converted in place by
+  `px_halfify` (read `4i`, write `2i`, so the write never overtakes the read);
+  `SEEDMIND_PREDICT_HALF_F32=1` keeps the old width. `--predictcheck` reports
+  `half`, `disk_bytes`, `f32_bytes` and `loss_reload`; the disk side must stay
+  `wcap*2` against `wcap*12` for float32 + Adam.
 * `sm_predict_answer(px, question, facts, ...)` conditions the decode on the
   question *and* on what the seed retrieved (`sm_predict_facts` in
   `seed_brain.c`: top-2 trunk labels + focus glosses + the unfolded spine).
-* `sm_reply` tries, in order: the decoder, the folded spine, the composer, and
-  records `sm_last_reply_source()` → `"source":"predict"|"spine"|"compose"`.
+* `sm_reply` tries, in order: code (when the request is for code), the
+  decoder, the composer, then the folded spine as a last resort, and records
+  `sm_last_reply_source()` → `"source":"predict"|"spine"|"compose"|"code"`.
 * Measure with `--predictbench FILE [--predict-epochs N]`: it holds out every
   tenth line, reports untrained and trained held-out loss, top-1 accuracy and
   three samples.
@@ -817,13 +828,52 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
 * `sm_fold_touch` joins a co-activation circuit (`head/next` chain, cycle
   guarded), and sleep hardens what recurs (`sm_fold_harden`, EWC-style
   stiffness) and sets down what never helped (`sm_fold_prune`).
+* **Glue words never become concepts** (`sm_fold_glue`, `sm_fold_category`):
+  a link that lands on `both`, `without`, `kind` or `sort` records the shape of
+  a sentence, not a fact, so `sm_fold_read`, `sm_rules_fold` and the code path
+  all refuse it.
+* **A correction decays a claim.** `sm_is_correction`/`sm_apply_correction`
+  route `no, ...`, `that is wrong`, `actually ...` to `sm_fold_correct`, which
+  drops the named links and halves the rule strengths that carried them. Do not
+  send a correction down `sm_fold_read`; it would teach the wrong claim twice.
+* **The surprise gate** (`fold_circuit_head`, `FOLD_GATE_SIM` 0.75): a new pair
+  whose unit is a near duplicate of one already in the table joins that
+  circuit, and `h->gated` counts the refusal. Paraphrases grow units, not
+  circuits.
+* **The spine answers once.** `sm_spine_best` only accepts a thought whose
+  `subject` is the concept asked about, and `sm_reply` holds a spine sentence
+  that repeats (`sm_reply_holds`, `sm_said_recently`). A seed with one fact
+  must not become a one-sentence machine.
+* **`FOLD_VERSION` is 2** (`gated`, `baked` appended; units moved from byte 64
+  to 128). `fold_migrate_v1` shifts a v1 table up one slot instead of
+  reformatting it; `--foldmigrate` (`sm_fold_migrate_selftest`) proves it. Bump
+  `FOLD_VERSION` again if `sm_fold_unit` or the header changes.
+* **Code requests are answered with code** (`sm_code_request`/`sm_code_reply`,
+  reply source 3 = `code`): the request's own verbs and code nouns are skipped
+  when choosing the subject, `sm_fold_ident` makes a Python-safe name, and the
+  stub is grounded in the strongest folded link so it runs in the sandbox.
 * `core/seed_vm.c` is a 64-bit-word VM (computed goto) over those units: 27
   opcodes (`fold`, `introspect`, `rolepopcnt`, `attend`, `causal`, `spine`,
   `emit`, arithmetic, branches). `sm_vm_asm` assembles the organs the seed
   writes; `--vmbench` and `--foldcheck` measure it (~500 Mops/s).
-* CLI: `--foldcheck`, `--introspect "text"`, `--vmbench N`.
+* CLI: `--foldcheck`, `--introspect "text"`, `--foldmigrate`, `--vmbench N`.
   `tests/test_fold.py` is the regression suite (analogy, hardening, VM, role
   induction, spine, GQA/tied reporting).
+
+## Disk floor, prefetch pool and the build
+
+* **Growth stops before the disk does.** `Seed.disk_low()` compares free space
+  on `SEEDS_DIR` with `meta.min_free_disk_mb` (default 500, `auto_pause_disk`
+  on). `auto_step` returns early and emits a `disk` event on the edge. The
+  state snapshot reports the *live condition*, not the last tick's flag, so
+  the UI badge is truthful even when no tick has run.
+* **The crawler prefetches politely.** `PREFETCH_WORKERS` (2-4,
+  `SEEDMIND_PREFETCH_WORKERS`), one request in flight per host spaced by
+  `PER_DOMAIN_SECONDS` (`SEEDMIND_DOMAIN_PACE`), 429 requeues, and `SeenRing`
+  (`seen_urls.bin`, mmap of blake2b-64 hashes) answers "already read?" without
+  the sqlite lock. A URL in either store is never fetched twice.
+* **`make` probes `-march=native`** (`SIMD_NATIVE=auto`); `SIMD_NATIVE=0`
+  disables. Never hard-code it: Termux clang and cross builds must still work.
 
 ## Pausing when there is nothing to do
 

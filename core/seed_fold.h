@@ -16,6 +16,31 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* One popcount for every toolchain. The compiler's builtin is the fastest
+ * where the instruction exists; on a target without it the builtin becomes a
+ * libcall, so the ARM path uses NEON's byte counters directly and everything
+ * else falls back to Kernighan's loop. */
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#define SM_HAVE_NEON 1
+#endif
+
+static inline int sm_popcount64(uint64_t x) {
+#if defined(SM_HAVE_NEON)
+    uint8x16_t v = vcombine_u8(vcreate_u8(x), vcreate_u8(x >> 32));
+    return (int)vaddvq_u8(vcntq_u8(v));
+#elif defined(__GNUC__) || defined(__clang__)
+    return __builtin_popcountll(x);
+#else
+    int n = 0;
+    while (x) {
+        x &= x - 1u;
+        n++;
+    }
+    return n;
+#endif
+}
+
 /* Relation kinds a folded link can carry. A link is (relation, target). */
 enum {
     SM_REL_NONE = 0,
@@ -145,7 +170,26 @@ int sm_fold_unfold(const sm_fold *f, const sm_fold_lex *lex, const sm_spine *sp,
 int sm_fold_unfold_code(const sm_fold *f, const sm_fold_lex *lex, const sm_spine *sp,
                         char *out, size_t cap);
 
+/* Glue words carry grammar, not meaning: a link that ends on one records the
+ * shape of a sentence, not a fact about the world. */
+int sm_fold_glue(const char *word);
+
+/* A correction: decay every link this concept holds, and the link to `target`
+ * hardest when the correction names it. Returns how many links were dropped. */
+int sm_fold_correct(sm_fold *f, uint32_t concept, uint32_t target, float factor);
+
+/* A gloss turned into a name Python will accept. */
+void sm_fold_ident(const char *gloss, char *out, size_t cap);
+
+/* Set down the votes of hardened units (the role they produced stays) and
+ * count what the table no longer needs to carry. Returns units baked. */
+uint32_t sm_fold_compact(sm_fold *f);
+
 uint32_t sm_fold_count(const sm_fold *f);
+
+/* Rewrites a scratch table in the v1 layout, re-attaches it, and returns the
+ * units that survived; -1 if the migration lost any. */
+int sm_fold_migrate_selftest(void);
 uint32_t sm_fold_circuits(const sm_fold *f);
 uint64_t sm_fold_bytes_used(const sm_fold *f);
 void sm_fold_stats(const sm_fold *f, char *out, size_t cap);

@@ -3,10 +3,12 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define FOLD_MAGIC 0x464c4431u /* "FLD1" */
-#define FOLD_VERSION 1u
+#define FOLD_VERSION 2u
+#define FOLD_V1 1u
 #define FOLD_MIN_UNITS 4096u
 #define FOLD_MAX_UNITS 65536u
 #define FOLD_STIFF_MAX 0.99f
@@ -23,6 +25,8 @@ typedef struct {
     uint64_t touches;
     uint64_t pruned;
     uint64_t hardened;
+    uint64_t gated;    /* near-duplicates that joined a circuit instead of growing one */
+    uint64_t baked;    /* hardened units whose votes were set down */
 } fold_header;
 
 struct sm_fold {
@@ -100,6 +104,75 @@ uint32_t sm_role_from_cues(const char *word, const char *left, const char *right
     return SM_FROLE_UNKNOWN;
 }
 
+/* Words that glue a sentence together. A link that lands on one of these
+ * says something about grammar, not about the world: "function is both" and
+ * "constant without" are shapes the reader should never have kept. */
+int sm_fold_glue(const char *word) {
+    static const char *const glue[] = {
+        "both", "without", "due", "moreover", "specific", "strongly", "break",
+        "drop", "mention", "replace", "however", "therefore", "although",
+        "though", "while", "whereas", "unless", "since", "because", "thus",
+        "hence", "also", "again", "still", "just", "very", "quite", "rather",
+        "some", "any", "all", "each", "every", "other", "another", "same",
+        "such", "more", "most", "less", "least", "much", "many", "few",
+        "then", "than", "there", "here", "now", "when", "where", "which",
+        "what", "who", "whom", "whose", "why", "how", "whether", "either",
+        "neither", "nor", "yet", "indeed", "perhaps", "maybe", "simply",
+        "really", "actually", "clearly", "obviously", "generally", "usually",
+        "often", "sometimes", "always", "never", "already", "soon", "later",
+        "first", "second", "next", "last", "finally", "instead", "otherwise",
+        "about", "above", "below", "after", "before", "between", "during",
+        "through", "across", "around", "against", "toward", "towards",
+        "within", "upon", "onto", "into", "over", "under", "off", "out",
+        "up", "down", "not", "no", "yes", "okay", "ok", "well", "please",
+        "thanks", "thank", "hello", "hi", "hey", "sure", "right", "wrong",
+        "true", "false", "thing", "things", "something", "anything",
+        "everything", "nothing", "someone", "anyone", "everyone", "stuff"};
+    size_t i;
+    if (!word || !*word) return 1;
+    if (strlen(word) < 3) return 1;
+    for (i = 0; i < sizeof(glue) / sizeof(glue[0]); i++)
+        if (!strcmp(word, glue[i])) return 1;
+    return 0;
+}
+
+/* Exercises the v1 -> v2 migration on scratch buffers: learn a couple of
+ * units, rewrite the table in the old layout, attach the copy, and check the
+ * units came back. Returns the units recovered, or -1. */
+int sm_fold_migrate_selftest(void) {
+    size_t len = sm_fold_bytes(1u << 20);
+    void *v2 = calloc(1, len), *v1;
+    sm_fold *f;
+    fold_header *h;
+    uint32_t before, after, cap;
+    if (!v2) return -1;
+    f = sm_fold_attach(v2, len, 7);
+    if (!f) {
+        free(v2);
+        return -1;
+    }
+    sm_fold_touch(f, 101, SM_FROLE_ENTITY, SM_REL_IS_A, 202, 0.9f);
+    sm_fold_touch(f, 303, SM_FROLE_ACTION, SM_REL_CAUSES, 101, 0.8f);
+    before = sm_fold_count(f);
+    h = (fold_header *)v2;
+    cap = h->cap;
+    v1 = calloc(1, len);
+    if (!v1) {
+        free(v2);
+        return -1;
+    }
+    memcpy(v1, v2, 56); /* the header fields v1 had */
+    ((fold_header *)v1)->version = FOLD_V1;
+    ((fold_header *)v1)->cap = cap;
+    memcpy((char *)v1 + 64, (char *)v2 + 128, (size_t)cap * sizeof(sm_fold_unit));
+    f = sm_fold_attach(v1, len, 7);
+    after = f ? sm_fold_count(f) : 0;
+    /* A different base, so the view cache cannot hide a failed migration. */
+    free(v2);
+    free(v1);
+    return before && after == before ? (int)after : -1;
+}
+
 /* ------------------------------------------------------------- the table */
 static uint64_t fold_mix(uint64_t x) {
     x ^= x >> 33;
@@ -141,6 +214,34 @@ int sm_fold_format(void *base, size_t len, uint64_t seed) {
  * process, so each region gets its own handle and re-attaching returns the
  * same one. */
 #define FOLD_VIEWS 8
+/* A v1 table was laid out with a 56-byte header and 64 bytes of padding before
+ * the units. The two counters added since then move the units to 128 bytes, so
+ * the table is shifted up one slot: a seed that learned before the upgrade
+ * keeps every unit it earned except the one the new header sits on. */
+static void fold_migrate_v1(void *base, size_t len, fold_header *h) {
+    const size_t old_head = 64u, new_head = (sizeof(fold_header) + 63u) & ~(size_t)63u;
+    uint32_t old_cap = h->cap, new_cap;
+    uint64_t tick = h->tick, touches = h->touches;
+    uint64_t pruned = h->pruned, hardened = h->hardened;
+    uint64_t seed = h->seed;
+    if (new_head <= old_head || len <= new_head) return;
+    new_cap = (uint32_t)((len - new_head) / sizeof(sm_fold_unit));
+    if (new_cap > old_cap) new_cap = old_cap;
+    if (!new_cap) return;
+    memmove((char *)base + new_head, (char *)base + old_head,
+            (size_t)new_cap * sizeof(sm_fold_unit));
+    h->version = FOLD_VERSION;
+    h->cap = new_cap;
+    h->seed = seed;
+    h->tick = tick;
+    h->touches = touches;
+    h->pruned = pruned;
+    h->hardened = hardened;
+    h->gated = 0;
+    h->baked = 0;
+    h->pad = 0;
+}
+
 sm_fold *sm_fold_attach(void *base, size_t len, uint64_t seed) {
     static sm_fold views[FOLD_VIEWS];
     static void *bases[FOLD_VIEWS];
@@ -150,7 +251,9 @@ sm_fold *sm_fold_attach(void *base, size_t len, uint64_t seed) {
     uint32_t cap;
     int i;
     if (!base || len < sizeof(fold_header)) return NULL;
-    if (h->magic != FOLD_MAGIC) {
+    if (h->magic == FOLD_MAGIC && h->version == FOLD_V1) {
+        fold_migrate_v1(base, len, h);
+    } else if (h->magic != FOLD_MAGIC || h->version != FOLD_VERSION) {
         if (sm_fold_format(base, len, seed) != 0) return NULL;
         h = (fold_header *)base;
     }
@@ -273,6 +376,36 @@ static void fold_join(sm_fold *f, sm_fold_unit *u, uint32_t circuit) {
     head->next = u->concept;
 }
 
+/* Which circuit a new link joins. Two units that already belong to one keep
+ * it; two strangers either start a circuit or, when one of them is a near
+ * duplicate of something the table already holds, join that circuit instead.
+ * Allocating a fresh micro-circuit for every rephrasing is how a table fills
+ * with the same idea wearing different words. */
+#define FOLD_GATE_SIM 0.75f
+static uint32_t fold_circuit_head(sm_fold *f, sm_fold_unit *a, sm_fold_unit *b) {
+    uint32_t ca = a->circuit ? a->circuit : a->concept;
+    uint32_t cb = b->circuit ? b->circuit : b->concept;
+    if (!a->circuit && !b->circuit) {
+        uint32_t i, best = 0;
+        float bs = 0.0f;
+        for (i = 0; i < f->cap; i++) {
+            const sm_fold_unit *u = &f->u[i];
+            float sim;
+            if (u->used != 1 || u->concept == a->concept || u->concept == b->concept) continue;
+            sim = sm_fold_analog(f, a->concept, u->concept);
+            if (sim > bs) {
+                bs = sim;
+                best = u->circuit ? u->circuit : u->concept;
+            }
+        }
+        if (best && bs >= FOLD_GATE_SIM) {
+            f->h->gated++;
+            return best;
+        }
+    }
+    return ca < cb ? ca : cb;
+}
+
 uint32_t sm_fold_touch(sm_fold *f, uint32_t concept, uint32_t role, uint32_t rel,
                        uint32_t target, float w) {
     sm_fold_unit *a, *b = NULL;
@@ -339,9 +472,7 @@ uint32_t sm_fold_touch(sm_fold *f, uint32_t concept, uint32_t role, uint32_t rel
         }
         if (found >= 0) a->lw[found] = a->lw[found] * 0.9f + w * 0.1f + 0.01f;
         if (b) {
-            uint32_t ca = a->circuit ? a->circuit : a->concept;
-            uint32_t cb = b->circuit ? b->circuit : b->concept;
-            uint32_t c = ca < cb ? ca : cb;
+            uint32_t c = fold_circuit_head(f, a, b);
             fold_join(f, a, c);
             fold_join(f, b, c);
             b->stamp = f->h->tick;
@@ -406,7 +537,7 @@ float sm_fold_similarity(const uint64_t a[4], const uint64_t b[4]) {
     uint64_t x[4];
     int i, bits = 0;
     for (i = 0; i < 4; i++) x[i] = a[i] ^ b[i];
-    for (i = 0; i < 4; i++) bits += __builtin_popcountll(x[i]);
+    for (i = 0; i < 4; i++) bits += sm_popcount64(x[i]);
     return 1.0f - (float)bits / 256.0f;
 }
 
@@ -590,37 +721,118 @@ int sm_fold_unfold(const sm_fold *f, const sm_fold_lex *lex, const sm_spine *sp,
                  fold_word(lex, sp->condition));
         at = fold_put(out, cap, at, sub);
     }
-    /* The circuit is what the seed is aware of around the thought: naming it
-     * is the difference between one fact and a context. */
-    if (sp->n_circuit >= 3) {
-        char line[256];
-        int i, named = 0;
-        size_t used = (size_t)snprintf(line, sizeof(line), " In the same circuit:");
-        for (i = 0; i < sp->n_circuit && used + 40 < sizeof(line); i++) {
-            if (sp->circuit[i] == sp->subject) continue;
-            used += (size_t)snprintf(line + used, sizeof(line) - used, "%s %s",
-                                     named ? "," : "",
-                                     fold_word(lex, sp->circuit[i]));
-            named++;
-        }
-        used += (size_t)snprintf(line + used, sizeof(line) - used, ".");
-        at = fold_put(out, cap, at, line);
-    }
+    /* The circuit stays in the inspector (cortex JSON, --introspect), never in
+     * a spoken sentence: a list of neighbours is the seed's working memory,
+     * not something a companion says out loud. */
     return out[0] ? 1 : 0;
 }
 
 int sm_fold_unfold_code(const sm_fold *f, const sm_fold_lex *lex, const sm_spine *sp, char *out,
                         size_t cap) {
     const char *s, *o;
+    char name[48], obj[48];
     (void)f;
     if (!sp || !out || cap < 64) return 0;
     s = fold_word(lex, sp->subject);
     o = fold_word(lex, sp->object);
-    if (sp->relation == SM_REL_IS_A && sm_fold_role(f, sp->subject) == SM_FROLE_CALLABLE)
-        snprintf(out, cap, "def %s(value):\n    return %s(value)\n", s, o);
-    else
-        snprintf(out, cap, "# %s %s %s\n", s, sm_rel_name(sp->relation), o);
+    sm_fold_ident(s, name, sizeof(name));
+    sm_fold_ident(o, obj, sizeof(obj));
+    if (sp->relation == SM_REL_IS_A && sm_fold_role(f, sp->subject) == SM_FROLE_CALLABLE &&
+        strcmp(name, obj) != 0) {
+        snprintf(out, cap, "def %s(value):\n    return %s(value)\n", name, obj);
+    } else {
+        /* Not a callable yet: a stub that runs, with what the seed knows in
+         * the docstring, is more honest than a call to a name that does not
+         * exist when the sandbox runs it. */
+        snprintf(out, cap, "def %s(value):\n    \"\"\"%s %s %s.\"\"\"\n    return value\n",
+                 name, s, sm_rel_name(sp->relation), o);
+    }
     return out[0] ? 1 : 0;
+}
+
+/* A gloss is a word the seed invented, not necessarily a Python identifier:
+ * "hash table" has a space in it, and the stub still has to run in the
+ * sandbox. Shared with the brain's code replies. */
+void sm_fold_ident(const char *gloss, char *out, size_t cap) {
+    size_t i, k = 0;
+    if (!out || cap < 2) return;
+    for (i = 0; gloss && gloss[i] && k + 1 < cap; i++) {
+        unsigned char c = (unsigned char)gloss[i];
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+            out[k++] = (char)c;
+        } else if (k && out[k - 1] != '_') {
+            out[k++] = '_';
+        }
+    }
+    while (k && out[k - 1] == '_') k--;
+    if (!k) {
+        snprintf(out, cap, "concept");
+        return;
+    }
+    out[k] = '\0';
+    if (out[0] >= '0' && out[0] <= '9' && k + 1 < cap) {
+        memmove(out + 1, out, k + 1);
+        out[0] = 'c';
+    }
+}
+
+int sm_fold_correct(sm_fold *f, uint32_t concept, uint32_t target, float factor) {
+    sm_fold_unit *u;
+    int i, kept = 0, dropped = 0;
+    if (!f || !concept) return 0;
+    if (factor <= 0.0f || factor > 1.0f) factor = 0.85f;
+    u = fold_slot(f, concept);
+    if (!u) return 0;
+    for (i = 0; i < (int)u->n_links; i++) {
+        /* A link the correction names is the claim being taken back: it goes.
+         * The unit's other links only lose the little a correction implies
+         * about the concept as a whole, so one wrong claim cannot wipe a
+         * concept's real structure. */
+        if (target && u->tgt[i] == target) {
+            dropped++;
+            continue;
+        }
+        u->lw[i] *= factor;
+        if (!target && u->lw[i] < 0.10f) {
+            dropped++;
+            continue;
+        }
+        if (kept != i) {
+            u->rel[kept] = u->rel[i];
+            u->tgt[kept] = u->tgt[i];
+            u->lw[kept] = u->lw[i];
+        }
+        kept++;
+    }
+    u->n_links = (uint32_t)kept;
+    /* A corrected weight is no longer settled: the stiffness that protected
+     * it from revision was earned by the claim that just fell. */
+    u->stiffness *= factor;
+    u->weight *= factor;
+    u->gain *= factor;
+    u->stamp = f->h->tick;
+    fold_sig_rebuild(f, u);
+    f->h->tick++;
+    return dropped;
+}
+
+uint32_t sm_fold_compact(sm_fold *f) {
+    uint32_t i, baked = 0;
+    if (!f) return 0;
+    for (i = 0; i < f->cap; i++) {
+        sm_fold_unit *u = &f->u[i];
+        if (u->used != 1 || u->stiffness < 0.5f) continue;
+        /* The role the votes produced is already materialised, so a hardened
+         * unit does not need to keep counting them: set them down and let a
+         * later vote re-seed from the role. */
+        if (u->votes[u->role] == 0u) continue;
+        memset(u->votes, 0, sizeof(u->votes));
+        u->votes[u->role] = 1u;
+        baked++;
+    }
+    f->h->baked += baked;
+    return baked;
 }
 
 uint32_t sm_fold_count(const sm_fold *f) { return f ? f->h->count : 0u; }
@@ -656,9 +868,10 @@ void sm_fold_stats(const sm_fold *f, char *out, size_t cap) {
     snprintf(out, cap,
              "{\"units\":%u,\"cap\":%u,\"linked\":%u,\"circuits\":%u,\"stiff\":%u,"
              "\"mean_stiffness\":%.3f,\"touches\":%llu,\"pruned\":%llu,"
-             "\"hardened\":%llu,\"bytes\":%llu}",
+             "\"hardened\":%llu,\"gated\":%llu,\"baked\":%llu,\"bytes\":%llu}",
              f->h->count, f->cap, linked, heads, stiff, (double)mean_stiff,
              (unsigned long long)f->h->touches, (unsigned long long)f->h->pruned,
-             (unsigned long long)f->h->hardened,
+             (unsigned long long)f->h->hardened, (unsigned long long)f->h->gated,
+             (unsigned long long)f->h->baked,
              (unsigned long long)sm_fold_bytes_used(f));
 }

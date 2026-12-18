@@ -337,10 +337,15 @@
             <div class="head-actions">
               <button id="pause-btn" class="btn pause-top">Pause growth</button>
               <label class="mini-toggle" title="Offline, with its debt paid and nothing queued, a tick would only repeat what the seed already knows."><input id="autopause" type="checkbox" checked> auto-pause offline</label>
+              <label class="mini-toggle" title="Growth stops while free disk space is below this floor, and resumes by itself when the room comes back."><input id="autodisk" type="checkbox" checked> auto-pause on low disk</label>
+              <label class="disk-floor" title="Free disk space the seed must leave untouched.">
+                <input id="disk-floor" type="number" min="0" max="1000000" step="50" value="500" aria-label="minimum free disk MB"> MB free
+              </label>
               <span class="muted" id="cycle-indicator">awake</span>
             </div></div>
           <div id="growth-badge" class="growth-badge hidden">⏸ Growth paused — chat still works</div>
           <div id="offline-badge" class="growth-badge hidden">🌙 Paused — offline and idle. It wakes the moment the network or new material arrives.</div>
+          <div id="disk-badge" class="growth-badge hidden">💾 Paused — free disk is below the floor. It resumes as soon as there is room.</div>
           <div id="digest-badge" class="digest-badge hidden">🧬 Digesting &amp; consolidating…</div>
           <div class="meters">
             <div class="meter"><label>free energy <b id="m-fe">0.50</b></label><div class="bar"><i id="bar-fe"></i></div></div>

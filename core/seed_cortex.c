@@ -339,6 +339,12 @@ static uint64_t cx_initial_bytes(uint64_t max_bytes) {
 static int cx_map(sm_cortex *cx, uint64_t bytes) {
     void *base;
     if (bytes > cx->max_bytes) bytes = cx->max_bytes;
+    /* The predictor lives inside the map: let go of it while the map is still
+     * valid, or its final flush writes into an address that is gone. */
+    if (cx->predict) {
+        sm_predict_detach(cx->predict);
+        cx->predict = NULL;
+    }
     if (ftruncate(cx->fd, (off_t)bytes) != 0) return -1;
     base = mmap(NULL, (size_t)bytes, PROT_READ | PROT_WRITE, MAP_SHARED, cx->fd, 0);
     if (base == MAP_FAILED) return -1;

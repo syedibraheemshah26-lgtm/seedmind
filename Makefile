@@ -4,6 +4,10 @@ CSTD    ?= -std=c11
 OPT     ?= -O3
 WARN    := -Wall -Wextra
 OPENMP  ?= auto
+# Native vectorisation is opt-in and probed: a toolchain that rejects
+# -march=native (cross-compiling, an old Termux clang) still builds, just
+# without the hand-tuned instruction selection. SIMD_NATIVE=0 forces it off.
+SIMD_NATIVE ?= auto
 LDLIBS  := -lm
 PREFIX  ?= $(HOME)/.local
 
@@ -21,6 +25,17 @@ endif
 ifeq ($(OPENMP),1)
   CFLAGS += -fopenmp -DSM_OPENMP
   LDLIBS += -fopenmp
+endif
+
+ifeq ($(SIMD_NATIVE),auto)
+  SIMD_NATIVE := $(shell printf 'int main(void){return 0;}' | $(CC) -march=native -x c - -o /dev/null >/dev/null 2>&1 && echo 1 || echo 0)
+endif
+
+ifeq ($(SIMD_NATIVE),1)
+  # The hot loops are popcounts over 256-bit signatures, dot products over the
+  # residual stream and the Adam update: exactly what -march=native unrolls and
+  # vectorises without a single intrinsic in the source.
+  CFLAGS += -march=native -ftree-vectorize -fno-math-errno
 endif
 
 CFLAGS += $(CSTD) $(OPT) $(WARN) -D_DEFAULT_SOURCE -Icore
@@ -56,6 +71,7 @@ test: $(BIN)
 	$(PYTHON) tests/test_organs.py
 	$(PYTHON) tests/test_tutor.py
 	$(PYTHON) tests/test_evolution.py
+	$(PYTHON) tests/test_hardening.py
 
 selftest: $(BIN)
 	./$(BIN) --selftest

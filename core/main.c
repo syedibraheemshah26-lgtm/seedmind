@@ -2064,7 +2064,10 @@ static void usage(void) {
            "                     [--cortex PATH] [--cortex-max BYTES]\n"
            "                     [--selftest] [--bench N [--scale PARAMS]] [--body]\n"
            "                     [--cortexbench N [--cortex-nights K] [--cortex-max BYTES]]\n"
-           "                     [--predictbench FILE [--predict-epochs N]] [--predictmigrate]\n");
+           "                     [--predictbench FILE [--predict-epochs N]] [--predictmigrate]\n"
+           "                     [--predictcheck BYTES] [--foldcheck [--introspect TEXT]]\n"
+           "                     [--foldmigrate]\n"
+           "                     [--vmbench N]\n");
 }
 
 static void derive_cortex_path(const char *state, char *out, size_t cap) {
@@ -2315,7 +2318,7 @@ static int predictcheck(uint64_t budget) {
     uint64_t bytes = sm_predict_bytes(budget), formula, params;
     void *base;
     sm_predict *px;
-    double before, after, grow_before, grow_after;
+    double before, after, grow_before, grow_after, reload = 0.0;
     int grew, i, gok;
     int fd;
     sm_buf jb;
@@ -2377,17 +2380,30 @@ static int predictcheck(uint64_t budget) {
     after = sm_predict_eval(px, probe_text);
     sm_predict_say(px, "a cache", "a cache stores the answer", sample, sizeof(sample), 1, 0.7f);
     sm_predict_stats(px, model, sizeof(model));
-    sm_buf_init(&jb, jbuf, sizeof(jbuf));
-    sm_buf_printf(&jb,
-                  "{\"ok\":true,\"bytes\":%llu,\"params\":%llu,\"formula\":%llu,"
-                  "\"honest\":%s,\"gradcheck\":%s,\"loss_before_grow\":%.4f,"
-                  "\"loss_after_grow\":%.4f,\"grew\":%d,\"dim\":%u,\"layers\":%u,"
-                  "\"loss_after\":%.4f,\"heads\":%u,\"kv_heads\":%u,\"sample\":",
-                  (unsigned long long)bytes, (unsigned long long)params,
-                  (unsigned long long)formula, params == formula ? "true" : "false",
-                  grad, grow_before, grow_after, grew, sm_predict_dim(px),
-                  sm_predict_layers(px), after, sm_predict_heads(px),
-                  sm_predict_kv_heads(px));
+    {
+        uint64_t disk = sm_predict_disk_bytes(px);
+        int half = sm_predict_half(px);
+        /* The round trip is the claim under test: the weights that come back
+         * from the half-width store have to evaluate the same. */
+        sm_predict_detach(px);
+        px = sm_predict_attach(base, (size_t)bytes);
+        reload = px ? sm_predict_eval(px, probe_text) : 0.0;
+        sm_buf_init(&jb, jbuf, sizeof(jbuf));
+        sm_buf_printf(&jb,
+                      "{\"ok\":true,\"bytes\":%llu,\"params\":%llu,\"formula\":%llu,"
+                      "\"honest\":%s,\"gradcheck\":%s,\"loss_before_grow\":%.4f,"
+                      "\"loss_after_grow\":%.4f,\"grew\":%d,\"dim\":%u,\"layers\":%u,"
+                      "\"loss_after\":%.4f,\"loss_reload\":%.4f,\"half\":%s,"
+                      "\"disk_bytes\":%llu,\"f32_bytes\":%llu,\"rss_kb\":%ld,"
+                      "\"heads\":%u,\"kv_heads\":%u,\"sample\":",
+                      (unsigned long long)bytes, (unsigned long long)params,
+                      (unsigned long long)formula, params == formula ? "true" : "false",
+                      grad, grow_before, grow_after, grew, sm_predict_dim(px),
+                      sm_predict_layers(px), after, reload, half ? "true" : "false",
+                      (unsigned long long)disk,
+                      (unsigned long long)disk * 6ull, rss_kb("VmRSS:"),
+                      sm_predict_heads(px), sm_predict_kv_heads(px));
+    }
     json_escape(&jb, sample);
     sm_buf_puts(&jb, ",\"model\":");
     sm_buf_puts(&jb, model);
@@ -2581,6 +2597,10 @@ int main(int argc, char **argv) {
             do_predictcheck = 1;
         } else if (!strcmp(argv[i], "--foldcheck")) {
             do_foldcheck = 1;
+        } else if (!strcmp(argv[i], "--foldmigrate")) {
+            int kept = sm_fold_migrate_selftest();
+            printf("{\"migrated\":%s,\"units\":%d}\n", kept > 0 ? "true" : "false", kept);
+            return kept > 0 ? 0 : 1;
         } else if (!strcmp(argv[i], "--vmbench") && i + 1 < argc) {
             do_vmbench = 1;
             vm_iters = atoi(argv[++i]);

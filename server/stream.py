@@ -31,13 +31,16 @@ from __future__ import annotations
 import collections
 import hashlib
 import json
+import mmap
 import os
 import re
+import struct
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent import futures
 from pathlib import Path
 
 import fsutil
@@ -59,6 +62,11 @@ REPLAY_SHARE = 0.10             # share of every batch that is replay
 SEEN_MEMORY = 600_000           # fingerprints kept in RAM (8 bytes each)
 CRAWL_INTERVAL = 1.2            # seconds between polite fetches
 MAX_BACKOFF = 90.0
+# Prefetching is a small, polite pool: two to four fetches in flight, one per
+# host at a time, spaced so a night of reading never looks like an attack.
+PREFETCH_WORKERS = max(2, min(4, int(os.environ.get("SEEDMIND_PREFETCH_WORKERS", "3"))))
+PER_DOMAIN_SECONDS = float(os.environ.get("SEEDMIND_DOMAIN_PACE", "1.0"))
+SEEN_RING_SLOTS = 200_000
 WEB_TIMEOUT = 6.0
 WEB_MAX_BYTES = 900_000
 UA = "SeedMind/1.0 (local developmental seed; +https://github.com/syedibraheemshah26-lgtm/seedmind)"
@@ -281,6 +289,90 @@ def strip_html(raw: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", _html.unescape(raw)).strip()
 
 
+class SeenRing:
+    """The dedupe index: a fixed-size binary ring of URL hashes.
+
+    `seen_urls.db` is the durable record, but sqlite is a lock and a syscall
+    per lookup, and the prefetch workers ask the question far more often than
+    they write. The ring is one mmap of 64-bit hashes: lookups are a set hit,
+    writes append a hash and flush a page. A URL that is in either store is
+    never fetched twice.
+    """
+
+    MAGIC = b"SMU1"
+
+    def __init__(self, path, slots: int = SEEN_RING_SLOTS) -> None:
+        self.path = Path(path) if path else None
+        self.slots = max(1024, int(slots))
+        self._hashes: set[int] = set()
+        self._order: collections.deque = collections.deque()
+        self._mm = None
+        self._count = 0
+        self._head = 0
+        self._lock = threading.Lock()
+        self._open()
+
+    @staticmethod
+    def _hash(url: str) -> int:
+        return int.from_bytes(hashlib.blake2b(url.encode("utf-8", "replace"),
+                                              digest_size=8).digest(), "little")
+
+    def _open(self) -> None:
+        if not self.path:
+            return
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            head = 32
+            size = head + self.slots * 8
+            fresh = not self.path.exists() or self.path.stat().st_size < head
+            fd = os.open(str(self.path), os.O_RDWR | os.O_CREAT, 0o600)
+            if fresh or os.fstat(fd).st_size < size:
+                os.ftruncate(fd, size)
+            self._mm = mmap.mmap(fd, size)
+            os.close(fd)
+            if self._mm[:4] != self.MAGIC:
+                self._mm[:4] = self.MAGIC
+                struct.pack_into("<II", self._mm, 4, self.slots, 0)
+                struct.pack_into("<Q", self._mm, 12, 0)
+            self.slots = struct.unpack_from("<I", self._mm, 4)[0]
+            self._count = struct.unpack_from("<I", self._mm, 8)[0]
+            self._head = struct.unpack_from("<Q", self._mm, 12)[0] % self.slots
+            base = 32
+            for i in range(min(self._count, self.slots)):
+                h = struct.unpack_from("<Q", self._mm, base + i * 8)[0]
+                if h:
+                    self._hashes.add(h)
+                    self._order.append(h)
+        except Exception:
+            self._mm = None
+
+    def __len__(self) -> int:
+        return len(self._hashes)
+
+    def has(self, url: str) -> bool:
+        return self._hash(url) in self._hashes
+
+    def add(self, url: str) -> bool:
+        h = self._hash(url)
+        with self._lock:
+            if h in self._hashes:
+                return False
+            self._hashes.add(h)
+            self._order.append(h)
+            if len(self._order) > self.slots:
+                self._hashes.discard(self._order.popleft())
+            if self._mm is not None:
+                try:
+                    struct.pack_into("<Q", self._mm, 32 + (self._head % self.slots) * 8, h)
+                    self._head = (self._head + 1) % self.slots
+                    struct.pack_into("<II", self._mm, 4, self.slots,
+                                     min(self.slots, len(self._hashes)))
+                    struct.pack_into("<Q", self._mm, 12, self._head)
+                except (ValueError, TypeError):
+                    pass
+        return True
+
+
 class Crawler:
     """A polite crawler over an allowlist, with link discovery and backoff.
 
@@ -308,6 +400,10 @@ class Crawler:
         self._db = None
         self._db_path = Path(db_path) if db_path else None
         self._seen: set[str] = set()
+        self._host_at: dict[str, float] = {}
+        self._pace_lock = threading.Lock()
+        self.workers = PREFETCH_WORKERS
+        self.ring = SeenRing(self._db_path.parent / "seen_urls.bin") if self._db_path else None
         self._open_db()
 
     # -- the seen-set ----------------------------------------------------
@@ -325,6 +421,8 @@ class Crawler:
             self._db.commit()
             for (url,) in self._db.execute("SELECT url FROM seen"):
                 self._seen.add(url)
+                if self.ring is not None:
+                    self.ring.add(url)
         except Exception as exc:  # a disk that will not hold it must not stop the crawl
             self.last_error = f"seen-set: {type(exc).__name__}: {exc}"[:160]
             self._db = None
@@ -348,6 +446,8 @@ class Crawler:
                     pass
             return False
         self._seen.add(url)
+        if self.ring is not None:
+            self.ring.add(url)
         if self._db:
             try:
                 with self._lock:
@@ -438,7 +538,7 @@ class Crawler:
             for _ in range(256):
                 if self.urls:
                     url = self.urls.popleft()
-                    if url in self._seen:
+                    if url in self._seen or (self.ring is not None and self.ring.has(url)):
                         self.skipped += 1
                         continue
                     return url
@@ -449,7 +549,7 @@ class Crawler:
                 self.topics.rotate(-1)
                 url = self._search_url(topic, self._rotor)
                 self._rotor += 1
-                if url in self._seen:
+                if url in self._seen or (self.ring is not None and self.ring.has(url)):
                     self.skipped += 1
                     continue
                 return url
@@ -552,17 +652,42 @@ class Crawler:
                         "url": "", "text": text, "source": "arxiv"})
         return out
 
-    def fetch_once(self) -> list[dict]:
-        """Fetch one target. Never raises: an empty list is a valid night."""
-        url = self.next_target()
+    def _pace(self, url: str) -> None:
+        """One request per host at a time, spaced by PER_DOMAIN_SECONDS.
+
+        Three workers on one host is a burst; three workers spread over three
+        hosts is a conversation. The slot is claimed before the sleep so two
+        threads cannot claim the same instant.
+        """
+        host = urllib.parse.urlsplit(url).netloc
+        with self._pace_lock:
+            at = self._host_at.get(host, 0.0)
+            wait = at + PER_DOMAIN_SECONDS - _now()
+            self._host_at[host] = max(_now(), at) + PER_DOMAIN_SECONDS
+        if wait > 0:
+            time.sleep(min(wait, 5.0))
+
+    def _fetch_one(self, url: str) -> list[dict]:
+        """Fetch and parse one target. Never raises: an empty list is a valid night."""
         if not url:
             return []
         if self.fixtures:
             self.last_fetch = _now()
             return self._fixture_docs(url)
+        self._pace(url)
         try:
             raw = self._get(url)
-        except (urllib.error.URLError, urllib.error.HTTPError, OSError, ValueError) as exc:
+        except urllib.error.HTTPError as exc:
+            self.failures += 1
+            self.last_error = f"{type(exc).__name__}: {exc}"[:160]
+            if exc.code == 429:
+                # Asked to slow down: the target is not lost, it goes back on
+                # the queue and the whole crawl waits.
+                self.backoff = min(MAX_BACKOFF, max(5.0, self.backoff * 2 or 5.0))
+                with self._lock:
+                    self.urls.append(url)
+            return []
+        except (urllib.error.URLError, OSError, ValueError) as exc:
             self.failures += 1
             self.last_error = f"{type(exc).__name__}: {exc}"[:160]
             self.backoff = min(MAX_BACKOFF, max(2.0, self.backoff * 2 or 2.0))
@@ -597,6 +722,38 @@ class Crawler:
             return []
         self.pages += len(docs)
         return docs
+
+    def fetch_once(self) -> list[dict]:
+        return self._fetch_one(self.next_target())
+
+    def fetch_batch(self, want: int = 4) -> list[dict]:
+        """Prefetch `want` targets on the worker pool.
+
+        The queue is filled on the calling thread (so the shared deques are
+        touched by one thread only), then the fetches run in parallel with one
+        request in flight per host. Results come back in completion order; the
+        stream does not care which page arrived first.
+        """
+        if self.fixtures or want <= 1 or self.workers <= 1:
+            out: list[dict] = []
+            for _ in range(max(1, want)):
+                out.extend(self.fetch_once())
+                if self.backoff:
+                    break
+            return out
+        urls: list[str] = []
+        while len(urls) < want:
+            url = self.next_target()
+            if not url:
+                break
+            urls.append(url)
+        if not urls:
+            return []
+        out = []
+        with futures.ThreadPoolExecutor(max_workers=min(self.workers, len(urls))) as pool:
+            for docs in pool.map(self._fetch_one, urls):
+                out.extend(docs or [])
+        return out
 
 
 class Stream:
@@ -835,7 +992,7 @@ class Stream:
             return 0
         queued = 0
         for _ in range(max(1, rounds)):
-            for doc in self.crawler.fetch_once():
+            for doc in self.crawler.fetch_batch(self.crawler.workers):
                 if self.push_doc(doc):
                     queued += 1
             if self.crawler.backoff:

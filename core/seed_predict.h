@@ -103,6 +103,12 @@ uint64_t sm_predict_steps(const sm_predict *px);
 uint32_t sm_predict_growths(const sm_predict *px);
 uint64_t sm_predict_bytes_used(const sm_predict *px);
 
+/* Mixed precision: the live weights are float32 in RAM, the region keeps them
+ * at bfloat16 width. Flushing is cheap and idempotent. */
+void sm_predict_flush(sm_predict *px);
+int sm_predict_half(const sm_predict *px);
+uint64_t sm_predict_disk_bytes(const sm_predict *px);
+
 /* Net2Net expansion: widen and deepen in place, preserving the function. 1
  * when it grew, 0 when the shape was already that, negative on refusal. */
 int sm_predict_grow(sm_predict *px, uint32_t dim, uint32_t layers);

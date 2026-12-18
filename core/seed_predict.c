@@ -31,6 +31,10 @@
 #define PX_MAGIC 0x534e4554u /* "SNET" */
 #define PX_VERSION 3u
 #define PX_V2_MAGIC 0x534d5058u /* "SMPX", the bucket model this replaces */
+/* Weights persist as bfloat16 and the Adam moments are not persisted at all:
+ * the live copies stay float32 in RAM, so precision is never traded for size,
+ * while the file keeps 2 bytes per weight instead of 12. */
+#define PX_FLAG_HALF 2u
 #define PX_ALIGN 64u
 
 #define PX_BASE 256u          /* byte fallback symbols */
@@ -116,9 +120,11 @@ struct sm_predict {
     px_header *h;
     px_merge *mg;
     uint32_t *idx;
-    float *w;
+    float *w;       /* live float32 copy (heap when the region is bf16) */
     float *m;
     float *v;
+    uint16_t *hw;   /* bf16 weights inside the region */
+    size_t w_cap;   /* floats allocated for w/m/v */
     uint8_t *replay;
     float *grad;
     size_t grad_len;
@@ -232,12 +238,23 @@ static int px_layout(sm_predict *px) {
     px->idx = (uint32_t *)(base + off);
     off += px_align_up((uint64_t)h->idx_cap * sizeof(uint32_t));
     off += PX_ALIGN; /* keep the weights on their own cache line */
-    px->w = (float *)(base + off);
-    off += px_align_up((uint64_t)h->wcap * sizeof(float));
-    px->m = (float *)(base + off);
-    off += px_align_up((uint64_t)h->wcap * sizeof(float));
-    px->v = (float *)(base + off);
-    off += px_align_up((uint64_t)h->wcap * sizeof(float));
+    if (h->flags & PX_FLAG_HALF) {
+        /* The region keeps the weights at half width; the float32 copy lives
+         * in RAM and is written back after every batch of steps. */
+        px->hw = (uint16_t *)(base + off);
+        off += px_align_up((uint64_t)h->wcap * sizeof(uint16_t));
+        px->w = NULL;
+        px->m = NULL;
+        px->v = NULL;
+    } else {
+        px->hw = NULL;
+        px->w = (float *)(base + off);
+        off += px_align_up((uint64_t)h->wcap * sizeof(float));
+        px->m = (float *)(base + off);
+        off += px_align_up((uint64_t)h->wcap * sizeof(float));
+        px->v = (float *)(base + off);
+        off += px_align_up((uint64_t)h->wcap * sizeof(float));
+    }
     px->replay = (uint8_t *)(base + off);
     h->replay_cap = PX_REPLAY_BYTES;
     off += px_align_up(h->replay_cap);
@@ -247,6 +264,69 @@ static int px_layout(sm_predict *px) {
     if (h->replay_head >= h->replay_cap) h->replay_head = 0;
     if (h->replay_len > h->replay_cap) h->replay_len = h->replay_cap;
     return 0;
+}
+
+/* ---------------------------------------------------------- half precision */
+/* Round to nearest even, which is what bfloat16 conversion is defined as: the
+ * bias keeps a tie going to the even mantissa instead of always up. */
+static uint16_t px_bf16(float f) {
+    uint32_t u;
+    memcpy(&u, &f, sizeof(u));
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t)((u >> 16) | 0x0040u);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+
+static float px_bf16_to_float(uint16_t h) {
+    uint32_t u = (uint32_t)h << 16;
+    float f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+/* The float32 working set. When the region is half width these buffers are
+ * the only place the exact weights exist, so they are allocated once and kept
+ * for the life of the handle. */
+static int px_w_alloc(sm_predict *px, int load) {
+    px_header *h = px->h;
+    size_t n = h->wcap ? h->wcap : 1u;
+    /* A float32 region holds the weights itself: there is nothing to mirror. */
+    if (!(h->flags & PX_FLAG_HALF)) return 0;
+    if (px->w_cap != n) {
+        free(px->w);
+        free(px->m);
+        free(px->v);
+        px->w = (float *)calloc(n, sizeof(float));
+        px->m = (float *)calloc(n, sizeof(float));
+        px->v = (float *)calloc(n, sizeof(float));
+        px->w_cap = (px->w && px->m && px->v) ? n : 0;
+        if (!px->w_cap) return -1;
+    }
+    if (load && px->hw) {
+        uint32_t i;
+        for (i = 0; i < h->wcap; i++) px->w[i] = px_bf16_to_float(px->hw[i]);
+    }
+    return 0;
+}
+
+/* Write the live weights back at half width. Called after a batch of steps and
+ * whenever the handle lets go of the region, so the file is never far behind
+ * the mind. */
+void sm_predict_flush(sm_predict *px) {
+    uint32_t i;
+    if (!px || !px->h || !px->hw || !px->w) return;
+    for (i = 0; i < px->h->wcap; i++) px->hw[i] = px_bf16(px->w[i]);
+}
+
+int sm_predict_half(const sm_predict *px) {
+    return (px && px->h && (px->h->flags & PX_FLAG_HALF)) ? 1 : 0;
+}
+
+uint64_t sm_predict_disk_bytes(const sm_predict *px) {
+    if (!px || !px->h) return 0;
+    if (px->h->flags & PX_FLAG_HALF)
+        return (uint64_t)px->h->wcap * sizeof(uint16_t);
+    return (uint64_t)px->h->wcap * 3ull * sizeof(float);
 }
 
 /* ------------------------------------------------------------ the lexicon */
@@ -939,12 +1019,18 @@ static void px_birth(sm_predict *px) {
     h->lr = PX_LR;
     h->opt = 1;
     h->rng = 0x9e3779b97f4a7c15ull;
+    {
+        const char *half = getenv("SEEDMIND_PREDICT_HALF");
+        if (!half || !*half || !strcmp(half, "1") || !strcmp(half, "on"))
+            h->flags |= PX_FLAG_HALF;
+    }
     while (px_bytes_for(h->dim, h->layers, PX_BASE + h->merge_cap) > px->len &&
            h->dim > 32) {
         h->dim -= 16;
         if (h->dim < 32) h->dim = 32;
     }
     if (px_layout(px) != 0) return;
+    if (px_w_alloc(px, 0) != 0) return;
     memset(px->w, 0, (size_t)h->wcap * sizeof(float));
     memset(px->m, 0, (size_t)h->wcap * sizeof(float));
     memset(px->v, 0, (size_t)h->wcap * sizeof(float));
@@ -990,6 +1076,30 @@ static int px_grad_alloc(sm_predict *px) {
     return px->grad ? 0 : -1;
 }
 
+/* A region written before half-width storage holds three float32 arrays where
+ * the current layout holds one half-width one. Converting in place is safe
+ * because each weight is read from 4i and written to 2i, so the write never
+ * overtakes the read. */
+static void px_halfify(sm_predict *px) {
+    px_header *h = px->h;
+    char *base = (char *)px->base;
+    uint64_t off = px_align_up(sizeof(px_header));
+    float *old;
+    uint32_t i;
+    off += px_align_up((uint64_t)h->merge_cap * sizeof(px_merge));
+    off += px_align_up((uint64_t)h->idx_cap * sizeof(uint32_t));
+    off += PX_ALIGN;
+    old = (float *)(base + off);
+    h->flags |= PX_FLAG_HALF;
+    if (px_layout(px) != 0 || px_w_alloc(px, 0) != 0) {
+        h->flags &= ~PX_FLAG_HALF;
+        px_layout(px);
+        return;
+    }
+    for (i = 0; i < h->wcap; i++) px->w[i] = old[i];
+    sm_predict_flush(px);
+}
+
 sm_predict *sm_predict_attach(void *base, size_t bytes) {
     sm_predict *px;
     px_header *h;
@@ -1008,9 +1118,16 @@ sm_predict *sm_predict_attach(void *base, size_t bytes) {
             return NULL;
         }
         px_init_weights(px);
+        sm_predict_flush(px);
         if (migrated) h->flags |= 1u; /* the bucket model's counts are gone */
     } else {
         if (px_layout(px) != 0) {
+            free(px);
+            return NULL;
+        }
+        if (!(h->flags & PX_FLAG_HALF) && !getenv("SEEDMIND_PREDICT_HALF_F32"))
+            px_halfify(px);
+        if (px_w_alloc(px, 1) != 0) {
             free(px);
             return NULL;
         }
@@ -1027,7 +1144,15 @@ sm_predict *sm_predict_attach(void *base, size_t bytes) {
 
 void sm_predict_detach(sm_predict *px) {
     if (!px) return;
+    sm_predict_flush(px);
     px_ws_free(&px->ws);
+    if (px->hw) {
+        free(px->w);
+        free(px->m);
+        free(px->v);
+    }
+    px->w = px->m = px->v = NULL;
+    px->w_cap = 0;
     free(px->grad);
     free(px);
 }
@@ -1257,6 +1382,9 @@ static void px_learn_text(sm_predict *px, const char *text, int weight) {
     px_note_loss(px, px_step(px, ids, T, px->h->lr, gs, 1));
     px->h->tokens += (uint64_t)T;
     px->h->passages++;
+    /* The half-width copy in the region trails the live weights by at most a
+     * few passages, which is what a crash can cost. */
+    if ((px->h->passages & 7u) == 0u) sm_predict_flush(px);
     px_replay_put(px, text, weight);
 }
 
@@ -1795,6 +1923,14 @@ int sm_predict_grow(sm_predict *px, uint32_t nd, uint32_t nl) {
     /* The gain rescale is what keeps the RMSNorm seeing the same activations
      * once the stream is wider than the one it was trained on. */
     gain = sqrtf((float)od / (float)nd);
+    if (px_w_alloc(px, 0) != 0) {
+        *h = oh;
+        px_layout(px);
+        free(oldw);
+        free(oldm);
+        free(oldv);
+        return -1;
+    }
     memset(px->w, 0, (size_t)h->wcap * sizeof(float));
     memset(px->m, 0, (size_t)h->wcap * sizeof(float));
     memset(px->v, 0, (size_t)h->wcap * sizeof(float));
@@ -1805,6 +1941,8 @@ int sm_predict_grow(sm_predict *px, uint32_t nd, uint32_t nl) {
     px_expand_into(px, px->v, oldv, &oh, nd, nl, gain * gain, 0.0f);
     h->grow_count++;
     h->wactive = (uint32_t)px_params_for(h->dim, h->layers, px_vocab_used(h));
+    /* The region still holds the old shape's weights until this lands. */
+    sm_predict_flush(px);
     free(oldw);
     free(oldm);
     free(oldv);

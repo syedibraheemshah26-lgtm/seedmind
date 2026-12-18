@@ -588,6 +588,22 @@
     }
     const auto = $("#autopause");
     if (auto && document.activeElement !== auto) auto.checked = off.auto !== false;
+    // The disk guard: free space against the floor the user set, and the
+    // pause it causes when the floor is crossed.
+    const disk = s.disk || {};
+    const diskBadge = $("#disk-badge");
+    if (diskBadge) {
+      diskBadge.classList.toggle("hidden", !(disk.paused && !paused));
+      if (disk.paused) {
+        diskBadge.textContent = `💾 Paused — ${disk.free_mb} MB free, floor ${disk.min_mb} MB. It resumes as soon as there is room.`;
+      }
+    }
+    const autoDisk = $("#autodisk");
+    if (autoDisk && document.activeElement !== autoDisk) autoDisk.checked = disk.auto !== false;
+    const floor = $("#disk-floor");
+    if (floor && document.activeElement !== floor && disk.min_mb !== undefined) {
+      floor.value = String(disk.min_mb);
+    }
     $("#dream").textContent = s.dream || s.last_thought || "";
     $("#nurture-btn").textContent = s.stage === 0 ? "Feed womb batch"
       : s.stage === 1 ? "Feed childhood batch"
@@ -2665,6 +2681,33 @@
       }
     };
 
+    const autoDisk = $("#autodisk");
+    if (autoDisk) {
+      autoDisk.onchange = async () => {
+        if (!S.id) return;
+        try {
+          await post(`/api/seeds/${S.id}/config`, { auto_pause_disk: autoDisk.checked });
+          toast(autoDisk.checked
+            ? "It will stop growing before the disk fills."
+            : "It will keep growing whatever the disk says.");
+          await refreshState();
+        } catch (e) { toast("could not change that: " + e.message); }
+      };
+    }
+    const floor = $("#disk-floor");
+    if (floor) {
+      const applyFloor = async () => {
+        if (!S.id) return;
+        const mb = Math.max(0, Math.min(1000000, parseInt(floor.value || "0", 10) || 0));
+        try {
+          await post(`/api/seeds/${S.id}/config`, { min_free_disk_mb: mb });
+          toast(`It will keep at least ${mb} MB free.`);
+          await refreshState();
+        } catch (e) { toast("could not change that: " + e.message); }
+      };
+      floor.onchange = applyFloor;
+      floor.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); applyFloor(); } };
+    }
     const autoPause = $("#autopause");
     if (autoPause) {
       autoPause.onchange = async () => {

@@ -1340,9 +1340,17 @@ static int sm_stopword(const char *w) {
  * table learns it too: the concept, the role the word's shape suggests, the
  * relation and the strength. That is what lets the seed read a thought back
  * out of its own weights instead of re-deriving it. */
+static int sm_fold_category(const char *w);
+
 static void sm_rules_fold(sm_brain *b, uint32_t cause, uint32_t effect, float strength) {
     sm_fold *f = sm_cortex_fold((sm_cortex *)b->cortex);
     if (!f || !cause || !effect || cause >= b->meta.lex_count || effect >= b->meta.lex_count)
+        return;
+    /* A rule is co-occurrence; a folded link is a claim. Only words that can
+     * carry a claim become one: "cache causes kind" is the sentence's grammar
+     * mistaken for knowledge. */
+    if (sm_fold_glue(b->lex[effect].gloss) || sm_fold_glue(b->lex[cause].gloss)) return;
+    if (sm_fold_category(b->lex[effect].gloss) || sm_fold_category(b->lex[cause].gloss))
         return;
     sm_fold_touch(f, cause, sm_role_from_cues(b->lex[cause].gloss, NULL, NULL), SM_REL_CAUSES,
                   effect, strength);
@@ -1364,26 +1372,35 @@ static void sm_fold_read(sm_brain *b, const int *ids, int n) {
         int l = -1, r = -1, k;
         if (!rel) continue;
         for (k = i - 1; k >= 0 && k >= i - 3; k--)
-            if (ids[k] > 0 && !sm_stopword(b->lex[ids[k]].gloss)) {
+            if (ids[k] > 0 && !sm_stopword(b->lex[ids[k]].gloss) &&
+                !sm_fold_glue(b->lex[ids[k]].gloss)) {
                 l = k;
                 break;
             }
         for (k = i + 1; k < n && k <= i + 3; k++)
-            if (ids[k] > 0 && !sm_stopword(b->lex[ids[k]].gloss)) {
+            if (ids[k] > 0 && !sm_stopword(b->lex[ids[k]].gloss) &&
+                !sm_fold_glue(b->lex[ids[k]].gloss)) {
                 r = k;
                 break;
             }
         if (l < 0 || r < 0) continue;
+        /* A link that ends on a function word ("function is both", "constant
+         * without") records the shape of a sentence, not a fact. */
+        if (sm_fold_glue(b->lex[ids[r]].gloss) ||
+            sm_fold_category(b->lex[ids[r]].gloss))
+            continue;
         /* "a cache is a kind of memory": the kind is what follows "of", not
          * the word "kind" itself. */
         if (rel == SM_REL_IS_A && (!strcmp(b->lex[ids[r]].gloss, "kind") ||
                                    !strcmp(b->lex[ids[r]].gloss, "type") ||
                                    !strcmp(b->lex[ids[r]].gloss, "sort"))) {
             for (k = r + 1; k < n && k <= r + 2; k++)
-                if (ids[k] > 0 && !sm_stopword(b->lex[ids[k]].gloss)) {
+                if (ids[k] > 0 && !sm_stopword(b->lex[ids[k]].gloss) &&
+                    !sm_fold_glue(b->lex[ids[k]].gloss)) {
                     r = k;
                     break;
                 }
+            if (sm_fold_glue(b->lex[ids[r]].gloss)) continue;
         }
         /* "because" and "since" introduce the cause, so the clause after them
          * acts on the clause before. */
@@ -1395,6 +1412,100 @@ static void sm_fold_read(sm_brain *b, const int *ids, int n) {
         }
         sm_fold_touch(f, (uint32_t)ids[l], sm_role_from_cues(b->lex[ids[l]].gloss, NULL, NULL),
                       rel, (uint32_t)ids[r], 0.7f);
+    }
+}
+
+static int sm_in_set(const char *w, const char *const *set, size_t n);
+
+/* Inflection should not decide whether a word is a verb: "writes" is "write".
+ * Two words match when their stems do, so a request phrased either way is
+ * recognised. */
+static size_t sm_stem_len(const char *w) {
+    size_t n = strlen(w);
+    if (n > 5 && !strcmp(w + n - 3, "ing")) n -= 3;
+    else if (n > 4 && !strcmp(w + n - 2, "ed")) n -= 2;
+    else if (n > 4 && !strcmp(w + n - 2, "es")) n -= 2;
+    else if (n > 3 && w[n - 1] == 's') n -= 1;
+    if (n > 3 && w[n - 1] == 'e') n -= 1;
+    return n;
+}
+
+static int sm_stem_same(const char *a, const char *b) {
+    size_t na = sm_stem_len(a), nb = sm_stem_len(b);
+    return na == nb && na > 1 && !strncmp(a, b, na);
+}
+
+static int sm_word_in_set(const char *w, const char *const *set, size_t n) {
+    size_t i;
+    for (i = 0; i < n; i++)
+        if (sm_stem_same(w, set[i])) return 1;
+    return 0;
+}
+static int sm_fold_category(const char *w);
+
+/* Words that name a category rather than a thing. "A cache is a kind of
+ * memory" says what a cache is; the word "kind" is the sentence's hinge, not
+ * a concept the seed should end up holding a link about. */
+static int sm_fold_category(const char *w) {
+    return !strcmp(w, "kind") || !strcmp(w, "type") || !strcmp(w, "sort") ||
+           !strcmp(w, "part") || !strcmp(w, "form") || !strcmp(w, "example") ||
+           !strcmp(w, "instance") || !strcmp(w, "case");
+}
+
+/* A correction is a claim being taken back. These are the words a caregiver
+ * uses when the seed has got something wrong; they have to reach the weight
+ * that made the mistake, not stop at the conversation log. */
+static int sm_is_correction(char words[][32], int nw) {
+    static const char *const strong[] = {"wrong", "false", "incorrect", "untrue",
+                                         "mistaken", "nonsense", "retract",
+                                         "forget", "drop"};
+    int i;
+    for (i = 0; i < nw; i++) {
+        if (sm_in_set(words[i], strong, sizeof(strong) / sizeof(strong[0]))) return 1;
+        if (!strcmp(words[i], "not") && i + 1 < nw &&
+            (!strcmp(words[i + 1], "true") || !strcmp(words[i + 1], "right") ||
+             !strcmp(words[i + 1], "a") || !strcmp(words[i + 1], "the") ||
+             !strcmp(words[i + 1], "so")))
+            return 1;
+        if (!strcmp(words[i], "no") && i + 1 < nw &&
+            (!strcmp(words[i + 1], "that") || !strcmp(words[i + 1], "its") ||
+             !strcmp(words[i + 1], "it")))
+            return 1;
+    }
+    return 0;
+}
+
+/* Take the claim back. Every link between two content words of the correction
+ * is the link the caregiver is naming, so it goes; the concepts keep the rest
+ * of what they know. The rule table is corrected too: a rule that carried the
+ * wrong claim must not be offered again as the seed's own knowledge. */
+static void sm_apply_correction(sm_brain *b, const int *ids, int n) {
+    sm_fold *f = sm_cortex_fold((sm_cortex *)b->cortex);
+    int i, j, named = 0;
+    if (!f) return;
+    for (i = 0; i < n; i++) {
+        if (ids[i] <= 0 || ids[i] >= (int)b->meta.lex_count) continue;
+        if (sm_stopword(b->lex[ids[i]].gloss) || sm_fold_glue(b->lex[ids[i]].gloss)) continue;
+        for (j = 0; j < n; j++) {
+            if (j == i || ids[j] <= 0 || ids[j] >= (int)b->meta.lex_count) continue;
+            if (sm_stopword(b->lex[ids[j]].gloss) || sm_fold_glue(b->lex[ids[j]].gloss))
+                continue;
+            sm_fold_correct(f, (uint32_t)ids[i], (uint32_t)ids[j], 0.9f);
+            named++;
+        }
+        /* "That's wrong" names no object: the strongest link is the claim. */
+        if (!named) sm_fold_correct(f, (uint32_t)ids[i], 0, 0.5f);
+    }
+    for (i = 0; i < (int)b->meta.rule_count; i++) {
+        sm_rule *r = &b->rules[i];
+        int hit = 0;
+        if (!r->alive) continue;
+        for (j = 0; j < n; j++)
+            if (ids[j] > 0 && (ids[j] == (int)r->cause || ids[j] == (int)r->effect)) hit = 1;
+        if (!hit) continue;
+        r->strength *= 0.35f;
+        r->support = r->support > 1 ? r->support / 2 : 0;
+        if (r->strength < 0.12f || !r->support) r->alive = 0;
     }
 }
 
@@ -4336,6 +4447,10 @@ static int sm_spine_best(const sm_brain *b, const int *ids, int n, sm_spine *sp)
         if (sm_stopword(b->lex[ids[i]].gloss)) continue;
         /* Reading a weight does not change it, so the cast is honest. */
         if (!sm_introspect_circuit((sm_brain *)b, (uint32_t)ids[i], &one)) continue;
+        /* The thought has to be about the concept that was asked about: a
+         * circuit walk that answers "kind causes memory" to a question about
+         * a cache is a different thought wearing the question's clothes. */
+        if (one.subject != (uint32_t)ids[i]) continue;
         if (!got || one.confidence > best.confidence ||
             (one.confidence == best.confidence && one.stiffness > best.stiffness)) {
             best = one;
@@ -4532,12 +4647,128 @@ static int sm_predictive_reply(sm_brain *b, const char *said, int age, char *out
     return out[0] ? 1 : 0;
 }
 
+/* "Write a function that ..." is not a request for a definition. The seed
+ * answers it with code: the folded structure it holds about the subject is
+ * rendered as a callable, and the sandbox on the other side checks that the
+ * result compiles and runs before the companion shows it. */
+static int sm_code_request(const char *said) {
+    static const char *const verbs[] = {"write", "implement", "code", "generate",
+                                        "build", "create", "make", "show", "give",
+                                        "draft", "refactor", "fix"};
+    static const char *const nouns[] = {"code", "function", "def", "class", "script",
+                                        "program", "snippet", "algorithm", "method",
+                                        "module", "python"};
+    char words[64][32];
+    int nw = sm_tokenize(said ? said : "", words, 64);
+    int i, verb = 0, noun = 0;
+    for (i = 0; i < nw; i++) {
+        if (sm_word_in_set(words[i], verbs, sizeof(verbs) / sizeof(verbs[0]))) verb = 1;
+        if (sm_word_in_set(words[i], nouns, sizeof(nouns) / sizeof(nouns[0]))) noun = 1;
+    }
+    return verb && noun;
+}
+
+static int sm_code_reply(sm_brain *b, const int *ids, int n, char *out, size_t cap) {
+    static const char *const verbs[] = {"write", "implement", "code", "generate",
+                                        "build", "create", "make", "show", "give",
+                                        "draft", "refactor", "fix"};
+    sm_fold *f = sm_cortex_fold((sm_cortex *)b->cortex);
+    sm_fold_lex lex;
+    sm_spine sp;
+    char subj[48], obj[48], line[256];
+    int i, got = 0;
+    if (!f || cap < 64) return 0;
+    sm_fold_lex_for(b, &lex);
+    /* The subject is what the code is about, not the verb that asked for it:
+     * "write a function that returns a value" is about the function. */
+    static const char *const nouns[] = {"code", "function", "def", "class", "script",
+                                        "program", "snippet", "algorithm", "method",
+                                        "module", "python"};
+    for (i = 0; i < n && !got; i++) {
+        sm_spine one;
+        const char *w;
+        if (ids[i] <= 0 || ids[i] >= (int)b->meta.lex_count) continue;
+        w = b->lex[ids[i]].gloss;
+        if (sm_stopword(w) || sm_fold_glue(w)) continue;
+        /* The request's own words are not the subject: "write a function" is
+         * about what the function is for, not about "write" or "function". */
+        if (sm_word_in_set(w, verbs, sizeof(verbs) / sizeof(verbs[0]))) continue;
+        if (sm_word_in_set(w, nouns, sizeof(nouns) / sizeof(nouns[0]))) continue;
+        if (!sm_introspect_circuit(b, (uint32_t)ids[i], &one)) continue;
+        if (one.confidence < 0.16f) continue;
+        /* The thought has to be about this concept, not about whichever
+         * concept happens to head its circuit. */
+        if (one.subject != (uint32_t)ids[i]) continue;
+        sp = one;
+        got = 1;
+    }
+    if (!got) {
+        /* Nothing folded about the subject yet. The seed still answers the
+         * request with something the sandbox can run and check, and says
+         * plainly what it does not know. */
+        /* Backwards: the object of the request is the last content word
+         * ("a function that sorts a list" is about the list), and it is what
+         * the stub should be named after. */
+        for (i = n - 1; i >= 0; i--) {
+            const char *w;
+            if (ids[i] <= 0 || ids[i] >= (int)b->meta.lex_count) continue;
+            w = b->lex[ids[i]].gloss;
+            if (sm_stopword(w) || sm_fold_glue(w)) continue;
+            if (sm_word_in_set(w, verbs, sizeof(verbs) / sizeof(verbs[0]))) continue;
+            if (sm_word_in_set(w, nouns, sizeof(nouns) / sizeof(nouns[0]))) continue;
+            char name[48];
+            sm_fold_ident(sm_fold_gloss(b, ids[i]), name, sizeof(name));
+            snprintf(out, cap,
+                     "```python\ndef %s(value):\n"
+                     "    \"\"\"What I know about %s is still forming.\"\"\"\n"
+                     "    return value\n```\n",
+                     name, sm_fold_gloss(b, ids[i]));
+            return out[0] ? 1 : 0;
+        }
+        return 0;
+    }
+    {
+        const sm_fold_unit *u = sm_fold_get(f, sp.subject);
+        sm_fold_ident(sm_fold_gloss(b, sp.subject), subj, sizeof(subj));
+        sm_fold_ident(sm_fold_gloss(b, sp.object), obj, sizeof(obj));
+        if (u && u->role == SM_FROLE_CALLABLE &&
+            sm_fold_unfold_code(f, &lex, &sp, line, sizeof(line))) {
+            snprintf(out, cap, "```python\n%s```\n", line);
+            return out[0] ? 1 : 0;
+        }
+        /* A concept that is not a callable yet is still a shape: the seed
+         * writes the function its structure implies and says what it knows
+         * about it, so the code is grounded in folded facts rather than in a
+         * template. */
+        if (sm_fold_unfold(f, &lex, &sp, line, sizeof(line))) {
+            snprintf(out, cap,
+                     "```python\ndef %s(value):\n"
+                     "    \"\"\"%s\"\"\"\n"
+                     "    return value\n```\n",
+                     subj, line);
+            return out[0] ? 1 : 0;
+        }
+    }
+    return 0;
+}
+
 static void sm_reply(sm_brain *b, const int *ids, int n, int accepted, float fe, float harmony,
                      int intent, const char *said, char *out, size_t cap) {
     char tmp[SM_REPLY_CAP];
     int salt, direct = sm_direct_question(said);
     tmp[0] = '\0';
     sm_reply_held = 0;
+    /* A request for code is answered with code before anything else speaks:
+     * a definition is not an implementation. */
+    if (sm_code_request(said) && sm_code_reply(b, ids, n, tmp, sizeof(tmp))) {
+        if (tmp[0] && !sm_said_recently(b, tmp, 2)) {
+            snprintf(out, cap, "%s", tmp);
+            sm_remember(b, out);
+            sm_reply_source = 3;
+            return;
+        }
+        tmp[0] = '\0';
+    }
     if (sm_predictive_reply(b, said, sm_speech_age(b), tmp, sizeof(tmp))) {
         sm_utf8_trim(tmp);
         sm_dedupe_words(tmp);
@@ -4551,23 +4782,6 @@ static void sm_reply(sm_brain *b, const int *ids, int n, int accepted, float fe,
         }
         tmp[0] = '\0';
         sm_reply_held = 1;
-    }
-    /* The folded weights answer next: a thought the seed can read straight out
-     * of its own structure beats a sentence stitched from surface habits. */
-    if (sm_spine_reply(b, ids, n, said, tmp, sizeof(tmp))) {
-        sm_utf8_trim(tmp);
-        sm_dedupe_words(tmp);
-        sm_trim_tail(tmp);
-        sm_speak_surface(b, tmp);
-        /* Only the sentence just spoken blocks a spine: a thought the seed
-         * murmured while reading is still the answer to a question about it. */
-        if (tmp[0] && !sm_said_recently(b, tmp, 1)) {
-            snprintf(out, cap, "%s", tmp);
-            sm_remember(b, out);
-            sm_reply_source = 2;
-            return;
-        }
-        tmp[0] = '\0';
     }
     sm_reply_source = 0;
     for (salt = 0; salt < 10; salt++) {
@@ -4593,6 +4807,24 @@ static void sm_reply(sm_brain *b, const int *ids, int n, int accepted, float fe,
         break;
     }
     sm_surface_mode = 0;
+    /* The folded weights speak only when nothing else could: the spine is one
+     * fact, and one fact repeated every turn is not a companion. The model and
+     * the composer get their chance first. */
+    if (!tmp[0] || sm_said_recently(b, tmp, 2) || !sm_reply_holds(tmp, said, 3)) {
+        char spine[SM_REPLY_CAP];
+        if (sm_spine_reply(b, ids, n, said, spine, sizeof(spine))) {
+            sm_utf8_trim(spine);
+            sm_dedupe_words(spine);
+            sm_trim_tail(spine);
+            sm_speak_surface(b, spine);
+            if (spine[0] && !sm_said_recently(b, spine, 4)) {
+                snprintf(out, cap, "%s", spine);
+                sm_remember(b, out);
+                sm_reply_source = 2;
+                return;
+            }
+        }
+    }
     snprintf(out, cap, "%s", tmp);
     sm_remember(b, out);
     if (intent == SM_INTENT_GREET || intent == SM_INTENT_SELF) sm_proprio_consume(b);
@@ -4650,7 +4882,13 @@ int sm_perceive_as(sm_brain *b, const char *text, const char *domain, int weight
 
     sm_update_values(b, accepted, harmony);
     if (accepted) {
-        sm_fold_read(b, ids, n);
+        /* A correction rewrites structure instead of reading it: the sentence
+         * "function is not a constant" contains the cue "is", and reading it
+         * the ordinary way is exactly how the false link comes back. */
+        if (sm_is_correction(words, nw))
+            sm_apply_correction(b, ids, n);
+        else
+            sm_fold_read(b, ids, n);
         sm_rules_observe(b, ids, n);
         sm_phrases_observe(b, ids, n);
         /* Grammar is read from word order, never from a dictionary. */
@@ -4688,7 +4926,8 @@ int sm_perceive_as(sm_brain *b, const char *text, const char *domain, int weight
     sm_reply(b, ids, n, accepted, fe, harmony, intent, text, out->reply, sizeof(out->reply));
     sm_reading_passage = 0;
     snprintf(out->reply_src, sizeof(out->reply_src), "%s",
-             sm_last_reply_source() == 2   ? "spine"
+             sm_last_reply_source() == 3   ? "code"
+             : sm_last_reply_source() == 2 ? "spine"
              : sm_last_reply_source() == 1 ? "predict"
                                            : "compose");
 

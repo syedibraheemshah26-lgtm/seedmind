@@ -360,6 +360,63 @@ technical curricula — tagged with the stage where they first become available
 pack lives on disk under `runtime/seeds/<id>/library/` and is woven into the
 seed's own choices like any other passage: it is never force-fed.
 
+### A disk floor, so growth stops before the disk does
+
+A seed that learns forever will fill whatever disk it lives on, and the last
+thing it writes before the disk fills is usually the checkpoint that would have
+let it start again. Growth therefore stops while there is still room:
+`auto_pause_disk` (on by default) pauses the tick when free space on the
+seed's own filesystem falls below `min_free_disk_mb` (500 MB by default), and
+resumes by itself as soon as the room comes back — nothing to restart, nothing
+lost.
+
+```
+POST /api/seeds/<id>/config   {"min_free_disk_mb": 2000}
+POST /api/seeds/<id>/config   {"auto_pause_disk": false}
+```
+
+The state carries the guard so the dashboard can show it:
+
+```json
+"disk": {"free_mb": 22948, "min_mb": 500, "auto": true, "paused": false, "since": 0.0}
+```
+
+Chat still answers while growth is paused: the pause is on learning, not on the
+companion. The same event stream that reports a sleep reports a disk pause
+(`{"paused": true, "free_mb": ..., "min_mb": ...}`), so the UI shows a banner
+instead of a seed that looks idle for no reason.
+
+### Reading the web politely: a small prefetch pool
+
+The crawler used to fetch one page per round, which is polite but slow: a night
+spent waiting on latency reads a fraction of what the bandwidth allows. It now
+prefetches on a pool of **two to four workers** (`SEEDMIND_PREFETCH_WORKERS`,
+default 3), with the politeness rules kept where they matter:
+
+* **One request in flight per host, spaced by a second** (`SEEDMIND_DOMAIN_PACE`,
+  default 1.0 s). Three workers on three hosts is a conversation; three workers
+  on one host is a burst.
+* **A 429 puts the URL back on the queue** and raises the crawl-wide backoff
+  instead of dropping the page.
+* **`seen_urls.bin` is the dedupe index**: a fixed-size mmap of 64-bit BLAKE2b
+  URL hashes beside `seen_urls.db`. Lookups are a set hit, so the workers can
+  ask "have I read this?" without taking the sqlite lock; a URL in either store
+  is never fetched twice. The ring is reloaded on open, and the sqlite record
+  seeds it, so an upgrade does not re-read a night's work.
+
+### SIMD without a build matrix
+
+The hot loops are popcounts over 256-bit signatures, dot products over the
+residual stream and the Adam update — the shapes a compiler vectorises well
+when it knows the target. `make` probes `-march=native` and uses it when the
+toolchain accepts it (`-ftree-vectorize -fno-math-errno`), and silently builds
+without it when it does not (an old Termux clang, a cross-compile, a
+conservative CI image). `SIMD_NATIVE=0` forces it off for a reproducibility run.
+`sm_popcount64()` in `core/seed_fold.h` uses NEON's byte counters when the
+target is ARM, the compiler builtin elsewhere, and Kernighan's loop when there
+is no popcount instruction at all, so the same source builds for x86-64,
+aarch64 and a phone.
+
 ### Elastic RAM workspace
 
 `POST /api/seeds/<id>/rambudget` (`{"mb": 4096}`) resizes the working set. The
@@ -562,6 +619,20 @@ any mode — nurture, chat, web study, the background stream.
   the question *and* the facts the cortex retrieved about it, draws several
   candidates, and keeps the one that talks about what was asked.
 
+* **The disk holds half-width weights.** The live weights are float32 in RAM;
+  the region keeps them at **bfloat16**, one 16-bit word per weight, and the
+  Adam moments are rebuilt at attach instead of being persisted. A model that
+  used to occupy 12 bytes per weight on disk (weights, first moment, second
+  moment) now occupies two, so the same trained net is **six times smaller on
+  disk** while the update it makes in memory is unchanged. `--predictcheck`
+  reports both sides: `"half": true`, `"disk_bytes"` and `"f32_bytes"`, plus
+  `"loss_reload"` — the loss after a detach and re-attach — so the round trip
+  is measured, not assumed (it lands within 0.005% of the pre-detach loss). A
+  float32 region written by an earlier build is converted in place on first
+  open: each weight is read from `4i` and written to `2i`, so the write never
+  overtakes the read. `SEEDMIND_PREDICT_HALF_F32=1` keeps the old width for a
+  benchmark that needs it.
+
 A region written by the old bucket model cannot be read by a net, so on first
 open it is **rebuilt in place**: the region keeps its offset and its size, the
 new SeedNet starts from zero inside it, and the cortex memories it trained
@@ -576,8 +647,10 @@ lexicon size and three samples. The model's state (`tokens`, `vocab`, `merges`,
 dashboard's `params` is the trained weight count, never a wall-clock tick.
 
 Every reply says where it came from: `"source": "predict"` when the decoder
-spoke, `"compose"` when the lexicon composer did. The composer is the fallback
-for a seed that has not read enough yet, never a cage.
+spoke, `"compose"` when the lexicon composer did, `"spine"` when the folded
+weights answered, and `"code"` when the request was to write or implement
+something and the seed returned runnable Python instead of prose. The composer
+is the fallback for a seed that has not read enough yet, never a cage.
 
 ### Folded weights: a weight that says what it means
 
@@ -612,7 +685,24 @@ sm_fold_unit {
   context a thought arrives in rather than a scalar activation.
 * **It is fed by the sentences, not by counts.** `sm_fold_read()` walks each
   accepted passage for the cue between two content words — `is`, `requires`,
-  `causes`, `becomes`, `because` — and records the relation it names.
+  `causes`, `becomes`, `because` — and records the relation it names. Glue
+  words are refused before the cue is looked for (`sm_fold_glue()`), so `both`,
+  `without` or `either` never become a concept just because a sentence ran out
+  of content.
+* **A correction decays the claim.** A sentence that opens with a negation —
+  `no,`, `that is wrong`, `actually` — reaches `sm_fold_correct()` instead of
+  `sm_fold_read()`, which multiplies the links it names by a decay factor
+  rather than adding evidence for them. Asking a seed a question twice does
+  not teach it the same answer twice.
+* **Paraphrases do not buy circuits.** Before a new pair allocates a circuit,
+  `fold_circuit_head()` compares the new unit against the table by analogy
+  signature; a near duplicate (≥ 0.75) joins the circuit that already exists
+  and the `gated` counter records the refusal. In the hardening suite, 36
+  paraphrases of a six-sentence corpus add one unit and zero circuits.
+* **The spine answers once.** The folded spine is the first source tried, but
+  a spine reply that repeats the previous one verbatim is held and the composer
+  answers instead (`sm_reply_holds()`), so a seed that knows one fact does not
+  become a machine that says one sentence.
 * **The spine is the thought before the words.** `sm_introspect_circuit()`
   assembles subject, relation, object, precondition and second relation out of
   the weights; `sm_unfold_thought()` turns that into clauses. The reply path
@@ -620,6 +710,13 @@ sm_fold_unit {
   says what it knows instead of stitching surface habits.
 * **Sleep tends it.** Units that keep earning their place harden (an EWC-style
   stiffness), units that never helped and have not been touched are set down.
+* **The table survives its own upgrades.** The header gained two counters
+  (`gated`, `baked`), which moves the units from byte 64 to byte 128. A table
+  written before that change is shifted up one slot on first attach instead of
+  being reformatted: every unit the seed earned comes back except the one the
+  new header sits on. `./bin/seedmind-core --foldmigrate` learns a scratch
+  table, rewrites it in the old layout, re-attaches it and reports the units
+  that survived.
 
 Reading it from the command line:
 
