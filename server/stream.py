@@ -59,6 +59,7 @@ TARGET_MIX = {
 QUEUE_PER_DOMAIN = 900          # passages held in RAM per domain bucket
 REPLAY_SIZE = 400               # high-value passages kept for anti-forgetting
 REPLAY_SHARE = 0.10             # share of every batch that is replay
+REREAD_PER_DOMAIN = 4000        # passages kept so a corpus can be read again
 SEEN_MEMORY = 600_000           # fingerprints kept in RAM (8 bytes each)
 CRAWL_INTERVAL = 1.2            # seconds between polite fetches
 MAX_BACKOFF = 90.0
@@ -770,6 +771,11 @@ class Stream:
         self.crawler = Crawler(db_path=self.dir / "seen_urls.db")
         self.queues: dict[str, collections.deque] = {d: collections.deque() for d in DOMAINS}
         self.replay: collections.deque = collections.deque(maxlen=REPLAY_SIZE)
+        # What the seed has already read from local sources, kept so it can be
+        # read again. One pass over a corpus is not learning; a small mind
+        # learns the way a child re-reads a favourite book.
+        self.reread: dict[str, list[dict]] = {d: [] for d in DOMAINS}
+        self.epochs = 0
         self.paths: list[str] = []
         self.online = bool(online)
         self.local_busy = False
@@ -873,6 +879,7 @@ class Stream:
         pieces = pathway.chunks(text)
         if not pieces:
             return False
+        keep_for_reread = str(doc.get("source") or "") != "web"
         with self.lock:
             bucket = self.queues[domain]
             for piece in pieces:
@@ -881,13 +888,19 @@ class Stream:
                     self.docs_deduped += 1
                     continue
                 self._remember(pkey)
-                bucket.append({
+                item = {
                     "text": piece, "title": str(doc.get("title") or "")[:120],
                     "url": str(doc.get("url") or ""), "source": str(doc.get("source") or "web"),
                     "domain": domain, "words": len(piece.split()),
                     "clauses": max(1, piece.count(".") + piece.count("?") + piece.count("!")),
                     "at": _now(),
-                })
+                }
+                bucket.append(item)
+                if keep_for_reread:
+                    kept = self.reread[domain]
+                    if len(kept) >= REREAD_PER_DOMAIN:
+                        del kept[0]
+                    kept.append(item)
             while len(bucket) > QUEUE_PER_DOMAIN:
                 bucket.popleft()
         with self.lock:
@@ -1011,6 +1024,20 @@ class Stream:
                 best, best_gap = d, gap
         return best
 
+    def _refill(self, domains: list[str]) -> bool:
+        """Queue what the seed has already read, for another pass."""
+        filled = False
+        for d in domains:
+            if self.queues[d]:
+                continue
+            kept = self.reread.get(d) or []
+            if not kept:
+                continue
+            self.queues[d].extend(dict(p) for p in kept)
+            self.epochs += 1
+            filled = True
+        return filled
+
     def take(self, n: int, weak: set[str] | None = None) -> list[dict]:
         """Take `n` passages honouring the domain mix, with a replay share."""
         weak = weak or set()
@@ -1020,6 +1047,8 @@ class Stream:
             replay_n = int(round(n * REPLAY_SHARE)) if self.replay else 0
             for _ in range(n - replay_n):
                 d = self._pick_domain(counts, len(out) + 1, weak)
+                if not d and self._refill(list(DOMAINS)):
+                    d = self._pick_domain(counts, len(out) + 1, weak)
                 if not d:
                     break
                 out.append(self.queues[d].popleft())
@@ -1057,6 +1086,7 @@ class Stream:
     def stats(self) -> dict:
         with self.lock:
             queued = {d: len(self.queues[d]) for d in DOMAINS}
+            passes = self.epochs
             total_q = sum(queued.values())
             mix = {d: round(queued[d] / total_q, 3) if total_q else 0.0 for d in DOMAINS}
             tps, cps = self.rate()
@@ -1067,6 +1097,7 @@ class Stream:
                 "mix": mix,
                 "target_mix": dict(TARGET_MIX),
                 "replay": len(self.replay),
+                "passes": passes,
                 "topics": list(self.crawler.topics),
                 "urls": list(self.crawler.urls)[:40],
                 "paths": list(self.paths),

@@ -1146,6 +1146,9 @@ int sm_perceive(sm_brain *b, const char *text, sm_result *out);
  * so it is filed as one even though its words look like ordinary language. */
 int sm_perceive_as(sm_brain *b, const char *text, const char *domain, int weight,
                    sm_result *out);
+/* Nurture from the caretaker's own nursery: read as given, judged in values. */
+int sm_perceive_trusted(sm_brain *b, const char *text, const char *domain, int weight,
+                        sm_result *out);
 /* Subconscious absorption: the same reading, at an energy too low to spike.
  * Grammar, lexicon and phrase statistics grow; no episode, no free-energy
  * surge, no reply. Used for the broad background of everyday language. */

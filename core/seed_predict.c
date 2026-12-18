@@ -41,9 +41,9 @@
 #define PX_MERGE_MIN 2048u    /* merges at birth */
 #define PX_MERGE_MAX 8192u    /* merges the vocabulary may grow to */
 #define PX_MERGE_ROUNDS 48    /* merge passes per passage (bounded work) */
-#define PX_TOKENS 384         /* tokens encoded per passage */
+#define PX_TOKENS 1024        /* tokens encoded per passage */
 #define PX_CTX 32             /* tokens of context the attention reads */
-#define PX_REPLAY_BYTES (192u * 1024u) /* sleep replay ring */
+#define PX_REPLAY_BYTES (4096u * PX_REPLAY_SLOT) /* sleep replay ring */
 #define PX_REPLAY_SLOT 768u   /* bytes per replay entry */
 #define PX_LR 2.5e-3f
 #define PX_LR_SLEEP 1.2e-3f
@@ -332,13 +332,20 @@ uint64_t sm_predict_disk_bytes(const sm_predict *px) {
 /* ------------------------------------------------------------ the lexicon */
 static uint32_t px_pair_key(uint32_t a, uint32_t b) { return (a << 16) | (b & 0xffffu); }
 
+/* The table stores the merge number, not the pair, so a probe has to compare
+ * the key it was given against the pair that number stands for. Comparing the
+ * stored word to the key directly is how a lexicon can grow for a lifetime and
+ * never once be used to read: every lookup missed and the model stayed on
+ * bytes. */
 static int px_idx_find(const sm_predict *px, uint32_t key) {
     uint32_t mask = px->h->idx_cap - 1u;
     uint32_t i = key & mask, probes;
     for (probes = 0; probes < 32u; probes++) {
-        uint32_t slot = px->idx[i];
+        uint32_t slot = px->idx[i], no;
         if (!slot) return -1;
-        if ((slot ^ 0x80000000u) == key) return (int)(i);
+        no = slot & 0x7fffffffu;
+        if (no < px->h->merges && px_pair_key(px->mg[no].a, px->mg[no].b) == key)
+            return (int)i;
         i = (i + 1u) & mask;
     }
     return -1;
@@ -348,9 +355,11 @@ static int px_idx_find(const sm_predict *px, uint32_t key) {
 static uint32_t px_merge_id(const sm_predict *px, uint32_t a, uint32_t b) {
     int at = px_idx_find(px, px_pair_key(a, b));
     if (at < 0) return 0;
-    return PX_BASE + px->idx[at];
+    return PX_BASE + (px->idx[at] & 0x7fffffffu);
 }
 
+/* The table holds the merge's index in `mg`, zero-based, exactly as the
+ * symbol id it stands for: PX_BASE + index. */
 static int px_idx_put(sm_predict *px, uint32_t key, uint32_t merge_no) {
     uint32_t mask = px->h->idx_cap - 1u;
     uint32_t i = key & mask, probes;
@@ -370,7 +379,7 @@ static void px_idx_rebuild(sm_predict *px) {
     if (!px->idx) return;
     memset(px->idx, 0, (size_t)px->h->idx_cap * sizeof(uint32_t));
     for (i = 0; i < px->h->merges; i++)
-        px_idx_put(px, px_pair_key(px->mg[i].a, px->mg[i].b), i + 1u);
+        px_idx_put(px, px_pair_key(px->mg[i].a, px->mg[i].b), i);
 }
 
 /* Text -> byte ids. Every byte is a symbol, so nothing is ever out of
@@ -509,6 +518,9 @@ static void px_mm_at(float *restrict dW, const float *restrict dC,
             float g = dC[(size_t)t * n + o];
             const float *a = A + (size_t)t * k;
             if (g == 0.0f) continue;
+#ifdef SM_OPENMP
+#pragma omp simd
+#endif
             for (i = 0; i < k; i++) w[i] += g * a[i];
         }
     }
@@ -902,8 +914,27 @@ static double px_backward(sm_predict *px, px_ws *ws, const uint16_t *ids, int T,
     return loss;
 }
 
-/* AdamW over the whole weight vector. The first `mat_count` weights are
- * matrices and take decoupled decay; the gains after them do not. */
+/* AdamW over one contiguous range. Decoupled decay applies to the matrices
+ * only, never to the norm gains. */
+static void px_adam_range(sm_predict *px, size_t from, size_t to, float lr, float b1,
+                          float b2, float clip, int decay) {
+    size_t i;
+#ifdef SM_OPENMP
+#pragma omp simd
+#endif
+    for (i = from; i < to; i++) {
+        float g = px->grad[i] * clip;
+        float m = PX_BETA1 * px->m[i] + (1.0f - PX_BETA1) * g;
+        float v = PX_BETA2 * px->v[i] + (1.0f - PX_BETA2) * g * g;
+        float step;
+        px->m[i] = m;
+        px->v[i] = v;
+        step = lr * (m / b1) / (sqrtf(v / b2) + PX_EPS);
+        if (decay) step += lr * PX_WD * px->w[i];
+        px->w[i] -= step;
+    }
+}
+
 static void px_adam(sm_predict *px, float lr, float scale) {
     px_header *h = px->h;
     size_t n = h->wcap, i;
@@ -921,21 +952,13 @@ static void px_adam(sm_predict *px, float lr, float scale) {
     h->steps++;
     b1 = 1.0f - powf(PX_BETA1, (float)h->steps);
     b2 = 1.0f - powf(PX_BETA2, (float)h->steps);
-    for (i = 0; i < n; i++) {
-        float g, m, v, step;
-        /* A row of the embedding table the lexicon has not coined is layout,
-         * not a weight: it is never trained and never counted. */
-        if (i >= live && i < emb) continue;
-        g = px->grad[i] * clip;
-        if (g == 0.0f && px->m[i] == 0.0f && px->v[i] == 0.0f) continue;
-        px->m[i] = PX_BETA1 * px->m[i] + (1.0f - PX_BETA1) * g;
-        px->v[i] = PX_BETA2 * px->v[i] + (1.0f - PX_BETA2) * g * g;
-        m = px->m[i] / b1;
-        v = px->v[i] / b2;
-        step = lr * m / (sqrtf(v) + PX_EPS);
-        if (i < mat) step += lr * PX_WD * px->w[i];
-        px->w[i] -= step;
-    }
+    /* A row of the embedding table the lexicon has not coined is layout, not
+     * a weight: it is never trained and never counted. The live rows and the
+     * rest of the weights are two contiguous ranges, which lets the update run
+     * as one vector loop each. */
+    px_adam_range(px, 0, live, lr, b1, b2, clip, 1);
+    if (emb < mat) px_adam_range(px, emb, mat, lr, b1, b2, clip, 1);
+    if (mat < n) px_adam_range(px, mat, n, lr, b1, b2, clip, 0);
 }
 
 /* ------------------------------------------------------- workspace sizing */
@@ -1212,11 +1235,20 @@ static int px_bpe_night(sm_predict *px, int want) {
     uint16_t *ids;
     uint32_t *keys, *cnts;
     int n = 0, i, added = 0, rounds;
+    uint32_t mid;
     uint32_t slots = px->h->replay_cap / (uint32_t)PX_REPLAY_SLOT;
     size_t cap = (size_t)96 * PX_REPLAY_SLOT + 2;
     int weight;
     if (!slots || !px->h->replay_len) return 0;
     if (px->h->flags & 4u) return 0; /* the lexicon has settled */
+    if (px->h->merges >= PX_LEXICON_MAX) {
+        px->h->flags |= 4u;
+        return 0;
+    }
+    /* A new symbol retokenises every sentence the model already knows, so
+     * coining one is only worth it once the words it has are settled. A mind
+     * that is still learning to spell does not get to invent spelling. */
+    if (px->h->merges && px->h->loss_n > 64u && px->h->loss_hold > PX_COIN_LOSS) return 0;
     corpus = (char *)malloc(cap);
     ids = (uint16_t *)malloc((cap + 1) * sizeof(uint16_t));
     keys = (uint32_t *)calloc(SLOTS, sizeof(uint32_t));
@@ -1233,6 +1265,10 @@ static int px_bpe_night(sm_predict *px, int want) {
         char buf[PX_REPLAY_SLOT];
         int got = px_replay_get(px, pick, buf, sizeof(buf), &weight);
         if (!got) continue;
+        /* The ring samples with replacement, so a line read twice would be
+         * counted twice and a phrase would be coined as a word. A sample is a
+         * set: a passage that is already in it teaches nothing new. */
+        if (n && strstr(corpus, buf)) continue;
         n += snprintf(corpus + n, cap - (size_t)n, "%s\n", buf);
         if (n >= (int)cap - (int)PX_REPLAY_SLOT) break;
     }
@@ -1246,7 +1282,7 @@ static int px_bpe_night(sm_predict *px, int want) {
     {
         int len = px_bytes(corpus, ids, n);
         for (rounds = 0; rounds < want; rounds++) {
-            uint32_t best = 0, best_count = 2, budget, room;
+            uint32_t best = 0, best_count = 4, budget, room;
             int w = 0;
             memset(keys, 0, SLOTS * sizeof(uint32_t));
             memset(cnts, 0, SLOTS * sizeof(uint32_t));
@@ -1273,7 +1309,8 @@ static int px_bpe_night(sm_predict *px, int want) {
             room = (uint32_t)(px->h->tokens / 6ull) + 64u;
             budget = px->h->merge_cap - px->h->merges;
             if (px->h->merges >= room || !budget) break;
-            if (px_merge_id(px, best >> 16, best & 0xffffu)) {
+            mid = px_merge_id(px, best >> 16, best & 0xffffu);
+            if (mid) {
                 /* already coined: fold it into the sample and count again */
             } else {
                 uint32_t a = best >> 16, b = best & 0xffffu;
@@ -1282,7 +1319,7 @@ static int px_bpe_night(sm_predict *px, int want) {
                 px->mg[slot].a = (uint16_t)a;
                 px->mg[slot].b = (uint16_t)b;
                 px->h->merges++;
-                px_idx_put(px, best, slot + 1u);
+                px_idx_put(px, best, slot);
                 if (id < px->h->vocab_alloc)
                     for (c = 0; c < (int)px->h->dim; c++)
                         px->w[(size_t)id * px->h->dim + c] =
@@ -1290,9 +1327,10 @@ static int px_bpe_night(sm_predict *px, int want) {
                                     px->w[(size_t)b * px->h->dim + c]);
                 added++;
             }
+            if (!mid) mid = (uint32_t)(PX_BASE + px->h->merges - 1u);
             for (i = 0; i < len;) {
                 if (i + 1 < len && px_pair_key(ids[i], ids[i + 1]) == best) {
-                    ids[w++] = (uint16_t)(PX_BASE + px->h->merges - 1u);
+                    ids[w++] = (uint16_t)mid;
                     i += 2;
                     continue;
                 }
@@ -1312,23 +1350,36 @@ static int px_bpe_night(sm_predict *px, int want) {
 }
 
 /* --------------------------------------------------------------- training */
-/* One sequence, one gradient step. `gscale` weights the sample (a lived
- * exchange counts several times over a page merely read); `reset` clears the
- * gradient buffer so a mini-batch can accumulate over several samples. */
-static double px_step(sm_predict *px, const uint16_t *ids, int T, float lr, float gscale,
-                      int reset) {
-    double loss;
-    if (T < 2) return 0.0;
-    loss = px_backward(px, &px->ws, ids, T, reset, gscale);
-    px_adam(px, lr, 1.0f);
-    px->h->updates++;
-    return loss;
+/* Train one passage on every token. The window slides by ctx-1 tokens, so the
+ * last token of one window is the first of the next: nothing is skipped and
+ * every token is a target exactly once. Gradients from all the windows are
+ * summed into one step, which is what makes a long passage cost one update
+ * instead of one update per window. */
+static double px_train_windows(sm_predict *px, const uint16_t *ids, int n, float gscale,
+                               int reset_first) {
+    const int ctx = (int)px->h->ctx;
+    const int stride = ctx > 1 ? ctx - 1 : 1;
+    double total = 0.0;
+    int pos, wins = 0;
+    if (n < 2) return 0.0;
+    for (pos = 0; pos + 1 < n; pos += stride) {
+        int T = n - pos;
+        if (T > ctx) T = ctx;
+        if (T < 2) break;
+        total += px_backward(px, &px->ws, ids + pos, T, (wins == 0) ? reset_first : 0, gscale);
+        wins++;
+        if (T < ctx) break;
+    }
+    return wins ? total / (double)wins : 0.0;
 }
 
 static void px_note_loss(sm_predict *px, double loss) {
     if (loss <= 0.0) return;
     px->h->loss_sum += loss;
     px->h->loss_n++;
+    /* The recent error, so a decision made tonight is about the model as it
+     * is now and not as it averaged over its whole life. */
+    px->h->loss_hold = px->h->loss_hold > 0.0 ? 0.9 * px->h->loss_hold + 0.1 * loss : loss;
 }
 
 /* Keep a passage for the night: the ring is the replay buffer sleep trains on,
@@ -1366,12 +1417,20 @@ static int px_replay_get(sm_predict *px, uint32_t n, char *out, size_t cap, int 
     return 1;
 }
 
+/* The rate a first pass needs is far too large for the tenth: a mind that has
+ * read a great deal takes smaller steps, or it walks over the shape it has
+ * already found. */
+static float px_lr_now(const sm_predict *px) {
+    double d = 1.0 + (double)px->h->passages / 600.0;
+    return (float)(px->h->lr / sqrt(d));
+}
+
 static void px_learn_text(sm_predict *px, const char *text, int weight) {
     uint16_t ids[PX_TOKENS];
     int n, T;
     float gs;
     if (!px || !px->h || !text || !*text) return;
-    n = px_bpe_encode(px, text, ids, (int)px->h->ctx);
+    n = px_bpe_encode(px, text, ids, PX_TOKENS);
     if (n < 2) return;
     T = n;
     gs = (float)(weight < 1 ? 1 : (weight > SM_PX_WEIGHT_MAX ? SM_PX_WEIGHT_MAX : weight));
@@ -1379,7 +1438,11 @@ static void px_learn_text(sm_predict *px, const char *text, int weight) {
      * the model is reading words rather than bytes well before its first
      * night. After that the lexicon grows only in sleep. */
     if (px->h->merges < 1024u && px->h->passages == 200u) px_bpe_night(px, 1024);
-    px_note_loss(px, px_step(px, ids, T, px->h->lr, gs, 1));
+    /* One step per passage, over every window of it: the whole passage is
+     * learned, not its first thirty-two tokens. */
+    px_note_loss(px, px_train_windows(px, ids, T, gs, 1));
+    px_adam(px, px_lr_now(px), 1.0f);
+    px->h->updates++;
     px->h->tokens += (uint64_t)T;
     px->h->passages++;
     /* The half-width copy in the region trails the live weights by at most a
@@ -1442,6 +1505,33 @@ static int px_pick(sm_predict *px, const float *lg, int used, float temp, int to
 
 /* Generate from a context. The decoder speaks only in tokens the seed has
  * coined (the rest are masked), so no word ever comes out of a hole. */
+/* A merged symbol can hold half of a multi-byte character, so a sampled
+ * sequence can end on a stray byte. What the seed says has to be text the
+ * world can read: malformed sequences are dropped, not passed on. */
+static void px_utf8_clean(char *s) {
+    unsigned char *p = (unsigned char *)s, *w = p;
+    while (*p) {
+        int n, i;
+        unsigned char c = *p;
+        if (c < 0x80) n = 1;
+        else if ((c & 0xe0) == 0xc0) n = 2;
+        else if ((c & 0xf0) == 0xe0) n = 3;
+        else if ((c & 0xf8) == 0xf0) n = 4;
+        else {
+            p++;
+            continue;
+        }
+        for (i = 1; i < n; i++)
+            if ((p[i] & 0xc0) != 0x80) break;
+        if (i < n) {
+            p++;
+            continue;
+        }
+        for (i = 0; i < n; i++) *w++ = *p++;
+    }
+    *w = '\0';
+}
+
 static size_t px_generate_once(sm_predict *px, const char *context, char *out, size_t cap,
                                int max_tokens, float temp) {
     uint16_t ids[PX_TOKENS];
@@ -1449,19 +1539,28 @@ static size_t px_generate_once(sm_predict *px, const char *context, char *out, s
     int n, i, T, made = 0, used;
     if (!px || !px->h || !out || cap < 8) return 0;
     used = (int)px_vocab_used(px->h);
-    n = px_bpe_encode(px, context ? context : "", ids, (int)px->h->ctx);
+    n = px_bpe_encode(px, context ? context : "", ids, PX_TOKENS);
     if (n < 1) return 0;
     for (i = 0; i < max_tokens && made < PX_TOKENS - 1; i++) {
         int v, pick;
         float *lg;
-        /* The prompt is read in full once; after that a short tail is enough
-         * to keep the thread, and it makes a sentence cost a fraction of the
-         * full window. */
+        /* The window is always the model's whole context: a shorter tail is
+         * cheaper to run and far worse to read, because the model learned to
+         * predict the thirty-second token, not the twelfth. */
         T = n < (int)px->h->ctx ? n : (int)px->h->ctx;
-        if (made > 0 && T > 12) T = 12;
         px_forward(px, &px->ws, ids + (n - T), T);
         lg = px->ws.logits + (size_t)(T - 1) * px->h->vocab_alloc;
         for (v = used; v < (int)px->h->vocab_alloc; v++) lg[v] = -1e30f;
+        /* A small model that runs out of thread repeats its last word until
+         * the sentence stops being one. What it has just said is discounted,
+         * so a word has to be the best continuation to be said twice. */
+        if (made > 0) {
+            int back = made < 24 ? made : 24, j;
+            for (j = 1; j <= back; j++) {
+                uint16_t prev = gen[made - j];
+                if (prev < used) lg[prev] -= 2.5f / (float)j;
+            }
+        }
         pick = px_pick(px, lg, used, temp, 12);
         if (pick <= 0) break;
         gen[made++] = (uint16_t)pick;
@@ -1488,6 +1587,46 @@ static size_t px_generate_once(sm_predict *px, const char *context, char *out, s
             }
         }
     }
+    return strlen(out);
+}
+
+/* Code is generated, not punctuated: the model continues the prefix it was
+ * given, and the continuation is returned verbatim so indentation and
+ * newlines survive. Generation stops at a blank line, which is where a small
+ * block ends, or when the window is full. */
+static size_t px_generate_code(sm_predict *px, const char *prefix, char *out, size_t cap,
+                               int max_tokens, float temp) {
+    uint16_t ids[PX_TOKENS], gen[PX_TOKENS];
+    int n, i, T, made = 0, used, lines = 0;
+    if (!px || !px->h || !out || cap < 8) return 0;
+    used = (int)px_vocab_used(px->h);
+    n = px_bpe_encode(px, prefix ? prefix : "", ids, (int)px->h->ctx);
+    if (n < 1) return 0;
+    for (i = 0; i < max_tokens && made < PX_TOKENS - 1; i++) {
+        int pick, v;
+        float *lg;
+        char tail[8] = {0};
+        int got;
+        T = n < (int)px->h->ctx ? n : (int)px->h->ctx;
+        px_forward(px, &px->ws, ids + (n - T), T);
+        lg = px->ws.logits + (size_t)(T - 1) * px->h->vocab_alloc;
+        for (v = used; v < (int)px->h->vocab_alloc; v++) lg[v] = -1e30f;
+        pick = px_pick(px, lg, used, temp, 12);
+        if (pick <= 0) break;
+        gen[made++] = (uint16_t)pick;
+        if (n < PX_TOKENS) ids[n++] = (uint16_t)pick;
+        else {
+            memmove(ids, ids + 1, (size_t)(PX_TOKENS - 1) * sizeof(uint16_t));
+            ids[PX_TOKENS - 1] = (uint16_t)pick;
+        }
+        got = px_expand(px, (uint32_t)pick, tail, sizeof(tail), 0);
+        if (got > 0 && tail[0] == '\n') {
+            lines++;
+            if (lines >= 2) break;
+        }
+    }
+    px_bpe_decode(px, gen, made, out, cap);
+    px_utf8_clean(out);
     return strlen(out);
 }
 
@@ -1551,6 +1690,11 @@ static size_t px_generate(sm_predict *px, const char *context, char *out, size_t
         out[k] = '\0';
     }
     return strlen(out);
+}
+
+size_t sm_predict_code(sm_predict *px, const char *prefix, char *out, size_t cap) {
+    if (!px || !prefix) return 0;
+    return px_generate_code(px, prefix, out, cap, 96, 0.5f);
 }
 
 size_t sm_predict_say(sm_predict *px, const char *prompt, const char *bias, char *out,
@@ -1677,8 +1821,10 @@ size_t sm_predict_answer(sm_predict *px, const char *question, const char *facts
     int words = 0, vowels = 0;
     (void)sentences;
     if (!px || !out || !question) return 0;
-    snprintf(ctx, sizeof(ctx), "%s%s%s", facts && *facts ? facts : "",
-             (facts && *facts) ? ". " : "", question);
+    /* What the seed recalls ends where its answer begins, so the decode
+     * continues from there. With nothing recalled the question itself is the
+     * context, and the model has to find its own way in. */
+    snprintf(ctx, sizeof(ctx), "%s", (facts && *facts) ? facts : question);
     /* An answer has to be about the question, so a few draws are made and the
      * one that actually uses the question's words wins; reading well is the
      * tie-break, not the goal. */
@@ -1768,6 +1914,75 @@ float sm_predict_confidence(sm_predict *px, const char *prompt) {
         for (v = 0; v < used; v++) sum += expf(lg[v] - mx);
         return sum > 0.0f ? 1.0f / sum : 0.0f;
     }
+}
+
+/* --------------------------------------------------------------- retrieval */
+/* Words as a question and a passage share them: lower case, three letters or
+ * more, no duplicates. */
+static int px_words(const char *text, char w[][24], int max) {
+    int n = 0;
+    const char *p = text;
+    while (*p && n < max) {
+        int len = 0, i, dup = 0;
+        while (*p && !isalnum((unsigned char)*p)) p++;
+        while (p[len] && isalnum((unsigned char)p[len]) && len < 23) len++;
+        if (len >= 3) {
+            for (i = 0; i < len; i++) w[n][i] = (char)tolower((unsigned char)p[i]);
+            w[n][len] = '\0';
+            for (i = 0; i < n; i++)
+                if (!strcmp(w[i], w[n])) dup = 1;
+            if (!dup) n++;
+        }
+        p += len;
+        while (*p && !isalnum((unsigned char)*p)) p++;
+    }
+    return n;
+}
+
+/* The passage the seed has read that best answers a question. Retrieval is not
+ * a template: what comes back is text the model actually learned, so a decode
+ * that continues it speaks about the topic instead of gluing glosses together.
+ * A matched question-and-answer line is cut at its "A:" so the answer is what
+ * the model has to write. */
+size_t sm_predict_recall(sm_predict *px, const char *query, char *out, size_t cap) {
+    char qw[12][24], lw[40][24], buf[PX_REPLAY_SLOT];
+    int qn, i, j, best_score = 1, weight, got;
+    uint32_t slots, s;
+    if (!px || !px->h || !query || !out || cap < 8) return 0;
+    out[0] = '\0';
+    slots = px->h->replay_cap / (uint32_t)PX_REPLAY_SLOT;
+    if (!slots || !px->h->replay_len) return 0;
+    qn = px_words(query, qw, 12);
+    if (!qn) return 0;
+    for (s = 0; s < slots; s++) {
+        int ln, score = 0;
+        const char *cut;
+        got = px_replay_get(px, s, buf, sizeof(buf), &weight);
+        if (!got) continue;
+        ln = px_words(buf, lw, 40);
+        for (i = 0; i < qn; i++)
+            for (j = 0; j < ln; j++)
+                if (!strcmp(qw[i], lw[j])) {
+                    score++;
+                    break;
+                }
+        if (score <= best_score) continue;
+        best_score = score;
+        cut = strstr(buf, "A:");
+        if (cut) {
+            size_t len = (size_t)(cut - buf) + 2;
+            if (len + 1 > cap) len = cap - 1;
+            memcpy(out, buf, len);
+            out[len] = '\0';
+        } else if (!strncmp(buf, "Q:", 2) && cap > strlen(buf) + 4) {
+            /* A question without its answer: the model has read many "A:"
+             * lines, so the answer marker is the cue that starts one. */
+            snprintf(out, cap, "%s\nA:", buf);
+        } else {
+            snprintf(out, cap, "%s", buf);
+        }
+    }
+    return strlen(out);
 }
 
 /* ------------------------------------------------------------- evaluation */
@@ -2010,14 +2225,14 @@ int sm_predict_sleep(sm_predict *px, int steps) {
             uint32_t pick = (uint32_t)(px_rand(px) % slots);
             int n;
             if (!px_replay_get(px, pick, buf, sizeof(buf), &weight)) continue;
-            n = px_bpe_encode(px, buf, ids, (int)px->h->ctx);
+            n = px_bpe_encode(px, buf, ids, PX_TOKENS);
             if (n < 2) continue;
-            px_note_loss(px, px_backward(px, &px->ws, ids, n, used == 0,
-                                         (float)weight / (float)batch));
+            px_note_loss(px, px_train_windows(px, ids, n, (float)weight / (float)batch,
+                                              used == 0));
             used++;
         }
         if (!used) break;
-        px_adam(px, PX_LR_SLEEP, 1.0f);
+        px_adam(px, PX_LR_SLEEP * (px_lr_now(px) / px->h->lr), 1.0f);
         px->h->updates++;
         done++;
     }
@@ -2041,6 +2256,7 @@ void sm_predict_stats(const sm_predict *px, char *out, size_t cap) {
     snprintf(out, cap,
              "{\"on\":true,\"tokens\":%llu,\"passages\":%llu,\"updates\":%llu,\"steps\":%llu,"
              "\"vocab\":%u,\"merges\":%u,\"contexts\":%u,\"loss\":%.4f,\"loss_n\":%llu,"
+             "\"loss_recent\":%.4f,"
              "\"ready\":%s,\"bytes\":%llu,\"dim\":%u,\"layers\":%u,\"heads\":%u,"
              "\"kv_heads\":%u,\"kv_dim\":%u,\"tied\":true,\"hid\":%u,"
              "\"window\":%u,\"order\":%u,\"params\":%llu,\"params_cap\":%llu,\"arch\":\"%s\","
@@ -2048,7 +2264,8 @@ void sm_predict_stats(const sm_predict *px, char *out, size_t cap) {
              (unsigned long long)px->h->tokens, (unsigned long long)px->h->passages,
              (unsigned long long)px->h->updates, (unsigned long long)px->h->steps,
              px_vocab_used(px->h), px->h->merges, px->h->merges, sm_predict_loss(px),
-             (unsigned long long)px->h->loss_n, sm_predict_ready(px) ? "true" : "false",
+             (unsigned long long)px->h->loss_n, px->h->loss_hold,
+             sm_predict_ready(px) ? "true" : "false",
              (unsigned long long)px->h->bytes_used, px->h->dim, px->h->layers, px->h->heads,
              px->h->kv_heads, px->h->kv_dim, px->h->hid, px->h->ctx, SM_PX_ORDER,
              (unsigned long long)sm_predict_params(px),

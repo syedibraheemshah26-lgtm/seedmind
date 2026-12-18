@@ -2313,6 +2313,19 @@
     const who = m.role === "seed" ? (S.snap ? S.snap.name : "seed")
       : m.role === "tutor" ? "tutor" : "you";
     div.innerHTML = `<div class="who">${esc(who)}</div><div class="text">${esc(m.text)}</div>`;
+    /* Code the seed wrote is shown as code, not as a sentence with fences. */
+    if (m.meta && m.meta.code) {
+      const pre = document.createElement("pre");
+      pre.className = "code" + (m.meta.code_ok === false ? " bad" : "");
+      pre.textContent = m.meta.code;
+      div.appendChild(pre);
+      if (m.meta.code_ok === false && m.meta.code_error) {
+        const note = document.createElement("div");
+        note.className = "code-note";
+        note.textContent = "does not parse yet: " + m.meta.code_error;
+        div.appendChild(note);
+      }
+    }
     if (m.meta && m.meta.invention && m.meta.invention.file) {
       const a = document.createElement("a");
       a.className = "inv-link";
@@ -2415,6 +2428,8 @@
         ticks: r.ticks, spikes: r.spikes, accepted: r.accepted,
         basin: r.basin, basin_resonance: r.basin_resonance,
         stage: r.stage, stage_name: STAGE_NAME[r.stage] || "womb",
+        source: r.source, code: r.code || "", code_ok: r.code_ok,
+        code_error: r.code_error || "",
       });
       if (!r.accepted) toast("The seed declined that input on its own judgment.");
       refreshState();

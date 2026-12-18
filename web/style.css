@@ -510,6 +510,17 @@ input[type="range"]:focus-visible { outline: 1px solid var(--accent); outline-of
 }
 .msg.seed .who { color: var(--accent); }
 .msg .text { white-space: pre-wrap; }
+/* Code the seed wrote, shown as code: monospaced, scrollable, and marked when
+ * the syntax check on the server refused it. */
+.msg pre.code {
+  margin: 7px 0 0; padding: 8px 10px; overflow-x: auto;
+  background: #0b1118; border: 1px solid var(--line); border-radius: 8px;
+  font: 11.5px/1.55 var(--font-mono); color: #cfe3f5; white-space: pre;
+}
+.msg pre.code.bad { border-color: var(--bad); }
+.msg .code-note {
+  margin-top: 5px; font: 10.5px/1.4 var(--font-mono); color: var(--bad);
+}
 
 .xray { margin-top: 9px; border-top: 1px solid var(--line); padding-top: 7px; }
 .xray > summary {

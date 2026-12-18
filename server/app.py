@@ -104,6 +104,7 @@ FE_GOVERNOR_HIGH = 0.45
 FE_GOVERNOR_CLEAR = 0.35
 # A turbo batch stops a margin short of the ceiling so the passage already in
 # flight is unlikely to land past it. `settle()` covers the case where one does.
+TICK_SECONDS = float(os.environ.get("SEEDMIND_TICK_SECONDS", "6.0"))
 FE_GOVERNOR_MARGIN = 0.05
 # Seeds created before the arc was rescaled still carry these; migrate them.
 LEGACY_X, LEGACY_XY = 50_000_000, 500_000_000
@@ -2109,6 +2110,12 @@ class Seed:
             # The engine already speaks in words; this is the boundary that
             # makes sure no invented symbol ever opens a sentence.
             r["reply"] = spoken_reply(r.get("reply", ""))
+            if r.get("source") == "code":
+                r.update(self._verify_code(r["reply"]))
+            # The exchange itself is lived language: the decoder sees the
+            # question and the answer together, so it learns to answer rather
+            # than only to read.
+            self._learn_exchange(text, r.get("reply", ""))
             self.sync_from(r)
             self._bond_after_chat(bool(r["accepted"]))
             self._remember_talk(text, r.get("reply", ""), "visitor")
@@ -2117,6 +2124,59 @@ class Seed:
                 BUS.emit(self.id, "choice", {"topic": text[:80], "accepted": False,
                                              "reason": "declined in conversation"})
             return r
+
+    def nurture(self, text: str, domain: str = "dialogue", weight: int = 1) -> dict:
+        """Learn one passage the companion chose, on the same path the loop uses."""
+        with self.lock:
+            self.start()
+            r = self.core.call(cmd="nurture", text=text[:4000], domain=domain,  # type: ignore[union-attr]
+                               weight=max(1, min(int(weight), 8)))
+            self.sync_from(r)
+            return r
+
+    def _learn_exchange(self, question: str, answer: str) -> None:
+        """File one conversation as a passage the decoder can answer from.
+
+        The predictive core learns from text, and a reply is only learnable if
+        it appears next to the thing it answers. The pair is filed at a lower
+        weight than a tutor exchange: it is the seed's own speech, so it
+        teaches shape, not authority."""
+        q = str(question or "").strip()
+        a = str(answer or "").strip()
+        if len(q) < 8 or len(a) < 8 or not self.core or not self.core.alive():
+            return
+        text = f"{q[:400]} {a[:600]}"
+        try:
+            r = self.core.call(cmd="nurture", text=text, domain="dialogue", weight=2)
+            self.sync_from(r)
+        except Exception as exc:
+            self.meta["exchange_error"] = f"{type(exc).__name__}: {exc}"[:160]
+
+    @staticmethod
+    def _verify_code(reply: str) -> dict:
+        """Run the seed's own snippet through the language, not the machine.
+
+        A syntax check is what the companion can do before showing code: it
+        costs nothing, executes nothing, and lets the seed be honest when what
+        it wrote does not parse. Execution stays in the sandbox organ."""
+        text = str(reply or "")
+        body, out, fence = [], [], False
+        for line in text.splitlines():
+            if line.strip().startswith("```"):
+                fence = not fence
+                continue
+            body.append(line) if fence else out.append(line)
+        code = "\n".join(body).strip("\n")
+        if not code:
+            return {"code": "", "code_ok": False, "code_error": "no code block"}
+        try:
+            compile(code, "<seedmind>", "exec")
+        except SyntaxError as exc:
+            msg = f"{exc.msg} (line {exc.lineno})"
+            spoken = "I wrote this, but it does not parse yet: " + msg
+            return {"code": code, "code_ok": False, "code_error": msg,
+                    "reply": spoken + "\n" + text}
+        return {"code": code, "code_ok": True, "code_error": ""}
 
     def contemplate(self) -> dict:
         """One quiet tick of thought between passages."""
@@ -2672,7 +2732,12 @@ class Seed:
                 docs = self.stream.take(count, weak=set(self.stream.weak_domains()))
             if not docs:
                 return {"fed": 0, "blocked": 0, "declined": 0, "empty": True}
+            t0 = now()
             for i, doc in enumerate(docs):
+                # A tick answers the UI, so it reads for as long as a tick may
+                # take and no longer. The rest of the batch waits for the next.
+                if fed and now() - t0 > TICK_SECONDS:
+                    break
                 verdict = pathway.filter_doc(doc["text"])
                 if verdict["verdict"] == "blocked":
                     blocked += 1
@@ -3964,7 +4029,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         if action == "nurture":
             # A tick of training, on demand: the same path the background loop
-            # takes, so a test and the live seed read identically.
+            # takes, so a test and the live seed read identically. Text in the
+            # body is learned as written - it is a passage the companion chose.
+            text = str(body.get("text", "") or "").strip()
+            if text:
+                weight = max(1, min(int(body.get("weight", 1) or 1), 8))
+                r = seed.nurture(text[:4000], str(body.get("domain", "") or "dialogue"),
+                                 weight)
+                self._json(200, r)
+                return
             count = max(1, min(int(body.get("docs", 1)), 256))
             self._json(200, seed.train(count))
             return

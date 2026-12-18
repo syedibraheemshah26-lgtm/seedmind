@@ -1427,6 +1427,11 @@ double sm_cortex_predict_loss(const sm_cortex *cx) {
     return cx && cx->predict ? sm_predict_loss(cx->predict) : 0.0;
 }
 
+size_t sm_cortex_predict_code(sm_cortex *cx, const char *prefix, char *out, size_t cap) {
+    if (!cx || !cx->predict) return 0;
+    return sm_predict_code(cx->predict, prefix, out, cap);
+}
+
 size_t sm_cortex_predict_say(sm_cortex *cx, const char *prompt, const char *bias, char *out,
                              size_t cap, int sentences, float temperature) {
     if (!cx || !cx->predict) return 0;
@@ -1442,6 +1447,11 @@ size_t sm_cortex_predict_answer(sm_cortex *cx, const char *question, const char 
 float sm_cortex_predict_confidence(sm_cortex *cx, const char *prompt) {
     if (!cx || !cx->predict) return 0.0f;
     return sm_predict_confidence(cx->predict, prompt);
+}
+
+size_t sm_cortex_predict_recall(sm_cortex *cx, const char *query, char *out, size_t cap) {
+    if (!cx || !cx->predict) return 0;
+    return sm_predict_recall(cx->predict, query, out, cap);
 }
 
 void sm_cortex_predict_stats(const sm_cortex *cx, char *out, size_t cap) {

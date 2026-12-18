@@ -1134,8 +1134,18 @@ static void sm_inject(sm_brain *b, const int *ids, int n) {
 }
 
 /* -------------------------------------------------------------- judgment */
+/* Set while the caretaker feeds the seed from its own nursery. Nurture is a
+ * protected curriculum: the seed reads what it is given and still feels the
+ * passage's dissonance in its values, but it is not asked to refuse its own
+ * food before it has learned to tell food from poison. */
+static int sm_feed_trusted = 0;
+/* Set while the seed is reading rather than talking, so the decoder is not
+ * asked to answer a page it was only meant to learn from. */
+static int sm_suppress_reply = 0;
+
 int sm_judge(sm_brain *b, float fe, float harmony) {
     float fe_limit = 0.62f + 0.20f * (1.0f - b->meta.scaffolding);
+    if (sm_feed_trusted && b->meta.stage <= SM_STAGE_ACADEMY) return 1;
     /* A cerebellum that has watched its own actions miss is warier of the next
      * one; one that has watched them land is bolder. The bias is learned from
      * outcomes and is exactly zero before the first one arrives. */
@@ -1340,18 +1350,18 @@ static int sm_stopword(const char *w) {
  * table learns it too: the concept, the role the word's shape suggests, the
  * relation and the strength. That is what lets the seed read a thought back
  * out of its own weights instead of re-deriving it. */
-static int sm_fold_category(const char *w);
-
 static void sm_rules_fold(sm_brain *b, uint32_t cause, uint32_t effect, float strength) {
     sm_fold *f = sm_cortex_fold((sm_cortex *)b->cortex);
     if (!f || !cause || !effect || cause >= b->meta.lex_count || effect >= b->meta.lex_count)
         return;
     /* A rule is co-occurrence; a folded link is a claim. Only words that can
-     * carry a claim become one: "cache causes kind" is the sentence's grammar
-     * mistaken for knowledge. */
-    if (sm_fold_glue(b->lex[effect].gloss) || sm_fold_glue(b->lex[cause].gloss)) return;
-    if (sm_fold_category(b->lex[effect].gloss) || sm_fold_category(b->lex[cause].gloss))
+     * carry a claim become one, and only once the co-occurrence has repeated:
+     * one sentence is not evidence. "write -> double" and "back -> 125" are
+     * two words that stood near each other once, not a law. */
+    if (!sm_fold_claimant(b->lex[cause].gloss) ||
+        !sm_fold_claimant(b->lex[effect].gloss))
         return;
+    if (strength < SM_FOLD_CLAIM_SUPPORT) return;
     sm_fold_touch(f, cause, sm_role_from_cues(b->lex[cause].gloss, NULL, NULL), SM_REL_CAUSES,
                   effect, strength);
     sm_fold_vote(f, effect, sm_role_from_cues(b->lex[effect].gloss, NULL, NULL), strength);
@@ -1372,35 +1382,32 @@ static void sm_fold_read(sm_brain *b, const int *ids, int n) {
         int l = -1, r = -1, k;
         if (!rel) continue;
         for (k = i - 1; k >= 0 && k >= i - 3; k--)
-            if (ids[k] > 0 && !sm_stopword(b->lex[ids[k]].gloss) &&
-                !sm_fold_glue(b->lex[ids[k]].gloss)) {
+            if (ids[k] > 0 && sm_fold_claimant(b->lex[ids[k]].gloss)) {
                 l = k;
                 break;
             }
         for (k = i + 1; k < n && k <= i + 3; k++)
-            if (ids[k] > 0 && !sm_stopword(b->lex[ids[k]].gloss) &&
-                !sm_fold_glue(b->lex[ids[k]].gloss)) {
+            if (ids[k] > 0 && sm_fold_claimant(b->lex[ids[k]].gloss)) {
                 r = k;
                 break;
             }
         if (l < 0 || r < 0) continue;
-        /* A link that ends on a function word ("function is both", "constant
-         * without") records the shape of a sentence, not a fact. */
-        if (sm_fold_glue(b->lex[ids[r]].gloss) ||
-            sm_fold_category(b->lex[ids[r]].gloss))
-            continue;
+        /* A link that ends on a number ("back -> 125") records a page's
+         * arithmetic, not a fact, and the nearest word being a verb means the
+         * cue joined two actions ("write is double"). Both are refused here,
+         * before anything reaches the weights. */
+        if (!sm_fold_claimant(b->lex[ids[r]].gloss)) continue;
         /* "a cache is a kind of memory": the kind is what follows "of", not
          * the word "kind" itself. */
         if (rel == SM_REL_IS_A && (!strcmp(b->lex[ids[r]].gloss, "kind") ||
                                    !strcmp(b->lex[ids[r]].gloss, "type") ||
                                    !strcmp(b->lex[ids[r]].gloss, "sort"))) {
             for (k = r + 1; k < n && k <= r + 2; k++)
-                if (ids[k] > 0 && !sm_stopword(b->lex[ids[k]].gloss) &&
-                    !sm_fold_glue(b->lex[ids[k]].gloss)) {
+                if (ids[k] > 0 && sm_fold_claimant(b->lex[ids[k]].gloss)) {
                     r = k;
                     break;
                 }
-            if (sm_fold_glue(b->lex[ids[r]].gloss)) continue;
+            if (!sm_fold_claimant(b->lex[ids[r]].gloss)) continue;
         }
         /* "because" and "since" introduce the cause, so the clause after them
          * acts on the clause before. */
@@ -1441,17 +1448,6 @@ static int sm_word_in_set(const char *w, const char *const *set, size_t n) {
         if (sm_stem_same(w, set[i])) return 1;
     return 0;
 }
-static int sm_fold_category(const char *w);
-
-/* Words that name a category rather than a thing. "A cache is a kind of
- * memory" says what a cache is; the word "kind" is the sentence's hinge, not
- * a concept the seed should end up holding a link about. */
-static int sm_fold_category(const char *w) {
-    return !strcmp(w, "kind") || !strcmp(w, "type") || !strcmp(w, "sort") ||
-           !strcmp(w, "part") || !strcmp(w, "form") || !strcmp(w, "example") ||
-           !strcmp(w, "instance") || !strcmp(w, "case");
-}
-
 /* A correction is a claim being taken back. These are the words a caregiver
  * uses when the seed has got something wrong; they have to reach the weight
  * that made the mistake, not stop at the conversation log. */
@@ -3666,6 +3662,26 @@ static int sm_direct_question(const char *text) {
     return strchr(text, '?') != NULL;
 }
 
+/* A definition is asked for, not guessed: "what is a cache?" and "define a
+ * cache" want the structure; "how does a cache work?" wants behaviour, and
+ * the unfolded spine would answer the wrong question. */
+static int sm_asks_definition(const char *text) {
+    static const char *const lead[] = {"what", "define", "explain", "describe"};
+    static const char *const tail[] = {"mean", "means", "meaning", "definition"};
+    char words[128][32];
+    int nw, i, j;
+    if (!text) return 0;
+    nw = sm_tokenize(text, words, 128);
+    if (nw < 2) return 0;
+    for (i = 0; i < nw && i < 3; i++)
+        for (j = 0; j < (int)(sizeof(lead) / sizeof(lead[0])); j++)
+            if (!strcmp(words[i], lead[j])) return 1;
+    for (i = 0; i < nw; i++)
+        for (j = 0; j < (int)(sizeof(tail) / sizeof(tail[0])); j++)
+            if (!strcmp(words[i], tail[j])) return 1;
+    return 0;
+}
+
 /* One sentence, grounded in what the body measured or what the seed has
  * learned to be true: the strongest rule it holds, else the room as its eyes
  * and ears report it. Used when a concrete question leaves nothing to recall,
@@ -4151,6 +4167,9 @@ static int sm_echoes(const char *reply, const char *said) {
     sm_text_norm(reply, r, sizeof(r));
     sm_text_norm(said, s2, sizeof(s2));
     n = strlen(r);
+    /* "Hey." is the same word as "hey": the full stop a sentence wears does
+     * not turn an echo into an answer. */
+    while (n && !isalnum((unsigned char)r[n - 1])) r[--n] = '\0';
     if (n && strstr(s2, r)) return 1;
     while (i < n) {
         size_t j = i, count = 0, end = i;
@@ -4340,6 +4359,25 @@ int sm_last_reply_held(void) { return sm_reply_held; }
  * not just supply, and never the user's own greeting handed back with a
  * question mark. `min_words` is 3 for an answer and 2 for a follow-up
  * question. */
+/* A greeting is short by nature: "hello, how are you?" carries one content
+ * word and is still exactly the right thing to say. It is judged by whether it
+ * greets and turns to the companion, not by the statement rule. */
+static int sm_greeting_ok(const char *reply) {
+    static const char *const greet[] = {"hello", "hey", "hi", "morning", "evening",
+                                        "welcome", "glad", "good", "nice", "back",
+                                        "again", "there", "friend"};
+    char w[48][32];
+    int n = sm_tokenize(reply ? reply : "", w, 48), i, j, g = 0, q = 0;
+    if (n < 2) return 0;
+    for (i = 0; i < n; i++) {
+        for (j = 0; j < (int)(sizeof(greet) / sizeof(greet[0])); j++)
+            if (!strcmp(w[i], greet[j])) g = 1;
+        if (!strcmp(w[i], "you") || !strcmp(w[i], "your") || !strcmp(w[i], "we"))
+            q = 1;
+    }
+    return g && q;
+}
+
 static int sm_reply_holds(const char *reply, const char *said, int min_words) {
     char w[48][32], s2[64][32];
     int n = sm_tokenize(reply ? reply : "", w, 48);
@@ -4470,7 +4508,14 @@ static int sm_spine_reply(sm_brain *b, const int *ids, int n, const char *said, 
     sm_fold *f = sm_cortex_fold((sm_cortex *)b->cortex);
     sm_fold_lex lex;
     char text[SM_REPLY_CAP];
+    /* The spine is a definition, and it only speaks when a definition was
+     * asked for, the relation really is one, and the seed has seen the
+     * concept enough times to mean it. Otherwise a single encounter would be
+     * recited as knowledge. */
+    if (!sm_asks_definition(said)) return 0;
     if (!f || !sm_spine_best(b, ids, n, &sp)) return 0;
+    if (sp.relation != SM_REL_IS_A) return 0;
+    if (sp.evidence < 3) return 0;
     if (sp.confidence < 0.16f) return 0;
     sm_fold_lex_for(b, &lex);
     if (!sm_fold_unfold(f, &lex, &sp, text, sizeof(text))) return 0;
@@ -4483,10 +4528,17 @@ static int sm_spine_reply(sm_brain *b, const int *ids, int n, const char *said, 
 }
 
 static void sm_predict_facts(const sm_brain *b, const char *said, char *out, size_t cap) {
+    sm_cortex *cx = (sm_cortex *)b->cortex;
     sm_buf sb;
-    int i, nc = 0;
-    int concepts[8];
-    uint32_t cause = 0, effect = 0, support = 0;
+    int i;
+    out[0] = '\0';
+    /* What the seed has read that is about this question. The decoder then
+     * continues real text it learned, instead of a sentence glued together
+     * from glosses - "how are you write leads to small in the values region"
+     * is not English and never was. */
+    if (cx && said && *said && sm_cortex_predict_recall(cx, said, out, cap) && out[0]) return;
+    /* Nothing in memory is about it, so the concepts in focus name the topic
+     * and the model does the rest. */
     sm_buf_init(&sb, out, cap);
     for (i = 0; i < (int)b->n_focus && i < 8; i++) {
         uint32_t id = b->focus[i];
@@ -4494,40 +4546,7 @@ static void sm_predict_facts(const sm_brain *b, const char *said, char *out, siz
         if (!b->lex[id].gloss[0]) continue;
         sm_buf_puts(&sb, b->lex[id].gloss);
         sm_buf_putc(&sb, ' ');
-        concepts[nc++] = (int)id;
     }
-    if (nc > 0 && b->meta.rule_count &&
-        sm_best_rule(b, concepts, nc, &cause, &effect, &support)) {
-        if (cause && cause < b->meta.lex_count) sm_buf_puts(&sb, b->lex[cause].gloss);
-        sm_buf_puts(&sb, " leads to ");
-        if (effect && effect < b->meta.lex_count) sm_buf_puts(&sb, b->lex[effect].gloss);
-    }
-    /* Top-2 trunk routing: the two anchors this thought lands nearest name
-     * the region it is about, and that name is context the decoder can use. */
-    {
-        sm_cortex *cx = (sm_cortex *)b->cortex;
-        char labels[2][24];
-        uint32_t slots[2];
-        if (cx && sm_cortex_route_top2(cx, (const sm_point *)b->pattern, labels, slots) == 2) {
-            sm_buf_puts(&sb, "in the ");
-            sm_buf_puts(&sb, labels[0]);
-            sm_buf_puts(&sb, " region ");
-        }
-    }
-    /* The verified spine goes into the decode as facts: the model speaks
-     * about the structure the weights hold, not about whatever it read last. */
-    {
-        sm_spine sp;
-        if (nc > 0 && sm_spine_best(b, concepts, nc, &sp) && sp.confidence >= 0.16f) {
-            char line[256];
-            sm_fold_lex lex;
-            sm_fold_lex_for(b, &lex);
-            if (sm_fold_unfold(sm_cortex_fold((sm_cortex *)b->cortex), &lex, &sp, line,
-                               sizeof(line)))
-                sm_buf_puts(&sb, line);
-        }
-    }
-    (void)said;
     sm_utf8_trim(out);
 }
 
@@ -4554,16 +4573,17 @@ static float sm_reply_overlap(const char *a, const char *b) {
 static int sm_reading_passage;
 static uint32_t sm_reading_calls;
 
-static int sm_predictive_reply(sm_brain *b, const char *said, int age, char *out, size_t cap) {
+static int sm_predictive_reply(sm_brain *b, const char *said, int age, int intent, char *out,
+                               size_t cap) {
     sm_cortex *cx = (sm_cortex *)b->cortex;
     char first[SM_REPLY_CAP / 2], second[SM_REPLY_CAP / 2];
     static const char *const WH[] = {"why", "how", "what", "which"};
     float conf;
     size_t n1 = 0, n2 = 0;
     uint32_t h = 0;
+    int short_said = 0;
     const char *p;
     if (!cx || !sm_cortex_predict_ready(cx)) return 0;
-    if (age < SM_AGE_CHILD) return 0;
     /* Reading is not a conversation. While the seed is absorbing a passage it
      * comments now and then - often enough to feel alive, rarely enough that
      * reading a book does not take all night. A question always gets an
@@ -4576,21 +4596,29 @@ static int sm_predictive_reply(sm_brain *b, const char *said, int age, char *out
      * are a bag of the words it read last ("Differential hey?"). */
     if (sm_cortex_predict_loss(cx) > (double)SM_PX_LOSS_GATE) return 0;
     if (said && *said) {
+        char sw[8][32];
+        int nw = sm_tokenize(said, sw, 8);
+        short_said = nw > 0 && nw <= 4;
         conf = sm_cortex_predict_confidence(cx, said);
         /* The lexicon holds hundreds of symbols, so a flat guess scores near
-         * zero; a few times that means the context did land somewhere. */
-        if (conf < 0.004f) return 0;
+         * zero; a few times that means the context did land somewhere. A
+         * greeting is three letters of context, so its bar is lower - its
+         * reply is judged by whether it greets, below. */
+        if (conf < (short_said ? 0.0006f : 0.0008f)) return 0;
     }
     {
         char facts[512];
         sm_predict_facts(b, said, facts, sizeof(facts));
-        n1 = sm_cortex_predict_answer(cx, said ? said : "", facts, first, sizeof(first), 1, 0.80f);
+        /* A small model's tail is noise, so the draw is cool: at 0.8 a
+         * sentence the seed knows drifts into word salad by its third word. */
+        n1 = sm_cortex_predict_answer(cx, said ? said : "", facts, first, sizeof(first), 1, 0.62f);
         if (!n1)
             n1 = sm_cortex_predict_say(cx, said ? said : "", said ? said : "", first, sizeof(first),
-                                       1, 0.80f);
+                                       1, 0.62f);
     }
     if (!n1) return 0;
-    if (!sm_reply_holds(first, said, 3)) return 0;
+    if (intent == SM_INTENT_GREET ? !sm_greeting_ok(first) : !sm_reply_holds(first, said, 3))
+        return 0;
     for (p = said ? said : ""; *p; p++) h = h * 31u + (unsigned char)*p;
     /* A reply is capped at two sentences, so a first sentence that already
      * said two things leaves no room for the question. */
@@ -4613,7 +4641,7 @@ static int sm_predictive_reply(sm_brain *b, const char *said, int age, char *out
             n2 = sm_cortex_predict_say(cx,
                                        age >= SM_AGE_FLUENT ? WH[(h + (uint32_t)tries) % 4] : first,
                                        said ? said : "", second, sizeof(second), 1,
-                                       age >= SM_AGE_FLUENT ? 0.75f : 0.80f);
+                                       age >= SM_AGE_FLUENT ? 0.68f : 0.72f);
             if (!n2) break;
             {
                 size_t k = strlen(second);
@@ -4668,88 +4696,73 @@ static int sm_code_request(const char *said) {
     return verb && noun;
 }
 
-static int sm_code_reply(sm_brain *b, const int *ids, int n, char *out, size_t cap) {
-    static const char *const verbs[] = {"write", "implement", "code", "generate",
-                                        "build", "create", "make", "show", "give",
-                                        "draft", "refactor", "fix"};
-    sm_fold *f = sm_cortex_fold((sm_cortex *)b->cortex);
-    sm_fold_lex lex;
-    sm_spine sp;
-    char subj[48], obj[48], line[256];
-    int i, got = 0;
-    if (!f || cap < 64) return 0;
-    sm_fold_lex_for(b, &lex);
-    /* The subject is what the code is about, not the verb that asked for it:
-     * "write a function that returns a value" is about the function. */
+/* The name the model writes under is the request's own object: "a function
+ * that sorts a list" is about the list. The body is never templated - it is
+ * whatever the decoder has learned to write - and a body that is not shaped
+ * like Python is refused rather than dressed up as an answer. */
+static int sm_code_name(const sm_brain *b, const int *ids, int n, char *out, size_t cap) {
     static const char *const nouns[] = {"code", "function", "def", "class", "script",
                                         "program", "snippet", "algorithm", "method",
-                                        "module", "python"};
-    for (i = 0; i < n && !got; i++) {
-        sm_spine one;
+                                        "module", "python", "example"};
+    int i;
+    for (i = n - 1; i >= 0; i--) {
         const char *w;
         if (ids[i] <= 0 || ids[i] >= (int)b->meta.lex_count) continue;
         w = b->lex[ids[i]].gloss;
-        if (sm_stopword(w) || sm_fold_glue(w)) continue;
-        /* The request's own words are not the subject: "write a function" is
-         * about what the function is for, not about "write" or "function". */
-        if (sm_word_in_set(w, verbs, sizeof(verbs) / sizeof(verbs[0]))) continue;
+        if (!sm_fold_claimant(w)) continue;
         if (sm_word_in_set(w, nouns, sizeof(nouns) / sizeof(nouns[0]))) continue;
-        if (!sm_introspect_circuit(b, (uint32_t)ids[i], &one)) continue;
-        if (one.confidence < 0.16f) continue;
-        /* The thought has to be about this concept, not about whichever
-         * concept happens to head its circuit. */
-        if (one.subject != (uint32_t)ids[i]) continue;
-        sp = one;
-        got = 1;
-    }
-    if (!got) {
-        /* Nothing folded about the subject yet. The seed still answers the
-         * request with something the sandbox can run and check, and says
-         * plainly what it does not know. */
-        /* Backwards: the object of the request is the last content word
-         * ("a function that sorts a list" is about the list), and it is what
-         * the stub should be named after. */
-        for (i = n - 1; i >= 0; i--) {
-            const char *w;
-            if (ids[i] <= 0 || ids[i] >= (int)b->meta.lex_count) continue;
-            w = b->lex[ids[i]].gloss;
-            if (sm_stopword(w) || sm_fold_glue(w)) continue;
-            if (sm_word_in_set(w, verbs, sizeof(verbs) / sizeof(verbs[0]))) continue;
-            if (sm_word_in_set(w, nouns, sizeof(nouns) / sizeof(nouns[0]))) continue;
-            char name[48];
-            sm_fold_ident(sm_fold_gloss(b, ids[i]), name, sizeof(name));
-            snprintf(out, cap,
-                     "```python\ndef %s(value):\n"
-                     "    \"\"\"What I know about %s is still forming.\"\"\"\n"
-                     "    return value\n```\n",
-                     name, sm_fold_gloss(b, ids[i]));
-            return out[0] ? 1 : 0;
-        }
-        return 0;
-    }
-    {
-        const sm_fold_unit *u = sm_fold_get(f, sp.subject);
-        sm_fold_ident(sm_fold_gloss(b, sp.subject), subj, sizeof(subj));
-        sm_fold_ident(sm_fold_gloss(b, sp.object), obj, sizeof(obj));
-        if (u && u->role == SM_FROLE_CALLABLE &&
-            sm_fold_unfold_code(f, &lex, &sp, line, sizeof(line))) {
-            snprintf(out, cap, "```python\n%s```\n", line);
-            return out[0] ? 1 : 0;
-        }
-        /* A concept that is not a callable yet is still a shape: the seed
-         * writes the function its structure implies and says what it knows
-         * about it, so the code is grounded in folded facts rather than in a
-         * template. */
-        if (sm_fold_unfold(f, &lex, &sp, line, sizeof(line))) {
-            snprintf(out, cap,
-                     "```python\ndef %s(value):\n"
-                     "    \"\"\"%s\"\"\"\n"
-                     "    return value\n```\n",
-                     subj, line);
-            return out[0] ? 1 : 0;
-        }
+        sm_fold_ident(w, out, cap);
+        if (out[0]) return 1;
     }
     return 0;
+}
+
+/* A body is code if it has a signature, an indented line and an operation.
+ * This is a shape test, not a compile: the companion's sandbox is what runs
+ * it, and a body that fails there is shown with the failure rather than
+ * replaced by a stub. */
+static int sm_code_looks_python(const char *code) {
+    const char *p, *nl;
+    int depth = 0, lines = 0, op = 0;
+    if (!code || !strstr(code, "def ") || !strchr(code, ':')) return 0;
+    for (p = code; *p; p++) {
+        if (*p == '(') depth++;
+        else if (*p == ')' && --depth < 0) return 0;
+        else if (*p == '\n') lines++;
+    }
+    if (depth != 0 || lines < 1 || lines > 14) return 0;
+    if (strstr(code, "return") || strstr(code, "print(") || strchr(code, '=')) op = 1;
+    if (!op) return 0;
+    nl = strchr(code, '\n');
+    if (!nl) return 0;
+    while (*nl == '\n') nl++;
+    return *nl == ' ' || *nl == '\t';
+}
+
+static int sm_code_reply(sm_brain *b, const int *ids, int n, char *out, size_t cap) {
+    char name[48], prefix[128], body[900], code[1100];
+    sm_cortex *cx = (sm_cortex *)b->cortex;
+    const char *fence;
+    if (!cx || !sm_cortex_predict_ready(cx) || cap < 128) return 0;
+    if (sm_cortex_predict_loss(cx) > (double)SM_PX_LOSS_GATE) return 0;
+    if (!sm_code_name(b, ids, n, name, sizeof(name))) return 0;
+    snprintf(prefix, sizeof(prefix), "```python\ndef %s(x):\n", name);
+    if (!sm_cortex_predict_code(cx, prefix, body, sizeof(body))) return 0;
+    /* The continuation is the body: strip the blank line the prefix may have
+     * left, and stop at a fence or a second signature the model echoed. */
+    {
+        char *p = body;
+        while (*p == '\n') p++;
+        if (p != body) memmove(body, p, strlen(p) + 1);
+        fence = strstr(body, "```");
+        if (fence) ((char *)fence)[0] = '\0';
+        p = strstr(body, "\ndef ");
+        if (p) p[1] = '\0';
+    }
+    snprintf(code, sizeof(code), "%s%s%s", prefix, body, "```\n");
+    if (!sm_code_looks_python(code)) return 0;
+    snprintf(out, cap, "%s", code);
+    return out[0] ? 1 : 0;
 }
 
 static void sm_reply(sm_brain *b, const int *ids, int n, int accepted, float fe, float harmony,
@@ -4769,7 +4782,7 @@ static void sm_reply(sm_brain *b, const int *ids, int n, int accepted, float fe,
         }
         tmp[0] = '\0';
     }
-    if (sm_predictive_reply(b, said, sm_speech_age(b), tmp, sizeof(tmp))) {
+    if (sm_predictive_reply(b, said, sm_speech_age(b), intent, tmp, sizeof(tmp))) {
         sm_utf8_trim(tmp);
         sm_dedupe_words(tmp);
         sm_trim_tail(tmp);
@@ -4825,6 +4838,44 @@ static void sm_reply(sm_brain *b, const int *ids, int n, int accepted, float fe,
             }
         }
     }
+    /* A greeting that came back as the visitor's own word is not a greeting,
+     * it is an echo. The seed says how it is instead, and how it is changes as
+     * it lives - a companion that answers "hey" with "hey" is a mirror. */
+    if (intent == SM_INTENT_GREET &&
+        (!tmp[0] || sm_echoes(tmp, said) || sm_said_recently(b, tmp, 2))) {
+        static const char *const wh[5] = {"why", "how", "what", "who", "where"};
+        sm_buf sb;
+        uint32_t q = 0;
+        tmp[0] = '\0';
+        sm_buf_init(&sb, tmp, sizeof(tmp));
+        if (b->proprio.returning) sm_buf_puts(&sb, "You return. ");
+        sm_say_state(b, &sb);
+        /* The seed turns the greeting back into its own wondering, and which
+         * thing it wonders about moves on as the conversation does. */
+        q = sm_gloss_id(b, wh[(uint32_t)b->history_head % 5u]);
+        if (!q) {
+            /* No question word yet: the seed offers a word of its own
+             * instead, and the word it offers moves on as it lives. */
+            uint32_t k2;
+            for (k2 = 0; k2 < 12u && b->meta.lex_count > 2u; k2++) {
+                uint32_t idx = ((uint32_t)b->history_head * 7919u + k2 * 104729u) %
+                               (b->meta.lex_count - 1u) + 1u;
+                if (b->lex[idx].gloss[0] && strlen(b->lex[idx].gloss) > 2) {
+                    q = idx;
+                    break;
+                }
+            }
+        }
+        if (q && q < b->meta.lex_count && b->lex[q].gloss[0]) {
+            sm_buf_putc(&sb, ' ');
+            sm_buf_puts(&sb, b->lex[q].gloss);
+            sm_buf_puts(&sb, ". ");
+        }
+        sm_utf8_trim(tmp);
+        sm_dedupe_words(tmp);
+        sm_trim_tail(tmp);
+        sm_speak_surface(b, tmp);
+    }
     snprintf(out, cap, "%s", tmp);
     sm_remember(b, out);
     if (intent == SM_INTENT_GREET || intent == SM_INTENT_SELF) sm_proprio_consume(b);
@@ -4833,6 +4884,19 @@ static void sm_reply(sm_brain *b, const int *ids, int n, int accepted, float fe,
 /* ------------------------------------------------------------- perceive */
 int sm_perceive(sm_brain *b, const char *text, sm_result *out) {
     return sm_perceive_as(b, text, NULL, 1, out);
+}
+
+int sm_perceive_trusted(sm_brain *b, const char *text, const char *domain, int weight,
+                        sm_result *out) {
+    int r;
+    int was_feed = sm_feed_trusted, was_reply = sm_suppress_reply;
+    sm_feed_trusted = 1;
+    /* Reading is not a turn: nobody is waiting for an answer to a page. */
+    sm_suppress_reply = 1;
+    r = sm_perceive_as(b, text, domain, weight, out);
+    sm_feed_trusted = was_feed;
+    sm_suppress_reply = was_reply;
+    return r;
 }
 
 int sm_perceive_as(sm_brain *b, const char *text, const char *domain, int weight,
@@ -4921,10 +4985,16 @@ int sm_perceive_as(sm_brain *b, const char *text, const char *domain, int weight
     for (i = 0; i < n && b->n_focus < 8; i++)
         if (ids[i] > 0) b->focus[b->n_focus++] = (uint32_t)ids[i];
 
-    /* A question is a conversation; a declarative passage is reading. */
-    sm_reading_passage = !sm_direct_question(text);
-    sm_reply(b, ids, n, accepted, fe, harmony, intent, text, out->reply, sizeof(out->reply));
-    sm_reading_passage = 0;
+    /* A question is a conversation; a declarative passage is reading. Text
+     * the companion typed is conversation whatever its shape - "hey" is a
+     * turn, not a page - so the decoder is never throttled in a chat. */
+    if (!sm_suppress_reply) {
+        sm_reading_passage = !sm_direct_question(text) &&
+                             !(domain && !strcmp(domain, "dialogue"));
+        sm_reply(b, ids, n, accepted, fe, harmony, intent, text, out->reply,
+                 sizeof(out->reply));
+        sm_reading_passage = 0;
+    }
     snprintf(out->reply_src, sizeof(out->reply_src), "%s",
              sm_last_reply_source() == 3   ? "code"
              : sm_last_reply_source() == 2 ? "spine"
@@ -5043,6 +5113,10 @@ int sm_absorb(sm_brain *b, const char *text, int *new_lex, int *new_phrases) {
 
     sm_phrases_observe(b, ids, n);
     sm_syntax_observe(b, text, ids, n);
+    /* Reading is reading: overheard prose still teaches the predictive core
+     * how the language goes, even when the passage was not attended to.
+     * Judgment decides what the seed believes, not whether it can spell. */
+    if (b->cortex) sm_cortex_learn_as((sm_cortex *)b->cortex, text, ids, n, NULL, 1);
     b->meta.absorbed_docs++;
     b->meta.absorbed_tokens += (uint32_t)n;
     /* Immersion builds the map at the same rate attention does, because most

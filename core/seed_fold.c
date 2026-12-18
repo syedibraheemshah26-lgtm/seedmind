@@ -1,6 +1,7 @@
 /* Folded weights: a weight that carries its own meaning. See seed_fold.h. */
 #include "seed_fold.h"
 
+#include <ctype.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -171,6 +172,97 @@ int sm_fold_migrate_selftest(void) {
     free(v2);
     free(v1);
     return before && after == before ? (int)after : -1;
+}
+
+/* A number is a value, not a concept: "back -> 125" records a page's
+ * arithmetic, not a fact about the world. Years, counts, decimals and the
+ * spelled-out small numbers are all refused. */
+int sm_fold_numeric(const char *word) {
+    static const char *const nums[] = {
+        "zero", "one", "two", "three", "four", "five", "six", "seven", "eight",
+        "nine", "ten", "eleven", "twelve", "twenty", "thirty", "forty", "fifty",
+        "hundred", "thousand", "million", "billion", "first", "second", "third",
+        "half", "quarter", "percent"};
+    size_t i, n;
+    int digits = 0;
+    if (!word || !*word) return 1;
+    for (i = 0; word[i]; i++) {
+        if (isdigit((unsigned char)word[i])) {
+            digits++;
+            continue;
+        }
+        /* A date, a decimal, a thousands separator and a unit suffix are all
+         * still a number: 2005, 3.5, 1,000, 12ms, 64-bit. */
+        if (word[i] == '.' || word[i] == ',' || word[i] == '-' || word[i] == '_' ||
+            word[i] == '%' || word[i] == '+')
+            continue;
+        if (!digits) break;
+        if (isalpha((unsigned char)word[i])) continue; /* a unit, not a word */
+        break;
+    }
+    if (digits && !word[i]) return 1;
+    n = strlen(word);
+    for (i = 0; i < sizeof(nums) / sizeof(nums[0]); i++)
+        if (n == strlen(nums[i]) && !strcmp(word, nums[i])) return 1;
+    return 0;
+}
+
+/* Words that name an action, not a thing. "write causes double" is two verbs
+ * standing next to each other; a claim needs two concepts. The list is
+ * deliberately short and common: a rare verb that slips through is a weak
+ * link, but a table full of "write/back/make" is a table that knows nothing. */
+static int sm_fold_verbish(const char *w) {
+    static const char *const verbs[] = {
+        "write", "writes", "wrote", "written", "writing", "read", "reads", "reading",
+        "make", "makes", "made", "making", "use", "uses", "used", "using",
+        "get", "gets", "got", "getting", "put", "puts", "putting", "take", "takes",
+        "took", "taking", "give", "gives", "gave", "giving", "see", "sees", "saw",
+        "seen", "seeing", "say", "says", "said", "saying", "go", "goes", "went",
+        "going", "come", "comes", "came", "coming", "know", "knows", "knew",
+        "think", "thinks", "thought", "want", "wants", "wanted", "need", "needs",
+        "needed", "try", "tries", "tried", "call", "calls", "called", "run",
+        "runs", "ran", "add", "adds", "added", "set", "sets", "setting", "show",
+        "shows", "showed", "shown", "find", "finds", "found", "keep", "keeps",
+        "kept", "hold", "holds", "held", "turn", "turns", "turned", "move",
+        "moves", "moved", "look", "looks", "looked", "feel", "feels", "felt",
+        "seem", "seems", "seemed", "become", "becomes", "became", "happen",
+        "happens", "happened", "start", "starts", "started", "stop", "stops",
+        "stopped", "help", "helps", "helped", "live", "lives", "lived", "play",
+        "plays", "played", "learn", "learns", "learned", "ask", "asks", "asked",
+        "tell", "tells", "told", "back", "double", "doubles", "write", "code",
+        "print", "prints", "printed", "return", "returns", "returned", "import",
+        "imports", "define", "defines", "defined", "calculate", "calculates",
+        "compute", "computes", "compare", "compares", "check", "checks", "test",
+        "tests", "tested", "open", "opens", "opened", "close", "closes", "closed",
+        "send", "sends", "sent", "receive", "receives", "received", "load",
+        "loads", "loaded", "save", "saves", "saved", "build", "builds", "built",
+        "create", "creates", "created", "change", "changes", "changed", "sort",
+        "sorts", "sorted", "search", "searches", "searched", "insert", "inserts",
+        "inserted", "delete", "deletes", "deleted", "update", "updates", "updated"};
+    size_t i;
+    for (i = 0; i < sizeof(verbs) / sizeof(verbs[0]); i++)
+        if (!strcmp(w, verbs[i])) return 1;
+    return 0;
+}
+
+/* Words that name a category rather than a thing. "A cache is a kind of
+ * memory" says what a cache is; "kind" is the sentence's hinge, not a concept
+ * the seed should end up holding a link about. */
+int sm_fold_category(const char *w) {
+    return !strcmp(w, "kind") || !strcmp(w, "type") || !strcmp(w, "sort") ||
+           !strcmp(w, "part") || !strcmp(w, "form") || !strcmp(w, "example") ||
+           !strcmp(w, "instance") || !strcmp(w, "case");
+}
+
+/* Whether a word can be one end of a claim. A claim joins two concepts: not a
+ * function word, not a category hinge, not a number, not an action. */
+int sm_fold_claimant(const char *word) {
+    if (!word || strlen(word) < 3) return 0;
+    if (sm_fold_glue(word)) return 0;
+    if (sm_fold_category(word)) return 0;
+    if (sm_fold_numeric(word)) return 0;
+    if (sm_fold_verbish(word)) return 0;
+    return 1;
 }
 
 /* ------------------------------------------------------------- the table */
@@ -634,6 +726,7 @@ int sm_fold_spine(const sm_fold *f, uint32_t concept, const sm_fold_lex *lex, sm
     out->second_rel = 0;
     out->n_circuit = sm_fold_circuit(f, u->concept, out->circuit, SM_FOLD_CIRCUIT);
     out->stiffness = u->stiffness;
+    out->evidence = u->evidence;
     {
         float ev = (float)u->evidence / ((float)u->evidence + 4.0f);
         float g = u->gain > 0.0f ? (u->gain > 1.0f ? 1.0f : u->gain) : 0.0f;

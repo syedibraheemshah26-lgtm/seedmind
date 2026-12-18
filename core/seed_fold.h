@@ -85,6 +85,8 @@ uint32_t sm_role_from_cues(const char *word, const char *left, const char *right
 
 #define SM_FOLD_LINKS 4   /* relations one concept carries */
 #define SM_FOLD_CIRCUIT 8 /* members returned by one circuit walk */
+/* Strength at which repeated co-occurrence (support 3) may become a claim. */
+#define SM_FOLD_CLAIM_SUPPORT 0.74f
 
 typedef struct {
     uint32_t concept;   /* lexicon id this weight is about */
@@ -127,6 +129,7 @@ typedef struct {
     int n_circuit;
     float confidence;     /* evidence, stiffness and gain folded together */
     float stiffness;
+    uint32_t evidence;    /* times the seed has seen the concept in context */
 } sm_spine;
 
 typedef struct sm_fold sm_fold;
@@ -173,6 +176,12 @@ int sm_fold_unfold_code(const sm_fold *f, const sm_fold_lex *lex, const sm_spine
 /* Glue words carry grammar, not meaning: a link that ends on one records the
  * shape of a sentence, not a fact about the world. */
 int sm_fold_glue(const char *word);
+
+/* Whether a word can be one end of a claim: not glue, not a category hinge,
+ * not a number, not a verb. */
+int sm_fold_claimant(const char *word);
+int sm_fold_numeric(const char *word);
+int sm_fold_category(const char *word);
 
 /* A correction: decay every link this concept holds, and the link to `target`
  * hardest when the correction names it. Returns how many links were dropped. */

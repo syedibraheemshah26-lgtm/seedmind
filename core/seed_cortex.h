@@ -88,11 +88,13 @@ int sm_cortex_route_top2(const sm_cortex *cx, const sm_point *p, char labels[2][
  * once it has read enough to be worth listening to. */
 int sm_cortex_predict_ready(const sm_cortex *cx);
 double sm_cortex_predict_loss(const sm_cortex *cx);
+size_t sm_cortex_predict_code(sm_cortex *cx, const char *prefix, char *out, size_t cap);
 size_t sm_cortex_predict_say(sm_cortex *cx, const char *prompt, const char *bias, char *out,
                              size_t cap, int sentences, float temperature);
 size_t sm_cortex_predict_answer(sm_cortex *cx, const char *question, const char *facts,
                                 char *out, size_t cap, int sentences, float temperature);
 float sm_cortex_predict_confidence(sm_cortex *cx, const char *prompt);
+size_t sm_cortex_predict_recall(sm_cortex *cx, const char *query, char *out, size_t cap);
 void sm_cortex_predict_stats(const sm_cortex *cx, char *out, size_t cap);
 int sm_cortex_predict_sleep(sm_cortex *cx, int steps);
 uint64_t sm_cortex_predict_params(const sm_cortex *cx);

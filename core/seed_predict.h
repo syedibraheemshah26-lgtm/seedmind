@@ -29,7 +29,9 @@
 #define SM_PX_VOCAB 8448    /* 256 byte symbols + 8192 byte-pair merges */
 #define SM_PX_NEXT 8        /* vocabulary growth rounds per passage */
 #define SM_PX_WEIGHT_MAX 8  /* most a lived passage is counted over a read one */
-#define SM_PX_LOSS_GATE 3.8 /* nats below which decoding is worth blending in */
+#define PX_LEXICON_MAX 1024   /* symbols a small seed's codec ever needs */
+#define PX_COIN_LOSS 1.60     /* nats above which the lexicon is not grown */
+#define SM_PX_LOSS_GATE 2.6 /* nats below which a decode holds together */
 #define SM_PX_MIN_BYTES (12ull << 20)
 #define SM_PX_MAX_BYTES (48ull << 20)
 
@@ -68,6 +70,8 @@ double sm_predict_eval_acc(sm_predict *px, const char *text);
 /* Compose up to `sentences` sentences continuing `prompt`, biased towards the
  * words in `bias` (the cortex's own retrieval). Returns the characters
  * written, 0 when the model has nothing to say. */
+/* Continue a code prefix verbatim: no forced punctuation, newlines kept. */
+size_t sm_predict_code(sm_predict *px, const char *prefix, char *out, size_t cap);
 size_t sm_predict_say(sm_predict *px, const char *prompt, const char *bias, char *out,
                       size_t cap, int sentences, float temperature);
 
@@ -80,6 +84,9 @@ size_t sm_predict_answer(sm_predict *px, const char *question, const char *facts
 
 /* How sure the model is of its first continuation (0..1). */
 float sm_predict_confidence(sm_predict *px, const char *prompt);
+/* The passage the seed has read that best matches a question, cut where the
+ * answer begins. Empty when nothing in memory is about it. */
+size_t sm_predict_recall(sm_predict *px, const char *query, char *out, size_t cap);
 
 /* Build a v1 region, migrate it and report what survived, as JSON. */
 int sm_predict_migrate_selftest(char *out, size_t cap);

@@ -717,7 +717,9 @@ static void cmd_status(sm_buf *sb, sm_brain *b) {
 static void cmd_perceive(sm_buf *sb, sm_brain *b, const char *text, int with_reply,
                          const char *domain, int weight) {
     sm_result r;
-    sm_perceive_as(b, text, domain, weight, &r);
+    /* `nurture` is the caretaker's curriculum, `perceive` is the open world. */
+    if (with_reply) sm_perceive_as(b, text, domain, weight, &r);
+    else sm_perceive_trusted(b, text, domain, weight, &r);
     sm_buf_puts(sb, "{\"ok\":true,");
     put_result_fields(sb, &r);
     if (with_reply) {
@@ -2264,10 +2266,15 @@ static int predictbench(const char *file, int epochs, uint64_t budget) {
     after = sm_predict_eval(px, hold);
     acc = sm_predict_eval_acc(px, hold);
     for (i = 0; i < 3; i++) {
-        static const char *const prompts[] = {"the", "a system", "def"};
+        /* The prompts are the ones a companion actually types, and the
+         * temperature is the one the reply path uses, so the bench shows what
+         * the seed would really say. */
+        static const char *const prompts[] = {"what is a cache",
+                                              "how are you",
+                                              "def double(x):"};
         size_t n;
         out[0] = '\0';
-        n = sm_predict_say(px, prompts[i], "", out, sizeof(out), 2, 0.85f);
+        n = sm_predict_say(px, prompts[i], "", out, sizeof(out), 1, 0.55f);
         samples[i] = n ? strdup(out) : NULL;
     }
     sm_predict_stats(px, stats, sizeof(stats));
