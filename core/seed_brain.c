@@ -5403,7 +5403,7 @@ void sm_bind_note_word(sm_brain *b, uint32_t word) {
 }
 
 void sm_bind_consolidate(sm_brain *b) {
-    uint32_t i, live = 0, strong = 0;
+    uint32_t i, strong = 0;
     for (i = 0; i < b->bind_count; i++) {
         sm_bind_edge *e = &b->bind[i];
         if (!e->alive) continue;
@@ -5413,7 +5413,6 @@ void sm_bind_consolidate(sm_brain *b) {
             b->bind_pruned++;
             continue;
         }
-        live++;
         if (e->strength >= SM_BIND_STRONG) {
             strong++;
             /* A strong binding cross-activates: the sense alone now primes the

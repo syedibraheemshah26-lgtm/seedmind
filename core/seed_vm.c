@@ -41,7 +41,7 @@ typedef struct {
     const char *name;
     uint8_t op;
     uint8_t nargs;
-    char kinds[4]; /* r = register, i = integer, f = float, s = string */
+    char kinds[5]; /* r = register, i = integer, f = float, s = string */
 } vm_mnemonic;
 
 static const vm_mnemonic VM_MNEMONICS[] = {
