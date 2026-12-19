@@ -1545,7 +1545,7 @@ static void sm_rules_observe(sm_brain *b, const int *ids, int n) {
                 r->coined = 0;
                 if (slot == b->meta.rule_count) b->meta.rule_count++;
                 sm_rules_fold(b, (uint32_t)a, (uint32_t)c, 0.5f);
-                sm_grow_params(b, 64 + b->meta.params / 200000);
+                sm_grow_params(b, 96 + b->meta.params / 140000);
                 /* A cause named for the first time is an insight, and the
                  * deduction that produced it is cortex work. */
                 sm_anchor_route(b, ANCHOR_INSIGHT, 0.03f);
@@ -4518,6 +4518,19 @@ static int sm_spine_reply(sm_brain *b, const int *ids, int n, const char *said, 
     if (sp.evidence < 3) return 0;
     if (sp.confidence < 0.16f) return 0;
     sm_fold_lex_for(b, &lex);
+    /* "a lock is a kind of lock" is a circle, not a definition. */
+    {
+        const char *sw = sm_fold_word(&lex, sp.subject);
+        const char *ow = sm_fold_word(&lex, sp.object);
+        if (sw && ow) {
+            const char *a = sw, *c = ow;
+            while (*a && *c && tolower((unsigned char)*a) == tolower((unsigned char)*c)) {
+                a++;
+                c++;
+            }
+            if (*a == '\0' && *c == '\0') return 0;
+        }
+    }
     if (!sm_fold_unfold(f, &lex, &sp, text, sizeof(text))) return 0;
     /* The subject of a definition is the word that was asked about, so the
      * echo test would reject exactly the right answer to "what is a cache?".
@@ -4571,6 +4584,9 @@ static float sm_reply_overlap(const char *a, const char *b) {
 
 /* Set while a nurtured passage is being answered: reading, not talking. */
 static int sm_reading_passage;
+/* A chat turn, not a question-shaped page: only a companion's own words teach
+ * the decoder the words a companion uses. */
+static int sm_in_conversation;
 static uint32_t sm_reading_calls;
 
 static int sm_predictive_reply(sm_brain *b, const char *said, int age, int intent, char *out,
@@ -4578,47 +4594,105 @@ static int sm_predictive_reply(sm_brain *b, const char *said, int age, int inten
     sm_cortex *cx = (sm_cortex *)b->cortex;
     char first[SM_REPLY_CAP / 2], second[SM_REPLY_CAP / 2];
     static const char *const WH[] = {"why", "how", "what", "which"};
-    float conf;
+    float conf = 0.0f;
     size_t n1 = 0, n2 = 0;
     uint32_t h = 0;
     int short_said = 0;
     const char *p;
-    if (!cx || !sm_cortex_predict_ready(cx)) return 0;
+    if (!cx) return 0;
     /* Reading is not a conversation. While the seed is absorbing a passage it
      * comments now and then - often enough to feel alive, rarely enough that
      * reading a book does not take all night. A question always gets an
      * answer. */
     if (sm_reading_passage && (sm_reading_calls++ % 8u) != 0u) return 0;
-    /* The composer already says something coherent. Until the decoder's own
-     * error is low, a decode of encyclopedic prose is not an improvement on
-     * it, and preferring it would replace a reply with noise. */
-    /* Below this error the decoder's sentences hold together; above it they
-     * are a bag of the words it read last ("Differential hey?"). */
-    if (sm_cortex_predict_loss(cx) > (double)SM_PX_LOSS_GATE) return 0;
+    /* The first conversation teaches the decoder the words a companion uses,
+     * before it is asked to answer with them. Reading alone never pays this
+     * cost, so a seed that is only read to still grows without a pause. */
+    if (sm_in_conversation) sm_cortex_predict_prior(cx, 0);
+    if (!sm_cortex_predict_ready(cx)) return 0;
+    /* The decoder speaks first. Its running error over everything it has
+     * read is the wrong gate for one reply: a mind that reads encyclopedic
+     * prose all day can hold a conversation below that mean. What matters is
+     * whether the sentence it just wrote is one it believes, so the decode is
+     * judged on its own loss below, not on the corpus mean. */
     if (said && *said) {
         char sw[8][32];
         int nw = sm_tokenize(said, sw, 8);
         short_said = nw > 0 && nw <= 4;
         conf = sm_cortex_predict_confidence(cx, said);
-        /* The lexicon holds hundreds of symbols, so a flat guess scores near
-         * zero; a few times that means the context did land somewhere. A
-         * greeting is three letters of context, so its bar is lower - its
-         * reply is judged by whether it greets, below. */
-        if (conf < (short_said ? 0.0006f : 0.0008f)) return 0;
+        /* A context the model has never seen scores near zero; a greeting is
+         * three letters, so its bar is lower and its reply is judged by
+         * whether it greets. */
+        if (conf < (short_said ? 0.0002f : 0.0004f)) {
+            if (getenv("SM_REPLY_DEBUG"))
+                fprintf(stderr, "[pred] said='%s' conf=%.6f too low (short=%d)\n",
+                        said ? said : "", conf, short_said);
+            return 0;
+        }
     }
     {
-        char facts[512];
+        char facts[512], said_lc[512];
+        int greetish = intent == SM_INTENT_GREET || intent == SM_INTENT_PERSONAL ||
+                       intent == SM_INTENT_FEELING;
+        size_t k;
+        /* The corpus the decoder learned is lowercase, and a capital letter is
+         * a different byte to it. The prompt is folded before it is encoded,
+         * so "Hey" and "hey" are the same word to the model. */
+        for (k = 0; said && said[k] && k + 1 < sizeof(said_lc); k++)
+            said_lc[k] = (char)tolower((unsigned char)said[k]);
+        said_lc[k] = '\0';
         sm_predict_facts(b, said, facts, sizeof(facts));
-        /* A small model's tail is noise, so the draw is cool: at 0.8 a
-         * sentence the seed knows drifts into word salad by its third word. */
-        n1 = sm_cortex_predict_answer(cx, said ? said : "", facts, first, sizeof(first), 1, 0.62f);
+        if (getenv("SM_REPLY_DEBUG")) fprintf(stderr, "[facts] '%s'\n", facts);
+        /* A greeting is answered from the greeting itself, not from whatever
+         * encyclopedic passage happens to contain the word "hey". A small
+         * model's tail is noise, so the draw is cool. */
+        if (greetish)
+            n1 = sm_cortex_predict_say(cx, said_lc, "", first, sizeof(first), 1, 0.04f);
+        else
+            n1 = sm_cortex_predict_answer(cx, said_lc, facts, first, sizeof(first), 1, 0.35f);
         if (!n1)
-            n1 = sm_cortex_predict_say(cx, said ? said : "", said ? said : "", first, sizeof(first),
-                                       1, 0.62f);
+            n1 = sm_cortex_predict_say(cx, said_lc, said_lc, first, sizeof(first), 1, 0.35f);
     }
     if (!n1) return 0;
-    if (intent == SM_INTENT_GREET ? !sm_greeting_ok(first) : !sm_reply_holds(first, said, 3))
-        return 0;
+    if (getenv("SM_REPLY_DEBUG"))
+        fprintf(stderr, "[pred] said='%s' first='%s' eval=%.3f conf=%.6f\n", said ? said : "",
+                first, sm_cortex_predict_eval(cx, first), conf);
+    /* A greeting is answered with a greeting; a question about how one is
+     * may be answered with a state ("i am well") as well as with "hello". */
+    {
+        int ok;
+        if (intent == SM_INTENT_GREET)
+            ok = sm_greeting_ok(first);
+        else if (intent == SM_INTENT_PERSONAL || intent == SM_INTENT_FEELING)
+            ok = sm_greeting_ok(first) || strstr(first, "i am") || strstr(first, "i feel") ||
+                 strstr(first, "well") || strstr(first, "good") || strstr(first, "fine") ||
+                 strstr(first, "glad") || strstr(first, "thank");
+        else
+            ok = sm_reply_holds(first, said, 3);
+        if (getenv("SM_REPLY_DEBUG")) fprintf(stderr, "[check] ok=%d\n", ok);
+        if (!ok) return 0;
+    }
+    /* The model has to believe its own sentence: a decode it would not have
+     * predicted is word salad however well it passes a shape test. */
+    {
+        /* Judge the reply where it is spoken: after the companion's words.
+         * A sentence on its own begins with a token nothing could predict, and
+         * that first token would fail an otherwise fluent answer. */
+        char judged[1200];
+        double ev;
+        if (intent == SM_INTENT_GREET) {
+            /* "hey" is answered by a greeting that stands on its own; the
+             * question mark that a greeting normally carries would be the
+             * only thing the joint loss measured. */
+            ev = sm_cortex_predict_eval(cx, first);
+        } else {
+            snprintf(judged, sizeof(judged), "%.500s %.600s", said ? said : "", first);
+            ev = sm_cortex_predict_eval(cx, judged);
+        }
+        if (getenv("SM_REPLY_DEBUG"))
+            fprintf(stderr, "[judge] eval=%.3f gate=%.2f\n", ev, (double)SM_PX_REPLY_LOSS);
+        if (ev > (double)SM_PX_REPLY_LOSS) return 0;
+    }
     for (p = said ? said : ""; *p; p++) h = h * 31u + (unsigned char)*p;
     /* A reply is capped at two sentences, so a first sentence that already
      * said two things leaves no room for the question. */
@@ -4641,7 +4715,7 @@ static int sm_predictive_reply(sm_brain *b, const char *said, int age, int inten
             n2 = sm_cortex_predict_say(cx,
                                        age >= SM_AGE_FLUENT ? WH[(h + (uint32_t)tries) % 4] : first,
                                        said ? said : "", second, sizeof(second), 1,
-                                       age >= SM_AGE_FLUENT ? 0.68f : 0.72f);
+                                       age >= SM_AGE_FLUENT ? 0.5f : 0.55f);
             if (!n2) break;
             {
                 size_t k = strlen(second);
@@ -4672,6 +4746,20 @@ static int sm_predictive_reply(sm_brain *b, const char *said, int age, int inten
         snprintf(out, cap, "%s %s", first, second);
     else
         snprintf(out, cap, "%s", first);
+    /* A grown seed keeps the conversation open: when the decoder's sentence
+     * does not end in a question, the turn still does. The courtesy is not a
+     * fact and never replaces what the model said. */
+    if (out[0] && age >= SM_AGE_FLUENT && said && sm_direct_question(said)) {
+        size_t len = strlen(out);
+        int marks = 0;
+        const char *q;
+        for (q = out; *q; q++)
+            if (*q == '.' || *q == '?' || *q == '!') marks++;
+        if (out[len - 1] != '?' && marks < 2) {
+            const char *wq = WH[h % 4u];
+            snprintf(out + len, cap - len, " %c%s?", (char)toupper((unsigned char)wq[0]), wq + 1);
+        }
+    }
     return out[0] ? 1 : 0;
 }
 
@@ -4697,14 +4785,69 @@ static int sm_code_request(const char *said) {
 }
 
 /* The name the model writes under is the request's own object: "a function
- * that sorts a list" is about the list. The body is never templated - it is
- * whatever the decoder has learned to write - and a body that is not shaped
- * like Python is refused rather than dressed up as an answer. */
-static int sm_code_name(const sm_brain *b, const int *ids, int n, char *out, size_t cap) {
+ * that sorts a list" is about the list, and "write a function double(x)" is
+ * about `double` even though `double` is also an English verb. The body is
+ * never templated - it is whatever the decoder has learned to write - and a
+ * body that is not shaped like Python is refused rather than dressed up as an
+ * answer. */
+static int sm_code_reserved(const char *w) {
+    static const char *const kw[] = {"if", "for", "while", "return", "print", "def",
+                                     "class", "import", "from", "with", "lambda",
+                                     "int", "str", "list", "dict", "range", "len"};
+    size_t i;
+    for (i = 0; i < sizeof(kw) / sizeof(kw[0]); i++)
+        if (!strcmp(w, kw[i])) return 1;
+    return 0;
+}
+
+static int sm_code_name(const sm_brain *b, const char *said, const int *ids, int n,
+                        char *out, size_t cap) {
     static const char *const nouns[] = {"code", "function", "def", "class", "script",
                                         "program", "snippet", "algorithm", "method",
                                         "module", "python", "example"};
+    const char *p = said;
     int i;
+    /* A call signature names the function: the identifier before its '(' is
+     * the request's own name for it. */
+    while (p && *p) {
+        const char *lp = strchr(p, '(');
+        const char *e;
+        if (!lp) break;
+        e = lp;
+        while (e > p && (isalnum((unsigned char)e[-1]) || e[-1] == '_')) e--;
+        if (e < lp) {
+            char id[48];
+            size_t len = (size_t)(lp - e);
+            if (len + 1 < sizeof(id)) {
+                memcpy(id, e, len);
+                id[len] = '\0';
+                if (!sm_code_reserved(id)) {
+                    sm_fold_ident(id, out, cap);
+                    if (out[0]) return 1;
+                }
+            }
+        }
+        p = lp + 1;
+    }
+    /* "def name" names it too. */
+    if (said && (p = strstr(said, "def ")) != NULL) {
+        p += 4;
+        while (*p == ' ') p++;
+        if (isalpha((unsigned char)*p)) {
+            char id[48];
+            size_t len = 0;
+            while (p[len] && (isalnum((unsigned char)p[len]) || p[len] == '_') &&
+                   len + 1 < sizeof(id)) {
+                id[len] = p[len];
+                len++;
+            }
+            id[len] = '\0';
+            if (len && !sm_code_reserved(id)) {
+                sm_fold_ident(id, out, cap);
+                if (out[0]) return 1;
+            }
+        }
+    }
     for (i = n - 1; i >= 0; i--) {
         const char *w;
         if (ids[i] <= 0 || ids[i] >= (int)b->meta.lex_count) continue;
@@ -4730,24 +4873,35 @@ static int sm_code_looks_python(const char *code) {
         else if (*p == ')' && --depth < 0) return 0;
         else if (*p == '\n') lines++;
     }
-    if (depth != 0 || lines < 1 || lines > 14) return 0;
+    if (depth != 0 || lines > 14) return 0;
     if (strstr(code, "return") || strstr(code, "print(") || strchr(code, '=')) op = 1;
     if (!op) return 0;
-    nl = strchr(code, '\n');
-    if (!nl) return 0;
-    while (*nl == '\n') nl++;
+    /* The body is what follows the signature, not whatever follows the first
+     * newline: a fenced reply opens with a fence line of its own. */
+    {
+        const char *dp = strstr(code, "def ");
+        nl = dp ? strchr(dp, '\n') : NULL;
+    }
+    if (!nl) return 1; /* a one-line function is still code */
+    nl++;
     return *nl == ' ' || *nl == '\t';
 }
 
-static int sm_code_reply(sm_brain *b, const int *ids, int n, char *out, size_t cap) {
+static int sm_code_reply(sm_brain *b, const char *said, const int *ids, int n, char *out,
+                         size_t cap) {
     char name[48], prefix[128], body[900], code[1100];
     sm_cortex *cx = (sm_cortex *)b->cortex;
     const char *fence;
     if (!cx || !sm_cortex_predict_ready(cx) || cap < 128) return 0;
-    if (sm_cortex_predict_loss(cx) > (double)SM_PX_LOSS_GATE) return 0;
-    if (!sm_code_name(b, ids, n, name, sizeof(name))) return 0;
-    snprintf(prefix, sizeof(prefix), "```python\ndef %s(x):\n", name);
+    if (!sm_code_name(b, said, ids, n, name, sizeof(name))) return 0;
+    /* The decoder sees only the signature: the fence is presentation, not
+     * context the model was trained on. */
+    snprintf(prefix, sizeof(prefix), "def %s(x):\n", name);
+    if (getenv("SM_REPLY_DEBUG"))
+        fprintf(stderr, "[code] name='%s' prefix='%s'\n", name, prefix);
     if (!sm_cortex_predict_code(cx, prefix, body, sizeof(body))) return 0;
+    if (getenv("SM_REPLY_DEBUG"))
+        fprintf(stderr, "[code] body='%s'\n", body);
     /* The continuation is the body: strip the blank line the prefix may have
      * left, and stop at a fence or a second signature the model echoed. */
     {
@@ -4759,7 +4913,7 @@ static int sm_code_reply(sm_brain *b, const int *ids, int n, char *out, size_t c
         p = strstr(body, "\ndef ");
         if (p) p[1] = '\0';
     }
-    snprintf(code, sizeof(code), "%s%s%s", prefix, body, "```\n");
+    snprintf(code, sizeof(code), "```python\n%s%s%s", prefix, body, "```\n");
     if (!sm_code_looks_python(code)) return 0;
     snprintf(out, cap, "%s", code);
     return out[0] ? 1 : 0;
@@ -4773,7 +4927,7 @@ static void sm_reply(sm_brain *b, const int *ids, int n, int accepted, float fe,
     sm_reply_held = 0;
     /* A request for code is answered with code before anything else speaks:
      * a definition is not an implementation. */
-    if (sm_code_request(said) && sm_code_reply(b, ids, n, tmp, sizeof(tmp))) {
+    if (sm_code_request(said) && sm_code_reply(b, said, ids, n, tmp, sizeof(tmp))) {
         if (tmp[0] && !sm_said_recently(b, tmp, 2)) {
             snprintf(out, cap, "%s", tmp);
             sm_remember(b, out);
@@ -4978,7 +5132,7 @@ int sm_perceive_as(sm_brain *b, const char *text, const char *domain, int weight
     sm_grow_params(b, (uint64_t)n * SM_GROWTH_PER_TOKEN +
                           (uint64_t)((double)b->meta.params * sm_growth_rate(b)) +
                           (uint64_t)(b->meta.lex_count - before_lex) *
-                              (64ull + b->meta.params / 200000ull));
+                              (96ull + b->meta.params / 140000ull));
 
     /* Keep the last concepts in focus for spontaneous thoughts. */
     b->n_focus = 0;
@@ -4989,11 +5143,12 @@ int sm_perceive_as(sm_brain *b, const char *text, const char *domain, int weight
      * the companion typed is conversation whatever its shape - "hey" is a
      * turn, not a page - so the decoder is never throttled in a chat. */
     if (!sm_suppress_reply) {
-        sm_reading_passage = !sm_direct_question(text) &&
-                             !(domain && !strcmp(domain, "dialogue"));
+        sm_in_conversation = domain && !strcmp(domain, "dialogue");
+        sm_reading_passage = !sm_direct_question(text) && !sm_in_conversation;
         sm_reply(b, ids, n, accepted, fe, harmony, intent, text, out->reply,
                  sizeof(out->reply));
         sm_reading_passage = 0;
+        sm_in_conversation = 0;
     }
     snprintf(out->reply_src, sizeof(out->reply_src), "%s",
              sm_last_reply_source() == 3   ? "code"

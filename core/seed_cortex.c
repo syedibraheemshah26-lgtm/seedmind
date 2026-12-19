@@ -1427,6 +1427,14 @@ double sm_cortex_predict_loss(const sm_cortex *cx) {
     return cx && cx->predict ? sm_predict_loss(cx->predict) : 0.0;
 }
 
+void sm_cortex_predict_prior(sm_cortex *cx, int reps) {
+    if (cx && cx->predict) sm_predict_prior(cx->predict, reps);
+}
+
+double sm_cortex_predict_eval(sm_cortex *cx, const char *text) {
+    return cx && cx->predict ? sm_predict_eval(cx->predict, text) : 0.0;
+}
+
 size_t sm_cortex_predict_code(sm_cortex *cx, const char *prefix, char *out, size_t cap) {
     if (!cx || !cx->predict) return 0;
     return sm_predict_code(cx->predict, prefix, out, cap);

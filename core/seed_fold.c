@@ -744,6 +744,11 @@ static const char *fold_word(const sm_fold_lex *lex, uint32_t id) {
     return t;
 }
 
+/* The same word the unfolding speaks, for callers that must compare it. */
+const char *sm_fold_word(const sm_fold_lex *lex, uint32_t id) {
+    return fold_word(lex, id);
+}
+
 /* The clause one relation makes, with the object in place. */
 static void fold_clause(uint32_t rel, const char *s, const char *o, int pronoun, char *out,
                         size_t cap) {
@@ -817,29 +822,6 @@ int sm_fold_unfold(const sm_fold *f, const sm_fold_lex *lex, const sm_spine *sp,
     /* The circuit stays in the inspector (cortex JSON, --introspect), never in
      * a spoken sentence: a list of neighbours is the seed's working memory,
      * not something a companion says out loud. */
-    return out[0] ? 1 : 0;
-}
-
-int sm_fold_unfold_code(const sm_fold *f, const sm_fold_lex *lex, const sm_spine *sp, char *out,
-                        size_t cap) {
-    const char *s, *o;
-    char name[48], obj[48];
-    (void)f;
-    if (!sp || !out || cap < 64) return 0;
-    s = fold_word(lex, sp->subject);
-    o = fold_word(lex, sp->object);
-    sm_fold_ident(s, name, sizeof(name));
-    sm_fold_ident(o, obj, sizeof(obj));
-    if (sp->relation == SM_REL_IS_A && sm_fold_role(f, sp->subject) == SM_FROLE_CALLABLE &&
-        strcmp(name, obj) != 0) {
-        snprintf(out, cap, "def %s(value):\n    return %s(value)\n", name, obj);
-    } else {
-        /* Not a callable yet: a stub that runs, with what the seed knows in
-         * the docstring, is more honest than a call to a name that does not
-         * exist when the sandbox runs it. */
-        snprintf(out, cap, "def %s(value):\n    \"\"\"%s %s %s.\"\"\"\n    return value\n",
-                 name, s, sm_rel_name(sp->relation), o);
-    }
     return out[0] ? 1 : 0;
 }
 

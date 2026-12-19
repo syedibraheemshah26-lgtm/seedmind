@@ -169,10 +169,8 @@ int sm_fold_spine(const sm_fold *f, uint32_t concept, const sm_fold_lex *lex, sm
  * relations imply, pronouns replacing repeats. */
 int sm_fold_unfold(const sm_fold *f, const sm_fold_lex *lex, const sm_spine *sp,
                    char *out, size_t cap);
-/* Unfold a spine into a code shape, for a callable subject. */
-int sm_fold_unfold_code(const sm_fold *f, const sm_fold_lex *lex, const sm_spine *sp,
-                        char *out, size_t cap);
-
+/* The word a concept is spoken as. */
+const char *sm_fold_word(const sm_fold_lex *lex, uint32_t id);
 /* Glue words carry grammar, not meaning: a link that ends on one records the
  * shape of a sentence, not a fact about the world. */
 int sm_fold_glue(const char *word);

@@ -88,6 +88,10 @@ int sm_cortex_route_top2(const sm_cortex *cx, const sm_point *p, char labels[2][
  * once it has read enough to be worth listening to. */
 int sm_cortex_predict_ready(const sm_cortex *cx);
 double sm_cortex_predict_loss(const sm_cortex *cx);
+/* The model's own error on a sentence it just wrote: a decode it does not
+ * believe is not spoken, however low the running mean happens to be. */
+double sm_cortex_predict_eval(sm_cortex *cx, const char *text);
+void sm_cortex_predict_prior(sm_cortex *cx, int reps);
 size_t sm_cortex_predict_code(sm_cortex *cx, const char *prefix, char *out, size_t cap);
 size_t sm_cortex_predict_say(sm_cortex *cx, const char *prompt, const char *bias, char *out,
                              size_t cap, int sentences, float temperature);

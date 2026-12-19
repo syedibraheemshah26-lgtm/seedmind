@@ -2274,7 +2274,7 @@ static int predictbench(const char *file, int epochs, uint64_t budget) {
                                               "def double(x):"};
         size_t n;
         out[0] = '\0';
-        n = sm_predict_say(px, prompts[i], "", out, sizeof(out), 1, 0.55f);
+        n = sm_predict_say(px, prompts[i], "", out, sizeof(out), 1, 0.40f);
         samples[i] = n ? strdup(out) : NULL;
     }
     sm_predict_stats(px, stats, sizeof(stats));

@@ -2123,6 +2123,10 @@ class Seed:
             if not r["accepted"]:
                 BUS.emit(self.id, "choice", {"topic": text[:80], "accepted": False,
                                              "reason": "declined in conversation"})
+            # The hold is measured from the end of the turn, not its start: a
+            # first conversation may take longer than the hold itself.
+            if self._digesting:
+                self._digest_resume_at = now() + DIGEST_CHAT_HOLD
             return r
 
     def nurture(self, text: str, domain: str = "dialogue", weight: int = 1) -> dict:

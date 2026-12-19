@@ -29,9 +29,10 @@
 #define SM_PX_VOCAB 8448    /* 256 byte symbols + 8192 byte-pair merges */
 #define SM_PX_NEXT 8        /* vocabulary growth rounds per passage */
 #define SM_PX_WEIGHT_MAX 8  /* most a lived passage is counted over a read one */
-#define PX_LEXICON_MAX 1024   /* symbols a small seed's codec ever needs */
+#define PX_LEXICON_MAX 512   /* symbols a small seed's codec ever needs */
 #define PX_COIN_LOSS 1.60     /* nats above which the lexicon is not grown */
 #define SM_PX_LOSS_GATE 2.6 /* nats below which a decode holds together */
+#define SM_PX_REPLY_LOSS 3.4 /* nats above which a decoded reply is not spoken */
 #define SM_PX_MIN_BYTES (12ull << 20)
 #define SM_PX_MAX_BYTES (48ull << 20)
 
@@ -129,6 +130,8 @@ int sm_predict_lexicon_frozen(const sm_predict *px);
 /* Consolidate: mini-batch replay over the buffer plus lexicon growth, then
  * consider an expansion. Returns the work done. */
 int sm_predict_sleep(sm_predict *px, int steps);
+/* Teach the everyday words once, on the first conversation. */
+void sm_predict_prior(sm_predict *px, int reps);
 
 /* Finite differences against the analytic gradient, as JSON. */
 int sm_predict_gradcheck(sm_predict *px, char *out, size_t cap);
