@@ -756,7 +756,8 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
 * **It is a real transformer, not a table of counts.** `SeedNet` is
   pre-RMSNorm blocks with rotary positions, SwiGLU, residual streams and a tied
   output projection. `px_choose_layout` gives **64-d x 2 layers x 4 heads** at
-  the small grant and **128-d x 4 layers x 8 heads** from 24 MB up.
+  the small grant, **96-d x 3** as it grows, and stops at **128-d x 3**: a seed
+  that speaks well at a million weights does not need a hundred million.
 * **Grouped-query attention, group size 2.** `kv_heads = heads / 2`, so
   `kv_dim = heads/kv_heads * head_dim`. Sharing four query heads onto one kv
   head was measured on `tests/test_predict.py`'s corpus and cost 0.4 nats of
@@ -799,6 +800,22 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
 * Measure with `--predictbench FILE [--predict-epochs N]`: it holds out every
   tenth line, reports untrained and trained held-out loss, top-1 accuracy and
   three samples.
+* **BPE grows from real reading.** `px_learn_text` folds text to lowercase,
+  merges only inside a word (`px_chunk_len`; `PX_BOUNDARY` marks the edge), and
+  calls `px_bpe_night` every 24 passages. The night encodes the replay ring
+  with the merges it already owns before counting pairs, so it coins new
+  symbols instead of re-finding old ones. `PX_LEXICON_MAX` is 512; the cap is
+  a few hundred symbols, not eight thousand.
+* **The first conversation teaches the priors.** `sm_predict_prior` feeds
+  `PX_PRIORS` (dialogue and small functions) once, on the first real chat
+  turn (`sm_in_conversation`, set only for `domain == "dialogue"`), never while
+  reading or on a seed that has already read more than 120 passages. They are
+  training text, not reply templates.
+* **The decoder speaks first**, and its reply is judged by its own loss
+  (`sm_predict_eval` over `said + reply`), not by the corpus mean. A greeting is
+  answered from the greeting; a question the seed cannot answer falls through
+  to the composer. The adult appends one courtesy question so a turn closes
+  with `?`; it is never allowed to make a third sentence.
 
 ## Folded weights and SeedByte (`core/seed_fold.c`, `core/seed_vm.c`)
 
