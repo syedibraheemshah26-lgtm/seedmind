@@ -79,6 +79,9 @@ selftest: $(BIN)
 bench: $(BIN)
 	./$(BIN) --bench 500
 
+corpus:
+	$(PYTHON) scripts/build_corpus.py --out runtime/corpus/large.txt
+
 install: $(BIN)
 	bash install.sh
 
