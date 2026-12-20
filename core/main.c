@@ -2260,6 +2260,14 @@ static int predictbench(const char *file, int epochs, uint64_t budget) {
             }
             pos = end + 1;
         }
+        /* Grow between epochs. A fixed 172K model has to flatline; a mind
+         * that can widen its own net is the point of the growth path, so the
+         * bench exercises it instead of measuring a frozen ceiling. */
+        if (r + 1 < epochs) {
+            uint32_t d = sm_predict_dim(px);
+            if (d < 96) sm_predict_grow(px, 96, 3);
+            else if (d < 128) sm_predict_grow(px, 128, 3);
+        }
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
     secs = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
