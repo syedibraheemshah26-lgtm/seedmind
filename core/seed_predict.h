@@ -41,10 +41,13 @@ typedef struct sm_predict sm_predict;
 /* The birth prior: save the trained model's shape, lexicon and weights to a
  * standalone file, and let a newborn region start from one. sm_predict_attach
  * loads the file named by SEEDMIND_PREDICT_PRIOR when it births a region that
- * holds no model yet; a missing or damaged file falls back to random birth. */
+ * holds no model yet; a missing or damaged file falls back to random birth.
+ * Once a region holds a model, the prior is never consulted again: that mind
+ * continues its own life. */
 int sm_predict_prior_save(const sm_predict *px, const char *path);
-/* Adopt a saved prior into a freshly birthed region. Not yet wired into
- * sm_predict_attach: bring-up crashed and this path still needs debugging. */
+/* Adopt a saved prior into a freshly birthed region. sm_predict_attach calls
+ * this for the file named by SEEDMIND_PREDICT_PRIOR; a missing or damaged
+ * file falls back to random birth. */
 int sm_predict_prior_load(sm_predict *px, const char *path);
 
 /* The bytes a cortex grant sets aside for the model: an eighth of the grant,

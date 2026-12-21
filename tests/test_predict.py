@@ -121,6 +121,48 @@ def bench(corpus: Path, epochs: int) -> dict:
     return json.loads(line[-1])
 
 
+def bench_env(corpus: Path, epochs: int, extra: dict[str, str] | None = None) -> dict:
+    env = dict(os.environ)
+    env.update(extra or {})
+    out = subprocess.run(
+        [str(CORE), "--predictbench", str(corpus), "--predict-epochs", str(epochs),
+         "--cortex-max", "1000000000"],
+        capture_output=True, text=True, timeout=300, env=env,
+    )
+    line = [ln for ln in out.stdout.splitlines() if ln.startswith("{")]
+    if not line:
+        raise RuntimeError(f"predictbench failed: {out.stderr[:400]}")
+    return json.loads(line[-1])
+
+
+def prior_tests(tmp: Path) -> None:
+    print("\n\033[1m8. a newborn can be born from a trained prior\033[0m")
+    trimmed = tmp / "corpus-trimmed.txt"
+    prior = tmp / "birth.prior"
+    if not trimmed.exists():
+        trimmed.write_text("\n".join((tmp / "corpus.txt").read_text().splitlines()[:1200]) + "\n")
+    trained = bench_env(trimmed, 1, {"SM_PX_PRIOR_OUT": str(prior)})
+    check("a trained model writes its birth prior", prior.is_file() and prior.stat().st_size > 100_000,
+          f"{prior.stat().st_size if prior.is_file() else 0} bytes")
+    born = bench_env(trimmed, 1, {"SEEDMIND_PREDICT_PRIOR": str(prior)})
+    # The region stores weights at bf16 width, so a loaded prior can sit a few
+    # hundredths of a nat from the float32 training loss it was saved at.
+    check("a newborn with the prior starts where the prior left off",
+          abs(born["loss_before"] - trained["loss_after"]) < 0.2,
+          f"random {trained['loss_before']:.2f}, prior {born['loss_before']:.2f}, "
+          f"prior-trained {trained['loss_after']:.2f} nats")
+    check("the prior-born seed keeps learning", born["loss_after"] < born["loss_before"],
+          f"{born['loss_before']:.2f} -> {born['loss_after']:.2f} nats")
+    missing = bench_env(trimmed, 1, {"SEEDMIND_PREDICT_PRIOR": str(tmp / "absent.prior")})
+    check("a missing prior falls back to random birth", missing["loss_before"] > 5.0,
+          f"{missing['loss_before']:.2f} nats")
+    bad = tmp / "damaged.prior"
+    bad.write_bytes(b"not a prior" * 1000)
+    damaged = bench_env(trimmed, 1, {"SEEDMIND_PREDICT_PRIOR": str(bad)})
+    check("a damaged prior falls back to random birth", damaged["loss_before"] > 5.0,
+          f"{damaged['loss_before']:.2f} nats")
+
+
 def engine_tests(corpus: Path) -> None:
     print("\n\033[1m1. training measurably drops the next-token loss\033[0m")
     # The bench trains on a slice: the point is that the loss falls and the
@@ -450,6 +492,7 @@ def main() -> int:
         topical_corpus(top)
         relevance_tests(top, RUNTIME)
         migration_tests()
+        prior_tests(tmp)
         persistence_tests(corpus, tmp)
         server_tests(corpus)
         organ_tests()

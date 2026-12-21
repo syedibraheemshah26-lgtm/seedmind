@@ -301,7 +301,10 @@ static int px_w_alloc(sm_predict *px, int load) {
     size_t n = h->wcap ? h->wcap : 1u;
     /* A float32 region holds the weights itself: there is nothing to mirror. */
     if (!(h->flags & PX_FLAG_HALF)) return 0;
-    if (px->w_cap != n) {
+    /* px_layout() clears these pointers every time it re-lays the region, so
+     * the size alone is not enough: after a re-layout the buffers must be
+     * rebuilt even when the shape (and so w_cap) is unchanged. */
+    if (px->w_cap != n || !px->w || !px->m || !px->v) {
         free(px->w);
         free(px->m);
         free(px->v);
@@ -1347,11 +1350,11 @@ sm_predict *sm_predict_attach(void *base, size_t bytes) {
             free(px);
             return NULL;
         }
-        /* Loading a prior at birth is not enabled yet: the saver works and
-         * sm_predict_prior_load is exported, but attaching one crashed the
-         * newborn bench during bring-up, so birth stays random until that is
-         * found and tested. */
-        (void)prior;
+        if (prior && *prior) {
+            loaded = sm_predict_prior_load(px, prior) == 0;
+            if (!loaded && (getenv("SM_GEN_DEBUG") || getenv("SEEDMIND_PRIOR_LOG")))
+                fprintf(stderr, "[prior] could not load %s; random birth\n", prior);
+        }
         if (!loaded) {
             px_init_weights(px);
             sm_predict_flush(px);
