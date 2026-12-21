@@ -123,6 +123,12 @@ int sm_predict_grow(sm_predict *px, uint32_t dim, uint32_t layers);
 /* Grow when the corpus has outgrown the model. 1 when it grew. */
 int sm_predict_autogrow(sm_predict *px);
 
+/* Coin up to `want` byte-pair merges directly from a corpus string held in
+ * memory, without waiting for the replay ring to fill. The bench learns its
+ * whole alphabet up front and then freezes it, so training steps are spent on
+ * words instead of on a codec that keeps changing under the weights. */
+int sm_predict_codec_learn(sm_predict *px, const char *text, int want);
+
 /* Stop coining new symbols: once the lexicon covers the corpus, the alphabet
  * holds still so every further step sharpens words instead of re-learning. */
 void sm_predict_freeze_lexicon(sm_predict *px);

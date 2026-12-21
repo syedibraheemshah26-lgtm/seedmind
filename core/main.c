@@ -2144,20 +2144,58 @@ static int cortexbench(int rounds, uint64_t budget, int nights) {
  * it out, and report what the model knows before and after training. The
  * held-out slice is never learned from, so the second number is what the seed
  * can actually predict, not what it just wrote. */
+/* Blocks: consecutive lines welded back into about two kilobytes of prose.
+ * The training stream and the held-out set are made of whole blocks, so the
+ * model learns from sentences in context instead of from 160-byte lines torn
+ * out of the middle of a paragraph, and the held-out loss is measured on
+ * complete passages rather than on one line with its neighbours blanked. */
+#define PB_BLOCK_BYTES 2048u
+#define PB_HOLD_EVERY 10u
+#define PB_CODEC_BYTES (256u * 1024u)
+
+typedef struct {
+    char *text;
+    size_t len;
+} pb_block;
+
+typedef struct {
+    int epoch;
+    double loss;
+    double top1;
+    uint64_t params;
+    uint32_t dim;
+    uint32_t layers;
+    double secs;
+} pb_point;
+
+/* xorshift64: the shuffle only has to be reproducible from run to run. */
+static uint64_t pb_rand(uint64_t *s) {
+    uint64_t x = *s;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *s = x;
+    return x;
+}
+
 static int predictbench(const char *file, int epochs, uint64_t budget) {
-    char path[512], *corpus = NULL, sample[512], out[4096], stats[512];
-    size_t len = 0, cap = 0, i;
+    char path[512], out[4096], stats[512], probe_out[1200], probe_prompt[64] = "";
+    size_t len = 0, cap = 0, i, nb = 0, capb = 0, train_n = 0, hold_n = 0;
+    size_t hold_len = 0, train_len = 0, cur_cap = 0, cur_len = 0, codec_len = 0;
+    char *corpus = NULL, *hold = NULL, *cur = NULL, *codec = NULL;
+    pb_block *blocks = NULL;
+    pb_block **train = NULL;
+    pb_point *curve = NULL;
     FILE *f;
-    int fd, r;
+    int fd, r, want_merges = PX_LEXICON_MAX;
     void *base;
     sm_predict *px;
-    double before = 0.0, after = 0.0, acc = 0.0;
-    char *hold = NULL;
-    size_t hold_len = 0, train_len = 0;
-    struct timespec t0, t1;
-    double secs;
+    double before = 0.0, after = 0.0, acc = 0.0, secs;
+    struct timespec t0, t1, tc;
     char *samples[3] = {NULL, NULL, NULL};
+    const char *mv;
 
+    if (epochs < 1) epochs = 1;
     f = fopen(file, "rb");
     if (!f) {
         printf("{\"ok\":false,\"error\":\"cannot read %s\"}\n", file);
@@ -2166,73 +2204,137 @@ static int predictbench(const char *file, int epochs, uint64_t budget) {
     for (;;) {
         size_t got;
         if (len + 65536 + 1 > cap) {
-            char *nb;
+            char *nbuf;
             cap = cap ? cap * 2 : 1 << 20;
-            nb = (char *)realloc(corpus, cap);
-            if (!nb) break;
-            corpus = nb;
+            nbuf = (char *)realloc(corpus, cap);
+            if (!nbuf) break;
+            corpus = nbuf;
         }
         got = fread(corpus + len, 1, cap - len - 1, f);
         if (!got) break;
         len += got;
     }
     fclose(f);
-    if (!corpus) {
-        printf("{\"ok\":false,\"error\":\"out of memory\"}\n");
+    if (!corpus || !len) {
+        free(corpus);
+        printf("{\"ok\":false,\"error\":\"cannot read %s\"}\n", file);
         return 1;
     }
     corpus[len] = '\0';
 
-    /* Every tenth line is held out; the rest is training material. */
     {
-        size_t pos = 0, line = 0, hold_cap = len / 8 + 4096;
-        hold = (char *)malloc(hold_cap);
-        if (!hold) {
-            free(corpus);
-            printf("{\"ok\":false,\"error\":\"out of memory\"}\n");
-            return 1;
-        }
-        hold[0] = '\0';
+        size_t pos = 0;
         while (pos < len) {
             char *nl = strchr(corpus + pos, '\n');
-            size_t end = nl ? (size_t)(nl - corpus) : len;
-            size_t llen = end - pos;
-            if (line % 10 == 9 && hold_len + llen + 2 < hold_cap) {
-                memcpy(hold + hold_len, corpus + pos, llen);
-                hold_len += llen;
-                hold[hold_len++] = '\n';
-                hold[hold_len] = '\0';
-                memset(corpus + pos, ' ', llen); /* blanked, not removed */
+            size_t end = nl ? (size_t)(nl - corpus) : len, llen = end - pos;
+            if (cur_len + llen + 2 > cur_cap) {
+                size_t nc = cur_cap ? cur_cap * 2 : 4096;
+                char *p;
+                while (nc < cur_len + llen + 2) nc *= 2;
+                p = (char *)realloc(cur, nc);
+                if (!p) break;
+                cur = p;
+                cur_cap = nc;
             }
-            train_len += llen;
-            line++;
+            memcpy(cur + cur_len, corpus + pos, llen);
+            cur_len += llen;
+            cur[cur_len++] = '\n';
             pos = end + 1;
+            if (cur_len >= PB_BLOCK_BYTES || pos >= len) {
+                pb_block *grown;
+                if (nb == capb) {
+                    capb = capb ? capb * 2 : 64;
+                    grown = (pb_block *)realloc(blocks, capb * sizeof(*blocks));
+                    if (!grown) break;
+                    blocks = grown;
+                }
+                blocks[nb].text = (char *)malloc(cur_len + 1);
+                if (!blocks[nb].text) break;
+                memcpy(blocks[nb].text, cur, cur_len);
+                blocks[nb].text[cur_len] = '\0';
+                blocks[nb].len = cur_len;
+                nb++;
+                cur_len = 0;
+            }
+        }
+        free(cur);
+    }
+    free(corpus);
+    corpus = NULL;
+
+    if (nb < PB_HOLD_EVERY) {
+        size_t k;
+        for (k = 0; k < nb; k++) free(blocks[k].text);
+        free(blocks);
+        printf("{\"ok\":false,\"error\":\"%s is too small: %zu bytes of blocks, "
+               "need at least %u\"}\n", file, nb, PB_HOLD_EVERY);
+        return 1;
+    }
+    for (i = 0; i < nb; i++) {
+        if (i % PB_HOLD_EVERY == PB_HOLD_EVERY - 1) {
+            hold_len += blocks[i].len;
+            hold_n++;
+        } else {
+            train_len += blocks[i].len;
+            train_n++;
         }
     }
+    hold = (char *)malloc(hold_len + 1);
+    train = (pb_block **)malloc(train_n * sizeof(*train));
+    curve = (pb_point *)calloc((size_t)epochs, sizeof(*curve));
+    if (!hold || !train || !curve) {
+        free(hold);
+        free(train);
+        free(curve);
+        for (i = 0; i < nb; i++) free(blocks[i].text);
+        free(blocks);
+        printf("{\"ok\":false,\"error\":\"out of memory\"}\n");
+        return 1;
+    }
+    hold_len = 0;
+    train_n = 0;
+    for (i = 0; i < nb; i++) {
+        if (i % PB_HOLD_EVERY == PB_HOLD_EVERY - 1) {
+            memcpy(hold + hold_len, blocks[i].text, blocks[i].len);
+            hold_len += blocks[i].len;
+        } else {
+            train[train_n++] = &blocks[i];
+        }
+    }
+    hold[hold_len] = '\0';
 
     snprintf(path, sizeof(path), "%s/predictbench.%ld.mmap", "/tmp", (long)getpid());
     unlink(path);
     fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
     if (fd < 0) {
-        free(corpus);
-        free(hold);
         printf("{\"ok\":false,\"error\":\"cannot create region\"}\n");
+        free(hold);
+        free(train);
+        free(curve);
+        for (i = 0; i < nb; i++) free(blocks[i].text);
+        free(blocks);
         return 1;
     }
     {
         uint64_t bytes = sm_predict_bytes(budget);
         if (ftruncate(fd, (off_t)bytes) != 0) {
             close(fd);
-            free(corpus);
             free(hold);
+            free(train);
+            free(curve);
+            for (i = 0; i < nb; i++) free(blocks[i].text);
+            free(blocks);
             printf("{\"ok\":false,\"error\":\"cannot size region\"}\n");
             return 1;
         }
         base = mmap(NULL, (size_t)bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (base == MAP_FAILED) {
             close(fd);
-            free(corpus);
             free(hold);
+            free(train);
+            free(curve);
+            for (i = 0; i < nb; i++) free(blocks[i].text);
+            free(blocks);
             printf("{\"ok\":false,\"error\":\"cannot map region\"}\n");
             return 1;
         }
@@ -2240,26 +2342,52 @@ static int predictbench(const char *file, int epochs, uint64_t budget) {
     }
     if (!px) {
         close(fd);
-        free(corpus);
+        unlink(path);
         free(hold);
+        free(train);
+        free(curve);
+        for (i = 0; i < nb; i++) free(blocks[i].text);
+        free(blocks);
         printf("{\"ok\":false,\"error\":\"attach\"}\n");
         return 1;
     }
+
+    /* Coin the alphabet before the first gradient step and freeze it. A codec
+     * that keeps changing under the weights spends steps on symbols that are
+     * about to be replaced; a frozen one lets every step sharpen real words.
+     * SM_PX_MERGES=0 keeps the old online path (bytes, then merges as it
+     * reads) so the two can be compared on the same corpus. */
+    mv = getenv("SM_PX_MERGES");
+    if (mv && *mv) want_merges = atoi(mv);
+    codec = (char *)malloc(PB_CODEC_BYTES + 1);
+    if (codec) {
+        for (i = 0; i < train_n && codec_len + 256 < PB_CODEC_BYTES; i++) {
+            size_t take = train[i]->len;
+            if (codec_len + take > PB_CODEC_BYTES) take = PB_CODEC_BYTES - codec_len;
+            memcpy(codec + codec_len, train[i]->text, take);
+            codec_len += take;
+        }
+        codec[codec_len] = '\0';
+        if (want_merges > 0 && codec_len) {
+            int w = want_merges > PX_LEXICON_MAX ? PX_LEXICON_MAX : want_merges;
+            sm_predict_codec_learn(px, codec, w);
+        }
+    }
+    if (want_merges > 0) sm_predict_freeze_lexicon(px);
+    free(codec);
+    codec = NULL;
+
     before = sm_predict_eval(px, hold);
     clock_gettime(CLOCK_MONOTONIC, &t0);
     for (r = 0; r < epochs; r++) {
-        size_t pos = 0;
-        while (pos < len) {
-            char *nl = strchr(corpus + pos, '\n');
-            size_t end = nl ? (size_t)(nl - corpus) : len;
-            size_t llen = end - pos;
-            if (llen < sizeof(sample) - 1) {
-                memcpy(sample, corpus + pos, llen);
-                sample[llen] = '\0';
-                sm_predict_learn(px, sample);
-            }
-            pos = end + 1;
+        uint64_t seed = 0x9e3779b97f4a7c15ull ^ ((uint64_t)(r + 1) * 0xbf58476d1ce4e5b9ull);
+        for (i = train_n; i > 1; i--) {
+            size_t j = (size_t)(pb_rand(&seed) % i);
+            pb_block *t = train[i - 1];
+            train[i - 1] = train[j];
+            train[j] = t;
         }
+        for (i = 0; i < train_n; i++) sm_predict_learn(px, train[i]->text);
         /* Grow between epochs. A fixed 172K model has to flatline; a mind
          * that can widen its own net is the point of the growth path, so the
          * bench exercises it instead of measuring a frozen ceiling. */
@@ -2268,55 +2396,95 @@ static int predictbench(const char *file, int epochs, uint64_t budget) {
             if (d < 96) sm_predict_grow(px, 96, 3);
             else if (d < 128) sm_predict_grow(px, 128, 3);
         }
+        clock_gettime(CLOCK_MONOTONIC, &tc);
+        curve[r].epoch = r + 1;
+        curve[r].loss = sm_predict_eval(px, hold);
+        curve[r].top1 = sm_predict_eval_acc(px, hold);
+        curve[r].params = sm_predict_params(px);
+        curve[r].dim = sm_predict_dim(px);
+        curve[r].layers = sm_predict_layers(px);
+        curve[r].secs = (double)(tc.tv_sec - t0.tv_sec) + (double)(tc.tv_nsec - t0.tv_nsec) / 1e9;
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
     secs = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
-    after = sm_predict_eval(px, hold);
-    acc = sm_predict_eval_acc(px, hold);
+    after = curve[epochs - 1].loss;
+    acc = curve[epochs - 1].top1;
     for (i = 0; i < 3; i++) {
         /* The prompts are the ones a companion actually types, and the
          * temperature is the one the reply path uses, so the bench shows what
          * the seed would really say. */
-        static const char *const prompts[] = {"what is a cache",
-                                              "how are you",
+        static const char *const prompts[] = {"what is a cache", "how are you",
                                               "def double(x):"};
         size_t n;
         out[0] = '\0';
         n = sm_predict_say(px, prompts[i], "", out, sizeof(out), 1, 0.40f);
         samples[i] = n ? strdup(out) : NULL;
     }
+    /* Fluency probe: continue the opening of a real held-out passage. This is
+     * the honest read on whether the model has learned English or only the
+     * three prompts above. */
+    {
+        const char *nl = strchr(hold, '\n');
+        size_t plen = nl ? (size_t)(nl - hold) : strlen(hold);
+        if (plen > 48) plen = 48;
+        while (plen > 8 && hold[plen - 1] != ' ') plen--;
+        memcpy(probe_prompt, hold, plen);
+        probe_prompt[plen] = '\0';
+        probe_out[0] = '\0';
+        sm_predict_say(px, probe_prompt, "", probe_out, sizeof(probe_out), 1, 0.40f);
+    }
     sm_predict_stats(px, stats, sizeof(stats));
     {
-        static char jbuf[16384];
+        static char jbuf[32768];
         sm_buf jb;
         sm_buf_init(&jb, jbuf, sizeof(jbuf));
         sm_buf_printf(&jb,
-                      "{\"ok\":true,\"file\":\"%s\",\"epochs\":%d,\"train_bytes\":%llu,"
-                      "\"holdout_bytes\":%llu,\"secs\":%.3f,\"loss_before\":%.4f,"
-                      "\"loss_after\":%.4f,\"top1\":%.3f,\"rss_kb\":%ld,"
-                      "\"params\":%llu,\"params_cap\":%llu,\"dim\":%u,\"layers\":%u,"
-                      "\"vocab\":%u,\"merges\":%u,\"growth\":%u,\"steps\":%llu,"
-                      "\"model\":%s,\"samples\":[",
-                      file, epochs, (unsigned long long)train_len,
-                      (unsigned long long)hold_len, secs, before, after, acc,
-                      rss_kb("VmRSS:"), (unsigned long long)sm_predict_params(px),
+                      "{\"ok\":true,\"epochs\":%d,\"train_bytes\":%llu,"
+                      "\"holdout_bytes\":%llu,\"train_blocks\":%llu,\"hold_blocks\":%llu,"
+                      "\"secs\":%.3f,\"loss_before\":%.4f,\"loss_after\":%.4f,\"top1\":%.3f,"
+                      "\"rss_kb\":%ld,\"params\":%llu,\"params_cap\":%llu,\"dim\":%u,"
+                      "\"layers\":%u,\"vocab\":%u,\"merges\":%u,\"growth\":%u,\"steps\":%llu,"
+                      "\"file\":",
+                      epochs, (unsigned long long)train_len, (unsigned long long)hold_len,
+                      (unsigned long long)train_n, (unsigned long long)hold_n, secs, before,
+                      after, acc, rss_kb("VmRSS:"), (unsigned long long)sm_predict_params(px),
                       (unsigned long long)sm_predict_params_cap(px), sm_predict_dim(px),
                       sm_predict_layers(px), sm_predict_vocab(px), sm_predict_merges(px),
-                      sm_predict_growths(px), (unsigned long long)sm_predict_steps(px), stats);
+                      sm_predict_growths(px), (unsigned long long)sm_predict_steps(px));
+        json_escape(&jb, file);
+        sm_buf_puts(&jb, ",\"curve\":[");
+        for (i = 0; i < (size_t)epochs; i++) {
+            if (i) sm_buf_puts(&jb, ",");
+            sm_buf_printf(&jb, "{\"epoch\":%d,\"loss\":%.4f,\"top1\":%.3f,\"params\":%llu,"
+                               "\"dim\":%u,\"layers\":%u,\"secs\":%.3f}",
+                          curve[i].epoch, curve[i].loss, curve[i].top1,
+                          (unsigned long long)curve[i].params, curve[i].dim, curve[i].layers,
+                          curve[i].secs);
+        }
+        sm_buf_puts(&jb, "],\"model\":");
+        sm_buf_puts(&jb, stats);
+        sm_buf_puts(&jb, ",\"samples\":[");
         for (i = 0; i < 3; i++) {
             if (i) sm_buf_puts(&jb, ",");
             json_escape(&jb, samples[i] ? samples[i] : "");
             free(samples[i]);
         }
-        sm_buf_puts(&jb, "]}");
+        sm_buf_puts(&jb, "],\"probe_prompt\":");
+        json_escape(&jb, probe_prompt);
+        sm_buf_puts(&jb, ",\"probe\":");
+        json_escape(&jb, probe_out);
+        sm_buf_puts(&jb, "}");
         printf("%s\n", jb.buf);
     }
     sm_predict_detach(px);
     munmap(base, (size_t)sm_predict_bytes(budget));
     close(fd);
     unlink(path);
-    free(corpus);
+    for (i = 0; i < nb; i++) free(blocks[i].text);
+    free(blocks);
+    free(train);
     free(hold);
+    free(curve);
     return 0;
 }
 
