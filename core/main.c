@@ -2187,7 +2187,7 @@ static int predictbench(const char *file, int epochs, uint64_t budget) {
     pb_block **train = NULL;
     pb_point *curve = NULL;
     FILE *f;
-    int fd, r, want_merges = PX_LEXICON_MAX;
+    int fd, r, want_merges = 0;
     void *base;
     sm_predict *px;
     double before = 0.0, after = 0.0, acc = 0.0, secs;
@@ -2352,11 +2352,12 @@ static int predictbench(const char *file, int epochs, uint64_t budget) {
         return 1;
     }
 
-    /* Coin the alphabet before the first gradient step and freeze it. A codec
-     * that keeps changing under the weights spends steps on symbols that are
-     * about to be replaced; a frozen one lets every step sharpen real words.
-     * SM_PX_MERGES=0 keeps the old online path (bytes, then merges as it
-     * reads) so the two can be compared on the same corpus. */
+    /* Online codec by default: the lexicon grows during training, exactly as
+     * it does in a live seed. Measured on the real corpus at lr 1.25e-3,
+     * online beat a pre-coined frozen codec on both slices tried:
+     *   100 KB / 8 ep: 2.180 vs 2.297 nats   200 KB / 8 ep: 2.160 vs 2.265
+     * SM_PX_MERGES=N (N > 0) pre-coins N merges up front and freezes them, so
+     * the frozen path stays available for A/B runs. */
     mv = getenv("SM_PX_MERGES");
     if (mv && *mv) want_merges = atoi(mv);
     codec = (char *)malloc(PB_CODEC_BYTES + 1);

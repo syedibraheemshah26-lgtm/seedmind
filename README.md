@@ -656,7 +656,7 @@ on GitHub runners at 1.25e-3:
 | 100 KB / 8 | online (`SM_PX_MERGES=0`) | 2.536 -> **2.180** | .45 | 754,560 |
 | 100 KB / 24 | frozen 512 merges | min ~2.292 at ep9-10, then 2.578 by ep24 | .44 | 762,752 |
 | 200 KB / 8 | frozen 512 merges | 2.801 -> 2.265 | .44 | 762,752 |
-| 600 KB / 3 | online sample, old codec path | 2.434 -> 2.189 | .45 | 762,752 |
+| 600 KB / 6 | online, grown during training | 2.366 -> **2.011** | .47 | 762,752 |
 
 So the curve falls monotonically at first, 100 KB overfits after about nine
 epochs, and more data lowers the floor. The learning rate is the recipe: at
@@ -664,7 +664,9 @@ epochs, and more data lowers the floor. The learning rate is the recipe: at
 held-out while the current default 1.25e-3 ends at 2.98; 1.25e-3 also won the
 100 KB (2.80 against 2.90 at 1.0e-3) and 200 KB (3.01 against 3.03) slices.
 `SM_PX_LR` overrides the default per run, `SM_PX_WARMUP=N` ramps it in over
-the first N updates, and `SM_PX_MERGES=0` keeps the online codec. The bench
+the first N updates, and the bench uses the online codec by default (as live
+seeds do); `SM_PX_MERGES=N` pre-coins N merges and freezes them for A/B
+runs. The bench
 saves a **birth prior** when `SM_PX_PRIOR_OUT` is set; a seed born with
 `SEEDMIND_PREDICT_PRIOR=/path/to/prior` (or any new seed when the file
 `runtime/priors/birth.prior` exists) starts from those weights and codec

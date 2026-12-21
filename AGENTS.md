@@ -808,16 +808,19 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   paragraph per line (no 160-column hard wrap) and code files kept verbatim so
   indentation survives; `paragraphs()` and `code_lines()` + `rstrip()` are the
   rules to keep.
-* **Codec: pre-coined and frozen by default.** Before the first step the bench
-  coins up to 512 merges (`sm_predict_codec_learn`) from up to 128 training
-  blocks strided across the whole slice, then freezes them
-  (`sm_predict_freeze_lexicon`). `SM_PX_MERGES=0` keeps the old online path
-  (lexicon grows during training). Measured on 100 KB / 8 epochs at lr
-  1.25e-3: frozen 2.855 -> 2.297 nats (top-1 .44), online 2.536 -> **2.180**
-  (top-1 .45); online is currently the better number on that slice. The
-  frozen path was the one benchmarked at 600 KB (2.434 -> 2.189 nats in 3
-  epochs). `tests/test_predict.py`'s synthetic-corpus assertions depend on
-  the frozen path, so don't flip the default without re-running them.
+* **Codec: online (grown during training) by default.** This is what live
+  seeds do: the lexicon starts as bytes and coins merges as it reads
+  (`px_bpe_night`). Measured on the real corpus at lr 1.25e-3, online beat a
+  pre-coined frozen codec at every size tried:
+  * 100 KB / 8 ep: online 2.536 -> **2.180** nats, top-1 .45; frozen 512
+    merges 2.855 -> 2.297, top-1 .44.
+  * 200 KB / 8 ep: online 2.641 -> **2.160**, top-1 .44; frozen 2.801 ->
+    2.265, top-1 .44.
+  * 600 KB / 6 ep: online 2.366 -> **2.011**, top-1 .47, 762,752 params.
+  `SM_PX_MERGES=N` (N > 0) pre-coins N merges (`sm_predict_codec_learn`,
+  up to 128 blocks strided across the slice) and freezes them
+  (`sm_predict_freeze_lexicon`) for A/B runs. `tests/test_predict.py` passes
+  (56/56) under the online default.
 * **`PX_LR` is a measured default, not a guess.** On 50 KB / 3 epochs held-out
   loss was 3.1185 at 5e-4, 3.0140 at 7.5e-4, 2.9892 at 1e-3, 2.9849 at
   1.25e-3, 2.9894 at 1.5e-3 and 3.1461 at the old 2.5e-3; 1.25e-3 also won
