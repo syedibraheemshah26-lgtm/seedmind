@@ -1689,7 +1689,18 @@ static int px_replay_get(sm_predict *px, uint32_t n, char *out, size_t cap, int 
  * already found. */
 static float px_lr_now(const sm_predict *px) {
     double d = 1.0 + (double)px->h->updates / 600.0;
-    return (float)(px->h->lr / sqrt(d));
+    double scale = 1.0 / sqrt(d);
+    /* Optional warmup: the first few dozen steps of a freshly born model take
+     * the largest gradients it will ever see. SM_PX_WARMUP=N ramps the rate in
+     * linearly over the first N steps and then follows the usual decay, so
+     * the first batch of passages does not set the weights from noise. */
+    const char *w = getenv("SM_PX_WARMUP");
+    if (w && *w) {
+        double warm = (double)atol(w);
+        if (warm > 0.0 && (double)px->h->updates < warm)
+            scale *= ((double)px->h->updates + 1.0) / warm;
+    }
+    return (float)(px->h->lr * scale);
 }
 
 static void px_learn_text(sm_predict *px, const char *text, int weight) {
