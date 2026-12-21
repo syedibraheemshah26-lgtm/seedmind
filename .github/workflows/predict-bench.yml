@@ -30,6 +30,10 @@ on:
         description: Optional repo/tracked corpus file to use instead of building (empty = build)
         required: false
         default: ""
+      extra_env:
+        description: Optional extra KEY=VALUE lines for the bench step (e.g. SM_PX_MERGES=0)
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -82,10 +86,16 @@ jobs:
         env:
           LR: ${{ matrix.lr }}
           EPOCHS: ${{ inputs.epochs }}
+          EXTRA_ENV: ${{ inputs.extra_env }}
         run: |
           set -eu
           out="runtime/bench/lr_${LR}.json"
-          OMP_NUM_THREADS=1 SM_PX_LR="$LR" \
+          extra=""
+          while IFS= read -r line; do
+            case "$line" in *=*) extra="$extra $line";; esac
+          done <<< "$EXTRA_ENV"
+          # shellcheck disable=SC2086
+          env OMP_NUM_THREADS=1 SM_PX_LR="$LR" $extra \
             ./bin/seedmind-core --predictbench runtime/bench/slice.txt \
               --predict-epochs "$EPOCHS" > "$out" 2> runtime/bench/stderr.txt || {
               echo "bench exited non-zero; stderr:" >&2

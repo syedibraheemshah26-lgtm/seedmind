@@ -2361,7 +2361,11 @@ static int predictbench(const char *file, int epochs, uint64_t budget) {
     if (mv && *mv) want_merges = atoi(mv);
     codec = (char *)malloc(PB_CODEC_BYTES + 1);
     if (codec) {
-        for (i = 0; i < train_n && codec_len + 256 < PB_CODEC_BYTES; i++) {
+        /* Spread the sample over the whole training set, not just its opening
+         * pages: an alphabet coined from the first book alone spells that book
+         * well and everything else badly. */
+        size_t stride = train_n > 128 ? train_n / 128 : 1;
+        for (i = 0; i < train_n && codec_len + 256 < PB_CODEC_BYTES; i += stride) {
             size_t take = train[i]->len;
             if (codec_len + take > PB_CODEC_BYTES) take = PB_CODEC_BYTES - codec_len;
             memcpy(codec + codec_len, train[i]->text, take);
