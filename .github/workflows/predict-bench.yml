@@ -1,0 +1,106 @@
+name: predict-bench
+
+# The SeedNet learning-rate / corpus sweep, off the slow dev VM and on a
+# runner. Run by hand:
+#   gh workflow run predict-bench -f lrs=0.0005,0.001,0.0025 -f slice_bytes=51200 -f epochs=3
+# or POST /repos/<owner>/<repo>/actions/workflows/predict-bench.yml/dispatches
+# with {"ref":"main","inputs":{...}}. Each LR is one matrix job; the JSON each
+# bench prints is uploaded as an artifact and echoed to the step summary.
+on:
+  workflow_dispatch:
+    inputs:
+      lrs:
+        description: Comma-separated learning rates (SM_PX_LR per bench)
+        required: true
+        default: "0.0005,0.001,0.00125,0.0015,0.0025"
+      slice_bytes:
+        description: Bytes of the corpus to train on (head -c)
+        required: true
+        default: "51200"
+      epochs:
+        description: --predict-epochs
+        required: true
+        default: "3"
+      corpus_lines:
+        description: Lines kept from the built corpus before slicing (0 = all)
+        required: true
+        default: "0"
+      slice_file:
+        description: Optional repo/tracked corpus file to use instead of building (empty = build)
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        lr: ${{ fromJSON(format('["{0}"]', join(split(inputs.lrs, ','), '","'))) }}
+    name: lr ${{ matrix.lr }} / ${{ inputs.slice_bytes }}B / ${{ inputs.epochs }}ep
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build
+        run: |
+          make -j"$(nproc)" 2>&1 | tee build.log
+          if grep -n warning: build.log; then
+            echo "build is not warning-free" >&2
+            exit 1
+          fi
+
+      - name: Prepare corpus slice
+        env:
+          SLICE_BYTES: ${{ inputs.slice_bytes }}
+          CORPUS_LINES: ${{ inputs.corpus_lines }}
+          SLICE_FILE: ${{ inputs.slice_file }}
+        run: |
+          set -eu
+          mkdir -p runtime/bench
+          src="$SLICE_FILE"
+          if [ -z "$src" ]; then
+            python3 scripts/build_corpus.py --out runtime/corpus/large.txt
+            src=runtime/corpus/large.txt
+          fi
+          if [ "$CORPUS_LINES" != "0" ]; then
+            head -n "$CORPUS_LINES" "$src" > runtime/bench/src.txt
+          else
+            cp "$src" runtime/bench/src.txt
+          fi
+          head -c "$SLICE_BYTES" runtime/bench/src.txt > runtime/bench/slice.txt
+          wc -c -l runtime/bench/slice.txt
+
+      - name: Bench
+        env:
+          LR: ${{ matrix.lr }}
+          EPOCHS: ${{ inputs.epochs }}
+        run: |
+          set -eu
+          out="runtime/bench/lr_${LR}.json"
+          OMP_NUM_THREADS=1 SM_PX_LR="$LR" \
+            ./bin/seedmind-core --predictbench runtime/bench/slice.txt \
+              --predict-epochs "$EPOCHS" > "$out" 2> runtime/bench/stderr.txt || {
+              echo "bench exited non-zero; stderr:" >&2
+              cat runtime/bench/stderr.txt >&2
+              exit 1
+            }
+          cat "$out"
+          echo "### lr ${LR}, ${EPOCHS} epochs" >> "$GITHUB_STEP_SUMMARY"
+          echo '```json' >> "$GITHUB_STEP_SUMMARY"
+          cat "$out" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: predict-bench-lr-${{ matrix.lr }}-${{ inputs.slice_bytes }}b-${{ inputs.epochs }}ep
+          path: |
+            runtime/bench/lr_*.json
+            runtime/bench/stderr.txt
+            build.log
+          if-no-files-found: warn

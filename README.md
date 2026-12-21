@@ -641,7 +641,12 @@ says so, and `./bin/seedmind-core --predictmigrate` exercises that path.
 
 `./bin/seedmind-core --predictbench corpus.txt --predict-epochs 6` prints the
 held-out loss before and after, top-1 accuracy, the parameter count, the
-lexicon size and three samples. The model's state (`tokens`, `vocab`, `merges`,
+lexicon size and three samples. `make corpus` builds the prose it is meant
+to be run on (`scripts/build_corpus.py`: the shipped corpora plus public
+Gutenberg text, 2 MB, 33k lines). The learning rate is the recipe: at 50 KB
+over 3 epochs `SM_PX_LR=2.5e-3` (the old default) ends at 3.15 nats held-out
+while the current default 1.0e-3 ends at 2.99, and the run is ~7 minutes on
+one core. The model's state (`tokens`, `vocab`, `merges`,
 `loss`, `ready`, `dim`, `layers`, `params`, `params_cap`, `steps`, `growth`,
 `migrated`) is part of `/api/seeds/<id>/state` under `cortex.predict`, and the
 dashboard's `params` is the trained weight count, never a wall-clock tick.

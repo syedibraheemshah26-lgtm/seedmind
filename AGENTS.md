@@ -799,7 +799,14 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   `sm_last_reply_source()` → `"source":"predict"|"spine"|"compose"|"code"`.
 * Measure with `--predictbench FILE [--predict-epochs N]`: it holds out every
   tenth line, reports untrained and trained held-out loss, top-1 accuracy and
-  three samples.
+  three samples. `make corpus` (`scripts/build_corpus.py`) writes the 2 MB
+  prose corpus it is meant to run on; the bench grows the net between epochs
+  (d64x2 -> d96x3 -> d128x3).
+* **`PX_LR` is a measured default, not a guess.** On 50 KB / 3 epochs held-out
+  loss was 3.1185 at 5e-4, 3.0140 at 7.5e-4, 2.9892 at 1e-3, 2.9894 at 1.5e-3
+  and 3.1461 at the old 2.5e-3, so the default is 1.0e-3. `SM_PX_LR` overrides
+  it at birth (`px_birth`) for sweeps; keep the sweep recipe reproducible on a
+  clean `make`.
 * **BPE grows from real reading.** `px_learn_text` folds text to lowercase,
   merges only inside a word (`px_chunk_len`; `PX_BOUNDARY` marks the edge), and
   calls `px_bpe_night` every 24 passages. The night encodes the replay ring
