@@ -272,6 +272,15 @@ class Core:
             argv += ["--cortex", str(cortex_path)]
         if cortex_max:
             argv += ["--cortex-max", str(int(cortex_max))]
+        # A newborn seed is born from the shared birth prior when one has been
+        # placed at runtime/priors/birth.prior (or named by
+        # SEEDMIND_PREDICT_PRIOR). The engine only reads it when its region
+        # holds no model yet, so seeds that already lived are never reset.
+        env = dict(os.environ)
+        if not env.get("SEEDMIND_PREDICT_PRIOR", "").strip():
+            prior = RUNTIME / "priors" / "birth.prior"
+            if prior.is_file():
+                env["SEEDMIND_PREDICT_PRIOR"] = str(prior)
         # stderr goes to a temp file, never a pipe: an undrained pipe fills and
         # wedges the engine mid-command.
         self._err = tempfile.TemporaryFile()
@@ -284,6 +293,7 @@ class Core:
             encoding="utf-8",
             errors="replace",   # a byte-capped buffer must never kill the pipe
             bufsize=1,
+            env=env,
         )
         self.lock = threading.RLock()
 

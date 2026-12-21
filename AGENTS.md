@@ -797,25 +797,66 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
 * `sm_reply` tries, in order: code (when the request is for code), the
   decoder, the composer, then the folded spine as a last resort, and records
   `sm_last_reply_source()` → `"source":"predict"|"spine"|"compose"|"code"`.
-* Measure with `--predictbench FILE [--predict-epochs N]`: it holds out every
-  tenth line, reports untrained and trained held-out loss, top-1 accuracy and
-  three samples. `make corpus` (`scripts/build_corpus.py`) writes the 2 MB
-  prose corpus it is meant to run on; the bench grows the net between epochs
-  (d64x2 -> d96x3 -> d128x3).
+* Measure with `--predictbench FILE [--predict-epochs N]`: it cuts the file
+  into ~2 KB blocks, holds out every tenth **block** (whole prose, never
+  single lines), trains on shuffled blocks, reports untrained and trained
+  whole-text held-out loss, top-1 accuracy, three samples, a continuation
+  `probe` from a real held-out passage, and a per-epoch `curve` (loss, top-1,
+  params, dim, layers, secs). It grows the net between epochs (d64x2 ->
+  d96x3 -> d128x3) and evaluates the whole holdout, not a 2048-byte prefix.
+  `make corpus` (`scripts/build_corpus.py`) writes the 2 MB corpus: one
+  paragraph per line (no 160-column hard wrap) and code files kept verbatim so
+  indentation survives; `paragraphs()` and `code_lines()` + `rstrip()` are the
+  rules to keep.
+* **Codec: pre-coined and frozen by default.** Before the first step the bench
+  coins up to 512 merges (`sm_predict_codec_learn`) from up to 128 training
+  blocks strided across the whole slice, then freezes them
+  (`sm_predict_freeze_lexicon`). `SM_PX_MERGES=0` keeps the old online path
+  (lexicon grows during training). Measured on 100 KB / 8 epochs at lr
+  1.25e-3: frozen 2.855 -> 2.297 nats (top-1 .44), online 2.536 -> **2.180**
+  (top-1 .45); online is currently the better number on that slice. The
+  frozen path was the one benchmarked at 600 KB (2.434 -> 2.189 nats in 3
+  epochs). `tests/test_predict.py`'s synthetic-corpus assertions depend on
+  the frozen path, so don't flip the default without re-running them.
 * **`PX_LR` is a measured default, not a guess.** On 50 KB / 3 epochs held-out
   loss was 3.1185 at 5e-4, 3.0140 at 7.5e-4, 2.9892 at 1e-3, 2.9849 at
   1.25e-3, 2.9894 at 1.5e-3 and 3.1461 at the old 2.5e-3; 1.25e-3 also won
   100 KB (2.7950 vs 2.8984/2.9286/2.9569) and 200 KB (3.0124 vs 3.0250/3.0328/
   3.1662), so the default is 1.25e-3. The bench is deterministic for a given
   slice, so reruns reproduce a row exactly. `SM_PX_LR` overrides it at birth
-  (`px_birth`); `.github/workflows/predict-bench.yml` takes a JSON array of
-  rates (`lrs`) and sweeps them on a runner (~1-3 min vs ~14 on the dev VM).
+  (`px_birth`); `SM_PX_WARMUP=N` ramps the rate in linearly over the first N
+  updates and then follows the usual decay (off when unset).
+  `.github/workflows/predict-bench.yml` takes a JSON array of rates (`lrs`),
+  `slice_bytes`, `epochs`, and optional `extra_env` (KEY=VALUE lines, e.g.
+  `SM_PX_MERGES=0` or `SM_PX_PRIOR_OUT=runtime/bench/prior.bin`); each bench
+  JSON is uploaded as an artifact. Runs go on GitHub runners, not the VM.
+* **100 KB overfits after ~9 epochs.** 24-epoch run at lr 1.25e-3: ep1 2.855,
+  ep8 2.297, minimum ep9-10 ~2.292, then rising to 2.578 by ep24 with top-1
+  stuck at .44-.45. Early stopping around 8-10 epochs on a 100 KB slice is the
+  measured choice; more data, not more repeats, is what lowers the floor.
 * **BPE grows from real reading.** `px_learn_text` folds text to lowercase,
   merges only inside a word (`px_chunk_len`; `PX_BOUNDARY` marks the edge), and
   calls `px_bpe_night` every 24 passages. The night encodes the replay ring
   with the merges it already owns before counting pairs, so it coins new
   symbols instead of re-finding old ones. `PX_LEXICON_MAX` is 512; the cap is
   a few hundred symbols, not eight thousand.
+* **The birth prior ("the birth image").** `sm_predict_prior_save(px, path)`
+  writes the model's shape, BPE merges, float32 weights and experience
+  counters to a standalone file (magic `SPR1`); the bench does this when
+  `SM_PX_PRIOR_OUT` is set, and the workflow uploads `runtime/bench/*.bin`.
+  `sm_predict_attach` loads the file named by `SEEDMIND_PREDICT_PRIOR` only
+  when the region holds no model yet (fresh or migrated), falling back to
+  random birth on a missing/damaged/incompatible file, and never consults the
+  prior again once a model exists. The server passes
+  `SEEDMIND_PREDICT_PRIOR` to every core process, defaulting to
+  `runtime/priors/birth.prior` when present, so placing a prior there makes
+  every newly created seed born from it. `px_w_alloc` must reallocate when
+  `px->w/m/v` are NULL, not only when `w_cap` changes: `px_layout` clears
+  those pointers on every re-layout (that was the prior-load NULL crash).
+  Verified locally: a newborn with a 24 KB prior starts at the prior's
+  trained loss (3.3098) instead of random (6.6566) and falls further with
+  training; `tests/test_predict.py` section 8 covers save, prior birth,
+  continued learning, and both fallbacks.
 * **The first conversation teaches the priors.** `sm_predict_prior` feeds
   `PX_PRIORS` (dialogue and small functions) once, on the first real chat
   turn (`sm_in_conversation`, set only for `domain == "dialogue"`), never while

@@ -641,13 +641,34 @@ says so, and `./bin/seedmind-core --predictmigrate` exercises that path.
 
 `./bin/seedmind-core --predictbench corpus.txt --predict-epochs 6` prints the
 held-out loss before and after, top-1 accuracy, the parameter count, the
-lexicon size and three samples. `make corpus` builds the prose it is meant
-to be run on (`scripts/build_corpus.py`: the shipped corpora plus public
-Gutenberg text, 2 MB, 33k lines). The learning rate is the recipe: at 50 KB
-over 3 epochs `SM_PX_LR=2.5e-3` (the old default) ends at 3.15 nats held-out
-while the current default 1.25e-3 ends at 2.98. On the same recipe 1.25e-3
-also won the 100 KB (2.80 against 2.90 at 1.0e-3) and 200 KB (3.01 against
-3.03) slices; `SM_PX_LR` overrides the default per run and
+lexicon size, three samples, a continuation `probe` from a real held-out
+passage, and a per-epoch `curve`. It holds out whole ~2 KB prose blocks
+(every tenth block) and scores the entire holdout, not a prefix. `make corpus`
+builds the prose it is meant to be run on (`scripts/build_corpus.py`: the
+shipped corpora plus public Gutenberg text, 2 MB, 33k lines, one paragraph per
+line and code indentation preserved). `tests/test_predict.py` gives the small
+synthetic corpus result; here are the measured runs on the real corpus, all
+on GitHub runners at 1.25e-3:
+
+| Slice / epochs | Codec | Held-out nats | Top-1 | Params |
+|---|---|---|---|---|
+| 100 KB / 8 | frozen 512 merges | 2.855 -> 2.297 | .44 | 762,752 |
+| 100 KB / 8 | online (`SM_PX_MERGES=0`) | 2.536 -> **2.180** | .45 | 754,560 |
+| 100 KB / 24 | frozen 512 merges | min ~2.292 at ep9-10, then 2.578 by ep24 | .44 | 762,752 |
+| 200 KB / 8 | frozen 512 merges | 2.801 -> 2.265 | .44 | 762,752 |
+| 600 KB / 3 | online sample, old codec path | 2.434 -> 2.189 | .45 | 762,752 |
+
+So the curve falls monotonically at first, 100 KB overfits after about nine
+epochs, and more data lowers the floor. The learning rate is the recipe: at
+50 KB over 3 epochs `SM_PX_LR=2.5e-3` (the old default) ends at 3.15 nats
+held-out while the current default 1.25e-3 ends at 2.98; 1.25e-3 also won the
+100 KB (2.80 against 2.90 at 1.0e-3) and 200 KB (3.01 against 3.03) slices.
+`SM_PX_LR` overrides the default per run, `SM_PX_WARMUP=N` ramps it in over
+the first N updates, and `SM_PX_MERGES=0` keeps the online codec. The bench
+saves a **birth prior** when `SM_PX_PRIOR_OUT` is set; a seed born with
+`SEEDMIND_PREDICT_PRIOR=/path/to/prior` (or any new seed when the file
+`runtime/priors/birth.prior` exists) starts from those weights and codec
+instead of random noise, then keeps learning in its own region.
 `.github/workflows/predict-bench.yml` sweeps a list of rates on a runner
 (`gh workflow run predict-bench -f 'lrs=["0.001","0.00125"]'`). The model's state (`tokens`, `vocab`, `merges`,
 `loss`, `ready`, `dim`, `layers`, `params`, `params_cap`, `steps`, `growth`,
