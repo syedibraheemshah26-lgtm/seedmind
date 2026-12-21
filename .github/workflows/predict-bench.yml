@@ -115,6 +115,7 @@ jobs:
           name: predict-bench-lr-${{ matrix.lr }}-${{ inputs.slice_bytes }}b-${{ inputs.epochs }}ep
           path: |
             runtime/bench/lr_*.json
+            runtime/bench/*.bin
             runtime/bench/stderr.txt
             build.log
           if-no-files-found: warn

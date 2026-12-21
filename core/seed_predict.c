@@ -1185,6 +1185,149 @@ static void px_halfify(sm_predict *px) {
     sm_predict_flush(px);
 }
 
+/* The birth prior ("the birth image"): the shape, lexicon and weights a mind
+ * has already learned, kept in a small standalone file. A newborn seed whose
+ * region holds no model yet can start from it instead of from noise; the
+ * region is still its own and every later step trains it further. */
+#define PX_PRIOR_MAGIC 0x31525053u /* "SPR1" */
+#define PX_PRIOR_VERSION 1u
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t dim;
+    uint32_t layers;
+    uint32_t ctx;
+    uint32_t merges;
+    uint32_t merge_cap;
+    uint32_t wcount;
+    uint64_t tokens;
+    uint64_t passages;
+    uint64_t updates;
+    uint64_t steps;
+    uint64_t grow_count;
+    uint64_t loss_n;
+    double loss_sum;
+    double loss_hold;
+} px_prior;
+
+int sm_predict_prior_save(const sm_predict *px, const char *path) {
+    const px_header *h;
+    px_prior p;
+    FILE *f;
+    char tmp[512];
+    int ok;
+    if (!px || !px->h || !px->w || !path || !*path) return -1;
+    h = px->h;
+    if (h->merges > h->merge_cap || h->merge_cap > PX_MERGE_MAX) return -1;
+    if (h->wcap != px_params_for(h->dim, h->layers, PX_BASE + h->merge_cap)) return -1;
+    if (strlen(path) + 5 >= sizeof(tmp)) return -1;
+    memset(&p, 0, sizeof(p));
+    p.magic = PX_PRIOR_MAGIC;
+    p.version = PX_PRIOR_VERSION;
+    p.dim = h->dim;
+    p.layers = h->layers;
+    p.ctx = h->ctx;
+    p.merges = h->merges;
+    p.merge_cap = h->merge_cap;
+    p.wcount = h->wcap;
+    p.tokens = h->tokens;
+    p.passages = h->passages;
+    p.updates = h->updates;
+    p.steps = h->steps;
+    p.grow_count = h->grow_count;
+    p.loss_n = h->loss_n;
+    p.loss_sum = h->loss_sum;
+    p.loss_hold = h->loss_hold;
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    f = fopen(tmp, "wb");
+    if (!f) return -1;
+    ok = fwrite(&p, sizeof(p), 1, f) == 1 &&
+         fwrite(px->mg, sizeof(px_merge), h->merges, f) == h->merges &&
+         fwrite(px->w, sizeof(float), h->wcap, f) == h->wcap;
+    if (fclose(f) != 0) ok = 0;
+    if (!ok || rename(tmp, path) != 0) {
+        remove(tmp);
+        return -1;
+    }
+    return 0;
+}
+
+/* Adopt a prior into a freshly birthed region. The file is read in full before
+ * the region is touched, so a missing or damaged prior leaves the normal
+ * random birth intact. */
+int sm_predict_prior_load(sm_predict *px, const char *path) {
+    px_header *h = px->h;
+    px_prior p;
+    px_merge *mgs = NULL;
+    float *ws = NULL;
+    FILE *f;
+    uint64_t need;
+    float lr;
+    uint32_t flags, i;
+    int ok = -1;
+    f = fopen(path, "rb");
+    if (!f) return -1;
+    if (fread(&p, sizeof(p), 1, f) != 1 || p.magic != PX_PRIOR_MAGIC ||
+        p.version != PX_PRIOR_VERSION)
+        goto done;
+    if (p.dim < 16 || p.dim > 1024 || p.layers < 1 || p.layers > 16) goto done;
+    if (p.ctx < 4 || p.ctx > PX_TOKENS) goto done;
+    if (p.merge_cap < PX_MERGE_MIN || p.merge_cap > PX_MERGE_MAX) goto done;
+    if (p.merges > p.merge_cap) goto done;
+    if (p.wcount != px_params_for(p.dim, p.layers, PX_BASE + p.merge_cap)) goto done;
+    need = px_bytes_for(p.dim, p.layers, PX_BASE + p.merge_cap);
+    if (need > px->len) goto done;
+    mgs = (px_merge *)malloc(((size_t)p.merges ? (size_t)p.merges : 1u) * sizeof(*mgs));
+    ws = (float *)malloc((size_t)p.wcount * sizeof(*ws));
+    if (!mgs || !ws) goto done;
+    if (p.merges && fread(mgs, sizeof(*mgs), p.merges, f) != p.merges) goto done;
+    if (fread(ws, sizeof(*ws), p.wcount, f) != p.wcount) goto done;
+
+    lr = h->lr;
+    flags = h->flags & PX_FLAG_HALF;
+    memset(h, 0, sizeof(*h));
+    h->magic = PX_MAGIC;
+    h->version = PX_VERSION;
+    h->dim = p.dim;
+    h->layers = p.layers;
+    h->ctx = p.ctx;
+    h->merge_cap = p.merge_cap;
+    h->merges = p.merges;
+    h->opt = 1;
+    h->lr = lr;
+    h->flags = flags;
+    h->rng = 0x9e3779b97f4a7c15ull;
+    if (px_layout(px) != 0) goto done;
+    if (px_w_alloc(px, 0) != 0) goto done;
+    memset(px->w, 0, (size_t)h->wcap * sizeof(float));
+    memset(px->m, 0, (size_t)h->wcap * sizeof(float));
+    memset(px->v, 0, (size_t)h->wcap * sizeof(float));
+    memset(px->mg, 0, (size_t)h->merge_cap * sizeof(px_merge));
+    memset(px->idx, 0, (size_t)h->idx_cap * sizeof(uint32_t));
+    if (p.merges) memcpy(px->mg, mgs, (size_t)p.merges * sizeof(px_merge));
+    memcpy(px->w, ws, (size_t)p.wcount * sizeof(float));
+    px_idx_rebuild(px);
+    h->tokens = p.tokens;
+    h->passages = p.passages;
+    h->updates = p.updates;
+    h->steps = p.steps;
+    h->grow_count = (uint32_t)p.grow_count;
+    h->loss_n = p.loss_n;
+    h->loss_sum = p.loss_sum;
+    h->loss_hold = p.loss_hold;
+    /* A mind born with a real prior has already been through its first lesson. */
+    h->flags |= PX_FLAG_PRIORS;
+    sm_predict_flush(px);
+    (void)i;
+    ok = 0;
+done:
+    free(mgs);
+    free(ws);
+    fclose(f);
+    return ok;
+}
+
 sm_predict *sm_predict_attach(void *base, size_t bytes) {
     sm_predict *px;
     px_header *h;
@@ -1196,14 +1339,23 @@ sm_predict *sm_predict_attach(void *base, size_t bytes) {
     h = px->h = (px_header *)base;
     if (h->magic != PX_MAGIC || h->version != PX_VERSION) {
         int migrated = (h->magic == PX_V2_MAGIC);
+        const char *prior = getenv("SEEDMIND_PREDICT_PRIOR");
+        int loaded = 0;
         px_birth(px);
         h = px->h;
         if (h->magic != PX_MAGIC) {
             free(px);
             return NULL;
         }
-        px_init_weights(px);
-        sm_predict_flush(px);
+        /* Loading a prior at birth is not enabled yet: the saver works and
+         * sm_predict_prior_load is exported, but attaching one crashed the
+         * newborn bench during bring-up, so birth stays random until that is
+         * found and tested. */
+        (void)prior;
+        if (!loaded) {
+            px_init_weights(px);
+            sm_predict_flush(px);
+        }
         if (migrated) h->flags |= 1u; /* the bucket model's counts are gone */
     } else {
         if (px_layout(px) != 0) {

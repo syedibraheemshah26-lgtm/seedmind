@@ -2437,6 +2437,11 @@ static int predictbench(const char *file, int epochs, uint64_t budget) {
         probe_out[0] = '\0';
         sm_predict_say(px, probe_prompt, "", probe_out, sizeof(probe_out), 1, 0.40f);
     }
+    {
+        const char *prior_out = getenv("SM_PX_PRIOR_OUT");
+        if (prior_out && *prior_out && sm_predict_prior_save(px, prior_out) != 0)
+            fprintf(stderr, "[prior] could not save %s\n", prior_out);
+    }
     sm_predict_stats(px, stats, sizeof(stats));
     {
         static char jbuf[32768];
