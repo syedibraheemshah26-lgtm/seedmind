@@ -645,8 +645,11 @@ lexicon size and three samples. `make corpus` builds the prose it is meant
 to be run on (`scripts/build_corpus.py`: the shipped corpora plus public
 Gutenberg text, 2 MB, 33k lines). The learning rate is the recipe: at 50 KB
 over 3 epochs `SM_PX_LR=2.5e-3` (the old default) ends at 3.15 nats held-out
-while the current default 1.0e-3 ends at 2.99, and the run is ~7 minutes on
-one core. The model's state (`tokens`, `vocab`, `merges`,
+while the current default 1.25e-3 ends at 2.98. On the same recipe 1.25e-3
+also won the 100 KB (2.80 against 2.90 at 1.0e-3) and 200 KB (3.01 against
+3.03) slices; `SM_PX_LR` overrides the default per run and
+`.github/workflows/predict-bench.yml` sweeps a list of rates on a runner
+(`gh workflow run predict-bench -f 'lrs=["0.001","0.00125"]'`). The model's state (`tokens`, `vocab`, `merges`,
 `loss`, `ready`, `dim`, `layers`, `params`, `params_cap`, `steps`, `growth`,
 `migrated`) is part of `/api/seeds/<id>/state` under `cortex.predict`, and the
 dashboard's `params` is the trained weight count, never a wall-clock tick.

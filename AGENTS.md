@@ -803,10 +803,13 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   prose corpus it is meant to run on; the bench grows the net between epochs
   (d64x2 -> d96x3 -> d128x3).
 * **`PX_LR` is a measured default, not a guess.** On 50 KB / 3 epochs held-out
-  loss was 3.1185 at 5e-4, 3.0140 at 7.5e-4, 2.9892 at 1e-3, 2.9894 at 1.5e-3
-  and 3.1461 at the old 2.5e-3, so the default is 1.0e-3. `SM_PX_LR` overrides
-  it at birth (`px_birth`) for sweeps; keep the sweep recipe reproducible on a
-  clean `make`.
+  loss was 3.1185 at 5e-4, 3.0140 at 7.5e-4, 2.9892 at 1e-3, 2.9849 at
+  1.25e-3, 2.9894 at 1.5e-3 and 3.1461 at the old 2.5e-3; 1.25e-3 also won
+  100 KB (2.7950 vs 2.8984/2.9286/2.9569) and 200 KB (3.0124 vs 3.0250/3.0328/
+  3.1662), so the default is 1.25e-3. The bench is deterministic for a given
+  slice, so reruns reproduce a row exactly. `SM_PX_LR` overrides it at birth
+  (`px_birth`); `.github/workflows/predict-bench.yml` takes a JSON array of
+  rates (`lrs`) and sweeps them on a runner (~1-3 min vs ~14 on the dev VM).
 * **BPE grows from real reading.** `px_learn_text` folds text to lowercase,
   merges only inside a word (`px_chunk_len`; `PX_BOUNDARY` marks the edge), and
   calls `px_bpe_night` every 24 passages. The night encodes the replay ring

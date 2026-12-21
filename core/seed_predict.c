@@ -51,9 +51,10 @@
 #define PX_REPLAY_BYTES (4096u * PX_REPLAY_SLOT) /* sleep replay ring */
 #define PX_REPLAY_SLOT 768u   /* bytes per replay entry */
 /* 2.5e-3 overshoots: on a 50 KB / 3-epoch bench it ended at 3.15 nats held-out
- * against 2.99 at 1.0e-3, so the default sits at the measured minimum. The
- * sweep only moves the default; SM_PX_LR overrides it per run. */
-#define PX_LR 1.0e-3f
+ * against 2.99 at 1.0e-3, and 1.25e-3 won on the 50 KB, 100 KB and 200 KB
+ * slices (2.985 / 2.795 / 3.012), so the default sits at that measured
+ * minimum. SM_PX_LR overrides it per run (the predict-bench workflow sweeps). */
+#define PX_LR 1.25e-3f
 #define PX_LR_SLEEP 1.2e-3f
 #define PX_BETA1 0.9f
 #define PX_BETA2 0.99f
