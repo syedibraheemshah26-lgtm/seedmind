@@ -48,7 +48,10 @@ jobs:
 
       - name: Build
         run: |
-          make -j"$(nproc)" 2>&1 | tee build.log
+          # SIMD_NATIVE=0: runner CPUs (AVX10) make gcc warn about the aliased
+          # -mavx10.1 flag inside -march=native; a portable build is the honest
+          # CI target anyway. The warning gate still covers project code.
+          make -j"$(nproc)" SIMD_NATIVE=0 2>&1 | tee build.log
           if grep -n warning: build.log; then
             echo "build is not warning-free" >&2
             exit 1
