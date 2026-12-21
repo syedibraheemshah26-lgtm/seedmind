@@ -2,17 +2,18 @@ name: predict-bench
 
 # The SeedNet learning-rate / corpus sweep, off the slow dev VM and on a
 # runner. Run by hand:
-#   gh workflow run predict-bench -f lrs=0.0005,0.001,0.0025 -f slice_bytes=51200 -f epochs=3
+#   gh workflow run predict-bench -f 'lrs=["0.001","0.0025"]' -f slice_bytes=51200 -f epochs=3
 # or POST /repos/<owner>/<repo>/actions/workflows/predict-bench.yml/dispatches
-# with {"ref":"main","inputs":{...}}. Each LR is one matrix job; the JSON each
-# bench prints is uploaded as an artifact and echoed to the step summary.
+# with {"ref":"main","inputs":{...}}. Each LR is one matrix job (GitHub
+# expressions have no split(), so `lrs` is a small JSON array of strings); the
+# JSON each bench prints is uploaded as an artifact and echoed to the summary.
 on:
   workflow_dispatch:
     inputs:
       lrs:
-        description: Comma-separated learning rates (SM_PX_LR per bench)
+        description: 'JSON array of learning rates (SM_PX_LR per bench), e.g. ["0.001","0.0025"]'
         required: true
-        default: "0.0005,0.001,0.00125,0.0015,0.0025"
+        default: '["0.0005","0.001","0.00125","0.0015","0.0025"]'
       slice_bytes:
         description: Bytes of the corpus to train on (head -c)
         required: true
@@ -40,7 +41,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lr: ${{ fromJSON(format('["{0}"]', join(split(inputs.lrs, ','), '","'))) }}
+        lr: ${{ fromJSON(inputs.lrs) }}
     name: lr ${{ matrix.lr }} / ${{ inputs.slice_bytes }}B / ${{ inputs.epochs }}ep
     steps:
       - uses: actions/checkout@v5
