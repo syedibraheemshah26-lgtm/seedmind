@@ -683,6 +683,28 @@ weights answered, and `"code"` when the request was to write or implement
 something and the seed returned runnable Python instead of prose. The composer
 is the fallback for a seed that has not read enough yet, never a cage.
 
+### Vita: the agency core beside SeedNet
+
+A transformer is a prediction module. It has no body, no drives and no reason
+to keep running after the request ends. `vita/` is a separate, non-transformer
+core for that layer: **24 vitrons** (leaky, adapting, rate-coded neurons with
+eligibility traces) in a recurrent plastic mesh, four homeostatic needs
+(energy, stimulation, safety, bond), a linear body predictor, and a learned
+policy over four affordances (`rest`, `explore`, `connect`, `consolidate`).
+Nothing hard-codes "if tired, rest"; a critic learns from reward-prediction
+error and the mesh changes through local three-factor Hebbian eligibility
+when the error arrives. Goals come from the dominant deficit, the diary is
+JSONL, `consolidate` replays remembered transitions, and a snapshot + resume
+continues the exact same stream including the RNG.
+
+Run it: `python3 -m vita run --ticks 2000 --seed 1 --every 200`, or
+`python3 -m vita run --ticks 500 --state /tmp/vita.json --journal /tmp/vita.jsonl`.
+Measured in `tests/test_vita.py` (25 checks, <1 s): mean need rises
+**0.754 → 0.871** over 2,000 ticks versus **0.736** for a random policy, and
+prediction surprise falls **0.146 → 0.026**. The body is a simulation in v0.1;
+Vita is not yet wired to the real engine or running as a daemon. See
+[VITA.md](VITA.md) for the architecture, equations and roadmap.
+
 ### Folded weights: a weight that says what it means
 
 A filter matrix is opaque. To find out what a row means you push a signal

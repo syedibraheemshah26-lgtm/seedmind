@@ -68,6 +68,7 @@ test: $(BIN)
 	$(PYTHON) tests/test_portability.py
 	$(PYTHON) tests/test_scale.py
 	$(PYTHON) tests/test_predict.py
+	$(PYTHON) tests/test_vita.py
 	$(PYTHON) tests/test_organs.py
 	$(PYTHON) tests/test_tutor.py
 	$(PYTHON) tests/test_evolution.py

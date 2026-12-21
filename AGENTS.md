@@ -871,6 +871,33 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   to the composer. The adult appends one courtesy question so a turn closes
   with `?`; it is never allowed to make a third sentence.
 
+## Vita: the separate agency core (`vita/`)
+
+* SeedNet predicts; Vita wants, chooses and persists. It is Python, non-
+  transformer, and currently standalone (its `Body` is a four-need
+  simulation), so do not describe it as controlling the live seed yet.
+* A **vitron** has leaky `x`, heterogeneous `threshold`/`leak`, `adapt`,
+  `spike` in `0..1`, `trace` and `elig_in`/`elig_rec`. `VitalMesh.step()`
+  updates the population and eligibility; `apply_modulator(rpe, lr)` changes
+  `w_in`/`w_rec` through three-factor Hebbian plasticity. Keep thresholds as
+  they are: lowering them raised baseline spike rates and destabilised
+  learning in the 2,000-tick test.
+* `VitaAgent.tick()` is the whole loop: sense → mesh → choose (softmax over
+  direct need→action and mesh→action weights) → predict → act → reward =
+  `3 * (deficit_before - deficit_after)` → RPE → critic/actor/mesh updates →
+  predictor update → goal/diary. `consolidate` replays 3 remembered
+  transitions. `goal` is `restore <dominant need>`; it lasts at least 15
+  ticks and is abandoned after 80.
+* Measured by `tests/test_vita.py` (added to `make test`): 24 vitrons, 1,017
+  learnable scalars, mean need **0.754 → 0.871** first/last 300 ticks over
+  2,000 (random policy **0.736**) and surprise **0.146 → 0.026**. Snapshot
+  includes RNG state, so a resumed life matches the original stream exactly.
+  Don't change the body constants (`NEED_DECAY`, `ACTION_EFFECTS`) without
+  re-measuring those numbers.
+* Next integration point is a `SeedBody` adapter mapping Vita's affordances to
+  real server/engine actions; until it exists, the simulated body must stay
+  labelled simulated. See `VITA.md`.
+
 ## Folded weights and SeedByte (`core/seed_fold.c`, `core/seed_vm.c`)
 
 * The other half of the cortex weights is **folded**: `sm_fold_unit` carries its
