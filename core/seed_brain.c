@@ -1968,6 +1968,12 @@ static int sm_detect_intent(char words[][32], int nw) {
             can = 1;
     }
     if (id) return SM_INTENT_IDENTITY;
+    /* "how are you" and "how is your day" are questions about the seed's
+     * own state even though they carry no feeling word; without this they
+     * fall through to the yes/no composer and get a bare verdict. */
+    if (!fl && you && nw >= 2 && !strcmp(words[0], "how") &&
+        (!strcmp(words[1], "are") || !strcmp(words[1], "is")))
+        fl = 1;
     /* "how are you", "are you feeling good": the seed answers from its own
      * live state, so this is asked before the moral and personal rules. */
     if (fl && (you || asks)) return SM_INTENT_FEELING;
@@ -4367,8 +4373,12 @@ static int sm_greeting_ok(const char *reply) {
     int n = sm_tokenize(reply ? reply : "", w, 48), i, j, g = 0, q = 0;
     if (n < 2) return 0;
     for (i = 0; i < n; i++) {
-        for (j = 0; j < (int)(sizeof(greet) / sizeof(greet[0])); j++)
-            if (!strcmp(w[i], greet[j])) g = 1;
+        /* The greeting has to open the reply. A "glad" or "good" buried at
+         * the end of a noisy sentence does not make that sentence a greeting,
+         * and accepting it let near-word decodes through as hellos. */
+        if (i < 2)
+            for (j = 0; j < (int)(sizeof(greet) / sizeof(greet[0])); j++)
+                if (!strcmp(w[i], greet[j])) g = 1;
         if (!strcmp(w[i], "you") || !strcmp(w[i], "your") || !strcmp(w[i], "we"))
             q = 1;
     }

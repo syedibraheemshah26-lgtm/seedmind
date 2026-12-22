@@ -2312,7 +2312,7 @@ class Seed:
             # The exchange itself is lived language: the decoder sees the
             # question and the answer together, so it learns to answer rather
             # than only to read. A lesioned output is never taught back.
-            self._learn_exchange(text, intact)
+            self._learn_exchange(text, intact, str(r.get("source", "")))
             self.sync_from(r)
             self._bond_after_chat(bool(r["accepted"]))
             self._remember_talk(text, intact, "visitor")
@@ -2353,15 +2353,22 @@ class Seed:
                 self.save()
             return r
 
-    def _learn_exchange(self, question: str, answer: str) -> None:
+    def _learn_exchange(self, question: str, answer: str, source: str = "") -> None:
         """File one conversation as a passage the decoder can answer from.
 
         The predictive core learns from text, and a reply is only learnable if
         it appears next to the thing it answers. The pair is filed at a lower
         weight than a tutor exchange: it is the seed's own speech, so it
-        teaches shape, not authority."""
+        teaches shape, not authority.
+
+        Only speech the speaking region actually produced is filed back. A
+        fallback line or a rejected/garbled decode is the boundary talking,
+        not the model; teaching it back would drill a template or reinforce
+        noise in the region that is meant to learn language from real talk."""
         q = str(question or "").strip()
         a = str(answer or "").strip()
+        if source != "predict":
+            return
         if len(q) < 8 or len(a) < 8 or not self.core or not self.core.alive():
             return
         text = f"{q[:400]} {a[:600]}"
