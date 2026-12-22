@@ -900,9 +900,10 @@ static void cmd_digest(sm_buf *sb, sm_brain *b, const char *line) {
 static void cmd_ingest(sm_buf *sb, sm_brain *b, const char *line) {
     char text[8192];
     sm_result r;
-    double v;
+    double v, spk = 0.0;
     float bias = 0.0f, novelty, drive;
     int nlex = 0, nph = 0, n;
+    json_get_num(line, "speak", &spk);
     if (!json_get_str(line, "text", text, sizeof(text)) || !text[0]) {
         sm_buf_puts(sb, "{\"ok\":false,\"error\":\"text required\"}");
         return;
@@ -927,7 +928,9 @@ static void cmd_ingest(sm_buf *sb, sm_brain *b, const char *line) {
     if (b->meta.lex_count > 8 && b->meta.since_focus >= 4) drive += 1.0f;
     if (drive >= 0.62f) {
         b->meta.since_focus = 0;
+        sm_cortex_speak_reading = spk != 0.0;
         sm_perceive(b, text, &r);
+        sm_cortex_speak_reading = 0;
         sm_buf_puts(sb, "{\"ok\":true,\"mode\":\"focus\",");
         sm_buf_printf(sb, "\"novelty\":%.3f,\"drive\":%.3f,", (double)novelty, (double)drive);
         put_result_fields(sb, &r);
@@ -940,7 +943,9 @@ static void cmd_ingest(sm_buf *sb, sm_brain *b, const char *line) {
         return;
     }
     b->meta.since_focus++;
+    sm_cortex_speak_reading = spk != 0.0;
     n = sm_absorb(b, text, &nlex, &nph);
+    sm_cortex_speak_reading = 0;
     sm_buf_printf(sb, "{\"ok\":true,\"mode\":\"absorb\",\"novelty\":%.3f,\"drive\":%.3f,"
                       "\"absorbed\":%d,\"new_lex\":%d,\"new_phrases\":%d,"
                       "\"lex_count\":%u,\"coined_count\":%u,\"rule_count\":%u,"
@@ -957,11 +962,15 @@ static void cmd_ingest(sm_buf *sb, sm_brain *b, const char *line) {
 static void cmd_absorb(sm_buf *sb, sm_brain *b, const char *line) {
     char text[8192];
     int nlex = 0, nph = 0, n;
+    double spk = 0.0;
     if (!json_get_str(line, "text", text, sizeof(text)) || !text[0]) {
         sm_buf_puts(sb, "{\"ok\":false,\"error\":\"text required\"}");
         return;
     }
+    json_get_num(line, "speak", &spk);
+    sm_cortex_speak_reading = spk != 0.0;
     n = sm_absorb(b, text, &nlex, &nph);
+    sm_cortex_speak_reading = 0;
     sm_buf_printf(sb, "{\"ok\":true,\"absorbed\":%d,\"new_lex\":%d,\"new_phrases\":%d,"
                       "\"lex_count\":%u,\"phrase_count\":%u,\"absorbed_docs\":%u,"
                       "\"absorbed_tokens\":%u}",
@@ -1881,21 +1890,26 @@ static int serve(sm_brain *b) {
              * exchange arrives as a dialogue whatever its words look like.
              * `weight` is how much more it counts than an ordinary read. */
             char domain[32];
-            double wv = 1.0, surf = 0.0;
+            double wv = 1.0, surf = 0.0, spk = 0.0;
             int weight;
             json_get_num(line, "weight", &wv);
             json_get_num(line, "surface", &surf);
+            json_get_num(line, "speak", &spk);
             weight = (int)wv;
             if (!json_get_str(line, "text", text, sizeof(text))) text[0] = '\0';
             if (!json_get_str(line, "domain", domain, sizeof(domain))) domain[0] = '\0';
             if (weight < 1) weight = 1;
             if (weight > 8) weight = 8;
             /* A lesson marked `surface` skips the mentalese organs entirely
-             * and trains the speaking region on the text directly. */
-            if (cmd[0] == 'n' && surf != 0.0)
+             * and trains the speaking region on the text directly. A reading
+             * marked `speak` also trains the speaking region on the passage. */
+            if (cmd[0] == 'n' && surf != 0.0) {
                 cmd_surface(&sb, b, text, domain, weight);
-            else
+            } else {
+                sm_cortex_speak_reading = spk != 0.0;
                 cmd_perceive(&sb, b, text, cmd[0] == 'p', domain, weight);
+                sm_cortex_speak_reading = 0;
+            }
         } else if (!strcmp(cmd, "contemplate")) {
             cmd_contemplate(&sb, b);
         } else if (!strcmp(cmd, "mature")) {

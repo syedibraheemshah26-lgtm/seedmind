@@ -1046,14 +1046,25 @@ static int cx_learn_into(sm_cortex *cx, const char *text, const int *ids, int n,
  *   - dialogue trains the base/speaking region;
  *   - everything read without a conversation trains the study region;
  *   - a digested concept (short line written by the gate) trains the base
- *     region, filed under the "concepts" trunk. */
+ *     region, filed under the "concepts" trunk.
+ * Once the seed can talk, ordinary reading may be flagged `speak` by the
+ * caller: a language organ that speaks has to read too, or it only ever
+ * knows the question-and-answer pairs it was drilled on. Both regions then
+ * learn the passage: the study region keeps its own reading memory, and the
+ * speaking region learns to say what it reads. */
+int sm_cortex_speak_reading = 0;
+
 int sm_cortex_learn_as(sm_cortex *cx, const char *text, const int *ids, int n,
                        const char *domain, int weight) {
     int dialogue = domain && !strcmp(domain, "dialogue");
     sm_predict *target;
+    int learned;
     if (!cx || !cx->h) return 0;
     target = dialogue ? cx->predict : (cx->study ? cx->study : cx->predict);
-    return cx_learn_into(cx, text, ids, n, domain, target, weight);
+    learned = cx_learn_into(cx, text, ids, n, domain, target, weight);
+    if (sm_cortex_speak_reading && !dialogue && cx->predict && target != cx->predict)
+        learned += cx_learn_into(cx, text, ids, n, domain, cx->predict, weight);
+    return learned;
 }
 
 int sm_cortex_digest_learn(sm_cortex *cx, const char *text, int weight) {

@@ -1245,3 +1245,22 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   useful 1/34 clean 24/34 answered 27/34 held 2.5064 top1 0.4468; taught 17/20
   sentence, 13/20 on_topic, no_stutter 20/20. Live Sprout 890k tok: useful 3/34,
   held 3.51 — train loss ~0.7 vs held-out ~3.2-3.5 = memorisation regime.
+* Speaking region learns to read (talk first, then reading): `sm_cortex_learn_as`
+  trains both study and predict when the caller flags reading `speak=1`
+  (global `sm_cortex_speak_reading`, parsed from `speak` in ingest/absorb/
+  nurture). App passes `speak=1` on ingest/non-dialogue nurture only once
+  `talk_ready()`; before that reading trains study only. Reason: predict used
+  to see only drilled Q/A pairs + concepts -> memorised them (train loss 0.67,
+  held-out 3.5), never reached 8 tokens/param to grow, and babbled on unseen
+  prompts. With speak reading, predict tokens climb with the stream and the
+  8-tokens/param growth rule can fire.
+* UI honesty: the header no longer shows the developmental (`params`) counter;
+  it shows real learned weights ("730k speak · 1.53M study"), seed rows show
+  speaking weights, and the meter is "stage clock <stage> <pct>%" with the dev
+  counter only in the tooltip. `params` grows exponentially by design (stage
+  pacing), so it was being misread as model size. `/api/seeds` now returns
+  `weights_speaking`/`weights_study`.
+* Bench reps=8 after speak reading: predict 51,112 tokens (was 34,920), loss
+  2.472 (2.471), unseen answered 30/34 (27), clean 25/34 (24), useful 1/34,
+  held 2.5256 (2.5064); taught sentence 18/20, on_topic 12/20; 51 s (was 13.7).
+  test_gate 66/66 (new check: ingest speak=1 trains both regions), test_drip 36/36.

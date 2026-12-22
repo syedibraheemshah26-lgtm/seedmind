@@ -2448,6 +2448,7 @@ class Seed:
             r = self.core.call(cmd="nurture", text=text[:4000], domain=domain,  # type: ignore[union-attr]
                                weight=max(1, min(int(weight), 8)),
                                surface=1 if domain == "dialogue" else 0,
+                               speak=1 if (domain != "dialogue" and self.talk_ready()) else 0,
                                timeout=PRIOR_TIMEOUT if domain == "dialogue" else None)
             self.sync_from(r)
             if domain == "dialogue":
@@ -3255,6 +3256,7 @@ class Seed:
                                     f"talk: {ok} dialogue pairs to the speaking region")
                     continue
                 r = self.core.call(cmd="ingest", text=doc["text"], bias=bias,
+                                   speak=1 if self.talk_ready() else 0,
                                    salience=self._salience(doc, doc.get("source", "")))  # type: ignore[union-attr]
                 fed += 1
                 self.sync_from(r, save=False)
@@ -4222,10 +4224,14 @@ class Handler(BaseHTTPRequestHandler):
             for seed in MANAGER.all():
                 stage = int(seed.meta.get("stage", 0))
                 name, icon, _ = STAGE_META.get(stage, STAGE_META[0])
+                _cxm = seed.meta.get("cortex")
+                _cxm = _cxm if isinstance(_cxm, dict) else {}
                 out.append({
                     "id": seed.id, "name": seed.meta.get("name", "seed"),
                     "stage": stage, "stage_name": name, "stage_icon": icon,
                     "params": int(seed.meta.get("params", 0)),
+                    "weights_speaking": int(((_cxm.get("predict") or {}).get("params") or 0)),
+                    "weights_study": int(((_cxm.get("study") or {}).get("params") or 0)),
                     "x_params": int(seed.meta.get("x_params", DEFAULT_X)),
                     "y_params": int(seed.meta.get("y_params", DEFAULT_Y)),
                     "xy_params": int(seed.meta.get("xy_params", DEFAULT_XY)),

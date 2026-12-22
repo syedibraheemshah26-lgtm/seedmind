@@ -144,7 +144,7 @@
     if (!el) return;
     el.innerHTML = `
       <div class="ib-title">Restored <b>${esc(seed.name || "seed")}</b></div>
-      <div class="ib-sub">${fmtHorizon(seed.params || 0)} development · ${esc(bondLine(seed.bond))}
+      <div class="ib-sub">${fmtHorizon(seed.weights_speaking || 0)} speak · ${esc(bondLine(seed.bond))}
         · ${seed.cortex?.awake ? "cortex attached" : "cortex still asleep"}</div>`;
     el.classList.remove("hidden");
     clearTimeout(bannerTimer);
@@ -203,7 +203,7 @@
         <span class="icon">${s.stage_icon}</span>
         <div>
           <div class="name">${esc(s.name)}</div>
-          <div class="meta">${s.paused ? "paused · " : ""}${s.stage_name} · ${fmtHorizon(s.params)} development</div>
+          <div class="meta">${s.paused ? "paused · " : ""}${s.stage_name} · ${fmtHorizon(s.weights_speaking)} speak</div>
         </div>
         <span class="meta">${s.paused ? "⏸" : (s.coined || 0) + "✶"}</span>`;
       li.onclick = () => selectSeed(s.id, true);
@@ -479,12 +479,14 @@
     $("#mood-chip").textContent = s.mood;
     const mparams = $("#seed-params");
     if (mparams) {
-      // `params` is the developmental counter that paces the stages; the
-      // numbers the model actually holds are the speaking/study weights.
+      // `params` is the stage clock that paces the womb/child/academy arc;
+      // the numbers the model actually holds are the speaking/study weights,
+      // so those are what the header shows.
       const ws = Number(s.weights_speaking || 0);
       const wt = Number(s.weights_study || 0);
-      mparams.textContent = `${fmt(s.params)} dev · ${fmt(ws)} speak`;
-      mparams.title = `development counter ${s.params} (paces the stage arc) · learned weights: speaking ${ws}, study ${wt}`;
+      mparams.textContent = `${fmt(ws)} speak · ${fmt(wt)} study`;
+      mparams.title = `learned weights: speaking ${ws}, study ${wt}. ` +
+        `Stage clock (development counter): ${s.params} — paces the stage arc, not model size.`;
     }
     $("#stage-blurb").textContent = s.stage_blurb;
 
@@ -565,7 +567,12 @@
     setBar("#bar-en", s.energy); $("#m-en").textContent = Number(s.energy).toFixed(2);
     setBar("#bar-sp", s.sleep_pressure); $("#m-sp").textContent = Number(s.sleep_pressure).toFixed(2);
     setBar("#bar-params", s.params / Math.max(1, s.xy_params));
-    $("#m-params").textContent = fmt(s.params);
+    const stagePct = Math.round(100 * Math.min(1, s.params / Math.max(1, s.xy_params)));
+    const mp = $("#m-params");
+    if (mp) {
+      mp.textContent = `${s.stage_name || "womb"} ${stagePct}%`;
+      mp.title = `stage clock ${s.params} of ${fmt(s.xy_params)} (paces the stage arc, not model size)`;
+    }
 
     // Sleep is a lived interval, not a statistic: show it while it lasts.
     const sleeping = !!s.sleeping;

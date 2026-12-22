@@ -1322,6 +1322,9 @@ int sm_cortex_activate(sm_cortex *cx);
 int sm_cortex_learn(sm_cortex *cx, const char *text, const int *ids, int n);
 int sm_cortex_learn_as(sm_cortex *cx, const char *text, const int *ids, int n,
                        const char *domain, int weight);
+/* When set, ordinary (non-dialogue) reading also trains the speaking region,
+ * so a seed that has learned to talk goes on to learn to read aloud. */
+extern int sm_cortex_speak_reading;
 /* A digested concept line: files its words under the "concepts" trunk and
  * trains the speaking (base) region only. This is the gate between reading
  * and speech: raw reading goes to the study region, concepts cross over. */

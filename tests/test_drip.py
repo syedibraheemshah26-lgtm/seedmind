@@ -151,9 +151,10 @@ def test_ui() -> None:
           'id="drip-box"' in html and 'id="drip-chip"' in html and 'id="drip-list"' in html)
     check("the belief layer renderer is wired", "function renderDrip" in js and "renderDrip(s)" in js)
     check("the layer is styled", ".drip-list" in css and ".drip-q" in css)
-    check("the top bar shows learned speaking weights beside the development counter",
-          "weights_speaking" in js and "dev ·" in js and "speak" in js)
-    check("the meter is labelled development, not params", "<label>development" in html)
+    check("the top bar shows learned speaking and study weights, never the stage clock",
+          "weights_speaking" in js and "weights_study" in js
+          and " speak · " in js and "${fmt(ws)} speak" in js and "dev ·" not in js)
+    check("the meter is labelled stage clock, not params", "<label>stage clock" in html)
     app_src = (ROOT / "server" / "app.py").read_text(encoding="utf-8")
     check("state reports real learned weights separately",
           '"weights_speaking": weights_speaking' in app_src and '"weights": weights_total' in app_src)
