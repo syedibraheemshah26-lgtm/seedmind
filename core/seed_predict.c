@@ -2686,7 +2686,30 @@ size_t sm_predict_answer(sm_predict *px, const char *question, const char *facts
             snprintf(ctx, sizeof(ctx), "%s", facts);
         }
     } else {
-        snprintf(ctx, sizeof(ctx), "%s", question);
+        /* The decoder learned questions with their mark ("what is a dog?"
+         * before its answer). A bare prompt puts it in the middle of a
+         * sentence instead, so a question gets its mark back before the
+         * continuation is drawn. */
+        static const char *const QSTART[] = {"what", "why", "how", "who", "where", "when",
+                                             "which", "do", "does", "did", "is", "are",
+                                             "can", "could", "will", "would", "have",
+                                             "has", "tell", "say", "describe", "explain"};
+        size_t ql = strlen(question);
+        int is_q = 0;
+        size_t k;
+        for (k = 0; k < sizeof(QSTART) / sizeof(QSTART[0]); k++) {
+            size_t kl = strlen(QSTART[k]);
+            if (ql > kl && !strncasecmp(question, QSTART[k], kl) && question[kl] == ' ') {
+                is_q = 1;
+                break;
+            }
+        }
+        if (is_q && ql + 2u < sizeof(ctx) && ql > 0 &&
+            question[ql - 1] != '?' && question[ql - 1] != '.' && question[ql - 1] != '!') {
+            snprintf(ctx, sizeof(ctx), "%s?", question);
+        } else {
+            snprintf(ctx, sizeof(ctx), "%s", question);
+        }
     }
     /* An answer has to be about the question, so a few draws are made and the
      * one that actually uses the question's words wins; reading well is the

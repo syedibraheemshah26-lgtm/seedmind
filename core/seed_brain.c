@@ -4563,7 +4563,14 @@ static void sm_predict_facts(const sm_brain *b, const char *said, char *out, siz
      * continues real text it learned, instead of a sentence glued together
      * from glosses - "how are you write leads to small in the values region"
      * is not English and never was. */
-    if (cx && said && *said && sm_cortex_predict_recall(cx, said, out, cap) && out[0]) return;
+    if (cx && said && *said && sm_cortex_predict_recall(cx, said, out, cap) && out[0]) {
+        /* Only a recalled line that opens with the question itself is a
+         * stored question and answer. A story that merely mentions the word
+         * is reading, not an answer: continuing after it would speak the
+         * sentence that followed it in the book. */
+        if (!strncasecmp(out, said, strlen(said))) return;
+        out[0] = '\0';
+    }
     /* Nothing in memory is about it, so the concepts in focus name the topic
      * and the model does the rest. */
     sm_buf_init(&sb, out, cap);
