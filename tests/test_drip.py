@@ -170,9 +170,12 @@ def test_ui() -> None:
           'id="drip-box"' in html and 'id="drip-chip"' in html and 'id="drip-list"' in html)
     check("the belief layer renderer is wired", "function renderDrip" in js and "renderDrip(s)" in js)
     check("the layer is styled", ".drip-list" in css and ".drip-q" in css)
-    check("the top bar shows learned speaking and study weights, never the stage clock",
-          "weights_speaking" in js and "weights_study" in js
-          and " speak · " in js and "${fmt(ws)} speak" in js and "dev ·" not in js)
+    # The study mirror is retired and frozen, so the top bar shows only the
+    # speaking weights (the region that talks and learns); no frozen second
+    # counter, and never the stage clock.
+    check("the top bar shows learned speaking weights only, never the stage clock",
+          "weights_speaking" in js and "mparams.textContent = `${fmt(ws)} speak`;" in js
+          and "fmt(wt) study" not in js and "dev ·" not in js)
     check("the meter is labelled stage clock, not params", "<label>stage clock" in html)
     app_src = (ROOT / "server" / "app.py").read_text(encoding="utf-8")
     check("state reports real learned weights separately",

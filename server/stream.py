@@ -48,12 +48,15 @@ import pathway
 
 DOMAINS = ("language", "code", "math", "science", "dialogue")
 
+# A companion speaks before it reads encyclopedias: talk and plain language
+# get the largest share so the speaking region learns turn-taking and simple
+# sentences, not only the prose style of code documentation.
 TARGET_MIX = {
-    "language": 0.30,
-    "code": 0.22,
-    "science": 0.22,
-    "math": 0.14,
-    "dialogue": 0.12,
+    "dialogue": 0.34,
+    "language": 0.28,
+    "science": 0.16,
+    "code": 0.12,
+    "math": 0.10,
 }
 
 QUEUE_PER_DOMAIN = 900          # passages held in RAM per domain bucket

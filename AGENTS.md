@@ -1297,3 +1297,24 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   that; speech path is mentalese-free). It remains the organ for mood/free
   energy/episodes/values/lexicon; stripping it from ingest is a separate large
   change that would also remove those traits.
+* GOALS.md (new, repo root of seedmind/) is the non-negotiable target: one
+  mouth (no composer/spine/templates/retrieval in replies), honest displays,
+  paid growth, no symbolic mentalese, <1s chat, audited unseen scoreboard
+  gates for M0-M4.
+* Chat latency had two causes: (1) `px_generate_once`/`px_generate_code` used
+  to re-run the full context window and recompute logits for every position
+  for every token; now a KV-cache incremental decoder (`px_dec_start/step/
+  free`, `px_rope_at`, `px_mv` in core/seed_predict.c) keeps identical maths
+  and cost per new token is one row. (2) `Seed.train()` held `self.lock` for
+  the whole tick (`TICK_SECONDS=6`), so a chat waited up to 6s; the lock is
+  now taken per document. `chat()` response carries `timing_ms`
+  {wait, reply, learn}.
+* Header now shows only speaking weights (`N speak`); the frozen study mirror
+  is no longer displayed.
+* Speaking diet: TARGET_MIX is dialogue 0.34 / language 0.28 / science 0.16 /
+  code 0.12 / math 0.10; `pathway.classify` now recognises unlabeled
+  "prompt. answer" lines as dialogue (data/corpus/conversation.txt used to be
+  filed as math); SELF_QA_PER_DOC 8, SELF_QA_WEIGHT 2 so grounded Q/A from
+  fresh reading is a large share of the speaking region's practice.
+* px_grounded (sentence retrieval inside sm_predict_answer) is still in the
+  reply path; GOALS M1 removes it and re-baselines the unseen scoreboard.

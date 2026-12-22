@@ -172,8 +172,8 @@ PURE_REPLY_SOURCES = ("predict", "code")
 PRIOR_TIMEOUT = max(CORE_TIMEOUT, 180.0)
 # Self-questioning: definition-shaped sentences in what the seed read become
 # question/answer pairs it learns from (the speaking region, never a reply).
-SELF_QA_PER_DOC = 4
-SELF_QA_WEIGHT = 1
+SELF_QA_PER_DOC = 8
+SELF_QA_WEIGHT = 2
 # The unseen scoreboard is re-run at most this often (seconds) the first time
 # after the talk stage opens, and then while it keeps learning.
 PROBE_EVERY = 600.0
@@ -2359,7 +2359,9 @@ class Seed:
 
     def chat(self, text: str) -> dict:
         self.wake_for_companion()
+        _t0 = time.monotonic()
         with self.lock:
+            _t1 = time.monotonic()
             self.start()
             self._apply_config()
             self.sync_proprio()
@@ -2369,6 +2371,7 @@ class Seed:
             # answer as lived language, not as one more page of prose.
             r = self.core.call(cmd="perceive", text=text, domain="dialogue",  # type: ignore[union-attr]
                                weight=DIALOGUE_WEIGHT, timeout=PRIOR_TIMEOUT)
+            _t2 = time.monotonic()
             # The engine already speaks in words; this is the boundary that
             # makes sure no invented symbol ever opens a sentence.
             source = str(r.get("source", "") or "")
@@ -2414,6 +2417,9 @@ class Seed:
             # than only to read. Only speech the speaking region produced is
             # taught back; a quiet turn or a lesioned output is never filed.
             self._learn_exchange(text, intact, source if pure else "")
+            r["timing_ms"] = {"wait": round((_t1 - _t0) * 1000),
+                              "reply": round((_t2 - _t1) * 1000),
+                              "learn": round((time.monotonic() - _t2) * 1000)}
             if intact:
                 self.meta["last_exchange"] = {"q": text[:400], "a": intact[:600], "at": now_ts}
             self.sync_from(r)
@@ -3186,6 +3192,11 @@ class Seed:
         This is the pre-training loop. The stream decides *what* to read - it
         is already deduplicated and mixed by domain - and the engine decides
         what to keep. Nothing is blocked here except text that is not language.
+
+        The lock is held for one document at a time, never for the whole
+        tick: a tick may last TICK_SECONDS, and a message from the companion
+        used to wait the whole tick behind the reader. Now it interleaves
+        between documents.
         """
         fed = blocked = declined = talked = self_qa = 0
         with self.lock:
@@ -3209,19 +3220,21 @@ class Seed:
                     self.save()
                 return {"fed": 0, "blocked": 0, "declined": 0, "talked": 0,
                         "self_qa": 0, "empty": True, "digested": done}
-            t0 = now()
-            for i, doc in enumerate(docs):
-                # A tick answers the UI, so it reads for as long as a tick may
-                # take and no longer. The rest of the batch waits for the next.
-                if fed and now() - t0 > TICK_SECONDS:
-                    break
-                self._note_vocab(doc["text"])
-                verdict = pathway.filter_doc(doc["text"])
-                if verdict["verdict"] == "blocked":
+        t0 = now()
+        for i, doc in enumerate(docs):
+            # A tick answers the UI, so it reads for as long as a tick may
+            # take and no longer. The rest of the batch waits for the next.
+            if fed and now() - t0 > TICK_SECONDS:
+                break
+            verdict = pathway.filter_doc(doc["text"])
+            if verdict["verdict"] == "blocked":
+                with self.lock:
                     blocked += 1
                     self.log_choice(doc["text"], False, doc.get("source", "stream"),
                                     verdict["hint"] or "not language")
-                    continue
+                continue
+            with self.lock:
+                self._note_vocab(doc["text"])
                 bias = 0.06 if doc.get("source") in ("pack", "local") else 0.03
                 if (not self._fe_guard and self.feeding_pace() > 1.0 and fed
                         and state["free_energy"] + FE_GOVERNOR_MARGIN > FE_GOVERNOR_HIGH):
@@ -3295,6 +3308,7 @@ class Seed:
                               "free_energy": round(float(r["free_energy"]), 3),
                               "after": fed})
                     break
+        with self.lock:
             self.meta["fed_total"] = int(self.meta.get("fed_total", 0) or 0) + fed
             self.meta["declined_total"] = int(self.meta.get("declined_total", 0) or 0) + declined
             self.meta["weak_domains"] = self.stream.weak_domains()

@@ -483,9 +483,13 @@
       // the numbers the model actually holds are the speaking/study weights,
       // so those are what the header shows.
       const ws = Number(s.weights_speaking || 0);
-      const wt = Number(s.weights_study || 0);
-      mparams.textContent = `${fmt(ws)} speak · ${fmt(wt)} study`;
-      mparams.title = `learned weights: speaking ${ws}, study ${wt}. ` +
+      // Only the speaking region is shown: it is the one that talks and
+      // keeps learning after talk. The old study mirror is frozen (it was a
+      // silent region that never fed replies), so a second counter would
+      // only look stuck.
+      mparams.textContent = `${fmt(ws)} speak`;
+      mparams.title = `learned weights in the speaking region: ${ws}. ` +
+        `The silent study mirror is retired and frozen. ` +
         `Stage clock (development counter): ${s.params} — paces the stage arc, not model size.`;
     }
     $("#stage-blurb").textContent = s.stage_blurb;
@@ -879,10 +883,10 @@
       ? `talk stage (${fmt(d.talk_pairs || 0)}/${fmt(d.talk_pairs_ready || 0)} dialogue pairs): concepts held back · `
       : "";
     if (!(g.received_bytes > 0)) {
-      note.textContent = talkNote + "Nothing received yet. Reading trains the study region; only digested concept lines cross into what the seed can say.";
+      note.textContent = talkNote + "Nothing received yet. After talk, reading trains the speaking region directly.";
       return;
     }
-    let t = talkNote + `${kb(g.received_bytes)} read into study → ${fmt(g.concepts || 0)} concepts ` +
+    let t = talkNote + `${kb(g.received_bytes)} read → ${fmt(g.concepts || 0)} concepts ` +
       `(${kb(g.concept_bytes)}) from ${fmt(g.digested_docs || 0)}/${fmt(g.received_docs || 0)} docs`;
     if (g.pending_docs) t += ` · ${fmt(g.pending_docs)} queued (${kb(g.pending_bytes)})`;
     if (g.compression) t += ` · ${Number(g.compression).toFixed(1)}× compressed`;

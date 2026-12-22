@@ -790,6 +790,149 @@ static double px_forward(sm_predict *px, px_ws *ws, const uint16_t *ids, int T) 
     return (T > 1) ? loss / (double)(T - 1) : 0.0;
 }
 
+/* ------------------------------------------------- incremental decoding */
+/* Generation used to re-run the whole context window for every token and
+ * recompute the logits of every position, which cost seconds per reply once
+ * the speaking region reached 730k weights. Attention is causal, so the keys
+ * and values of earlier tokens never change: cache them once and each new
+ * token costs one row of the network instead of the whole window. The maths
+ * is identical (same RoPE positions, same sliding window of `ctx` tokens);
+ * only the repeated work is shared. */
+typedef struct {
+    float *k, *v, *scratch, *lg;
+    int cap, pos, kvd, d, hid;
+} px_dec;
+
+static int px_dec_start(sm_predict *px, px_dec *dc, int cap) {
+    px_header *h = px->h;
+    size_t n;
+    memset(dc, 0, sizeof(*dc));
+    dc->cap = cap;
+    dc->kvd = (int)h->kv_dim;
+    dc->d = (int)h->dim;
+    dc->hid = (int)h->hid;
+    n = (size_t)h->layers * cap * h->kv_dim;
+    dc->k = (float *)calloc(n, sizeof(float));
+    dc->v = (float *)calloc(n, sizeof(float));
+    dc->scratch = (float *)calloc((size_t)(8 * dc->d + 3 * dc->hid), sizeof(float));
+    dc->lg = (float *)calloc((size_t)h->vocab_alloc, sizeof(float));
+    if (!dc->k || !dc->v || !dc->scratch || !dc->lg) {
+        free(dc->k); free(dc->v); free(dc->scratch); free(dc->lg);
+        return 0;
+    }
+    return 1;
+}
+
+static void px_dec_free(px_dec *dc) {
+    free(dc->k); free(dc->v); free(dc->scratch); free(dc->lg);
+    memset(dc, 0, sizeof(*dc));
+}
+
+static void px_rope_at(float *v, int pos, int heads, int hd) {
+    int h, k;
+    for (k = 0; k + 1 < hd; k += 2) {
+        float freq = powf(10000.0f, -(float)k / (float)hd);
+        float ang = (float)pos * freq, c = cosf(ang), s2 = sinf(ang);
+        for (h = 0; h < heads; h++) {
+            float *row = v + (size_t)h * hd;
+            float a = row[k], b = row[k + 1];
+            row[k] = a * c - b * s2;
+            row[k + 1] = a * s2 + b * c;
+        }
+    }
+}
+
+static void px_mv(float *out, const float *a, const float *W, int n, int k) {
+    int o, i;
+    for (o = 0; o < n; o++) {
+        const float *w = W + (size_t)o * k;
+        float s = 0.0f;
+        for (i = 0; i < k; i++) s += a[i] * w[i];
+        out[o] = s;
+    }
+}
+
+/* Feed one token at position dc->pos; returns the logits for the next one. */
+static float *px_dec_step(sm_predict *px, px_dec *dc, uint16_t id) {
+    px_header *h = px->h;
+    const int d = dc->d, hid = dc->hid, heads = (int)h->heads, hd = d / heads;
+    const int kvh = (int)h->kv_heads, kvd = dc->kvd, group = heads / kvh;
+    const int V = (int)h->vocab_alloc, ctx = (int)h->ctx, used = (int)px_vocab_used(h);
+    const int pos = dc->pos;
+    const float *w = px->w, *gf = w + px_gf_off(h);
+    float *x = dc->scratch, *xn = x + d, *q = xn + d, *att = q + d, *o = att + d;
+    float *xa = o + d, *xn2 = xa + d, *mout = xn2 + d;
+    float *z1 = mout + d, *z2 = z1 + hid, *c = z2 + hid;
+    const float scale = 1.0f / sqrtf((float)hd);
+    int l, hh, j, j0, i, v;
+    if (pos >= dc->cap) return dc->lg;
+    if (id >= h->vocab_alloc) id = 0;
+    memcpy(x, w + (size_t)id * d, (size_t)d * sizeof(float));
+    for (l = 0; l < (int)h->layers; l++) {
+        const size_t lo = px_layer_off(h, (uint32_t)l), go = px_gain_off(h, (uint32_t)l);
+        const float *Wq = w + lo, *Wk = Wq + (size_t)d * d, *Wv = Wk + (size_t)kvd * d;
+        const float *Wo = Wv + (size_t)kvd * d, *W1 = Wo + (size_t)d * d;
+        const float *W3 = W1 + (size_t)d * hid, *W2 = W3 + (size_t)d * hid;
+        const float *g1 = w + go, *g2 = g1 + d;
+        float *kc = dc->k + (size_t)l * dc->cap * kvd;
+        float *vc = dc->v + (size_t)l * dc->cap * kvd;
+        float *krow = kc + (size_t)pos * kvd, *vrow = vc + (size_t)pos * kvd;
+        px_rmsnorm(x, g1, xn, d);
+        px_mv(q, xn, Wq, d, d);
+        px_mv(krow, xn, Wk, kvd, d);
+        px_mv(vrow, xn, Wv, kvd, d);
+        px_rope_at(q, pos, heads, hd);
+        px_rope_at(krow, pos, kvh, hd);
+        /* The model attended to at most `ctx` tokens; positions past that
+         * slide out of the window exactly as they did before. */
+        j0 = pos - ctx + 1;
+        if (j0 < 0) j0 = 0;
+        for (hh = 0; hh < heads; hh++) {
+            const int kh = hh / group;
+            const float *qh = q + (size_t)hh * hd;
+            float *out = att + (size_t)hh * hd;
+            float pr[PX_TOKENS];
+            float mx = -1e30f, sum = 0.0f;
+            for (j = j0; j <= pos; j++) {
+                const float *kj = kc + (size_t)j * kvd + (size_t)kh * hd;
+                float s = 0.0f;
+                for (i = 0; i < hd; i++) s += qh[i] * kj[i];
+                pr[j - j0] = s * scale;
+                if (pr[j - j0] > mx) mx = pr[j - j0];
+            }
+            for (j = j0; j <= pos; j++) {
+                pr[j - j0] = expf(pr[j - j0] - mx);
+                sum += pr[j - j0];
+            }
+            if (sum <= 0.0f) sum = 1.0f;
+            for (i = 0; i < hd; i++) out[i] = 0.0f;
+            for (j = j0; j <= pos; j++) {
+                const float *vj = vc + (size_t)j * kvd + (size_t)kh * hd;
+                const float pw = pr[j - j0] / sum;
+                for (i = 0; i < hd; i++) out[i] += pw * vj[i];
+            }
+        }
+        px_mv(o, att, Wo, d, d);
+        for (i = 0; i < d; i++) xa[i] = x[i] + o[i];
+        px_rmsnorm(xa, g2, xn2, d);
+        px_mv(z1, xn2, W1, hid, d);
+        px_mv(z2, xn2, W3, hid, d);
+        for (i = 0; i < hid; i++) c[i] = px_silu(z1[i]) * z2[i];
+        px_mv(mout, c, W2, d, hid);
+        for (i = 0; i < d; i++) x[i] = xa[i] + mout[i];
+    }
+    px_rmsnorm(x, gf, xn, d);
+    for (v = 0; v < used; v++) {
+        const float *e = w + (size_t)v * d;
+        float s = 0.0f;
+        for (i = 0; i < d; i++) s += xn[i] * e[i];
+        dc->lg[v] = s;
+    }
+    for (v = used; v < V; v++) dc->lg[v] = -1e30f;
+    dc->pos = pos + 1;
+    return dc->lg;
+}
+
 /* ------------------------------------------------------------- backprop */
 /* One block's backward pass, given the gradient of its output. Recomputed
  * activations make this memory-light: the tape holds only the residual
@@ -2232,28 +2375,28 @@ static void px_block_repeats(const uint16_t *gen, int made, float *lg, int used)
 
 static size_t px_generate_once(sm_predict *px, const char *context, char *out, size_t cap,
                                int max_tokens, float temp) {
-    uint16_t ids[PX_TOKENS];
-    uint16_t gen[PX_TOKENS];
-    int n, i, T, made = 0, used;
+    uint16_t ids[PX_TOKENS], gen[PX_TOKENS];
+    px_dec dc;
+    int n, i, made = 0, used;
+    float *lg;
     if (!px || !px->h || !out || cap < 8) return 0;
     used = (int)px_vocab_used(px->h);
     n = px_bpe_encode(px, context ? context : "", ids, PX_TOKENS);
     if (n < 1) return 0;
+    if (n > (int)px->h->ctx) {
+        memmove(ids, ids + (n - (int)px->h->ctx), (size_t)px->h->ctx * sizeof(uint16_t));
+        n = (int)px->h->ctx;
+    }
     if (getenv("SM_GEN_DEBUG")) {
         fprintf(stderr, "[gen] ctx='%s' n=%d ids:", context ? context : "", n);
         for (i = 0; i < n && i < 12; i++) fprintf(stderr, " %u", (unsigned)ids[i]);
         fprintf(stderr, "\n");
     }
+    if (!px_dec_start(px, &dc, n + max_tokens + 2)) return 0;
+    lg = dc.lg;
+    for (i = 0; i < n; i++) lg = px_dec_step(px, &dc, ids[i]);
     for (i = 0; i < max_tokens && made < PX_TOKENS - 1; i++) {
-        int v, pick;
-        float *lg;
-        /* The window is always the model's whole context: a shorter tail is
-         * cheaper to run and far worse to read, because the model learned to
-         * predict the thirty-second token, not the twelfth. */
-        T = n < (int)px->h->ctx ? n : (int)px->h->ctx;
-        px_forward(px, &px->ws, ids + (n - T), T);
-        lg = px->ws.logits + (size_t)(T - 1) * px->h->vocab_alloc;
-        for (v = used; v < (int)px->h->vocab_alloc; v++) lg[v] = -1e30f;
+        int pick;
         /* A small model that runs out of thread repeats its last word until
          * the sentence stops being one. What it has just said is discounted,
          * so a word has to be the best continuation to be said twice. */
@@ -2262,21 +2405,17 @@ static size_t px_generate_once(sm_predict *px, const char *context, char *out, s
         pick = px_pick(px, lg, used, temp, 12);
         if (pick <= 0) break;
         gen[made++] = (uint16_t)pick;
-        if (n < PX_TOKENS) ids[n++] = (uint16_t)pick;
-        else {
-            memmove(ids, ids + 1, (size_t)(PX_TOKENS - 1) * sizeof(uint16_t));
-            ids[PX_TOKENS - 1] = (uint16_t)pick;
-        }
         if (made >= 4) {
             char tail[8] = {0};
             int got = px_expand(px, (uint32_t)pick, tail, sizeof(tail), 0);
             /* A whole word and its full stop can be one symbol ("you."), so
              * the sentence ends when the piece contains the stop, not only
-             * when it begins with one. Otherwise the decoder talks past its
-             * own full stop into the next passage it half remembers. */
+             * when it begins with one. */
             if (got > 0 && (tail[0] == '\n' || strpbrk(tail, ".?!"))) break;
         }
+        if (i + 1 < max_tokens) lg = px_dec_step(px, &dc, (uint16_t)pick);
     }
+    px_dec_free(&dc);
     px_bpe_decode(px, gen, made, out, cap);
     if (getenv("SM_GEN_DEBUG"))
         fprintf(stderr, "[gen] made=%d out='%s'\n", made, out);
@@ -2300,31 +2439,26 @@ static size_t px_generate_once(sm_predict *px, const char *context, char *out, s
 static size_t px_generate_code(sm_predict *px, const char *prefix, char *out, size_t cap,
                                int max_tokens, float temp) {
     uint16_t ids[PX_TOKENS], gen[PX_TOKENS];
-    int n, i, T, made = 0, used, lines = 0;
+    px_dec dc;
+    int n, i, made = 0, used, lines = 0;
+    float *lg;
     if (!px || !px->h || !out || cap < 8) return 0;
     used = (int)px_vocab_used(px->h);
     n = px_bpe_encode(px, prefix ? prefix : "", ids, (int)px->h->ctx);
     if (n < 1) return 0;
+    if (!px_dec_start(px, &dc, n + max_tokens + 2)) return 0;
+    lg = dc.lg;
+    for (i = 0; i < n; i++) lg = px_dec_step(px, &dc, ids[i]);
     for (i = 0; i < max_tokens && made < PX_TOKENS - 1; i++) {
-        int pick, v;
-        float *lg;
+        int pick;
         char tail[8] = {0};
         int got;
-        T = n < (int)px->h->ctx ? n : (int)px->h->ctx;
-        px_forward(px, &px->ws, ids + (n - T), T);
-        lg = px->ws.logits + (size_t)(T - 1) * px->h->vocab_alloc;
-        for (v = used; v < (int)px->h->vocab_alloc; v++) lg[v] = -1e30f;
         /* A code decoder that starts repeating one token never recovers: the
          * line stops being a line. Discount what it just wrote. */
         if (made > 0) px_deweight_recent(px, lg, gen, made, used);
         pick = px_pick(px, lg, used, temp, 12);
         if (pick <= 0) break;
         gen[made++] = (uint16_t)pick;
-        if (n < PX_TOKENS) ids[n++] = (uint16_t)pick;
-        else {
-            memmove(ids, ids + 1, (size_t)(PX_TOKENS - 1) * sizeof(uint16_t));
-            ids[PX_TOKENS - 1] = (uint16_t)pick;
-        }
         got = px_expand(px, (uint32_t)pick, tail, sizeof(tail), 0);
         if (got > 0 && tail[0] == '\n') {
             char probe[1200];
@@ -2334,7 +2468,9 @@ static size_t px_generate_code(sm_predict *px, const char *prefix, char *out, si
              * second newline lets a small model keep talking past the end. */
             if (lines >= 2 || strstr(probe, "return") || strchr(probe, '=')) break;
         }
+        if (i + 1 < max_tokens) lg = px_dec_step(px, &dc, (uint16_t)pick);
     }
+    px_dec_free(&dc);
     px_bpe_decode(px, gen, made, out, cap);
     px_utf8_clean(out);
     return strlen(out);

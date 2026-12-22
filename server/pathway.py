@@ -43,6 +43,7 @@ _CODE_LINE = re.compile(
 )
 _MATH_HINT = re.compile(r"[=<>≤≥≠∑∏∫√∞∈∀∃]|\b(theorem|lemma|proof|derivative|integral|matrix|probability)\b", re.I)
 _DIALOGUE_LINE = re.compile(r"^\s*(?:Q|A|[A-Z][a-z]{1,12}):\s+\S")
+_DIALOGUE_PAIR = re.compile(r"^[^.?!\n]{2,90}[.?!]\s+\S.{1,160}$")
 _SQL = re.compile(r"(?im)^\s*(SELECT|INSERT|UPDATE|DELETE|CREATE|ALTER)\b")
 
 
@@ -153,6 +154,18 @@ def classify(text: str) -> str:
         talks = sum(1 for ln in lines if _DIALOGUE_LINE.match(ln))
         if talks >= 2 and talks / len(lines) > 0.2:
             return "dialogue"
+        # Unlabeled transcripts: short "prompt. answer" lines on almost every
+        # row ("hey. hello, how are you?"). Without this the shipped
+        # conversation corpus was filed as math and read as prose, so the
+        # speaking region never saw it as turn-taking practice.
+        if len(lines) >= 3:
+            paired = 0
+            for ln in lines:
+                t = ln.strip()
+                if len(t) <= 220 and _DIALOGUE_PAIR.match(t):
+                    paired += 1
+            if paired >= 3 and paired / len(lines) >= 0.8:
+                return "dialogue"
     if _MATH_HINT.search(raw):
         return "math"
     low = raw.lower()
