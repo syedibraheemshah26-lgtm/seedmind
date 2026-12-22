@@ -245,6 +245,13 @@
         S.snap.greeting_invention ? { invention: S.snap.greeting_invention } : null,
       );
     }
+    // Moments it started on its own belong in the log when you come back.
+    const pastEnt = S.snap.entity || {};
+    for (const m of (pastEnt.outbox || []).slice(-2)) {
+      if (m.text) S.chat.push({ role: "seed", text: m.text, t: (m.t || 0) * 1000,
+        meta: { proactive: true, mood: m.mood, reason: m.source } });
+    }
+    if ((pastEnt.outbox || []).length) renderChat();
     if (S.view === "body") ensureBody();
   }
 
@@ -274,6 +281,16 @@
       S.snap = { ...S.snap, ...data };
       renderGrowth();
       renderSidebarMeta();
+    } else if (kind === "entity" && data) {
+      // The self spoke first, or changed its mind. It belongs in the same
+      // conversation as everything else: one life, not a separate feed.
+      if (data.event === "reach_out" && data.text) {
+        pushSeedMessage(data.text, {
+          proactive: true, mood: data.mood, lesion: data.lesion,
+          lesion_note: data.lesion_note, reason: data.reason, goal: data.goal,
+        });
+      }
+      refreshState();
     } else if (kind === "choice" && data) {
       if (!S.snap) return;
       S.snap.choices = (S.snap.choices || []).concat([data]).slice(-40);
@@ -2312,7 +2329,13 @@
     div.className = "msg " + m.role + (m.meta && m.meta.accepted === 0 ? " declined" : "");
     const who = m.role === "seed" ? (S.snap ? S.snap.name : "seed")
       : m.role === "tutor" ? "tutor" : "you";
-    div.innerHTML = `<div class="who">${esc(who)}</div><div class="text">${esc(m.text)}</div>`;
+    const tags = [];
+    if (m.meta && m.meta.proactive) tags.push('<span class="msg-tag">spoke first</span>');
+    if (m.meta && m.meta.lesion && m.meta.lesion !== "none") {
+      tags.push(`<span class="msg-tag lesion">speech: ${esc(m.meta.lesion)}</span>`);
+    }
+    if (m.meta && m.meta.mood) tags.push(`<span class="msg-tag mood">${esc(m.meta.mood)}</span>`);
+    div.innerHTML = `<div class="who">${esc(who)} ${tags.join(" ")}</div><div class="text">${esc(m.text)}</div>`;
     /* Code the seed wrote is shown as code, not as a sentence with fences. */
     if (m.meta && m.meta.code) {
       const pre = document.createElement("pre");
@@ -2423,13 +2446,17 @@
     btn.disabled = true;
     try {
       const r = await post(`/api/seeds/${S.id}/chat`, { text });
-      pushSeedMessage(r.reply, {
+      const ent = r.entity || {};
+      const lesioned = ent.lesion && ent.lesion !== "none";
+      pushSeedMessage(r.reply || (lesioned ? "…" : ""), {
         trace: r.trace, free_energy: r.free_energy, harmony: r.harmony,
         ticks: r.ticks, spikes: r.spikes, accepted: r.accepted,
         basin: r.basin, basin_resonance: r.basin_resonance,
         stage: r.stage, stage_name: STAGE_NAME[r.stage] || "womb",
         source: r.source, code: r.code || "", code_ok: r.code_ok,
         code_error: r.code_error || "",
+        lesion: ent.lesion, lesion_note: ent.lesion_note,
+        mood: ent.mood, goal: ent.goal,
       });
       if (!r.accepted) toast("The seed declined that input on its own judgment.");
       refreshState();

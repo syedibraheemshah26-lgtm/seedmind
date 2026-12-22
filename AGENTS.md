@@ -871,6 +871,49 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   to the composer. The adult appends one courtesy question so a turn closes
   with `?`; it is never allowed to make a third sentence.
 
+## The self inside the seed (`entity/`, `server/app.py` `_entity_*`)
+
+* `entity/` is the persistent chooser wired into the live seed. It replaces
+  Vita's role (Vita stays as a standalone simulated-body experiment, not what
+  speaks). One `Entity` per seed, stored at `runtime/seeds/<id>/entity/`
+  (`entity.json` atomic snapshot with RNG + `life.jsonl`).
+* Needs (`energy, stimulation, safety, bond`) drift by real elapsed minutes and
+  move on real events: `note_user` (chat arrival, restores bond),
+  `note_assistant`, `note_study`, `consolidate`. Affordances:
+  `rest, study, consolidate, reach_out, stay_silent`. The chooser is a linear
+  softmax policy over directly available options (9 features × 5 actions);
+  reward = drop in mean deficit, updated by policy gradient with per-action
+  baseline; external outcomes (`credit(action, reward)`) update the same weights
+  along the stored `features`. Don't add an "if lonely then reach" rule: the
+  learned weights are the point. Retune constants only with `tests/test_entity.py`
+  re-measured (currently 39 checks).
+* **Never gate a direct chat reply.** `chat()` always replies; `stay_silent` and
+  `reach_out` only exist for idle ticks in `_entity_tick`. The lesion switch
+  (`apply_lesion`, modes `none/jumble/wrong_word/codec_gap/mute`) applies only
+  to output. `_learn_exchange`, `_remember_talk` and the decision actual must
+  use the **intact** reply, never the lesioned output.
+* Decision order in chat: `note_user` → `begin_reply` (intent logged before
+  speech) → `apply_lesion` to the intact text → `_learn_exchange(intact)` →
+  `sync_from` → `note_assistant(delivered=…)`. For idle choices `Entity.step`
+  logs the decision before the bridge executes it; `_entity_tick` does only
+  real effects: `steer_from_questions` + private `note_study` for study,
+  `consolidate` + `_begin_sleep` for consolidation, `_entity_reach_out` (speaks
+  via core `greet`, applies lesion, writes outbox, emits SSE `kind:"entity"`)
+  for reach_out. Direct messages are never passed through it.
+* Two books: `recall(..., room="shared")` is the only room chat may read;
+  consolidation digests shared turns only and never copies private notes. The
+  substrate still trains on all reading — weight-level separation is not done,
+  don't claim it is. See `ENTITY.md`.
+* API: `GET /api/seeds/<id>/entity`, `POST /api/seeds/<id>/entity`
+  `{op: lesion|reach|enable|tick|status}`. Real-time reach-out arrives over SSE
+  `kind:"entity"`; web chat shows a "spoke first" tag / lesion tag. Reload
+  restores last outbox lines. Time constants: `SEEDMIND_ENTITY_REACH_S`
+  (default 600), `SEEDMIND_ENTITY_REACH_COOLDOWN` (1800).
+* Tests: `tests/test_entity.py` (unit, no binary) and `tests/entity_live.py`
+  (server + core, ~15 s), both in `make test`. Live test uses
+  `SEEDMIND_AUTOGROW=0` and throwaway runtime. `entity_live.py` checks clean
+  shutdown via terminate().
+
 ## Vita: the separate agency core (`vita/`)
 
 * SeedNet predicts; Vita wants, chooses and persists. It is Python, non-

@@ -705,6 +705,34 @@ prediction surprise falls **0.146 → 0.026**. The body is a simulation in v0.1;
 Vita is not yet wired to the real engine or running as a daemon. See
 [VITA.md](VITA.md) for the architecture, equations and roadmap.
 
+### The self: one persistent life around the voice
+
+`entity/` is the layer SeedNet does not provide: one **persistent self per
+seed** (no per-chat instance) that has four drifting needs (energy, stimulation,
+safety, bond), learns which affordance actually helps in the current scarcity
+(`rest`, `study`, `consolidate`, `reach_out`, `stay_silent`; 45 weights, no
+hard-coded policy), names goals from its dominant drive, and logs every choice
+with its options, scores, reason and actual result. It keeps **two memory
+books**: shared life with people and private study notes; conversation recall
+never opens the private book. It can speak first after a silence (shown in the
+chat marked *spoke first*) and credits that choice when you answer. A **speech
+lesion** switch (`none`, `jumble`, `wrong_word`, `codec_gap`, `mute`) damages
+only the mouth: the intention was recorded before speech, so the person is
+visibly still there. The seed already trains every tick (corpus/web stream plus
+each chat as a dialogue pair); the self's `study` choice steers that reading
+toward its own open questions and books the session privately.
+
+Try it: create/select a seed, chat, then `GET /api/seeds/<id>/entity` to read
+its needs, mood, goal, decisions and outbox; `POST {"op":"lesion","mode":"mute"}`
+to mute the mouth; `POST {"op":"reach"}` to ask it to speak first. Measured by
+`tests/test_entity.py` (39 checks) and `tests/entity_live.py` (13 checks): after
+6,000 ticks the right affordance ranks first for every scarcity (energy→rest
+73%, stimulation→study 80%, safety→consolidate 44%, bond→reach_out 41% vs 20%
+chance), and a restart continues the same choices. Language is still the small
+local SeedNet — not frontier fluency. See [ENTITY.md](ENTITY.md) for the honest
+privacy boundary (books are separate; shared language weights still see all
+reading) and the roadmap.
+
 ### Folded weights: a weight that says what it means
 
 A filter matrix is opaque. To find out what a row means you push a signal

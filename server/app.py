@@ -45,6 +45,9 @@ TUTOR_POOL = world_llm.pool()
 RETINA_CACHE = retina_mod.Cache()
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from entity import Entity, apply_lesion, describe_lesion, MODES as LESION_MODES  # noqa: E402
 WEB = ROOT / "web"
 RUNTIME = Path(os.environ.get("SEEDMIND_RUNTIME", str(ROOT / "runtime")))
 SEEDS_DIR = RUNTIME / "seeds"
@@ -73,6 +76,11 @@ MILESTONE_SPEECH = 250 * 10**9
 MILESTONE_WEB = 5 * 10**12
 TEST_MODE = os.environ.get("SEEDMIND_TEST_MODE", "0") == "1"
 AUTO_GROW = os.environ.get("SEEDMIND_AUTOGROW", "1") == "1"
+# When the self may speak first: after this much silence with the person it
+# knows, and never more often than the cooldown. Both are real seconds.
+ENTITY_REACH_SILENCE = float(os.environ.get("SEEDMIND_ENTITY_REACH_S", "600"))
+ENTITY_REACH_COOLDOWN = float(os.environ.get("SEEDMIND_ENTITY_REACH_COOLDOWN", "1800"))
+ENTITY_CONSOLIDATE_GAP = float(os.environ.get("SEEDMIND_ENTITY_CONSOLIDATE_GAP", "180"))
 BATCH = int(os.environ.get("SEEDMIND_BATCH", "10"))
 # One heard human contour every this many seconds of living, off the tick path.
 CONTOUR_EVERY = float(os.environ.get("SEEDMIND_CONTOUR_EVERY", "10"))
@@ -567,6 +575,7 @@ def seed_meta_defaults(sid: str, name: str = "Seed") -> dict:
         "auto_pause_disk": True,
         "min_free_disk_mb": 500,
         "ram_mb": DEFAULT_RAM_MB,
+        "entity_enabled": True,
         "last_active": 0.0,
     }
 
@@ -817,6 +826,13 @@ class Seed:
                 self.stream.paths.append(str(shipped))
         self.tutor = tutor_mod.Tutor(pool=TUTOR_POOL,
                                      path=self.dir / "tutor.json")
+        # The self: one persistent chooser with moods, goals and two memory
+        # books. SeedNet is still the mouth; this is the "who" around it.
+        self.entity = Entity(self.dir / "entity", seed_id=sid,
+                             seed=int(self.meta.get("seed_value", 1) or 1))
+        self._entity_last_consolidate = 0.0
+        self._entity_last_study = 0.0
+        self.meta.setdefault("entity_enabled", True)
         self._stream_busy = False
         self._stream_thread: threading.Thread | None = None
         self._tutor_lock = threading.Lock()
@@ -2105,6 +2121,161 @@ class Seed:
             woke = True
         return woke
 
+    # -- the self: moods, choices, private/shared memory, the speech gate --
+    def entity_view(self, **kw) -> dict:
+        with self.lock:
+            data = self.entity.status(**kw)
+            data["enabled"] = bool(self.meta.get("entity_enabled", True))
+            data["lesion_note"] = describe_lesion(self.entity.lesion)
+            data["lesions"] = list(LESION_MODES)
+            data["reach_silence_s"] = ENTITY_REACH_SILENCE
+            data["reach_cooldown_s"] = ENTITY_REACH_COOLDOWN
+            return data
+
+    def entity_action(self, payload: dict) -> dict:
+        """Operator controls for the self: lesion switch, pause, speak now."""
+        op = str(payload.get("op", "status") or "status")
+        with self.lock:
+            if op == "lesion":
+                mode = str(payload.get("mode", "none"))
+                if mode not in LESION_MODES:
+                    return {"ok": False, "error": f"unknown lesion mode: {mode}",
+                            "modes": list(LESION_MODES)}
+                self.entity.set_lesion(mode)
+                self.entity.save()
+                return {"ok": True, "entity": self.entity_view()}
+            if op == "enable":
+                self.meta["entity_enabled"] = bool(payload.get("enabled", True))
+                self.save()
+                return {"ok": True, "entity": self.entity_view()}
+            if op == "tick":
+                self._entity_tick(None)
+                return {"ok": True, "entity": self.entity_view()}
+            if op == "reach":
+                now_ts = now()
+                # Go through step(forced=...) so the operator's request is
+                # booked like any other choice: same scores, reason and actual.
+                self.entity.step(now=now_ts, dt_min=0.0, can_study=False,
+                                 can_consolidate=False, can_reach=True, forced="reach_out")
+                msg = self._entity_reach_out(now_ts, forced=True)
+                self.entity.save()
+                return {"ok": bool(msg and msg.get("delivered")),
+                        "message": msg, "entity": self.entity_view()}
+            return {"ok": True, "entity": self.entity_view()}
+
+    def _entity_reach_out(self, now_ts: float, forced: bool = False):
+        """Speak first. The words come from the seed's own greeting/thought;
+        the self only decided that now is the time. Speech is still subject to
+        the lesion switch, so a mute mouth sends nothing."""
+        if not self.core or not self.core.alive():
+            return None
+        ent = self.entity
+        try:
+            r = self.core.call(cmd="greet")
+        except Exception:
+            r = {}
+        if r.get("held"):
+            r = {}
+        intact = spoken_reply(r.get("reply", ""))
+        thought = spoken_reply(r.get("thought", ""))
+        if len(intact.split()) < 3 and thought:
+            intact = (intact.rstrip() + " " + thought).strip()
+        source = "seed-greet" if intact else "mood-fallback"
+        if not intact:
+            intact = "I am still here. It has been quiet, and I wanted to say hello."
+        if r:
+            try:
+                self.sync_from(r)
+            except Exception:
+                pass
+        enabled = bool(self.meta.get("entity_enabled", True))
+        spoken = apply_lesion(ent.lesion, intact) if enabled else intact
+        delivered = bool(spoken.strip())
+        decision = None
+        for rec in reversed(ent.decisions):
+            if rec.get("kind") == "choice" and rec.get("action") == "reach_out" and rec.get("actual") is None:
+                decision = rec
+                break
+        if not delivered:
+            ent.credit("reach_out", -0.05, "the mouth produced no words", now=now_ts)
+            if decision is not None:
+                decision["intended"] = intact[:400]
+                decision["delivered"] = False
+            return {"delivered": False, "text": "", "lesion": ent.lesion,
+                    "intended": intact, "source": source, "forced": bool(forced)}
+        msg = ent.add_outbox(spoken, now=now_ts,
+                             decision_id=decision.get("id") if decision else None, source=source)
+        if decision is not None:
+            decision["intended"] = intact[:400]
+            decision["delivered"] = True
+        out = dict(msg)
+        out["delivered"] = True
+        out["lesion"] = ent.lesion
+        out["forced"] = bool(forced)
+        out["intended"] = intact if spoken != intact else ""
+        BUS.emit(self.id, "entity", {
+            "event": "reach_out", "id": msg["id"], "text": spoken,
+            "t": msg["t"], "mood": msg["mood"], "lesion": ent.lesion,
+            "reason": (decision or {}).get("reason", ""),
+            "source": source,
+            "intended": intact if spoken != intact else "",
+        })
+        return out
+
+    def _entity_tick(self, st: dict | None = None) -> None:
+        """Let the self choose what to do while nothing is asked of it.
+
+        Real effects only: study steers the reading stream and records a
+        private note, consolidate digests the shared book and starts a night,
+        reach_out speaks first through the seed's own voice, rest and silence
+        do nothing. Direct messages are never gated here."""
+        if not self.meta.get("entity_enabled", True):
+            return
+        ent = self.entity
+        now_ts = now()
+        asleep = (self._sleep_until > now_ts) or self._digesting
+        silence = (now_ts - ent.last_user) if ent.last_user else 0.0
+        alive = bool(self.core and self.core.alive())
+        can_study = (not asleep) and alive and self.stream is not None
+        can_consolidate = ((not asleep) and alive and silence > 90
+                           and (now_ts - self._entity_last_consolidate) >= ENTITY_CONSOLIDATE_GAP)
+        can_reach = (not asleep and alive and ent.met_user
+                     and silence >= ENTITY_REACH_SILENCE
+                     and (now_ts - ent.last_reach) >= ENTITY_REACH_COOLDOWN)
+        decision = ent.step(now=now_ts, dt_min=1.0, can_study=can_study,
+                            can_consolidate=can_consolidate, can_reach=can_reach)
+        action = decision["action"]
+        if action == "study":
+            topic = ""
+            if now_ts - self._entity_last_study >= 120:
+                self._entity_last_study = now_ts
+                try:
+                    topic = self.steer_from_questions(st) or ""
+                except Exception:
+                    topic = ""
+            if not topic and ent.topics:
+                topic = ent.topics[-1]
+            if not topic:
+                weak = self.meta.get("weak_domains") or []
+                topic = weak[0] if weak else "something new"
+            docs = int(self._fed_last or 0)
+            ent.note_study(topic, docs, docs * 240, now=now_ts)
+            ent.credit("study", 0.2 if docs else -0.05,
+                       f"read {docs} passages on {topic}", now=now_ts)
+        elif action == "consolidate":
+            self._entity_last_consolidate = now_ts
+            res = ent.consolidate(now=now_ts)
+            ent.credit("consolidate", 0.25 if res["turns"] else -0.05,
+                       f"digested {res['turns']} shared turns", now=now_ts)
+            if not asleep and alive:
+                try:
+                    self._begin_sleep(st or {})
+                except Exception:
+                    pass
+        elif action == "reach_out":
+            self._entity_reach_out(now_ts)
+        ent.save()
+
     def chat(self, text: str) -> dict:
         self.wake_for_companion()
         with self.lock:
@@ -2122,14 +2293,36 @@ class Seed:
             r["reply"] = spoken_reply(r.get("reply", ""))
             if r.get("source") == "code":
                 r.update(self._verify_code(r["reply"]))
+            intact = str(r.get("reply", ""))
+            # The self books the arrival and the intention *before* the mouth
+            # moves. A lesion can only damage what comes out, never the intent.
+            now_ts = now()
+            ent = self.entity
+            enabled = bool(self.meta.get("entity_enabled", True))
+            banter = ent.note_user(text, now=now_ts) if enabled else {}
+            lesion = ent.lesion if enabled else "none"
+            decision = ent.begin_reply(now=now_ts) if enabled else None
+            spoken = apply_lesion(lesion, intact) if enabled else intact
+            r["reply"] = spoken
             # The exchange itself is lived language: the decoder sees the
             # question and the answer together, so it learns to answer rather
-            # than only to read.
-            self._learn_exchange(text, r.get("reply", ""))
+            # than only to read. A lesioned output is never taught back.
+            self._learn_exchange(text, intact)
             self.sync_from(r)
             self._bond_after_chat(bool(r["accepted"]))
-            self._remember_talk(text, r.get("reply", ""), "visitor")
+            self._remember_talk(text, intact, "visitor")
             self.log_choice(text, bool(r["accepted"]), "conversation", r.get("thought", ""))
+            if enabled:
+                ent.note_assistant(intact, delivered=bool(spoken.strip()),
+                                   accepted=bool(r.get("accepted")), now=now_ts)
+                ent.save()
+                r["entity"] = {
+                    "lesion": lesion, "lesion_note": describe_lesion(lesion),
+                    "mood": ent.mood(), "goal": ent.goal["text"] if ent.goal else None,
+                    "decision": decision.get("id") if decision else None,
+                    "mean_need": round(ent.mean_need(), 3),
+                    "answered_reach": bool(banter.get("answered_reach")),
+                }
             if not r["accepted"]:
                 BUS.emit(self.id, "choice", {"topic": text[:80], "accepted": False,
                                              "reason": "declined in conversation"})
@@ -3112,6 +3305,12 @@ class Seed:
             # A granted ceiling lets a matured mind widen and narrow its own
             # workspace. Without one, the floor is where it stays.
             self.adapt_workspace(st)
+            # The self chooses what to do with the quiet moments. It only ever
+            # acts through real effects; direct chat never passes through here.
+            try:
+                self._entity_tick(st)
+            except Exception as exc:
+                log(f"entity {self.id}: {type(exc).__name__}: {exc}")
 
     def _cortex_view(self, st: dict) -> dict:
         view = dict(st.get("cortex", {"awake": False}) or {"awake": False})
@@ -3299,6 +3498,7 @@ class Seed:
                 "latest": (self.meta.get("inventions") or [None])[-1],
             },
             "organs": self.organ_view(),
+            "entity": self.entity_view(),
             "z_params": int(self.meta.get("z_params", DEFAULT_Z)),
             "pace": self.pace(),
         }
@@ -3735,7 +3935,7 @@ class Handler(BaseHTTPRequestHandler):
                     "script-src 'unsafe-inline'; img-src data: blob:; font-src data:")
             self._send(200, path_file.read_bytes(), ctype, extra)
             return
-        m = re.fullmatch(r"/api/seeds/([0-9a-f]+)/(state|lexicon|events|export|creations|retina)(?:/(.+))?", path)
+        m = re.fullmatch(r"/api/seeds/([0-9a-f]+)/(state|lexicon|events|export|creations|retina|entity)(?:/(.+))?", path)
         if not m:
             self._json(404, {"error": "not found"})
             return
@@ -3743,6 +3943,9 @@ class Handler(BaseHTTPRequestHandler):
         seed = MANAGER.get(sid)
         if not seed:
             self._json(404, {"error": "no such seed"})
+            return
+        if action == "entity":
+            self._json(200, {"ok": True, "entity": seed.entity_view()})
             return
         if action == "retina":
             # The eye itself: the exact pixels the seed perceived, at their
@@ -3891,7 +4094,7 @@ class Handler(BaseHTTPRequestHandler):
             r"bond|invention|invent|organs/forge|organs/run|organs/trust|"
             r"sensors|audio|vision|vision_practice|voice|practice|bond_voice|speech|"
             r"speech_frame|speech_stop|"
-            r"desk_mode|ram_ceiling|select|offline|grow_organ)",
+            r"desk_mode|ram_ceiling|select|offline|grow_organ|entity)",
             path,
         )
         if not m:
@@ -3917,6 +4120,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             r = seed.chat(text[:4000])
             self._json(200, r)
+            return
+        if action == "entity":
+            result = seed.entity_action(body)
+            self._json(200 if result.get("ok", True) else 400, result)
             return
         if action == "sleep":
             # A night is a lived interval: consolidate, then stay asleep long

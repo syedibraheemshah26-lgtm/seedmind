@@ -69,6 +69,8 @@ test: $(BIN)
 	$(PYTHON) tests/test_scale.py
 	$(PYTHON) tests/test_predict.py
 	$(PYTHON) tests/test_vita.py
+	$(PYTHON) tests/test_entity.py
+	$(PYTHON) tests/entity_live.py
 	$(PYTHON) tests/test_organs.py
 	$(PYTHON) tests/test_tutor.py
 	$(PYTHON) tests/test_evolution.py
