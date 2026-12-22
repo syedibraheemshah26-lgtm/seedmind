@@ -30,6 +30,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import digest as digest_mod  # noqa: E402
+import drip as drip_mod  # noqa: E402
 import fsutil  # noqa: E402
 import invention  # noqa: E402
 import organogenesis  # noqa: E402
@@ -176,6 +177,25 @@ SELF_QA_WEIGHT = 1
 # The unseen scoreboard is re-run at most this often (seconds) the first time
 # after the talk stage opens, and then while it keeps learning.
 PROBE_EVERY = 600.0
+# A person saying "no, ..." or "actually, ..." is contradicting the last answer:
+# that is a thick drip in the belief layer, not an ordinary turn.
+CORRECTION_RE = re.compile(
+    r"^\s*(?:no\b|nope\b|wrong\b|incorrect\b|actually\b|not true\b|that'?s (?:not|wrong)|"
+    r"you(?:'re| are) wrong\b)", re.I)
+
+
+def split_pair(text: str) -> tuple[str, str]:
+    """The question and answer halves of one dialogue lesson, or (\"\", \"\")."""
+    t = " ".join(str(text or "").split())
+    i = t.find("?")
+    if i < 0 or i > 240:
+        return "", ""
+    q, a = t[: i + 1].strip(), t[i + 1:].strip()
+    if len(q) < 5 or len(a) < 3:
+        return "", ""
+    return q, a[:600]
+
+
 # The beginner internet diet: while the speaking region is still young (fewer
 # thinking tokens than this), web reading comes from Simple English Wikipedia,
 # whose short plain sentences are what a beginner can actually digest. After
@@ -862,6 +882,10 @@ class Seed:
         # received documents are queued, compressed to concept lines, and only
         # those lines are allowed to train the speaking weights.
         self.gate = digest_mod.DigestGate(self.meta.get("gate"))
+        # The chocolate drip: answers as a layer that hardens with every
+        # confirmation and reflows when an answer is falsified. It never
+        # speaks; it is what the seed holds, not a reply template.
+        self.drip = drip_mod.DripLayer(self.meta.get("drip"))
         # The shipped corpora are real documents, and they are the first thing
         # a seed reads offline. They are ordinary local paths: the companion can
         # remove them like any other.
@@ -980,6 +1004,8 @@ class Seed:
         if self.deleted:
             return
         with self._save_lock:
+            if hasattr(self, "drip"):
+                self.meta["drip"] = self.drip.state()
             fsutil.atomic_write_json(self.meta_path, self.meta)
 
     # -- lifecycle --------------------------------------------------------
@@ -2365,6 +2391,14 @@ class Seed:
             if babble:
                 r["babble"] = True
             intact = str(r.get("reply", ""))
+            # A correction is evidence: the last answer is falsified and the
+            # correction itself drips in as the challenger that can reflow it.
+            if CORRECTION_RE.match(text) and len(text) >= 12:
+                prev = self.meta.get("last_exchange") or {}
+                if prev.get("q") and prev.get("a"):
+                    ev = self.drip.observe(prev["q"], text, weight=1.8, kind="correction")
+                    r["drip"] = ev
+                    BUS.emit(self.id, "drip", ev)
             # The self books the arrival and the intention *before* the mouth
             # moves. A lesion can only damage what comes out, never the intent.
             now_ts = now()
@@ -2380,6 +2414,8 @@ class Seed:
             # than only to read. Only speech the speaking region produced is
             # taught back; a quiet turn or a lesioned output is never filed.
             self._learn_exchange(text, intact, source if pure else "")
+            if intact:
+                self.meta["last_exchange"] = {"q": text[:400], "a": intact[:600], "at": now_ts}
             self.sync_from(r)
             self._bond_after_chat(bool(r["accepted"]))
             if pure and not babble:
@@ -2411,10 +2447,12 @@ class Seed:
             self.start()
             r = self.core.call(cmd="nurture", text=text[:4000], domain=domain,  # type: ignore[union-attr]
                                weight=max(1, min(int(weight), 8)),
+                               surface=1 if domain == "dialogue" else 0,
                                timeout=PRIOR_TIMEOUT if domain == "dialogue" else None)
             self.sync_from(r)
             if domain == "dialogue":
                 self.meta["talk_pairs"] = int(self.meta.get("talk_pairs", 0) or 0) + 1
+                self._drip_observe(text, weight=weight, kind="lesson")
             # Dialogue is filed straight into the speaking region; anything
             # else is raw reading, so it also enters the digest gate.
             if domain != "dialogue":
@@ -2427,6 +2465,17 @@ class Seed:
     def _note_vocab(self, text: str) -> None:
         """Remember the words this seed has read (for the babble check)."""
         self._vocab.update(w.lower() for w in _WORD.findall(str(text or "")))
+
+    def _drip_observe(self, text: str, weight: float = 1.0,
+                      kind: str = "lesson") -> dict | None:
+        """Let one taught answer drip onto the belief layer (never a reply)."""
+        q, a = split_pair(text)
+        if not q:
+            return None
+        ev = self.drip.observe(q, a, weight=weight, kind=kind)
+        if ev.get("event") in ("softened", "challenged", "reflowed"):
+            BUS.emit(self.id, "drip", ev)
+        return ev
 
     def _learn_exchange(self, question: str, answer: str, source: str = "") -> None:
         """File one conversation as a passage the decoder can answer from.
@@ -2454,10 +2503,13 @@ class Seed:
         text = f"{q[:400]} {a[:600]}"
         try:
             r = self.core.call(cmd="nurture", text=text, domain="dialogue", weight=2,
-                               timeout=PRIOR_TIMEOUT)
+                               surface=1, timeout=PRIOR_TIMEOUT)
             self.sync_from(r)
             # A lived exchange is talk practice too.
             self.meta["talk_pairs"] = int(self.meta.get("talk_pairs", 0) or 0) + 1
+            # What the speaking region itself said coats the belief layer
+            # thinly: its own words are the weakest evidence there is.
+            self.drip.observe(q, a, weight=0.5, kind="speech")
         except Exception as exc:
             self.meta["exchange_error"] = f"{type(exc).__name__}: {exc}"[:160]
 
@@ -3190,10 +3242,11 @@ class Seed:
                     for pair in pairs[:MAX_TALK_PAIRS_PER_DOC]:
                         r = self.core.call(cmd="nurture", text=pair,  # type: ignore[union-attr]
                                            domain="dialogue", weight=TALK_PAIR_WEIGHT,
-                                           timeout=PRIOR_TIMEOUT)
+                                           surface=1, timeout=PRIOR_TIMEOUT)
                         ok += 1
                         self.sync_from(r, save=False)
                         self.meta["talk_pairs"] = int(self.meta.get("talk_pairs", 0) or 0) + 1
+                        self._drip_observe(pair, weight=TALK_PAIR_WEIGHT, kind="lesson")
                         state["free_energy"] = float(r.get("free_energy", state["free_energy"]))
                     fed += 1
                     talked += 1
@@ -3218,10 +3271,11 @@ class Seed:
                 for pair in digest_mod.self_questions(doc["text"], limit=SELF_QA_PER_DOC):
                     r2 = self.core.call(cmd="nurture", text=pair,  # type: ignore[union-attr]
                                         domain="dialogue", weight=SELF_QA_WEIGHT,
-                                        timeout=PRIOR_TIMEOUT)
+                                        surface=1, timeout=PRIOR_TIMEOUT)
                     self.sync_from(r2, save=False)
                     self.meta["self_qa"] = int(self.meta.get("self_qa", 0) or 0) + 1
                     self.meta["talk_pairs"] = int(self.meta.get("talk_pairs", 0) or 0) + 1
+                    self._drip_observe(pair, weight=SELF_QA_WEIGHT, kind="lesson")
                     self_qa += 1
                 self.talk_ready()
                 state["free_energy"] = float(r.get("free_energy", state["free_energy"]))
@@ -3610,6 +3664,18 @@ class Seed:
         ret_w = int(_per.get("retina_w") or 0) or self.vision_acuity()[0]
         ret_h = int(_per.get("retina_h") or 0) or self.vision_acuity()[1]
         stream_view = self.stream_view()
+        # `params` above is the developmental counter (how far the life has
+        # come), not a count of weights. The cortex knows its real size; show
+        # both so a big counter is never mistaken for a big model.
+        _cx = st.get("cortex") if isinstance(st.get("cortex"), dict) else {}
+
+        def _region_weights(region: str) -> int:
+            reg = _cx.get(region) if isinstance(_cx, dict) else None
+            return int(reg.get("params") or 0) if isinstance(reg, dict) else 0
+
+        weights_speaking = _region_weights("predict")
+        weights_study = _region_weights("study")
+        weights_total = weights_speaking + weights_study
         return {
             "id": self.id,
             "name": self.meta.get("name", "seed"),
@@ -3618,6 +3684,9 @@ class Seed:
             "stage_icon": icon,
             "stage_blurb": blurb,
             "params": params,
+            "weights": weights_total,
+            "weights_speaking": weights_speaking,
+            "weights_study": weights_study,
             "x_params": x,
             "y_params": int(self.meta["y_params"]),
             "xy_params": xy,
@@ -3732,6 +3801,9 @@ class Seed:
             # on (data/probes/unseen.txt). The only honest progress number.
             "unseen": ((self.meta.get("unseen") or [None])[-1]),
             "unseen_runs": len(self.meta.get("unseen") or []),
+            # The chocolate drip: answers that have set, gone soft, or been
+            # reflowed by falsification. Shown, never spoken from.
+            "drip": self.drip.view(),
             "tutor": self.tutor_view(),
             "age": int(st.get("age", 0)),
             "age_name": st.get("age_name", "infant"),

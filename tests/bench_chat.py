@@ -128,7 +128,8 @@ def run(corpus: Path, limit_docs: int, teach: bool = True, prior_reps: int = 64)
                 pairs = digest_mod.extract_dialogue(text)
                 if pairs:
                     for pair in pairs[:64]:
-                        core.call(cmd="nurture", text=pair, domain="dialogue", weight=2)
+                        core.call(cmd="nurture", text=pair, domain="dialogue", weight=2,
+                                  surface=1)
                 else:
                     prose.append((name, text))
             # Stage 2, concepts: raw reading reaches the study region, and

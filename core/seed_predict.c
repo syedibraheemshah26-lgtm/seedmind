@@ -65,7 +65,7 @@
 #define PX_ONLINE_STEPS 1
 #define PX_SLEEP_STEPS 48
 #define PX_GROW_TOKENS 24000ull /* tokens before a saturated shape may expand */
-#define PX_GROW_TOKENS_PER_PARAM 2ull /* tokens read per current weight before any growth */
+#define PX_GROW_TOKENS_PER_PARAM 8ull /* unique tokens read per weight before more room is paid for */
 
 /* One learned byte-pair merge: ids `a` and `b` become 256+index. */
 typedef struct {
@@ -1752,6 +1752,41 @@ static const char *const PX_TALK[] = {
     "how do you learn? i learn by reading and by talking with you.",
     "can you help me? yes, i will try to help.",
     "do you understand? i understand a little, and i am learning.",
+    "what is one plus one? one plus one is two.",
+    "what is two plus two? two plus two is four.",
+    "what is two plus three? two plus three is five.",
+    "what is three plus four? three plus four is seven.",
+    "what is five plus five? five plus five is ten.",
+    "what is ten minus three? ten minus three is seven.",
+};
+
+/* The number ladder: counting, then the smallest sums and differences, told
+ * as talk the way a child is taught them at the table. Training text, never
+ * reply templates: the speaking region learns the shape and can be asked
+ * about numbers it was not drilled on. */
+static const char *const PX_NUMBERS[] = {
+    "zero, one, two, three, four, five, six, seven, eight, nine, ten.",
+    "i can count: one, two, three, four, five.",
+    "one plus one is two.",
+    "one plus two is three.",
+    "two plus two is four.",
+    "two plus three is five.",
+    "three plus three is six.",
+    "four plus four is eight.",
+    "five plus five is ten.",
+    "ten minus one is nine.",
+    "ten minus five is five.",
+    "what is one plus one? one plus one is two.",
+    "what is two plus two? two plus two is four.",
+    "what is two plus three? two plus three is five.",
+    "what is three plus four? three plus four is seven.",
+    "what is five plus five? five plus five is ten.",
+    "what is ten minus three? ten minus three is seven.",
+    "what is ten minus four? ten minus four is six.",
+    "two, four, six, eight, ten.",
+    "five, ten, fifteen, twenty.",
+    "a number tells how many. two is more than one.",
+    "i can count and add small numbers.",
 };
 
 static const char *const PX_CODE[] = {
@@ -1850,6 +1885,7 @@ static void px_feed_priors(sm_predict *px, int reps) {
      * undoes the steps it has already taken. */
     for (i = 0; i < PX_ARRAY_LEN(PX_TALK); i++) px_replay_put(px, PX_TALK[i], 1);
     for (i = 0; i < PX_ARRAY_LEN(PX_LITERACY); i++) px_replay_put(px, PX_LITERACY[i], 1);
+    for (i = 0; i < PX_ARRAY_LEN(PX_NUMBERS); i++) px_replay_put(px, PX_NUMBERS[i], 1);
     for (i = 0; i < PX_ARRAY_LEN(PX_CODE); i++) px_replay_put(px, PX_CODE[i], 1);
     for (r = 0; r < 4; r++) {
         uint32_t before = px->h->merges;
@@ -1867,6 +1903,13 @@ static void px_feed_priors(sm_predict *px, int reps) {
          * the model does not forget the shape of a sentence. */
         float saved = px->h->lr;
         px->h->lr = saved * 1.2f;
+        /* Numbers first, then code, then letters, with talk last. Counting
+         * and small sums are the earliest lessons a child gets and the same
+         * two-part shape as talk: "what is one plus one? one plus one is
+         * two."; feeding them early leaves talk as the final, strongest
+         * shape the decoder ends on. */
+        for (r = 0; r < lit_reps; r++)
+            for (i = 0; i < PX_ARRAY_LEN(PX_NUMBERS); i++) px_learn_text(px, PX_NUMBERS[i], 1);
         for (r = 0; r < code_reps; r++)
             for (i = 0; i < PX_ARRAY_LEN(PX_CODE); i++) px_learn_text(px, PX_CODE[i], 1);
         for (r = 0; r < lit_reps; r++)
@@ -2172,6 +2215,21 @@ static void px_deweight_recent(sm_predict *px, float *lg, const uint16_t *gen, i
     }
 }
 
+/* No token may recreate a bigram the reply has already used. A small model
+ * that runs out of thread falls into "X Y X Y ..." and never leaves; blocking
+ * the token that would repeat an earlier pair keeps the sentence moving, and
+ * every remaining choice is still the model's own distribution. */
+static void px_block_repeats(const uint16_t *gen, int made, float *lg, int used) {
+    uint16_t last;
+    int j;
+    if (made < 2) return;
+    last = gen[made - 1];
+    for (j = 0; j + 2 < made; j++) {
+        if (gen[j] != last) continue;
+        if (gen[j + 1] < used) lg[gen[j + 1]] = -1e30f;
+    }
+}
+
 static size_t px_generate_once(sm_predict *px, const char *context, char *out, size_t cap,
                                int max_tokens, float temp) {
     uint16_t ids[PX_TOKENS];
@@ -2200,6 +2258,7 @@ static size_t px_generate_once(sm_predict *px, const char *context, char *out, s
          * the sentence stops being one. What it has just said is discounted,
          * so a word has to be the best continuation to be said twice. */
         if (made > 0) px_deweight_recent(px, lg, gen, made, used);
+        px_block_repeats(gen, made, lg, used);
         pick = px_pick(px, lg, used, temp, 12);
         if (pick <= 0) break;
         gen[made++] = (uint16_t)pick;

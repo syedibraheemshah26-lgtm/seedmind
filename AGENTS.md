@@ -1216,3 +1216,32 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   collapse the scoreboard is for. Live fresh seed at ~25 s: unseen 0/34 useful,
   answered 3, held_out_loss 4.42; self_qa 64 -> 251, simple.wikipedia.org
   fetches confirmed in seen_urls.db.
+* Chocolate-drip belief layer (`server/drip.py`, `DripLayer`, persisted in
+  `meta["drip"]`): lessons, clean spoken replies (w=0.5) and user corrections
+  (w=1.8, `CORRECTION_RE` against `meta["last_exchange"]`) drip onto it. First
+  drip is soft (0.22), confirmations coat/harden (0.80+), a contrary answer
+  softens (x0.45 -> reopened) and a strong enough challenger reflows the entry
+  (old answer kept in `superseded`; can reflow back). `same_claim` requires
+  normalised equality or content-word Jaccard >= 0.8 so arithmetic answers never
+  collide. It never speaks: `PURE_REPLY_SOURCES` is still ("predict","code").
+  Dashboard shows it in the `#drip-box` ("Never speaks").
+* Mentalese is NOT a translation layer for speech: speaking weights learn raw
+  text. Dialogue lessons now pass `surface=1` (`nurture` -> `cmd_surface` ->
+  `sm_cortex_learn_as(..., ids=NULL)`), skipping mentalese/lexicon growth; ordinary
+  perceive is unchanged.
+* `params` is the developmental counter pacing stages, not neural weights. State
+  now reports `weights`, `weights_speaking`, `weights_study` from the cortex;
+  dashboard top bar shows "N dev · M speak" and the meter is labelled "development".
+* `px_block_repeats` in `px_generate_once` blocks tokens that would recreate a
+  bigram already in the reply (within-reply loop guard only).
+* Paid growth: `PX_GROW_TOKENS_PER_PARAM` 2 -> 8 (tokens >= 8*wactive).
+* `PX_NUMBERS` (counting + small sums as dialogue pairs, fed at lit_reps) and 6
+  arithmetic PX_TALK lines (one plus one ... ten minus three) in the first lesson.
+  Fresh seed reps=64: "ten minus three" -> "ten minus three is seven." correct;
+  "two plus two" still echoes "one plus one is two."; loss(good)-loss(bad) =
+  -0.197, -0.570, -1.951 on three sums. Not compositional yet.
+* `tests/test_drip.py` 36 checks (drip unit, purity/pair, UI, engine surface +
+  numbers), `SM_PX_PRIOR_REPS=4 tests/test_gate.py` 65/65. Bench reps=8: UNSEEN
+  useful 1/34 clean 24/34 answered 27/34 held 2.5064 top1 0.4468; taught 17/20
+  sentence, 13/20 on_topic, no_stutter 20/20. Live Sprout 890k tok: useful 3/34,
+  held 3.51 — train loss ~0.7 vs held-out ~3.2-3.5 = memorisation regime.

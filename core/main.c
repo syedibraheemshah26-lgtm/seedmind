@@ -742,6 +742,38 @@ static void cmd_perceive(sm_buf *sb, sm_brain *b, const char *text, int with_rep
                   stage_name((int)b->meta.stage));
 }
 
+/* A talk lesson goes straight into the speaking region: no mentalese
+ * encoding, no fold, no value basins, no episode. Those organs are a
+ * parallel way of holding the world; a mind learning to speak does not need
+ * to pass every sentence through a second language first. The speaking
+ * region learns the text itself, and that is all this command does. */
+static void cmd_surface(sm_buf *sb, sm_brain *b, const char *text, const char *domain,
+                        int weight) {
+    sm_result r;
+    memset(&r, 0, sizeof(r));
+    if (b->cortex) sm_cortex_learn_as((sm_cortex *)b->cortex, text, NULL, 0, domain, weight);
+    r.accepted = 1;
+    r.ticks = (int)b->meta.ticks;
+    r.stage = (int)b->meta.stage;
+    r.params = b->meta.params;
+    r.free_energy = b->meta.free_energy;
+    r.harmony = b->meta.harmony;
+    r.curiosity = b->meta.curiosity;
+    r.energy = b->meta.energy;
+    r.mood_id = b->meta.mood_id;
+    sm_buf_puts(sb, "{\"ok\":true,");
+    put_result_fields(sb, &r);
+    sm_buf_puts(sb, ",\"surface\":true");
+    if (b->cortex) {
+        char cstats[16384];
+        sm_cortex_stats((sm_cortex *)b->cortex, b, cstats, sizeof(cstats));
+        sm_buf_printf(sb, ",\"cortex\":%s", cstats);
+    }
+    sm_buf_printf(sb, ",\"lex_count\":%u,\"coined_count\":%u,\"rule_count\":%u,\"stage_name\":\"%s\"}",
+                  b->meta.lex_count, b->meta.coined_count, b->meta.rule_count,
+                  stage_name((int)b->meta.stage));
+}
+
 /* One quiet tick between passages: the mind keeps moving on its own. */
 static void cmd_contemplate(sm_buf *sb, sm_brain *b) {
     sm_result r;
@@ -1849,15 +1881,21 @@ static int serve(sm_brain *b) {
              * exchange arrives as a dialogue whatever its words look like.
              * `weight` is how much more it counts than an ordinary read. */
             char domain[32];
-            double wv = 1.0;
+            double wv = 1.0, surf = 0.0;
             int weight;
             json_get_num(line, "weight", &wv);
+            json_get_num(line, "surface", &surf);
             weight = (int)wv;
             if (!json_get_str(line, "text", text, sizeof(text))) text[0] = '\0';
             if (!json_get_str(line, "domain", domain, sizeof(domain))) domain[0] = '\0';
             if (weight < 1) weight = 1;
             if (weight > 8) weight = 8;
-            cmd_perceive(&sb, b, text, cmd[0] == 'p', domain, weight);
+            /* A lesson marked `surface` skips the mentalese organs entirely
+             * and trains the speaking region on the text directly. */
+            if (cmd[0] == 'n' && surf != 0.0)
+                cmd_surface(&sb, b, text, domain, weight);
+            else
+                cmd_perceive(&sb, b, text, cmd[0] == 'p', domain, weight);
         } else if (!strcmp(cmd, "contemplate")) {
             cmd_contemplate(&sb, b);
         } else if (!strcmp(cmd, "mature")) {

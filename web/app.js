@@ -144,7 +144,7 @@
     if (!el) return;
     el.innerHTML = `
       <div class="ib-title">Restored <b>${esc(seed.name || "seed")}</b></div>
-      <div class="ib-sub">${fmtHorizon(seed.params || 0)} params · ${esc(bondLine(seed.bond))}
+      <div class="ib-sub">${fmtHorizon(seed.params || 0)} development · ${esc(bondLine(seed.bond))}
         · ${seed.cortex?.awake ? "cortex attached" : "cortex still asleep"}</div>`;
     el.classList.remove("hidden");
     clearTimeout(bannerTimer);
@@ -203,7 +203,7 @@
         <span class="icon">${s.stage_icon}</span>
         <div>
           <div class="name">${esc(s.name)}</div>
-          <div class="meta">${s.paused ? "paused · " : ""}${s.stage_name} · ${fmtHorizon(s.params)} params</div>
+          <div class="meta">${s.paused ? "paused · " : ""}${s.stage_name} · ${fmtHorizon(s.params)} development</div>
         </div>
         <span class="meta">${s.paused ? "⏸" : (s.coined || 0) + "✶"}</span>`;
       li.onclick = () => selectSeed(s.id, true);
@@ -306,7 +306,7 @@
       toast(`Night ${data.blocks || 2} blocks · ${p} passes${g ? ` · ${g.toFixed(0)} ms reflection gap` : ""}`);
       refreshState();
     } else if (kind === "stage" && data) {
-      toast(`Stage change → ${data.name || "stage " + data.stage} at ${fmt(data.params)} params`);
+      toast(`Stage change → ${data.name || "stage " + data.stage} at ${fmt(data.params)} development`);
       refreshState();
     } else if (kind === "workspace" && data) {
       toast(`Workspace ${fmt(data.ram_mb)} MB · ${data.workspace?.super_k || 8} hypotheses/step`);
@@ -478,7 +478,14 @@
       (s.bond && s.bond.callsign ? ` · with ${s.bond.callsign}` : "");
     $("#mood-chip").textContent = s.mood;
     const mparams = $("#seed-params");
-    if (mparams) mparams.textContent = fmt(s.params);
+    if (mparams) {
+      // `params` is the developmental counter that paces the stages; the
+      // numbers the model actually holds are the speaking/study weights.
+      const ws = Number(s.weights_speaking || 0);
+      const wt = Number(s.weights_study || 0);
+      mparams.textContent = `${fmt(s.params)} dev · ${fmt(ws)} speak`;
+      mparams.title = `development counter ${s.params} (paces the stage arc) · learned weights: speaking ${ws}, study ${wt}`;
+    }
     $("#stage-blurb").textContent = s.stage_blurb;
 
     $("#stop-x").textContent = "0 params";
@@ -526,6 +533,7 @@
 
     renderGate(s);
     renderUnseen(s);
+    renderDrip(s);
     renderUpbringing(s);
     renderDigest(s);
     renderDesk(s);
@@ -894,6 +902,34 @@
     if (u.top1_acc != null) t += ` · next-token hit ${Math.round(Number(u.top1_acc) * 100)}%`;
     if (u.arch) t += ` · ${u.arch} ${fmt(u.params || 0)} params after ${fmt(u.tokens || 0)} tokens`;
     note.textContent = t;
+  }
+
+  /* The chocolate drip: what has set, what is still soft, what was reflowed. */
+  function renderDrip(s) {
+    const chip = $("#drip-chip"), note = $("#drip-note"), list = $("#drip-list");
+    if (!note || !list) return;
+    const d = (s && s.drip) || null;
+    if (!d || !d.entries) {
+      if (chip) chip.textContent = "no layer yet";
+      note.textContent = "Answers it was taught or spoke drip onto this layer, harden a little as they are confirmed, and soften or reflow when falsified. It never speaks: talk still comes only from the speaking region.";
+      list.innerHTML = "";
+      return;
+    }
+    if (chip) chip.textContent = `${fmt(d.hard || 0)} set · ${fmt(d.soft || 0)} soft · ${fmt(d.reopened || 0)} reopened`;
+    note.textContent = `${fmt(d.entries || 0)} beliefs on the layer · ${fmt(d.coats || 0)} coats · ` +
+      `${fmt(d.reflows || 0)} reflows · ${fmt(d.superseded || 0)} old answers kept underneath. ` +
+      `Hardens with confirmation, softens and reflows when falsified. Never speaks.`;
+    list.innerHTML = "";
+    for (const it of (d.top || [])) {
+      const li = document.createElement("li");
+      const q = document.createElement("span"); q.className = "drip-q"; q.textContent = it.q || "";
+      const a = document.createElement("span"); a.className = "drip-a"; a.textContent = it.a || "";
+      const st = document.createElement("span"); st.className = "drip-s";
+      const tag = it.state === "hard" ? "set" : it.state === "reopened" ? "reopened" : "soft";
+      st.textContent = `${tag} ${Number(it.strength || 0).toFixed(2)}`;
+      li.append(q, a, st);
+      list.appendChild(li);
+    }
   }
 
   /* The autonomic rhythm, as a phase of life rather than a statistic: a
