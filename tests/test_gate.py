@@ -297,13 +297,13 @@ def test_engine_routing() -> None:
         labels = [t.get("label") for t in st3.get("trunk_map", [])]
         check("concepts are filed under their own trunk", "concepts" in labels, str(labels))
         # Once the seed can talk, reading is flagged `speak` by the caller and
-        # trains the speaking region too, so it learns English prose and not
-        # only its drilled question/answer pairs.
+        # trains the speaking region itself (not the silent study mirror), so
+        # it learns English prose and not only its drilled question/answer pairs.
         core_call(proc, cmd="ingest", text="A planet is a large round body that orbits a star.",
                   speak=1)
         st4 = core_call(proc, cmd="status")["cortex"]
-        check("reading marked speak trains both study and speaking regions",
-              st4["study"]["tokens"] > st3["study"]["tokens"]
+        check("reading marked speak trains the speaking region, not the study mirror",
+              st4["study"]["tokens"] == st3["study"]["tokens"]
               and st4["predict"]["tokens"] > st3["predict"]["tokens"],
               f"predict {st3['predict']['tokens']} -> {st4['predict']['tokens']}, "
               f"study {st3['study']['tokens']} -> {st4['study']['tokens']}")

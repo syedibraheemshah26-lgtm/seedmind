@@ -1264,3 +1264,20 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   2.472 (2.471), unseen answered 30/34 (27), clean 25/34 (24), useful 1/34,
   held 2.5256 (2.5064); taught sentence 18/20, on_topic 12/20; 51 s (was 13.7).
   test_gate 66/66 (new check: ingest speak=1 trains both regions), test_drip 36/36.
+* Live unseen scoreboard after the reading fix (seed 6900786919, actual stream,
+  not bench): birth (104k tok, d64x2) useful 1/34, clean 1, answered 2, held
+  4.70; 1.02M tok useful 6/34, clean 16, answered 21, held 3.16; 1.73M tok
+  d96x3 useful 4/34, clean 24, answered 32, held 2.66; 2.13M tok d96x3 useful
+  5/34, clean 25, answered 29, on_topic 7, held 2.554, top1 0.514. Caveat:
+  "useful" = keyword overlap; of the 5 hits at 2.13M, 4 are topically related
+  and 1 ("like") is an accidental overlap; 13/34 replies still repeat one
+  memorised line, so speech is still weak.
+* Study region is a silent mirror (stats+sleep only, never reads for replies/
+  concepts). With `speak=1` reading now goes ONLY to the speaking region, not
+  to study too, halving ingest cost and raising speaking data rate (~55k ->
+  ~94k tok/min measured). Before talk_ready reading still trains study only.
+* Growth thresholds with the 8-tokens/param rule: d96x3 speaking 409,248
+  weights needs 3,273,984 tokens for d128x3 (729,984); study frozen at
+  433,824 once speech reads for itself. Stage remains womb (stage clock is a
+  pace label, not capability). Mentalese is out of the speech path but still
+  the perceive/episode/values/lexicon organ.

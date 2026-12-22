@@ -133,8 +133,8 @@ def run(corpus: Path, limit_docs: int, teach: bool = True, prior_reps: int = 64)
                 else:
                     prose.append((name, text))
             # Stage 2, reading: now that the speaking region can talk, raw
-            # reading trains both regions (speak=1) and concept lines cross
-            # into the speaking region too.
+            # reading trains the speaking region itself (speak=1) and concept
+            # lines cross into the speaking region too.
             for name, text in prose:
                 core.call(cmd="ingest", text=text[:4000], bias=0.03, salience=0.5, speak=1)
                 for line in digest_mod.extract_concepts(text, limit=6):
