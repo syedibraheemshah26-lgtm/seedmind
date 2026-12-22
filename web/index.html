@@ -48,6 +48,7 @@
 
       <div class="seed-head">
         <span id="stage-icon" class="stage-icon">🥚</span>
+        <span id="live-dot" class="live-dot" title="the seed is alive" aria-hidden="true"></span>
         <div class="seed-id">
           <h2 id="seed-name">—</h2>
           <p id="seed-sub" class="muted">womb</p>
@@ -82,7 +83,57 @@
     </header>
 
     <section id="view-growth" class="view active">
+      <section class="life-hero" id="life-hero" aria-label="The living seed">
+        <div class="orb-wrap">
+          <canvas id="life-orb" width="112" height="112" aria-label="seed pulse"></canvas>
+        </div>
+        <div class="hero-copy">
+          <div class="hero-kicker"><span class="hero-pulse" aria-hidden="true"></span> alive &amp; learning</div>
+          <div class="hero-title" id="hero-line">Starting from nothing.</div>
+          <div class="hero-sub" id="hero-sub">Reading word by word. Every answer it gives is its own.</div>
+          <div class="hero-stats">
+            <div class="hero-stat">
+              <b id="hero-weights">0</b><span>speaking weights</span>
+            </div>
+            <div class="hero-stat">
+              <b id="hero-loss">—</b><span>next-word loss</span>
+            </div>
+            <div class="hero-stat">
+              <b id="hero-arch">—</b><span>shape · window</span>
+            </div>
+            <div class="hero-stat">
+              <b id="hero-tokens">0</b><span>tokens learned</span>
+            </div>
+            <div class="hero-stat accent">
+              <b id="hero-unseen">—</b><span>unseen probes</span>
+            </div>
+          </div>
+        </div>
+        <div class="hero-curve">
+          <canvas id="hero-curve" width="360" height="96" aria-label="learning curve"></canvas>
+          <span class="hero-curve-note">loss down · weights up</span>
+        </div>
+      </section>
+
       <div class="grid growth-grid">
+
+        <div class="panel span2" id="learning-panel">
+          <div class="panel-head">
+            <h3>Learning curve</h3>
+            <span id="curve-chip" class="chip">growing</span>
+          </div>
+          <p class="muted small" id="curve-note">The speaking region's own loss and weight count as it learns. No counter here is a clock.</p>
+          <canvas id="curve-canvas" width="900" height="190"></canvas>
+          <div class="stat-row grow-stats">
+            <div class="stat"><span id="grow-weights">0</span><label>speaking weights</label></div>
+            <div class="stat"><span id="grow-tokens">0</span><label>tokens learned</label></div>
+            <div class="stat"><span id="grow-vocab">0</span><label>words in its alphabet</label></div>
+            <div class="stat"><span id="grow-window">0</span><label>token window</label></div>
+            <div class="stat"><span id="grow-growth">0</span><label>growth steps</label></div>
+            <div class="stat"><span id="grow-loss">—</span><label>next-word loss</label></div>
+          </div>
+          <ul id="unseen-history" class="unseen-history"></ul>
+        </div>
         <div class="panel span2">
           <div class="panel-head">
             <h3>Growth &amp; Pathway</h3>
@@ -149,7 +200,7 @@
           <div class="panel-head"><h3>Reading stream</h3><span id="stream-chip" class="chip">open</span></div>
           <p class="muted small" id="stream-note">The cortex is never closed. Text arrives as a stream and is ingested as it comes.</p>
           <div class="stat-row">
-            <div class="stat"><span id="stat-lex">0</span><label>Mentalese words</label></div>
+            <div class="stat"><span id="stat-lex">0</span><label>words known</label></div>
             <div class="stat"><span id="stat-coined">0</span><label>invented symbols</label></div>
             <div class="stat"><span id="stat-rules">0</span><label>causal rules</label></div>
           </div>
@@ -573,6 +624,14 @@
         <div class="chat-controls">
           <label class="toggle"><input type="checkbox" id="show-mentalese"> Show Mentalese Thought Stream</label>
           <button id="greet-btn" class="btn ghost small">Ask it to greet you</button>
+        </div>
+        <div id="chat-chips" class="chat-chips" aria-label="Things you can ask">
+          <button type="button" data-say="hey">hey</button>
+          <button type="button" data-say="how are you">how are you</button>
+          <button type="button" data-say="what is a bird">what is a bird</button>
+          <button type="button" data-say="what is the moon">what is the moon</button>
+          <button type="button" data-say="what is a song">what is a song</button>
+          <button type="button" data-say="what is a clock">what is a clock</button>
         </div>
         <form id="chat-form" class="chat-form">
           <input id="chat-input" placeholder="Speak to your seed…" autocomplete="off">

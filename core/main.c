@@ -924,7 +924,10 @@ static void cmd_ingest(sm_buf *sb, sm_brain *b, const char *line) {
      * in the background therefore earns a spike: the seed keeps sampling its
      * own stream instead of only spiking on surprise it has exhausted. */
     if (b->meta.lex_count > 8 && b->meta.since_focus >= 4) drive += 1.0f;
-    if (drive >= 0.62f) {
+    /* Uni-stream: a passage marked `speak=1` is food for the speaking region
+     * only. It goes in the same way spoken to and read as speech: one stream,
+     * straight into the weights that talk, with no detour through mentalese. */
+    if (drive >= 0.62f && spk == 0.0) {
         b->meta.since_focus = 0;
         sm_cortex_speak_reading = spk != 0.0;
         sm_perceive(b, text, &r);

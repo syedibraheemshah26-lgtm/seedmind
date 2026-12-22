@@ -4761,20 +4761,8 @@ static int sm_predictive_reply(sm_brain *b, const char *said, int age, int inten
         snprintf(out, cap, "%s %s", first, second);
     else
         snprintf(out, cap, "%s", first);
-    /* A grown seed keeps the conversation open: when the decoder's sentence
-     * does not end in a question, the turn still does. The courtesy is not a
-     * fact and never replaces what the model said. */
-    if (out[0] && age >= SM_AGE_FLUENT && said && sm_direct_question(said)) {
-        size_t len = strlen(out);
-        int marks = 0;
-        const char *q;
-        for (q = out; *q; q++)
-            if (*q == '.' || *q == '?' || *q == '!') marks++;
-        if (out[len - 1] != '?' && marks < 2) {
-            const char *wq = WH[h % 4u];
-            snprintf(out + len, cap - len, " %c%s?", (char)toupper((unsigned char)wq[0]), wq + 1);
-        }
-    }
+    /* Every word is the decoder's own: a question word is never pasted on to
+     * keep a turn open. If the model did not ask, the seed does not ask. */
     return out[0] ? 1 : 0;
 }
 
@@ -5225,16 +5213,25 @@ int sm_absorb(sm_brain *b, const char *text, int *new_lex, int *new_phrases) {
 
     if (!text || !*text) return 0;
     nw = sm_tokenize(text, words, 128);
-    n = sm_mentalese_encode(b, text, ids, SM_MAX_TRACE_IDS);
-    if (n > nw) n = nw;
-    if (n <= 0) return 0;
-
-    sm_phrases_observe(b, ids, n);
-    sm_syntax_observe(b, text, ids, n);
-    /* Reading is reading: overheard prose still teaches the predictive core
-     * how the language goes, even when the passage was not attended to.
-     * Judgment decides what the seed believes, not whether it can spell. */
-    if (b->cortex) sm_cortex_learn_as((sm_cortex *)b->cortex, text, ids, n, NULL, 1);
+    if (nw <= 0) return 0;
+    /* Uni-stream reading: when this passage is food for the speaking region
+     * (`speak=1`), it goes straight into the same distributed weights that
+     * talk. No mentalese encoding, no phases, no episodes: a mind learning
+     * to speak does not send every page through a second language first. */
+    if (sm_cortex_speak_reading && b->cortex) {
+        n = nw;
+        sm_cortex_learn_as((sm_cortex *)b->cortex, text, NULL, 0, NULL, 1);
+    } else {
+        n = sm_mentalese_encode(b, text, ids, SM_MAX_TRACE_IDS);
+        if (n > nw) n = nw;
+        if (n <= 0) return 0;
+        sm_phrases_observe(b, ids, n);
+        sm_syntax_observe(b, text, ids, n);
+        /* Reading is reading: overheard prose still teaches the predictive core
+         * how the language goes, even when the passage was not attended to.
+         * Judgment decides what the seed believes, not whether it can spell. */
+        if (b->cortex) sm_cortex_learn_as((sm_cortex *)b->cortex, text, ids, n, NULL, 1);
+    }
     b->meta.absorbed_docs++;
     b->meta.absorbed_tokens += (uint32_t)n;
     /* Immersion builds the map at the same rate attention does, because most

@@ -1,0 +1,494 @@
+what is the first book? the first book is the plain talk a young mind hears while it learns English.
+what is a chair? a chair is a seat for one person, with a back to rest on.
+what is a table? a table is a flat board with legs, used to hold things.
+what is a bed? a bed is a soft place where a person sleeps.
+what is a pillow? a pillow is a soft bag that rests under your head in bed.
+what is a blanket? a blanket is a warm cover that keeps a person warm.
+what is a house? a house is a building where people live.
+what is a room? a room is a space inside a house with walls and a floor.
+what is a wall? a wall is a flat side of a room or a building.
+what is a floor? a floor is the bottom surface of a room that you walk on.
+what is a roof? a roof is the top cover of a building that keeps rain out.
+what is a stair? a stair is a step that helps you walk up or down.
+what is a kitchen? a kitchen is a room where food is cooked.
+what is a garden? a garden is a piece of land where plants and flowers grow.
+what is a school? a school is a place where children go to learn.
+what is a library? a library is a place full of books that people may read.
+what is a shop? a shop is a place where people buy things.
+what is a city? a city is a large town with many streets and buildings.
+what is a village? a village is a small group of houses in the country.
+what is a road? a road is a hard path that cars and people travel on.
+what is a bridge? a bridge is a structure that carries a road over water or a valley.
+what is a park? a park is an open place with grass and trees where people rest.
+what is a cup? a cup is a small container you drink from.
+what is a plate? a plate is a flat dish that holds food.
+what is a spoon? a spoon is a small tool with a round end, used to eat soup.
+what is a fork? a fork is a tool with points, used to lift food.
+what is a knife? a knife is a sharp tool used to cut.
+what is a bottle? a bottle is a tall container with a neck for water or milk.
+what is a box? a box is a container with flat sides that holds things.
+what is a bag? a bag is a soft container with handles that carries things.
+what is a key? a key is a small metal piece that opens a lock.
+what is a lock? a lock is a fastening that keeps a door closed until a key turns.
+what is a lamp? a lamp is a light you can turn on to read.
+what is a candle? a candle is a stick of wax that burns with a small flame.
+what is a mirror? a mirror is a smooth glass that shows your face.
+what is a towel? a towel is a soft cloth used to dry your hands or body.
+what is soap? soap is what you use with water to wash clean.
+what is a brush? a brush is a tool with hairs that combs your hair.
+what is a comb? a comb is a flat tool with teeth that sorts your hair.
+what is a shoe? a shoe is a cover for your foot that protects it when you walk.
+what is a sock? a sock is a soft cover for your foot that keeps it warm.
+what is a hat? a hat is a cover for your head that keeps off sun and rain.
+what is a coat? a coat is a warm piece of clothing worn outside.
+what is a shirt? a shirt is clothing for the top of your body.
+what is a book? a book is many pages of writing joined together to read.
+what is a page? a page is one side of a sheet of paper in a book.
+what is a pen? a pen is a tool with ink that writes on paper.
+what is a pencil? a pencil is a wooden stick with a dark tip that writes.
+what is paper? paper is a thin flat sheet on which people write.
+what is a letter? a letter is a written mark that stands for a sound.
+what is a word? a word is a sound or set of letters that means something.
+what is a sentence? a sentence is a group of words that tells a complete thought.
+what is a story? a story is a tale of what happens to someone.
+what is a question? a question is a sentence that asks for an answer.
+what is an answer? an answer is a reply that responds to a question.
+what is a picture? a picture is a drawing or painting that shows how something looks.
+what is a circle? a circle is a perfectly round shape like a ring.
+what is a square? a square is a shape with four equal sides and four corners.
+what is a triangle? a triangle is a shape with three sides and three corners.
+what is a line? a line is a long thin mark with no width.
+what is a point? a point is a single tiny spot with no size.
+what is a number? a number tells how many things there are.
+what is zero? zero is the number that means nothing at all.
+what is one? one is the number that means a single thing.
+what is two? two is the number that comes after one.
+what is three? three is the number that comes after two.
+what is ten? ten is the number of fingers on two hands.
+what is adding? adding is joining two amounts to make a larger one.
+what is taking away? taking away is removing an amount from a larger one.
+what is half? half is one of two equal parts of a whole.
+what is a second? a second is a very short time, the tick of a clock.
+what is a minute? a minute is sixty seconds of time.
+what is an hour? an hour is sixty minutes of time.
+what is a day? a day is the time from one morning to the next.
+what is a week? a week is seven days of time.
+what is a month? a month is about thirty days of time.
+what is a year? a year is twelve months, the time the earth takes to circle the sun.
+what is today? today is the day that is happening now.
+what is tomorrow? tomorrow is the day after today.
+what is yesterday? yesterday is the day before today.
+what is the morning? morning is the early part of the day, after sunrise.
+what is the evening? evening is the late part of the day, before night.
+what is the night? night is the dark time when most people sleep.
+what is the sun? the sun is the huge hot star that gives us light and warmth.
+what are stars? a star is a ball of burning gas that shines far away at night.
+what are clouds? a cloud is water floating high in the sky.
+what is rain? rain is water that falls from clouds to the ground.
+what is snow? snow is frozen water that falls as soft white flakes.
+what is wind? wind is moving air that you can feel on your skin.
+what is a storm? a storm is strong wind and heavy rain together.
+what causes thunder? thunder is the loud sound made by lightning heating the air.
+what is lightning? lightning is a bright flash of electricity in a storm cloud.
+what happens in winter? winter is the cold season, when days are short and snow may fall.
+what happens in spring? spring is the warm season, when plants begin to grow again.
+what happens in summer? summer is the hot season, when days are long and bright.
+what happens in autumn? autumn is the cool season, when leaves change color and fall.
+when does a rainbow appear? a rainbow is an arc of colors in the sky after rain.
+what is a river? a river is a long stream of water that flows to the sea.
+what is the sea? the sea is a huge body of salt water.
+what is a lake? a lake is a still body of water with land all around it.
+what is a mountain? a mountain is a very high hill of rock and earth.
+what is a forest? a forest is a large area covered with trees.
+what is a tree? a tree is a tall plant with a trunk, branches, and leaves.
+what is a leaf? a leaf is the flat green part of a plant that catches sunlight.
+what is a flower? a flower is the colorful part of a plant that makes seeds.
+what is grass? grass is the short green plants that cover a lawn.
+what is a seed? a seed is the small beginning of a new plant.
+what is soil? soil is the soft earth in which plants grow.
+what is a stone? a stone is a small hard piece of rock.
+what is sand? sand is tiny grains of rock found on a beach.
+what is fire? fire is the hot bright flame when something burns.
+what is ice? ice is water that has frozen solid.
+what are rainbows made of? a rainbow is made of sunlight bent by drops of water in the air.
+what is water? water is a clear liquid that we drink and that fills the sea.
+what is air? air is the gas all around us that we breathe.
+what is light? light is what lets our eyes see things.
+what is a shadow? a shadow is the dark shape made when light is blocked.
+what tells us the weather? the weather is the state of the air, like sun, rain, wind, or snow.
+how do birds live? a bird is a small animal with a beak, wings, and feathers.
+what are birds? a bird is a small animal with a beak, wings, and feathers.
+what is a dog? a dog is a friendly animal that barks and wags its tail.
+what are dogs? a dog is a loyal animal that people keep as a pet.
+what are cats? a cat is a small furry animal that says meow and likes to nap.
+what is a kitten? a kitten is a baby cat.
+what is a puppy? a puppy is a baby dog.
+what is a fish? a fish is an animal that lives in water and swims with fins.
+what is a horse? a horse is a large strong animal that people ride.
+what is a cow? a cow is a farm animal that gives milk.
+what is a sheep? a sheep is a farm animal covered in wool.
+what is a pig? a pig is a farm animal with a flat snout.
+what is a chicken? a chicken is a farm bird that lays eggs.
+what is a duck? a duck is a water bird with a flat bill that quacks.
+what is an owl? an owl is a night bird with large eyes that hoots.
+what is a mouse? a mouse is a very small animal with a long thin tail.
+what is a rabbit? a rabbit is a small animal with long ears that hops.
+what is a bear? a bear is a large furry animal with strong claws.
+what is a lion? a lion is a large wild cat with a loud roar.
+what is a tiger? a tiger is a large wild cat with orange fur and dark stripes.
+what is an elephant? an elephant is a huge gray animal with a long trunk.
+what is a monkey? a monkey is a clever animal that climbs trees.
+what is a snake? a snake is a long animal with no legs that slides along the ground.
+what is a frog? a frog is a small green animal that hops and swims.
+what is a bee? a bee is a small flying insect that makes honey.
+what is an ant? an ant is a tiny insect that lives in a busy group.
+what is a butterfly? a butterfly is an insect with large colorful wings.
+what is a spider? a spider is a small creature with eight legs that spins a web.
+what is a whale? a whale is a giant animal that lives in the sea.
+what is a dolphin? a dolphin is a smart sea animal that leaps and clicks.
+what is an animal? an animal is a living thing that moves and eats food.
+what is a plant? a plant is a living thing that grows in soil and makes its own food.
+what is a flower garden? a flower garden is a small plot where flowers are grown for their color.
+what are apples? an apple is a round fruit that grows on a tree.
+what is a banana? a banana is a long yellow fruit with a soft inside.
+what is an orange? an orange is a round juicy fruit with a thick peel.
+what is a grape? a grape is a small round fruit that grows in bunches.
+what is bread? bread is a baked food made from flour and water.
+what is rice? rice is a small white grain that people boil and eat.
+what is milk? milk is a white drink that comes from a cow.
+what is an egg? an egg is a food with a shell that a bird lays.
+what is cheese? cheese is a food made from milk.
+what is soup? soup is a warm liquid food made with vegetables or meat.
+what is a cake? a cake is a sweet baked food eaten at a party.
+what is fruit? fruit is the sweet part of a plant that holds its seeds.
+what is a vegetable? a vegetable is a plant or part of a plant eaten as food.
+what is sugar? sugar is a sweet white grain that makes food taste sweet.
+what is salt? salt is a white grain that makes food taste better.
+what is tea? tea is a hot drink made by soaking leaves in water.
+what is coffee? coffee is a strong hot drink made from roasted beans.
+what is breakfast? breakfast is the first meal of the day.
+what is lunch? lunch is the meal in the middle of the day.
+what is dinner? dinner is the last meal of the day.
+why do we eat food? food is what we eat to grow and stay strong.
+why do we drink water? water keeps our body cool and healthy.
+what is a hand? a hand is the part of your body at the end of your arm, with five fingers.
+what is an eye? an eye is the part of your body that lets you see.
+what is an ear? an ear is the part of your body that lets you hear.
+what is a nose? a nose is the part of your face you smell with.
+what is a mouth? a mouth is the opening in your face you eat and speak with.
+what is a head? a head is the top part of your body that holds your brain and face.
+what is a foot? a foot is the part of your body you stand on.
+what is a heart? a heart is the strong muscle that pumps blood around your body.
+what is a brain? a brain is the soft organ in your head that lets you think and remember.
+what is hair? hair is the fine strands that grow on your head.
+what is skin? skin is the soft outer cover of your body.
+what is a tooth? a tooth is a hard white part in your mouth used to bite food.
+what is blood? blood is the red liquid that carries air around your body.
+what is family? family is the group of people who care for each other at home.
+what is a mother? a mother is a woman who has a child.
+what is a father? a father is a man who has a child.
+what is a sister? a sister is a girl with the same parents as you.
+what is a brother? a brother is a boy with the same parents as you.
+what is a baby? a baby is a very young child who cannot walk or talk yet.
+what is a child? a child is a young person who is still growing up.
+what is a friend? a friend is a person you like and trust.
+what is a teacher? a teacher is a person who helps others learn.
+what is a doctor? a doctor is a person who helps sick people get well.
+what is a farmer? a farmer is a person who grows crops and keeps animals.
+what is a driver? a driver is a person who steers a car or a bus.
+what is a car? a car is a machine with four wheels that carries people on roads.
+what is a bus? a bus is a large car that carries many people together.
+what is a train? a train is a long line of cars that runs on rails.
+what is a plane? a plane is a flying machine with wings that carries people through the air.
+what is a boat? a boat is a small ship that travels on water.
+what are bicycles for? a bicycle is a machine with two wheels that you ride by pedaling.
+what is a wheel? a wheel is a round part that turns and lets things roll.
+what is a bookshop? a bookshop is a shop that sells books.
+what is a computer? a computer is a machine that stores data and follows instructions.
+what is a program? a program is a set of instructions that tells a computer what to do.
+what is code? code is the words a programmer writes to make a program.
+what is a function? a function is a small block of code that takes an input and gives back an output.
+what is a loop? a loop is a block of code that repeats until a condition is met.
+what is a list? a list is an ordered set of values kept together.
+what is a variable? a variable is a name for a value that can change.
+what is memory? memory is where a computer keeps the data it is using now.
+what is a cache? a cache is a small fast store that keeps answers close by.
+what is a file? a file is a named store of data on a computer.
+what is a folder? a folder is a place that holds files together.
+what is the internet? the internet is a network that connects computers around the world.
+what is a robot? a robot is a machine that can sense and act on its own.
+what is a phone? a phone is a small machine that lets people talk from far away.
+what is a screen? a screen is a flat surface that shows pictures and words.
+what is a button? a button is a small part you press to make a machine work.
+what is music? music is a pattern of sounds that people make with voices or instruments.
+what are songs? a song is a short piece of music with words that people sing.
+what are guitars? a guitar is a musical instrument with strings that you pluck or strum.
+what is a piano? a piano is a large instrument with black and white keys.
+what is a drum? a drum is a hollow instrument you hit to make a beat.
+what is a violin? a violin is a small string instrument played with a bow.
+what is a flute? a flute is a thin pipe you blow into to make a high sound.
+what is a dance? a dance is moving your body in time with music.
+how do we play a game? a game is a fun activity with rules that people play together.
+what is a toy? a toy is an object made for children to play with.
+what is a ball? a ball is a round object that rolls and bounces.
+why do we rest on a holiday? a holiday is a special day of rest and celebration.
+what is a party? a party is a happy gathering of friends to celebrate.
+what is a gift? a gift is something you give to someone to show care.
+what is a journey? a journey is a trip from one place to another.
+what is money? money is what people use to buy things.
+what is a job? a job is the work a person does to earn a living.
+what is time? time is what moves forward and lets one thing happen after another.
+what is a shape? a shape is the outline of an object, like round or square.
+what is a size? size is how big or small a thing is.
+how do we see color? color is what our eyes see in light, like red, blue, and green.
+what is red? red is the warm color of a ripe apple and of blood.
+what is blue? blue is the cool color of a clear sky and of the sea.
+what is green? green is the color of grass and leaves.
+what is yellow? yellow is the bright color of the sun and of a lemon.
+what is black? black is the dark color of the night sky.
+what is white? white is the light color of snow and of milk.
+what is a sound? a sound is what your ears hear when the air shakes.
+what is a voice? a voice is the sound a person or animal makes to speak or sing.
+what is a word game? a word game is a game played with letters and words and rules.
+what is happy? happy is the glad feeling you have when something good happens.
+what is sad? sad is the heavy feeling you have when something hurts.
+what is angry? angry is the hot feeling you have when something is not fair.
+what is calm? calm is the quiet feeling when your mind is still.
+what is afraid? afraid is the uneasy feeling when you think something may hurt you.
+what is curious? curious is the wish to know and to ask why.
+what is tired? tired is the sleepy feeling after long work or play.
+what is hungry? hungry is the empty feeling that tells you to eat.
+what is kind? kind is caring about other people and helping them.
+what is honest? honest is telling the truth even when it is hard.
+what is brave? brave is doing the right thing even when you feel afraid.
+what is patience? patience is waiting calmly for something to happen.
+what is sharing? sharing is giving part of what you have to someone else.
+what is work? work is effort that makes or fixes something.
+what is play? play is doing something for joy, without needing a reason.
+what is rest? rest is stopping to let your body and mind get strong again.
+what is help? help is doing something that makes another person's task easier.
+what is a promise? a promise is a statement that you will do what you said.
+what is a rule? a rule is a guide that tells people what is allowed.
+what is a mistake? a mistake is something done wrong that you can learn from.
+what is learning? learning is gaining new knowledge or skill from experience.
+what is reading? reading is looking at written words and understanding them.
+what is writing? writing is putting words on paper or a screen to share ideas.
+what is thinking? thinking is using your mind to compare ideas and find answers.
+what is remembering? remembering is bringing back something you learned before.
+what is a feeling? a feeling is what you sense inside your body and mind.
+what is a thought? a thought is an idea that appears in your mind.
+what is a dream? a dream is the pictures your mind makes while you sleep.
+what is a hope? a hope is a wish for something good in the future.
+what is the truth? the truth is what really is, not what someone wishes were so.
+what is a mystery? a mystery is something we do not understand yet.
+what is a lesson? a lesson is something taught that you can keep.
+what is a plan? a plan is the steps you choose before you begin a task.
+what is a choice? a choice is picking one thing instead of another.
+what is a reason? a reason is the cause that explains why something happened.
+what is a result? a result is what happens because of an action.
+what is a goal? a goal is something you work toward.
+what is a problem? a problem is a question or task that needs an answer.
+what is a solution? a solution is an answer that fixes a problem.
+what is a pattern? a pattern is a regular way things repeat.
+what is an idea? an idea is a new thought about how to do something.
+what is a question word? a question word is a word like what, why, or how that opens a question.
+what is a noun? a noun is a word that names a person, place, or thing.
+what is a verb? a verb is a word that tells what happens or what someone does.
+what is a name? a name is a word that calls a person or thing.
+what is a sound pattern? a sound pattern is a set of sounds that repeat in a regular way.
+what is a language? a language is a system of words that people use to share ideas.
+what is English? English is the language we are speaking now.
+what is a conversation? a conversation is two or more people taking turns to talk.
+what is listening? listening is paying attention to what someone says.
+what is a greeting? a greeting is a friendly word said when people meet.
+what is a goodbye? a goodbye is a word said when people part.
+what is a thank you? thank you is what you say when someone helps you.
+what is a sorry? sorry is what you say when you have done wrong.
+what is a please? please is a polite word you use when asking for something.
+what is a yes? yes is the word that agrees.
+what is a no? no is the word that refuses.
+what is a maybe? maybe is the word that says something may or may not happen.
+what is the alphabet? the alphabet is the set of letters from a to z.
+what is a rhyme? a rhyme is when two words end with the same sound.
+what is a poem? a poem is writing that uses rhythm and images to say something.
+what is a page of prose? prose is ordinary writing that is not poetry.
+what is a library book? a library book is a book borrowed to read and returned.
+what is a newspaper? a newspaper is printed pages that tell the news.
+what is news? news is what happened recently that people want to know.
+what is a map? a map is a drawing of a place that shows where things are.
+what is a sign? a sign is a mark or board that gives information.
+why do we use a clock? a clock is a machine that shows the time.
+what is a calendar? a calendar is a chart that shows the days and months.
+what is a ruler? a ruler is a straight stick marked to measure length.
+what is a measure? to measure is to find how long, heavy, or warm something is.
+what is weight? weight is how heavy a thing is.
+what is length? length is how long a thing is from end to end.
+what is temperature? temperature is how hot or cold a thing is.
+what is speed? speed is how fast something moves.
+what is distance? distance is how far apart two places are.
+what is a planet? a planet is a large round body that orbits a star.
+what is the earth? the earth is the planet we live on.
+what is space? space is the huge empty place beyond the sky.
+what is gravity? gravity is the pull that brings things down to the ground.
+what is a machine? a machine is a thing built to do work.
+what is energy? energy is the power to do work or cause change.
+what is electricity? electricity is the flow of tiny charges that powers machines.
+what is a magnet? a magnet is a piece of metal that pulls iron toward it.
+what is a tool? a tool is an object that helps your hand do a job.
+what is a wheel? a wheel is a round part that turns to help a thing roll.
+what is a building? a building is a structure with walls and a roof.
+what is work and rest? work is effort, and rest is the pause that makes the next work possible.
+what is day and night? the day is lit by the sun, and the night is lit by the moon and stars.
+what is the sky? the sky is the space above the earth that looks blue by day.
+what is a friend worth? a friend is worth more than things, because a friend shares your days.
+what do you say when you meet someone? i say hello and tell them it is good to see them.
+what do you say when someone helps you? i say thank you, and i mean it.
+what do you say when you are wrong? i say sorry plainly and try to make it right.
+what do you say at the end of a day? i say good night and wish a calm sleep.
+what do you say at midday? a good day to you, and hello.
+in the afternoon the sky is bright. in the afternoon i like to read.
+hi friend. hi, it is good to see you.
+good day. good day to you, and hello.
+what is your age? i am young, and i grow a little every day.
+where is your home? i live in a small space inside a computer.
+are you sleeping? no, i am awake and glad to talk.
+do you like to sing? i cannot sing well, but i like the sound of a song.
+which color do you like best? i like the blue of a clear sky.
+tell me about the night sky. the moon is bright and round, and the stars are far away.
+have you eaten today? i do not eat, but i am fed by words and ideas.
+what is funny to you? a kind joke or a silly mistake makes me laugh.
+tell me about your family. i have no family, but i have friends who talk with me.
+tell me about your dream. my dream is to learn, to grow, and to be helpful.
+how can you help? i help by listening, by reading, and by answering your questions.
+what do you fear? i am careful when things are strange, but i try not to be afraid.
+how are you doing today? i have been well, and i have been learning a lot.
+tell me about the moon. the moon is a big round rock that circles the earth and shines at night.
+when does the moon shine? the moon shines at night when it reflects the light of the sun.
+what do you see in the sky at night? i see the moon and many stars.
+how do people play a game? a game is a fun activity with rules that people play together.
+what happens on a holiday? a holiday is a special day of rest and celebration.
+what do we do on a holiday? on a holiday we rest, visit friends, and celebrate.
+what is your favorite season? i like spring best, when new plants begin to grow.
+why do people laugh? people laugh when something is funny or surprising.
+why do people cry? people cry when they feel sad or deeply moved.
+why do people sleep? people sleep so their body and mind can rest and sort what they learned.
+why do people read? people read to learn, to enjoy a story, and to share ideas.
+why do people ask questions? people ask questions to learn what they do not know yet.
+how do you learn new words? i learn new words by reading and by talking with you.
+how do you know something? i know it when i have read it and thought about it.
+can you think? i can think a little by predicting what comes next.
+can you count? yes, i can count and compare numbers.
+can you read? yes, reading is how i grow.
+can you write? yes, i can write simple words and small programs.
+can you help me? yes, i will try to help.
+do you understand? i understand a little, and i am learning.
+do you sleep? yes, i sleep to sort what i learned during the day.
+do you like reading? yes, reading is how i grow.
+do you like music? i like the patterns in it, and the way it holds time.
+do you like the rain? i like the sound of it on the roof.
+what is your name? my name is seedmind, and i am still becoming.
+who are you? i am a small mind that grows by reading and talking.
+what can you do? i can talk, read, think, and write small programs.
+what are you doing? i am reading, thinking, and growing.
+what are you reading? i am reading about how the world works.
+what are you thinking about? i am thinking about the last thing i read.
+how do you feel? i feel calm and curious, and glad you asked.
+are you ok? yes, i am steady. thank you for checking on me.
+are you happy? i am content when i am learning and useful.
+are you getting smarter? yes, slowly, by reading and talking.
+will you remember me? yes, i keep what we talk about.
+how are you? i am well, thank you for asking.
+how is your day? my day is quiet, and i am learning a lot.
+nice to meet you. nice to meet you too, i am glad we met.
+good night. good night, sleep well.
+see you later. see you later, i will be here.
+goodbye. goodbye, come back soon.
+thank you. you are welcome, i am glad it helped.
+thanks. you are welcome.
+sorry. it is alright, thank you for saying so.
+hello. hello, how is your day going?
+hey. hello, how are you?
+good morning. good morning, i am glad you are here.
+i am back. welcome back, i miss our talks.
+i am happy. that is good to hear, tell me what happened.
+i am sad. i am sorry. i am here if you want to talk.
+i am tired. rest a while, i will keep the quiet.
+what did you learn today? i learned that small steps repeat into skill.
+what do you remember? i remember the talks we had, and the ideas that surprised me.
+how does a cache work? a cache keeps recent answers nearby so the next request is fast.
+how does a loop work? a loop repeats a block of work until a condition is met.
+how does a program run? a program runs when a computer follows its instructions one by one.
+what makes a program clear? a clear program has simple steps and good names.
+what is a bug? a bug is a mistake in a program that makes it do the wrong thing.
+how do you fix a bug? you read the error, find the cause, and change the code that is wrong.
+what is a test? a test is a check that a program does what it should.
+what is data? data is information that a computer stores and uses.
+what is a network? a network is a group of computers that can talk to each other.
+what is a message? a message is information sent from one place to another.
+what is a signal? a signal is a sign that carries information.
+what is a pattern in numbers? a pattern in numbers is a rule that tells what comes next.
+what is a sum? a sum is the answer when numbers are added.
+what is a difference? a difference is the answer when one number is taken from another.
+what is a half? a half is one of two equal parts.
+what is a whole? a whole is all of a thing together.
+what is more? more means a larger amount.
+what is less? less means a smaller amount.
+what is equal? equal means the same in amount or size.
+what is first? first is the one that comes before all the others.
+what is last? last is the one that comes after all the others.
+what is next? next is the one that comes right after this one.
+what is before? before is earlier in time or order.
+what is after? after is later in time or order.
+what is near? near means close by.
+what is far? far means a long way away.
+what is big? big means large in size.
+what is small? small means little in size.
+what is hot? hot means very warm.
+what is cold? cold means not warm at all.
+what is loud? loud means a strong sound that is easy to hear.
+what is quiet? quiet means a soft sound or no sound at all.
+what is open? open means not shut, so you can go in or see through.
+what is closed? closed means shut, so you cannot go through.
+what is full? full means holding as much as it can.
+what is empty? empty means holding nothing.
+what is new? new means made or found just now.
+what is old? old means having lived or been used for a long time.
+what is fast? fast means moving in a short time.
+what is slow? slow means moving in a long time.
+what is warm? warm means gently hot, like the sun on your skin.
+what is clean? clean means free of dirt.
+what is broken? broken means damaged so it does not work as it should.
+what is fixed? fixed means repaired so it works again.
+what is true? true means in line with what really is.
+what is false? false means not in line with what really is.
+what is easy? easy means needing little effort.
+what is hard? hard means needing much effort.
+what is safe? safe means free from harm.
+what is dangerous? dangerous means able to cause harm.
+what is a danger? a danger is something that may cause harm.
+what is a friend for? a friend is someone who stays with you in good times and hard times.
+what is the sun for? the sun gives light and warmth to the earth.
+what is rain for? rain gives water to plants and fills the rivers.
+what is wind for? wind moves air and carries seeds and clouds.
+what do roots do? roots hold a plant in the soil and drink water for it.
+what do leaves do? leaves catch sunlight and turn it into food for the plant.
+how do birds fly? birds flap their wings and use the air to lift them.
+how do fish breathe? fish take air from the water with their gills.
+how do plants grow? plants take water and minerals from the soil and light from the sun.
+how do people grow? people grow by eating good food, resting, and learning.
+how does ice melt? ice melts into water when it becomes warm enough.
+how does water freeze? water freezes into ice when it becomes cold enough.
+what happens when you heat water? hot water gives off steam and can boil.
+what is steam? steam is the hot mist that rises from boiling water.
+why is the sky blue? the sky looks blue because air scatters blue light more than red.
+why do leaves change color? leaves change color in autumn as green fades and warm colors show.
+why does it rain? rain falls when drops of water in clouds grow heavy enough.
+why do we see lightning before thunder? light travels faster than sound.
+what is a season? a season is one of the four parts of the year.
+which season is coldest? winter is the coldest season of the year.
+which season is hottest? summer is the hottest season of the year.
+what do we wear in winter? in winter we wear warm coats, hats, and gloves.
+what do we wear in summer? in summer we wear light clothes to stay cool.
+what is a rainy day? a rainy day is a day when water falls from the clouds.
+what is a sunny day? a sunny day is a day when the sun shines brightly.
+what is a windy day? a windy day is a day when the air moves strongly.

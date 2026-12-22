@@ -467,6 +467,204 @@
     set("#sk-steps", sk.steps ? `${sk.steps} steps · ${sk.uses} uses` : "—");
   }
 
+  /* ------------------------------------------------------------ the life
+   * The hero is the one place the whole mind is shown as a living thing: its
+   * pulse (drawn from the numbers it is actually holding), the weights it
+   * speaks with, the loss falling, and the curve of both. */
+  let ORB = { phase: 0, raf: 0, energy: 0.5, asleep: false };
+
+  function renderLife(s) {
+    if (!s) return;
+    const sp = s.speaking || {};
+    const ws = Number(s.weights_speaking || sp.params || 0);
+    const set = (sel, v) => { const el = $(sel); if (el) el.textContent = v; };
+    const loss = Number(sp.loss || 0);
+    const tokens = Number(sp.tokens || 0);
+    const u = s.unseen || null;
+    set("#hero-weights", fmt(ws));
+    set("#hero-loss", loss > 0 ? loss.toFixed(2) : "—");
+    set("#hero-arch", sp.arch ? `${sp.arch} · ${sp.window || 0}` : "—");
+    set("#hero-tokens", fmt(tokens));
+    set("#hero-unseen", u && u.count ? `${u.good || 0}/${u.count} useful` : (sp.ready ? "ready" : "learning"));
+    const line = $("#hero-line");
+    if (line) {
+      const bits = [];
+      bits.push(s.stage_name || "womb");
+      if (s.mood) bits.push(s.mood);
+      if (ws) bits.push(`${fmt(ws)} speaking weights`);
+      if (loss > 0) bits.push(`loss ${loss.toFixed(2)}`);
+      line.textContent = bits.join(" · ");
+    }
+    const sub = $("#hero-sub");
+    if (sub) {
+      const grown = Number(sp.growth || 0);
+      const growLine = grown ? `${grown} growth step${grown === 1 ? "" : "s"} taken, keeping what it learned.` : "Every word is learned from text it actually read.";
+      sub.textContent = s.sleeping
+        ? `Asleep — sorting what it read. ${growLine}`
+        : (s.dream ? `${s.dream} ` : "") + growLine;
+    }
+    ORB.energy = clamp(Number(s.energy != null ? s.energy : 0.5) + 0.4 * (1 - clamp(Number(s.free_energy != null ? s.free_energy : 0.5), 0, 1)), 0.1, 1.4);
+    ORB.asleep = !!s.sleeping;
+    const hist = Array.isArray(s.learning) ? s.learning : [];
+    drawCurve($("#hero-curve"), hist, { light: true });
+    drawCurve($("#curve-canvas"), hist, { light: false });
+    set("#grow-weights", fmt(ws));
+    set("#grow-tokens", fmt(tokens));
+    set("#grow-vocab", fmt(sp.vocab || 0));
+    set("#grow-window", sp.window || 0);
+    set("#grow-growth", sp.growth || 0);
+    set("#grow-loss", loss > 0 ? loss.toFixed(2) : "—");
+    const chip = $("#curve-chip");
+    if (chip) {
+      chip.textContent = sp.growth ? `${sp.growth} growth` : (hist.length > 1 ? "learning" : "starting");
+      chip.classList.toggle("ok", !!sp.growth);
+    }
+    const note = $("#curve-note");
+    if (note) {
+      note.textContent = hist.length > 1
+        ? `${hist.length} points · loss ${Number(hist[0].loss || 0).toFixed(2)} → ${Number(hist[hist.length - 1].loss || 0).toFixed(2)} nats · `
+          + `weights ${fmt(hist[0].params || 0)} → ${fmt(hist[hist.length - 1].params || 0)} · `
+          + `tokens ${fmt(hist[hist.length - 1].tokens || 0)}. The line is the speaking region's own error; the bars are its real weights.`
+        : "As it reads and talks, its next-word loss falls and its speaking weights grow. The line appears after the first few passages.";
+    }
+    const list = $("#unseen-history");
+    if (list) {
+      const rows = (s.unseen_history || []).slice(-6).reverse();
+      list.innerHTML = rows.length ? rows.map((r) => {
+        const when = timeAgo(r.at);
+        return `<li><span>${esc(when)}</span><b>${fmt(r.good || 0)}/${fmt(r.count || 0)} useful</b>`
+          + `<em>clean ${fmt(r.clean || 0)} · topic ${fmt(r.on_topic || 0)}`
+          + `${r.held_out_loss != null ? ` · loss ${Number(r.held_out_loss).toFixed(2)}` : ""}</em></li>`;
+      }).join("") : `<li class="muted small">No unseen run yet. The scoreboard asks prompts the seed was never taught.</li>`;
+    }
+  }
+
+  /* Draw the learning curve: loss (the line, left scale) and speaking
+   * weights (the soft bars, right scale). When the model grows, the bars step
+   * up and the line keeps going — that is the whole point of the picture. */
+  function drawCurve(canvas, hist, opts) {
+    if (!canvas) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const rect = canvas.getBoundingClientRect();
+    const cssW = Math.max(160, rect.width || canvas.clientWidth || 360);
+    const cssH = Math.max(60, opts && opts.light ? 96 : 190);
+    if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+      canvas.width = Math.round(cssW * dpr);
+      canvas.height = Math.round(cssH * dpr);
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, cssH);
+    const light = !!(opts && opts.light);
+    const pad = light ? 6 : 14;
+    const w = cssW - pad * 2, h = cssH - pad * 2;
+    const pts = (hist || []).filter((p) => p && (Number(p.loss) > 0 || Number(p.params) > 0));
+    if (pts.length < 2) {
+      ctx.strokeStyle = light ? "rgba(139,152,168,.25)" : "rgba(139,152,168,.22)";
+      ctx.setLineDash([4, 5]);
+      ctx.beginPath();
+      ctx.moveTo(pad, pad + h);
+      ctx.lineTo(pad + w, pad + h);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      return;
+    }
+    const maxParams = Math.max(...pts.map((p) => Number(p.params) || 0), 1);
+    const losses = pts.map((p) => Number(p.loss) || 0).filter((v) => v > 0);
+    const minLoss = losses.length ? Math.max(0, Math.min(...losses) - 0.15) : 0;
+    const maxLoss = losses.length ? Math.max(...losses) + 0.15 : 1;
+    ctx.strokeStyle = light ? "rgba(255,255,255,.06)" : "rgba(255,255,255,.055)";
+    ctx.lineWidth = 1;
+    for (let i = 0; i <= 3; i++) {
+      const y = pad + (h * i) / 3;
+      ctx.beginPath(); ctx.moveTo(pad, y); ctx.lineTo(pad + w, y); ctx.stroke();
+    }
+    const barW = Math.max(2, w / pts.length - 1);
+    for (let i = 0; i < pts.length; i++) {
+      const v = (Number(pts[i].params) || 0) / maxParams;
+      const bh = Math.max(1, v * h * 0.45);
+      const x = pad + (w * i) / (pts.length - 1) - barW / 2;
+      ctx.fillStyle = light ? "rgba(88,166,255,.16)" : "rgba(88,166,255,.14)";
+      ctx.fillRect(x, pad + h - bh, barW, bh);
+    }
+    const grad = ctx.createLinearGradient(pad, 0, pad + w, 0);
+    grad.addColorStop(0, "#58a6ff");
+    grad.addColorStop(0.55, "#39d0a8");
+    grad.addColorStop(1, "#7ee787");
+    ctx.strokeStyle = grad;
+    ctx.lineWidth = light ? 2 : 2.4;
+    ctx.lineJoin = "round";
+    ctx.beginPath();
+    let started = false;
+    const total = pts.length - 1 || 1;
+    for (let i = 0; i < pts.length; i++) {
+      const l = Number(pts[i].loss) || 0;
+      if (l <= 0) { started = false; continue; }
+      const x = pad + (w * i) / total;
+      const y = pad + h - ((l - minLoss) / Math.max(0.2, maxLoss - minLoss)) * h;
+      if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+    const last = pts[pts.length - 1];
+    const lastLoss = Number(last.loss) || 0;
+    if (lastLoss > 0) {
+      const x = pad + w;
+      const y = pad + h - ((lastLoss - minLoss) / Math.max(0.2, maxLoss - minLoss)) * h;
+      ctx.fillStyle = "#7ee787";
+      ctx.beginPath(); ctx.arc(x, y, light ? 3 : 4, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "rgba(126,231,135,.18)";
+      ctx.beginPath(); ctx.arc(x, y, light ? 7 : 9, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+
+  /* The living orb: a soft pulsing seed whose size and colour follow the
+   * energy and rest the engine reports. It is pure decoration over real
+   * numbers — it never draws anything the mind did not measure. */
+  function drawOrb(nowMs) {
+    const canvas = $("#life-orb");
+    if (!canvas) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const size = 112;
+    if (canvas.width !== size * dpr) { canvas.width = size * dpr; canvas.height = size * dpr; }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, size, size);
+    const t = nowMs / 1000;
+    const sleep = ORB.asleep ? 0.35 : 1;
+    const breath = 0.5 + 0.5 * Math.sin(t * (ORB.asleep ? 0.9 : 1.7));
+    const e = clamp(ORB.energy, 0.2, 1.3);
+    const cx = size / 2, cy = size / 2;
+    const glow = ctx.createRadialGradient(cx, cy, 2, cx, cy, 52);
+    const hue = ORB.asleep ? "124, 92, 255" : "57, 208, 168";
+    glow.addColorStop(0, `rgba(${hue}, ${0.55 * e * sleep})`);
+    glow.addColorStop(0.55, `rgba(${hue}, ${0.12 * e * sleep})`);
+    glow.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.fillStyle = glow;
+    ctx.beginPath(); ctx.arc(cx, cy, 52, 0, Math.PI * 2); ctx.fill();
+    const r = 20 + breath * 5 * e * sleep;
+    const core = ctx.createRadialGradient(cx - 6, cy - 7, 2, cx, cy, r);
+    core.addColorStop(0, "#d9ffe9");
+    core.addColorStop(0.45, ORB.asleep ? "#7c5cff" : "#39d0a8");
+    core.addColorStop(1, ORB.asleep ? "#2b1d6b" : "#0f4d43");
+    ctx.fillStyle = core;
+    ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fill();
+    for (let i = 0; i < 3; i++) {
+      const p = (t * 0.35 + i / 3) % 1;
+      ctx.strokeStyle = `rgba(${hue}, ${(1 - p) * 0.35 * sleep})`;
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 24 + p * 28, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+
+  function orbLoop(ms) {
+    drawOrb(ms);
+    if (!document.hidden) ORB.raf = requestAnimationFrame(orbLoop);
+  }
+
   /* --------------------------------------------------------------- growth */
   function renderGrowth() {
     const s = S.snap;
@@ -477,6 +675,7 @@
       `${s.stage_name} · ${s.age_name || "infant"} · ${s.stage_blurb}` +
       (s.bond && s.bond.callsign ? ` · with ${s.bond.callsign}` : "");
     $("#mood-chip").textContent = s.mood;
+    renderLife(s);
     const mparams = $("#seed-params");
     if (mparams) {
       // `params` is the stage clock that paces the womb/child/academy arc;
@@ -2649,6 +2848,13 @@
       e.preventDefault();
       sendChat($("#chat-input").value);
     };
+    $$("#chat-chips button").forEach((b) => {
+      b.onclick = () => {
+        const input = $("#chat-input");
+        if (input) input.value = b.dataset.say || "";
+        sendChat(b.dataset.say || "");
+      };
+    });
     $("#show-mentalese").onchange = (e) => {
       S.showMentalese = e.target.checked;
       renderChat();
@@ -3204,6 +3410,7 @@
   /* ----------------------------------------------------------------- boot */
   async function boot() {
     wire();
+    if (!ORB.raf) ORB.raf = requestAnimationFrame(orbLoop);
     loadHost().catch(() => {});
     try {
       const health = await api("/api/health");

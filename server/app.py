@@ -1769,6 +1769,7 @@ class Seed:
             self.meta["last_focus"] = [str(w) for w in list(st["focus"])[:4]]
         if isinstance(st.get("cortex"), dict):
             self.meta["cortex"] = st["cortex"]
+            self._note_learning((st["cortex"] or {}).get("predict") or {})
         self.meta["last_active"] = now()
         stage = self.meta["stage"]
         if stage != self.meta.get("milestone_stage", -1):
@@ -1783,6 +1784,40 @@ class Seed:
             )
         if save:
             self.save()
+
+    def _note_learning(self, px: dict) -> None:
+        """Keep a small curve of the speaking region as it actually grows.
+
+        A point is added when the shape changes, when the weights move, or
+        every few seconds while the token count keeps climbing. The dashboard
+        draws this line: loss down, weights up. Bounded to 240 points so the
+        seed's meta file stays small.
+        """
+        if not isinstance(px, dict) or not px.get("on"):
+            return
+        hist = self.meta.setdefault("learning", [])
+        last = hist[-1] if hist and isinstance(hist[-1], dict) else None
+        t = now()
+        point = {
+            "t": round(t, 1),
+            "tokens": int(px.get("tokens", 0) or 0),
+            "params": int(px.get("params", 0) or 0),
+            "loss": round(float(px.get("loss", 0.0) or 0.0), 3),
+            "arch": str(px.get("arch", "") or ""),
+            "vocab": int(px.get("vocab", 0) or 0),
+            "window": int(px.get("window", 0) or 0),
+            "growth": int(px.get("growth", 0) or 0),
+        }
+        grew = bool(last and (last.get("params") != point["params"]
+                              or last.get("arch") != point["arch"]))
+        moved = bool(last and abs(float(last.get("loss", 0)) - point["loss"]) > 0.004)
+        if last and not grew and (t - float(last.get("t", 0)) < 4.0):
+            if not moved or t - float(last.get("t", 0)) < 1.0:
+                return
+        if last and not grew and not moved and point["tokens"] == last.get("tokens"):
+            return
+        hist.append(point)
+        del hist[:-240]
 
     # -- organ gates ------------------------------------------------------
     def judge(self, text: str) -> dict:
@@ -3817,6 +3852,31 @@ class Seed:
             # on (data/probes/unseen.txt). The only honest progress number.
             "unseen": ((self.meta.get("unseen") or [None])[-1]),
             "unseen_runs": len(self.meta.get("unseen") or []),
+            "unseen_history": [
+                {k: row.get(k) for k in ("at", "good", "clean", "on_topic", "answered",
+                                         "held_out_loss", "top1_acc", "arch", "params",
+                                         "tokens", "count")}
+                for row in (self.meta.get("unseen") or [])[-48:]
+                if isinstance(row, dict)
+            ],
+            # The living curve: loss down, weights up, as the seed learns.
+            "learning": list(self.meta.get("learning") or [])[-160:],
+            "speaking": {
+                "loss": float(_cx.get("predict", {}).get("loss", 0.0) or 0.0)
+                if isinstance(_cx.get("predict"), dict) else 0.0,
+                "tokens": int(_cx.get("predict", {}).get("tokens", 0) or 0)
+                if isinstance(_cx.get("predict"), dict) else 0,
+                "vocab": int(_cx.get("predict", {}).get("vocab", 0) or 0)
+                if isinstance(_cx.get("predict"), dict) else 0,
+                "arch": str(_cx.get("predict", {}).get("arch", "") or "")
+                if isinstance(_cx.get("predict"), dict) else "",
+                "window": int(_cx.get("predict", {}).get("window", 0) or 0)
+                if isinstance(_cx.get("predict"), dict) else 0,
+                "growth": int(_cx.get("predict", {}).get("growth", 0) or 0)
+                if isinstance(_cx.get("predict"), dict) else 0,
+                "ready": bool(_cx.get("predict", {}).get("ready", False))
+                if isinstance(_cx.get("predict"), dict) else False,
+            },
             # The chocolate drip: answers that have set, gone soft, or been
             # reflowed by falsification. Shown, never spoken from.
             "drip": self.drip.view(),

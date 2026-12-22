@@ -1837,7 +1837,8 @@ static int px_bpe_night(sm_predict *px, int want) {
         fprintf(stderr, "[bpe] passages=%u entries=%u corpus=%d added=%d merges=%u tokens=%llu\n",
                 (unsigned)px->h->passages, (unsigned)entries, n, added, px->h->merges,
                 (unsigned long long)px->h->tokens);
-    if (!added && entries >= 256u) px->h->flags |= 4u; /* settled: nothing new */
+    /* A quiet night does not close the lexicon: the next book can still bring
+     * a new word. The only ceiling is PX_LEXICON_MAX, paid for in reservation. */
     free(corpus);
     px_trim();
     return added;
@@ -2043,16 +2044,16 @@ static void px_feed_priors(sm_predict *px, int reps) {
     for (i = 0; i < PX_ARRAY_LEN(PX_LITERACY); i++) px_replay_put(px, PX_LITERACY[i], 1);
     for (i = 0; i < PX_ARRAY_LEN(PX_NUMBERS); i++) px_replay_put(px, PX_NUMBERS[i], 1);
     for (i = 0; i < PX_ARRAY_LEN(PX_CODE); i++) px_replay_put(px, PX_CODE[i], 1);
-    for (r = 0; r < 4; r++) {
+    /* Coin the first lesson's alphabet as far as the first lesson supports it.
+     * The codec is not frozen here: later reading may coin more symbols
+     * (px_bpe_night appends merges and never renumbers the ones the weights
+     * already own), so a seed that meets a wider world grows the words to
+     * match it instead of spelling everything with the nursery alphabet. */
+    for (r = 0; r < 16; r++) {
         uint32_t before = px->h->merges;
         px_bpe_night(px, 64);
         if (px->h->merges == before) break;
     }
-    /* Settle the codec for life: no split happens under the weights after
-     * this point. The old codec grew during a lifetime, and every new merge
-     * re-cut words the model had already learned, so a freshly trained seed
-     * still wrote near-words. */
-    px->h->flags |= 4u;
     {
         /* The first lesson is a small, fixed set and can take a slightly
          * larger step than a day of reading; it is still gentle enough that
@@ -2201,13 +2202,15 @@ static void px_learn_text(sm_predict *px, const char *text, int weight) {
     for (k = 0; k < len; k++) lc[k] = (char)tolower((unsigned char)text[k]);
     lc[len] = '\0';
     text = lc;
-    /* Grow the codec while it is still young. A decoder reading single bytes
-     * cannot learn words, and no number of steps fixes that: the alphabet has
-     * to be coined from the passages the seed has actually read. A few dozen
-     * merges are added every few dozen passages, so the lexicon settles long
-     * before the model stops learning. */
-    if (!getenv("SM_PX_NO_BPE") && px->h->merges < PX_LEXICON_MAX &&
-        px->h->passages >= 24u && (px->h->passages % 24u) == 0u)
+    /* Grow the codec while it is young. A decoder reading single bytes cannot
+     * learn words, and no number of steps fixes that: the alphabet has to be
+     * coined from passages the seed has actually read. A few dozen merges are
+     * added every few dozen passages, so the lexicon settles long before the
+     * model stops learning. A pair must recur three times to be coined, so a
+     * new symbol only enters the alphabet when the text supports it. */
+    if (!getenv("SM_PX_NO_BPE") && !(px->h->flags & PX_FLAG_PRIOR_FEED) &&
+        px->h->merges < PX_LEXICON_MAX && px->h->passages >= 24u &&
+        (px->h->passages % 24u) == 0u)
         px_bpe_night(px, 32);
     /* Every token of the passage is learned, however long the passage is; the
      * old fixed 256-token buffer quietly cut off everything past its first
@@ -2229,7 +2232,8 @@ static void px_learn_text(sm_predict *px, const char *text, int weight) {
                     text, weight, rep, n, l, (double)px_lr_now(px));
     }
     free(ids);
-    px->h->tokens += (uint64_t)n;
+    /* Learning tokens count every exposure the weights actually trained on. */
+    px->h->tokens += (uint64_t)n * (uint64_t)reps;
     px->h->passages++;
     /* A model that keeps reading past the width it was born with is widened
      * and deepened in place, but only once its current shape is saturated.
@@ -2668,7 +2672,22 @@ size_t sm_predict_answer(sm_predict *px, const char *question, const char *facts
      * context: what the seed remembers ends where its answer begins, and with
      * nothing recalled the question itself is the context. A recalled
      * sentence is memory, not speech, so it is never returned as a reply. */
-    snprintf(ctx, sizeof(ctx), "%s", (facts && *facts) ? facts : question);
+    if (facts && *facts) {
+        /* The recalled line is usually the question and its old answer
+         * together ("what is a bird? a bird is ..."). Continuing after the
+         * whole line would speak the text that followed it in training, not
+         * an answer; the answer is what comes after the question mark. */
+        const char *q = strchr(facts, '?');
+        size_t qlen = q ? (size_t)(q - facts + 1) : 0;
+        if (q && qlen < sizeof(ctx) && qlen >= 4u && !strncasecmp(facts, question, 3)) {
+            memcpy(ctx, facts, qlen);
+            ctx[qlen] = '\0';
+        } else {
+            snprintf(ctx, sizeof(ctx), "%s", facts);
+        }
+    } else {
+        snprintf(ctx, sizeof(ctx), "%s", question);
+    }
     /* An answer has to be about the question, so a few draws are made and the
      * one that actually uses the question's words wins; reading well is the
      * tie-break, not the goal. */
