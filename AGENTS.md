@@ -1107,3 +1107,29 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
 * C11, 4-space indent, 100-col soft limit, no external libraries.
 * Python 3.9+ standard library only; no pip installs.
 * Comments explain non-obvious invariants, not the diff.
+
+## Two-region cortex, digest gate, saturation growth
+
+* `sm_cortex` now binds two SeedNet regions: `predict` (base/speaking) and
+  `study` (raw reading, `sm_predict_study_bytes`: half the base region, 8-24 MB).
+  `sm_cortex_learn_as` routes `domain=="dialogue"` to base and everything else
+  to study; `sm_cortex_digest_learn` (cmd `digest`) files a concept line under
+  the "concepts" trunk and trains base only. There is no say/eval/recall wrapper
+  for study, so chat cannot reach it. `sm_cortex_stats` reports both.
+* `server/digest.py` (`DigestGate`) is a rule-based compressor, not a model:
+  `Seed.train` queues received docs after ingest, `_digest_tick` sends a
+  bounded slice of extracted concept lines to cmd `digest`. Progress = bytes
+  processed (digested + dropped) / received; dropped covers queue overflow
+  and restart loss. Snapshot field is `gate`; UI is `#gate-progress` in the
+  Reading stream card (distinct from the sleep-debt `digest` phase).
+* Growth: `px_bucket_full()` gates `sm_predict_autogrow` on recent loss
+  catching up with the shape's mean (or <=1.5), after 300 steps; `PX_GROW_TOKENS`
+  is 24000 and the check cadence is `passages & 63`. Growth resets loss/steps.
+* Bench honesty: online BPE adds merges mid-run, so a held-out loss evaluated
+  right after a codec expansion spikes (tokenization changed); with
+  `SM_PX_NO_BPE=1` the 2-epoch held-out loss is monotonic (2.22 -> 2.10 -> 1.96).
+* Measured 2026-12: 34 KB corpus, 2 epochs, `SIMD_NATIVE=0`, 2 cores:
+  OpenMP/RoPE reorder cut 57.5 s -> 48.3 s (loss 2.770 -> 2.774, top1 0.29).
+* Run `tests/test_gate.py` for extraction, gate accounting, engine routing and
+  dashboard checks. Never run `test_cortex.py` without cleaning `runtime/`
+  afterwards: its mmap files filled the workspace storage limit once.

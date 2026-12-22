@@ -29,6 +29,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import digest as digest_mod  # noqa: E402
 import fsutil  # noqa: E402
 import invention  # noqa: E402
 import organogenesis  # noqa: E402
@@ -818,6 +819,10 @@ class Seed:
         # and mixed by domain. It is the seed's only source of text.
         self.library = pathway.Library(self.dir / "library")
         self.stream = stream_mod.Stream(self.dir / "stream", self.library)
+        # The gate between raw reading (study region) and speech (base region):
+        # received documents are queued, compressed to concept lines, and only
+        # those lines are allowed to train the speaking weights.
+        self.gate = digest_mod.DigestGate(self.meta.get("gate"))
         # The shipped corpora are real documents, and they are the first thing
         # a seed reads offline. They are ordinary local paths: the companion can
         # remove them like any other.
@@ -2339,6 +2344,13 @@ class Seed:
             r = self.core.call(cmd="nurture", text=text[:4000], domain=domain,  # type: ignore[union-attr]
                                weight=max(1, min(int(weight), 8)))
             self.sync_from(r)
+            # Dialogue is filed straight into the speaking region; anything
+            # else is raw reading, so it also enters the digest gate.
+            if domain != "dialogue":
+                self.gate.receive(text[:4000], "nurture", str(domain or ""))
+                self.meta["gate"] = self.gate.state()
+                self._digest_tick()
+                self.save()
             return r
 
     def _learn_exchange(self, question: str, answer: str) -> None:
@@ -2915,6 +2927,35 @@ class Seed:
             score += 0.06
         return round(min(1.0, score), 3)
 
+    def _digest_tick(self, drain: bool = False) -> int:
+        """Digest a bounded slice of queued reading into concept lines.
+
+        Called with `self.lock` already held (it is an RLock). Each concept
+        line goes to the engine's `digest` command, which trains the base
+        (speaking) region only. `drain=True` allows a bigger slice when the
+        stream is idle, so a backlog clears without new reading arriving.
+        """
+        if not self.gate.pending or not self.core or not self.core.alive():
+            self.meta["gate"] = self.gate.state()
+            return 0
+        budget = digest_mod.GATE_DRAIN_BYTES if drain else digest_mod.GATE_TICK_BYTES
+        secs = digest_mod.GATE_DRAIN_SECONDS if drain else digest_mod.GATE_TICK_SECONDS
+        last: list[dict] = []
+
+        def learn(text: str, weight: int) -> dict | None:
+            try:
+                r = self.core.call(cmd="digest", text=text, weight=weight)  # type: ignore[union-attr]
+            except Exception:
+                return None
+            last.append(r)
+            return r
+
+        n = self.gate.digest_tick(learn, budget_bytes=budget, seconds=secs)
+        self.meta["gate"] = self.gate.state()
+        if n:
+            self.sync_from(last[-1], save=False)
+        return n
+
     def train(self, count: int) -> dict:
         """Read `count` passages from the stream into the engine.
 
@@ -2938,7 +2979,12 @@ class Seed:
                 self.stream.drain_paths(budget=120)
                 docs = self.stream.take(count, weak=set(self.stream.weak_domains()))
             if not docs:
-                return {"fed": 0, "blocked": 0, "declined": 0, "empty": True}
+                # Nothing new to read, but a digest backlog can still drain.
+                done = self._digest_tick(drain=True)
+                if done:
+                    self.save()
+                return {"fed": 0, "blocked": 0, "declined": 0, "empty": True,
+                        "digested": done}
             t0 = now()
             for i, doc in enumerate(docs):
                 # A tick answers the UI, so it reads for as long as a tick may
@@ -2964,6 +3010,10 @@ class Seed:
                                    salience=self._salience(doc, doc.get("source", "")))  # type: ignore[union-attr]
                 fed += 1
                 self.sync_from(r, save=False)
+                # Raw text was filed in the study region; queue it for the
+                # gate so a few concept lines can cross into the base region.
+                self.gate.receive(doc["text"], doc.get("source", "stream"),
+                                  str(doc.get("domain", "") or ""))
                 state["free_energy"] = float(r.get("free_energy", state["free_energy"]))
                 if not r.get("accepted", True):
                     declined += 1
@@ -2982,8 +3032,12 @@ class Seed:
             self.meta["fed_total"] = int(self.meta.get("fed_total", 0) or 0) + fed
             self.meta["declined_total"] = int(self.meta.get("declined_total", 0) or 0) + declined
             self.meta["weak_domains"] = self.stream.weak_domains()
+            # Digest a bounded slice of what arrived this tick. The rest waits
+            # for the next tick, so the bar visibly fills instead of jumping.
+            digested = self._digest_tick(drain=(fed == 0))
             self.save()
-        return {"fed": fed, "blocked": blocked, "declined": declined}
+        return {"fed": fed, "blocked": blocked, "declined": declined,
+                "digested": digested}
 
     def steer_from_questions(self, st: dict | None = None) -> str | None:
         """Let the seed's own open question become a topic it studies.
@@ -3443,6 +3497,9 @@ class Seed:
             },
             # The training pipeline: throughput, domain mix, sources, dedup.
             "stream": stream_view,
+            # The digest gate: how much received text has crossed from the
+            # study region into concept lines the speaking region can learn.
+            "gate": self.gate.snapshot(),
             "tutor": self.tutor_view(),
             "age": int(st.get("age", 0)),
             "age_name": st.get("age_name", "infant"),

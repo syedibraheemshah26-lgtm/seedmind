@@ -1320,6 +1320,10 @@ int sm_cortex_activate(sm_cortex *cx);
 int sm_cortex_learn(sm_cortex *cx, const char *text, const int *ids, int n);
 int sm_cortex_learn_as(sm_cortex *cx, const char *text, const int *ids, int n,
                        const char *domain, int weight);
+/* A digested concept line: files its words under the "concepts" trunk and
+ * trains the speaking (base) region only. This is the gate between reading
+ * and speech: raw reading goes to the study region, concepts cross over. */
+int sm_cortex_digest_learn(sm_cortex *cx, const char *text, int weight);
 int sm_cortex_sleep(sm_cortex *cx);
 int sm_cortex_set_max(sm_cortex *cx, uint64_t max_bytes);
 int sm_cortex_save(sm_cortex *cx);

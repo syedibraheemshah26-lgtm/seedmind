@@ -1,0 +1,305 @@
+"""The digest gate: what crosses from raw reading into what the seed can say.
+
+Raw text a seed reads is trained into the *study* region of the cortex (a
+separate set of SeedNet weights). The speaking region, which chat and the
+digest gate train, only ever learns two things: dialogue the seed actually
+took part in, and the short concept lines this module extracts from what was
+read. Nothing else crosses.
+
+This is a rule-based compressor, not a language model: it picks definitional
+sentences out of a document, clips them to a line, and hands them to the
+engine's ``digest`` command, which files them under the "concepts" trunk and
+trains the base region only. That is honest about what it is; the benefit is
+that the speaking weights see distilled facts and plain sentences instead of
+whichever raw web page or source file happened to arrive.
+
+Accounting: every received byte is either digested (its concepts reached the
+gate) or dropped (queue overflow, empty text, or lost with the process on
+restart). Progress is the share that is no longer waiting, so the bar always
+ends at 100% and never claims more than was actually processed.
+"""
+from __future__ import annotations
+
+import collections
+import re
+import threading
+import time
+
+MAX_PENDING_DOCS = 48
+MAX_PENDING_BYTES = 384_000
+MAX_DOC_CHARS = 6_000
+CONCEPTS_PER_DOC = 4
+MAX_LINE_CHARS = 140
+GATE_WEIGHT = 2
+
+# Per-call budgets so a tick stays responsive: the UI asks for status between
+# batches, and a giant page must not stall the whole loop behind its digest.
+GATE_TICK_SECONDS = 0.20
+GATE_TICK_BYTES = 6_000
+GATE_DRAIN_SECONDS = 0.60
+GATE_DRAIN_BYTES = 24_000
+
+_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_'-]+")
+_SENT_SPLIT = re.compile(r"(?<=[.!?])\s+|\n+")
+_URL_RE = re.compile(r"https?://|www\.|\[\d+\]|==+")
+_MD_RE = re.compile(r"^\s*(?:[#>*\-•]+\s*|\d+[.)]\s*)")
+
+_STOP = frozenset("""
+a an the and or but if then else of to in on at by for with from as is are was
+were be been being it its this that these those they them their he she his her
+we our you your i me my not no so than too very can will just do does did have
+has had there here when where which who whom what how why all any each more
+most some such only own same also into over under again once about up out off
+""".split())
+
+_DEF_CUES = (
+    " is ", " are ", " was ", " were ", " means ", " refers to ", " stores ",
+    " holds ", " takes ", " returns ", " allows ", " called ", " describes ",
+    " contains ", " represents ", " measures ", " converts ", " defines ",
+    " so that ", " because ", " happens when ",
+)
+_CODE_CUES = ("def ", "class ", "return ", " = ", "{", "};", "):")
+
+
+def _norm(text: str) -> str:
+    text = _MD_RE.sub("", " ".join(str(text or "").split()))
+    return text.strip()
+
+
+def _is_code(s: str) -> bool:
+    return s.startswith(("def ", "class ", "return ", "import ", "from ", "#include")) or (
+        " = " in s and ("(" in s or "[" in s or "+" in s or "*" in s)
+    )
+
+
+def _content_words(s: str) -> list[str]:
+    return [w.lower() for w in _WORD_RE.findall(s) if len(w) > 2 and w.lower() not in _STOP]
+
+
+def extract_concepts(text: str, limit: int | None = None) -> list[str]:
+    """Pull up to `limit` concept lines out of raw text, in document order."""
+    text = str(text or "")
+    if not text.strip():
+        return []
+    if limit is None:
+        # A small page yields one or two lines, a long one up to four.
+        limit = max(1, min(CONCEPTS_PER_DOC, 1 + len(text) // 1_400))
+    raw = _SENT_SPLIT.split(text.replace("\r", "\n"))
+    cands: list[tuple[int, str, float]] = []
+    freq: dict[str, int] = collections.Counter()
+    def _keep(s: str) -> bool:
+        if _URL_RE.search(s):
+            return False
+        # A short line of code ("def double(x):") is a complete concept; prose
+        # needs enough words to mean something.
+        return 8 <= len(s) <= 360 if _is_code(s) else 24 <= len(s) <= 360
+
+    for line in raw:
+        s = _norm(line)
+        if not _keep(s):
+            continue
+        freq.update(set(_content_words(s)))
+    if not freq:
+        return []
+    n = len(raw)
+    for idx, line in enumerate(raw):
+        s = _norm(line)
+        if not _keep(s):
+            continue
+        code = _is_code(s)
+        if s.endswith("?") and not code:
+            continue
+        low = " " + s.lower() + " "
+        score = 0.0
+        code_cue = code or any(c in s for c in _CODE_CUES)
+        def_cue = any(c in low for c in _DEF_CUES)
+        if def_cue:
+            score += 2.5
+        if code_cue:
+            score += 3.0
+        if not code_cue and not s.endswith((".", "!", ":", ";")):
+            score -= 0.5
+        if not code_cue and not s[:1].isupper():
+            score -= 0.4
+        if not code_cue and s.startswith(("it ", "this ", "that ", "they ", "these ", "there ")):
+            score -= 0.9
+        cw = _content_words(s)
+        if cw:
+            uniq = set(cw)
+            avg = sum(min(freq[w], 8) for w in uniq) / len(uniq)
+            score += min(2.0, avg / 2.0)
+            if len(cw) / max(1, len(s.split())) < 0.35:
+                score -= 0.4
+        ratio = idx / max(1, n - 1)
+        if ratio < 0.15:
+            score += 1.0
+        elif ratio < 0.35:
+            score += 0.4
+        if 50 <= len(s) <= 160:
+            score += 0.5
+        elif len(s) > 260:
+            score -= 0.8
+        if any(ch.isdigit() for ch in s):
+            score += 0.2
+        cands.append((idx, s, score))
+    if not cands:
+        return []
+    top = sorted(cands, key=lambda c: (-c[2], c[0]))[: max(1, limit)]
+    top.sort(key=lambda c: c[0])
+    out: list[str] = []
+    seen: set[str] = set()
+    for _, s, _ in top:
+        line = _clip(s)
+        key = line.lower()
+        if not line or key in seen:
+            continue
+        seen.add(key)
+        out.append(line)
+    return out
+
+
+def _clip(s: str) -> str:
+    code = _is_code(s)
+    if len(s) > MAX_LINE_CHARS:
+        cut = s[: MAX_LINE_CHARS - 1]
+        if " " in cut:
+            cut = cut[: cut.rfind(" ")]
+        s = cut.rstrip(" ,;:-") + ("." if not code else "")
+    if not code and not s.endswith((".", "!", "?")):
+        s += "."
+    return s
+
+
+class DigestGate:
+    """Queue of received documents plus the counters the UI shows."""
+
+    def __init__(self, state: dict | None = None) -> None:
+        st = state if isinstance(state, dict) else {}
+        self.lock = threading.Lock()
+        self.received_bytes = int(st.get("received_bytes", 0) or 0)
+        self.digested_bytes = int(st.get("digested_bytes", 0) or 0)
+        self.dropped_bytes = int(st.get("dropped_bytes", 0) or 0)
+        self.received_docs = int(st.get("received_docs", 0) or 0)
+        self.digested_docs = int(st.get("digested_docs", 0) or 0)
+        self.concepts = int(st.get("concepts", 0) or 0)
+        self.concept_bytes = int(st.get("concept_bytes", 0) or 0)
+        self.last_at = float(st.get("last_at", 0.0) or 0.0)
+        self.pending: collections.deque = collections.deque()
+        self.pending_bytes = 0
+        # The queue lives in RAM only. Anything that was waiting when the
+        # process stopped can no longer be digested, so it is booked dropped
+        # rather than leaving the progress bar stuck forever.
+        waiting = self.received_bytes - self.digested_bytes - self.dropped_bytes
+        if waiting > 0:
+            self.dropped_bytes += waiting
+
+    def state(self) -> dict:
+        with self.lock:
+            return {
+                "received_bytes": self.received_bytes,
+                "digested_bytes": self.digested_bytes,
+                "dropped_bytes": self.dropped_bytes,
+                "received_docs": self.received_docs,
+                "digested_docs": self.digested_docs,
+                "concepts": self.concepts,
+                "concept_bytes": self.concept_bytes,
+                "last_at": self.last_at,
+            }
+
+    def receive(self, text: str, source: str = "stream", domain: str = "") -> None:
+        """Queue one received document (the bytes are already counted as read)."""
+        if not isinstance(text, str):
+            return
+        raw = text.encode("utf-8", "ignore")
+        n = len(raw)
+        if n == 0:
+            return
+        head = text.strip()[:MAX_DOC_CHARS]
+        with self.lock:
+            self.received_bytes += n
+            self.received_docs += 1
+            if not head:
+                self.dropped_bytes += n
+                return
+            doc = {"text": head, "bytes": n, "source": source, "domain": domain}
+            self.pending.append(doc)
+            self.pending_bytes += len(head)
+            while (len(self.pending) > MAX_PENDING_DOCS
+                   or self.pending_bytes > MAX_PENDING_BYTES):
+                old = self.pending.popleft()
+                self.pending_bytes -= len(old["text"])
+                self.dropped_bytes += old["bytes"]
+            self.last_at = time.time()
+
+    def digest_tick(self, learn, budget_bytes: int = GATE_TICK_BYTES,
+                    seconds: float = GATE_TICK_SECONDS) -> int:
+        """Digest queued documents until the byte or time budget runs out.
+
+        `learn(text, weight)` performs one concept line (the engine call) and
+        returns the reply dict. A failure requeues the document and stops this
+        tick, so a stopped engine never loses a page or lies about progress.
+        """
+        if not self.lock.acquire(blocking=False):
+            return 0
+        processed = 0
+        done_bytes = 0
+        t0 = time.monotonic()
+        try:
+            while self.pending:
+                if processed and done_bytes >= budget_bytes:
+                    break
+                if time.monotonic() - t0 >= seconds:
+                    break
+                doc = self.pending.popleft()
+                self.pending_bytes -= len(doc["text"])
+                lines = extract_concepts(doc["text"])
+                ok = 0
+                failed = False
+                for line in lines:
+                    try:
+                        r = learn(line, GATE_WEIGHT)
+                    except Exception:
+                        r = None
+                    if not isinstance(r, dict) or not r.get("ok"):
+                        failed = True
+                        break
+                    ok += 1
+                    self.concept_bytes += len(line.encode("utf-8", "ignore"))
+                    self.concepts += 1
+                if failed:
+                    self.pending.appendleft(doc)
+                    self.pending_bytes += len(doc["text"])
+                    break
+                self.digested_docs += 1
+                self.digested_bytes += doc["bytes"]
+                done_bytes += doc["bytes"]
+                processed += 1
+                self.last_at = time.time()
+        finally:
+            self.lock.release()
+        return processed
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            received = self.received_bytes
+            processed = self.digested_bytes + self.dropped_bytes
+            waiting = sum(len(d["text"]) for d in self.pending)
+            pct = (100.0 * processed / received) if received else 0.0
+            pct = max(0.0, min(100.0, pct))
+            comp = (self.digested_bytes / self.concept_bytes) if self.concept_bytes else 0.0
+            return {
+                "received_bytes": received,
+                "digested_bytes": self.digested_bytes,
+                "dropped_bytes": self.dropped_bytes,
+                "received_docs": self.received_docs,
+                "digested_docs": self.digested_docs,
+                "concepts": self.concepts,
+                "concept_bytes": self.concept_bytes,
+                "pending_docs": len(self.pending),
+                "pending_bytes": waiting,
+                "percent": round(pct, 1),
+                "compression": round(comp, 1),
+                "regions": ["study:raw", "concepts:base", "dialogue:base"],
+                "extractor": "rule-based",
+                "last_at": self.last_at,
+            }

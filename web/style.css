@@ -373,6 +373,18 @@ main { display: flex; flex-direction: column; min-width: 0; overflow: hidden; }
 }
 .bar { height: 4px; background: var(--sunken); border-radius: var(--r-bar); overflow: hidden; margin-top: 4px; }
 .bar i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .35s linear; }
+/* The digest gate: how much received reading has crossed into concepts. */
+.gate { margin-top: 14px; }
+.gate-head {
+  display: flex; justify-content: space-between; align-items: baseline; gap: 8px;
+  font-size: 12px; color: var(--muted);
+}
+.gate-head b {
+  color: var(--text); font-weight: 500; font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.gate-bar { height: 8px; margin: 6px 0 8px; }
+.gate-bar i { background: linear-gradient(90deg, var(--accent), var(--live)); }
 #bar-harm { background: var(--good); }
 #bar-cur { background: var(--accent); }
 #bar-sp { background: var(--warm); }

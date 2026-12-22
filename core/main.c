@@ -836,6 +836,26 @@ static void cmd_toy(sm_buf *sb, sm_brain *b) {
  * background stream. `bias` lets the world lean the decision - a dialogue or
  * a passage inside its depth band nudges toward focus - but never overrules
  * novelty and curiosity. */
+/* The digest gate: a short concept line written by the companion's reading
+ * loop. It trains the speaking region only and is filed under "concepts";
+ * it never touches the study region. */
+static void cmd_digest(sm_buf *sb, sm_brain *b, const char *line) {
+    char text[2048];
+    double v;
+    int weight = 1, learned = 0;
+    if (!json_get_str(line, "text", text, sizeof(text)) || !text[0]) {
+        sm_buf_puts(sb, "{\"ok\":false,\"error\":\"text required\"}");
+        return;
+    }
+    if (json_get_num(line, "weight", &v)) {
+        weight = (int)(v + 0.5);
+        if (weight < 1) weight = 1;
+        if (weight > 8) weight = 8;
+    }
+    if (b->cortex) learned = sm_cortex_digest_learn((sm_cortex *)b->cortex, text, weight);
+    sm_buf_printf(sb, "{\"ok\":true,\"learned\":%d,\"lex_count\":%u,\"params\":%llu}",
+                  learned, b->meta.lex_count, (unsigned long long)sm_cortex_params((sm_cortex *)b->cortex));
+}
 static void cmd_ingest(sm_buf *sb, sm_brain *b, const char *line) {
     char text[8192];
     sm_result r;
@@ -1787,6 +1807,8 @@ static int serve(sm_brain *b) {
         }
         if (!strcmp(cmd, "status") || !strcmp(cmd, "ping")) {
             cmd_status(&sb, b);
+        } else if (!strcmp(cmd, "digest")) {
+            cmd_digest(&sb, b, line);
         } else if (!strcmp(cmd, "perceive") || !strcmp(cmd, "nurture")) {
             /* `domain` names the trunk the passage is filed under. A tutor
              * exchange arrives as a dialogue whatever its words look like.

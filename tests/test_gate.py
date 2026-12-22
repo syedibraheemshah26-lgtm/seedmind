@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""The digest gate and the two-region cortex split.
+
+Checks, with no mocks:
+1. Concept extraction picks definitional sentences, skips questions, clips.
+2. Gate accounting: received bytes are digested or dropped; percent reaches
+   100; a failed engine requeues the page; restart does not strand progress.
+3. Engine routing: dialogue and digested concepts train the base region;
+   raw reading trains the study region; base and study token counts diverge.
+4. The dashboard exposes the gate progress bar and renderer.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CORE = ROOT / "bin" / "seedmind-core"
+sys.path.insert(0, str(ROOT / "server"))
+import digest as digest_mod  # noqa: E402
+
+FAILS: list[str] = []
+PASSES = 0
+
+
+def check(name: str, cond: bool, detail: str = "") -> bool:
+    global PASSES
+    if cond:
+        PASSES += 1
+        print(f"  \033[32mok\033[0m   {name}" + (f"  ({detail})" if detail else ""))
+    else:
+        FAILS.append(name)
+        print(f"  \033[31mFAIL\033[0m {name}" + (f"  ({detail})" if detail else ""))
+    return cond
+
+
+def test_extract() -> None:
+    print("\n\033[1m1. concept extraction\033[0m")
+    doc = (
+        "What is a cache?\n"
+        "A cache is a small fast memory that stores data so future requests are served faster.\n"
+        "It is nice.\n"
+        "Which cache should I use?\n"
+        "Memory holds the data a program is using right now.\n"
+    )
+    lines = digest_mod.extract_concepts(doc, limit=4)
+    check("concept lines are produced", 1 <= len(lines) <= 4, str(lines))
+    check("the definition is chosen", any("cache is a small fast memory" in l for l in lines))
+    check("a second fact is chosen", any("memory holds the data" in l.lower() for l in lines))
+    check("questions are never concepts", not any(l.endswith("?") for l in lines))
+    check("lines are sentences", all(l.endswith(".") for l in lines), str(lines))
+    check("empty text yields nothing", digest_mod.extract_concepts("   ") == [])
+    long_line = "A buffer is a region of memory that stores bytes " + ("for reading and writing " * 12)
+    clipped = digest_mod.extract_concepts(long_line, limit=1)
+    check("long lines are clipped", bool(clipped) and len(clipped[0]) <= digest_mod.MAX_LINE_CHARS + 1,
+          str(len(clipped[0]) if clipped else 0))
+    code = digest_mod.extract_concepts("def double(x):\n    return x * 2\n", limit=1)
+    check("a code line survives as code", bool(code) and "def double(x):" in code[0], str(code))
+
+
+def test_gate_accounting() -> None:
+    print("\n\033[1m2. gate accounting and retry\033[0m")
+    gate = digest_mod.DigestGate()
+    doc = ("A cache is a small fast memory that stores data so future requests are served faster. "
+           "Memory holds the data a program is using right now. " * 3)
+    for _ in range(3):
+        gate.receive(doc, "test", "language")
+    snap = gate.snapshot()
+    check("received bytes and docs are counted",
+          snap["received_bytes"] == len(doc.encode()) * 3 and snap["received_docs"] == 3,
+          f"{snap['received_docs']} docs")
+    check("pending work shows 0%", snap["percent"] == 0.0 and snap["pending_docs"] == 3, str(snap["percent"]))
+    seen: list[str] = []
+
+    def learn(text: str, weight: int):
+        seen.append(text)
+        return {"ok": True, "learned": 3}
+
+    done = gate.digest_tick(learn, budget_bytes=10 ** 9, seconds=5.0)
+    snap = gate.snapshot()
+    check("all queued docs digest", done == 3 and snap["pending_docs"] == 0, str(done))
+    check("progress reaches 100%", snap["percent"] == 100.0, str(snap["percent"]))
+    check("concepts and compression are tracked",
+          snap["concepts"] == len(seen) and snap["concepts"] > 0 and snap["compression"] > 1.0,
+          f"{snap['concepts']} concepts, {snap['compression']}x")
+    check("the gate names its regions and extractor",
+          snap["regions"] == ["study:raw", "concepts:base", "dialogue:base"]
+          and snap["extractor"] == "rule-based")
+
+    # A failing engine must not lose the page or claim progress.
+    gate.receive(doc, "test", "language")
+    before = gate.snapshot()
+    done = gate.digest_tick(lambda t, w: {"ok": False}, budget_bytes=10 ** 9, seconds=5.0)
+    after = gate.snapshot()
+    check("a failed learn is requeued, not counted",
+          done == 0 and after["pending_docs"] == 1 and after["percent"] == before["percent"],
+          f"{after['pending_docs']} pending, {after['percent']}%")
+    check("a retry then digests it", gate.digest_tick(learn, budget_bytes=10 ** 9, seconds=5.0) == 1
+          and gate.snapshot()["percent"] == 100.0)
+
+    # Overflow drops the oldest pages and still ends at 100%.
+    gate2 = digest_mod.DigestGate()
+    big = "A loop repeats a block of work until a condition is met. " * 220
+    for _ in range(digest_mod.MAX_PENDING_DOCS + 5):
+        gate2.receive(big, "test", "language")
+    s2 = gate2.snapshot()
+    check("queue overflow is bounded", s2["pending_docs"] <= digest_mod.MAX_PENDING_DOCS,
+          str(s2["pending_docs"]))
+    check("overflow is booked as dropped, not pending",
+          s2["dropped_bytes"] > 0 and s2["pending_docs"] < s2["received_docs"])
+
+    # A restart closes the gap instead of sticking below 100%.
+    gate3 = digest_mod.DigestGate()
+    gate3.receive(doc, "test", "language")
+    restored = digest_mod.DigestGate(gate3.state())
+    s3 = restored.snapshot()
+    check("a restart never strands the bar", s3["percent"] == 100.0 and s3["pending_docs"] == 0,
+          f"{s3['percent']}%")
+
+
+def core_call(proc: subprocess.Popen, **kw) -> dict:
+    proc.stdin.write(json.dumps(kw) + "\n")
+    proc.stdin.flush()
+    return json.loads(proc.stdout.readline())
+
+
+def test_engine_routing() -> None:
+    print("\n\033[1m3. engine routing: base vs study\033[0m")
+    if not CORE.is_file():
+        check("engine binary exists", False, str(CORE))
+        return
+    d = tempfile.mkdtemp(prefix="seedmind-gate-")
+    proc = subprocess.Popen(
+        [str(CORE), "--state", os.path.join(d, "s.json"), "--seed", "1",
+         "--cortex", os.path.join(d, "cx.mmap"), "--cortex-max", str(64 << 20), "--serve"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+    try:
+        st0 = core_call(proc, cmd="status")
+        c0 = st0.get("cortex", {})
+        check("both regions are bound at birth",
+              c0.get("predict", {}).get("on") is True and c0.get("study", {}).get("on") is True)
+        check("both regions are separate objects",
+              c0["predict"].get("arch") and c0["study"].get("arch"))
+
+        for _ in range(3):
+            core_call(proc, cmd="nurture", text="a cache stores the answer so the next request is cheap",
+                      domain="language", weight=1)
+        st1 = core_call(proc, cmd="status")["cortex"]
+        base1, study1 = st1["predict"]["tokens"], st1["study"]["tokens"]
+        check("reading trains the study region", study1 > 60, str(study1))
+        check("reading does not train the speaking region", base1 == c0["predict"]["tokens"],
+              f"{base1} vs {c0['predict']['tokens']}")
+
+        core_call(proc, cmd="nurture", text="hello. how are you? i am well, thank you.",
+                  domain="dialogue", weight=1)
+        st2 = core_call(proc, cmd="status")["cortex"]
+        base2, study2 = st2["predict"]["tokens"], st2["study"]["tokens"]
+        check("dialogue trains the speaking region", base2 > base1, f"{base1} -> {base2}")
+        check("dialogue does not train the study region", study2 == study1)
+
+        r = core_call(proc, cmd="digest", text="a cache stores an answer for later requests", weight=2)
+        check("digest command files a concept", r.get("ok") is True and int(r.get("learned", 0)) > 0, str(r))
+        st3 = core_call(proc, cmd="status")["cortex"]
+        check("digest trains the speaking region only",
+              st3["predict"]["tokens"] > base2 and st3["study"]["tokens"] == study2,
+              f"base {base2} -> {st3['predict']['tokens']}, study {study2} -> {st3['study']['tokens']}")
+        labels = [t.get("label") for t in st3.get("trunk_map", [])]
+        check("concepts are filed under their own trunk", "concepts" in labels, str(labels))
+        check("study region weights are reported",
+              st3["study"].get("params", 0) > 0 and st3["predict"].get("params", 0) > 0)
+        check("total params include both regions",
+              int(r.get("params", 0)) > int(st3["predict"]["params"]) + int(st3["study"]["params"]) - 1,
+              f"total {r.get('params')}")
+        check("study has no say entry point exposed in stats", "speaks" in st3["study"])
+    finally:
+        try:
+            core_call(proc, cmd="quit")
+        except Exception:
+            pass
+        proc.kill()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_ui() -> None:
+    print("\n\033[1m4. dashboard\033[0m")
+    html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+    js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+    css = (ROOT / "web" / "style.css").read_text(encoding="utf-8")
+    check("reading panel has the digest progress bar",
+          'id="gate-progress"' in html and 'id="gate-fill"' in html
+          and 'role="progressbar"' in html and 'id="gate-pct"' in html)
+    check("the gate renderer is wired", "function renderGate" in js and "renderGate(s)" in js)
+    check("the bar is styled", ".gate-bar" in css and ".gate-head" in css)
+
+
+def main() -> int:
+    test_extract()
+    test_gate_accounting()
+    test_engine_routing()
+    test_ui()
+    print("\n" + "-" * 62)
+    if FAILS:
+        print(f"\033[31m{len(FAILS)} check(s) failed\033[0m: {', '.join(FAILS)}")
+        return 1
+    print(f"\033[32mall {PASSES} checks passed\033[0m")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

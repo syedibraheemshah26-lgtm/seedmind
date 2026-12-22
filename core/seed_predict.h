@@ -53,11 +53,17 @@ int sm_predict_prior_load(sm_predict *px, const char *path);
 /* The bytes a cortex grant sets aside for the model: an eighth of the grant,
  * between 8 and 48 MB. Sparse until written, so a big grant costs nothing. */
 uint64_t sm_predict_bytes(uint64_t max_bytes);
+/* The reading/study region is a second, smaller model: at most half the base
+ * region and never more than 24 MB. Raw reading never trains the speaking
+ * region directly, so the two know different things. */
+uint64_t sm_predict_study_bytes(uint64_t max_bytes);
 
 /* Bind the model to its region inside the cortex map, creating it in place if
  * the magic is absent and migrating a v1 region if it finds one. Returns NULL
- * when the region is too small. */
+ * when the region is too small. `attach_with_prior` lets the caller name the
+ * birth prior explicitly; `attach` uses SEEDMIND_PREDICT_PRIOR as before. */
 sm_predict *sm_predict_attach(void *base, size_t bytes);
+sm_predict *sm_predict_attach_with_prior(void *base, size_t bytes, const char *prior);
 void sm_predict_detach(sm_predict *px);
 
 /* Train on one passage: context counts and the prediction gradient. */

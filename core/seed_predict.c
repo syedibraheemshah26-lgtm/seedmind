@@ -64,7 +64,7 @@
 #define PX_LOSS_ALPHA 0.02
 #define PX_ONLINE_STEPS 1
 #define PX_SLEEP_STEPS 48
-#define PX_GROW_TOKENS 60000ull /* tokens before the first Net2Net expansion */
+#define PX_GROW_TOKENS 24000ull /* tokens before a saturated shape may expand */
 
 /* One learned byte-pair merge: ids `a` and `b` become 256+index. */
 typedef struct {
@@ -566,6 +566,9 @@ static void px_mm(float *restrict C, const float *restrict A, const float *restr
 static void px_mm_at(float *restrict dW, const float *restrict dC,
                      const float *restrict A, int T, int n, int k) {
     int o, t, i;
+#ifdef SM_OPENMP
+#pragma omp parallel for schedule(static) if (T * n * k > 200000)
+#endif
     for (o = 0; o < n; o++) {
         float *w = dW + (size_t)o * k;
         for (t = 0; t < T; t++) {
@@ -637,13 +640,16 @@ static void px_rmsnorm_bwd(const float *x, const float *g, const float *dy, floa
  * pos * 10000^(-2k/hd). `dir` of -1 undoes the turn on the backward pass. */
 static void px_rope(float *v, int T, int heads, int hd, int dir) {
     int t, h, k;
-    for (h = 0; h < heads; h++) {
+    /* Frequencies and angles depend on (t, k) only, so they are computed once
+     * and shared by every head: the old per-head loop paid for thousands of
+     * powf/cosf/sinf calls in every forward and backward replay. */
+    for (k = 0; k + 1 < hd; k += 2) {
+        float freq = powf(10000.0f, -(float)k / (float)hd);
         for (t = 0; t < T; t++) {
-            float *row = v + ((size_t)t * heads + h) * hd;
-            for (k = 0; k + 1 < hd; k += 2) {
-                float freq = powf(10000.0f, -(float)k / (float)hd);
-                float ang = (float)t * freq * (float)dir;
-                float c = cosf(ang), s = sinf(ang);
+            float ang = (float)t * freq * (float)dir;
+            float c = cosf(ang), s = sinf(ang);
+            for (h = 0; h < heads; h++) {
+                float *row = v + ((size_t)t * heads + h) * hd;
                 float a = row[k], b = row[k + 1];
                 row[k] = a * c - b * s;
                 row[k + 1] = a * s + b * c;
@@ -751,6 +757,9 @@ static double px_forward(sm_predict *px, px_ws *ws, const uint16_t *ids, int T) 
     }
     {
         const int used = (int)(PX_BASE + h->merges);
+#ifdef SM_OPENMP
+#pragma omp parallel for schedule(static) if (T * used * d > 60000)
+#endif
         for (t = 0; t < T; t++) {
             const float *xn = ws->xn + (size_t)t * d;
             float *lg = ws->logits + (size_t)t * V;
@@ -914,7 +923,11 @@ static double px_backward(sm_predict *px, px_ws *ws, const uint16_t *ids, int T,
     memset(ws->dlogits, 0, (size_t)T * V * sizeof(float));
     {
         const int used = (int)(PX_BASE + h->merges);
-        for (t = 0; t + 1 < T; t++) {
+        const int tt = T - 1;
+#ifdef SM_OPENMP
+#pragma omp parallel for schedule(static) if (tt * used > 8000)
+#endif
+        for (t = 0; t < tt; t++) {
             const float *lg = ws->logits + (size_t)t * V;
             float *dl = ws->dlogits + (size_t)t * V;
             float mx = -1e30f, sum = 0.0f;
@@ -929,25 +942,41 @@ static double px_backward(sm_predict *px, px_ws *ws, const uint16_t *ids, int T,
             for (v = 0; v < V; v++) dl[v] *= gscale / (float)(T - 1);
         }
     }
-    /* dE and the gradient of the final norm's input. */
+    /* dE and the gradient of the final norm's input. The two halves are split
+     * over tokens (dxn, read-only weights) and over vocabulary rows (dE, one
+     * row per symbol) so both can run in parallel without racing. */
     memset(ws->dx, 0, (size_t)T * d * sizeof(float));
-    for (t = 0; t + 1 < T; t++) {
-        const float *dl = ws->dlogits + (size_t)t * V;
-        const float *xn = ws->xn + (size_t)t * d;
-        float *dxn = ws->tmp + (size_t)t * d;
-        for (i = 0; i < d; i++) dxn[i] = 0.0f;
-        for (v = 0; v < (int)(PX_BASE + h->merges); v++) {
-            float g = dl[v];
-            float *e;
-            const float *e0 = px->w + (size_t)v * d;
-            if (g == 0.0f) continue;
-            e = dE + (size_t)v * d;
-            for (i = 0; i < d; i++) {
-                e[i] += g * xn[i];
-                dxn[i] += g * e0[i];
+    {
+        const int used = (int)(PX_BASE + h->merges);
+        const int tt = T - 1;
+#ifdef SM_OPENMP
+#pragma omp parallel for schedule(static) if (tt * used * d > 60000)
+#endif
+        for (t = 0; t < tt; t++) {
+            const float *dl = ws->dlogits + (size_t)t * V;
+            float *dxn = ws->tmp + (size_t)t * d;
+            for (i = 0; i < d; i++) dxn[i] = 0.0f;
+            for (v = 0; v < used; v++) {
+                float g = dl[v];
+                const float *e0 = px->w + (size_t)v * d;
+                if (g == 0.0f) continue;
+                for (i = 0; i < d; i++) dxn[i] += g * e0[i];
+            }
+            for (i = 0; i < d; i++) ws->dx[(size_t)t * d + i] = dxn[i];
+        }
+#ifdef SM_OPENMP
+#pragma omp parallel for schedule(static) if (tt * used * d > 60000)
+#endif
+        for (v = 0; v < used; v++) {
+            float *e = dE + (size_t)v * d;
+            for (t = 0; t < tt; t++) {
+                float g = ws->dlogits[(size_t)t * V + v];
+                const float *xn;
+                if (g == 0.0f) continue;
+                xn = ws->xn + (size_t)t * d;
+                for (i = 0; i < d; i++) e[i] += g * xn[i];
             }
         }
-        for (i = 0; i < d; i++) ws->dx[(size_t)t * d + i] = dxn[i];
     }
     {
         const float *top = ws->x + (size_t)h->layers * T * d;
@@ -974,7 +1003,7 @@ static void px_adam_range(sm_predict *px, size_t from, size_t to, float lr, floa
                           float b2, float clip, int decay) {
     size_t i;
 #ifdef SM_OPENMP
-#pragma omp simd
+#pragma omp parallel for schedule(static) if ((to - from) > 40000)
 #endif
     for (i = from; i < to; i++) {
         float g = px->grad[i] * clip;
@@ -999,6 +1028,9 @@ static void px_adam(sm_predict *px, float lr, float scale) {
     const size_t live = (size_t)px_vocab_used(h) * h->dim;
     double norm = 0.0;
     float clip = 1.0f, b1, b2;
+#ifdef SM_OPENMP
+#pragma omp parallel for reduction(+:norm) schedule(static) if (n > 40000)
+#endif
     for (i = 0; i < n; i++) norm += (double)px->grad[i] * (double)px->grad[i];
     norm = sqrt(norm);
     if (norm > PX_CLIP) clip = (float)(PX_CLIP / (norm + 1e-9));
@@ -1079,6 +1111,13 @@ uint64_t sm_predict_bytes(uint64_t max_bytes) {
     uint64_t want = max_bytes / 8ull;
     if (want < (12ull << 20)) want = 12ull << 20;
     if (want > SM_PX_MAX_BYTES) want = SM_PX_MAX_BYTES;
+    return want;
+}
+
+uint64_t sm_predict_study_bytes(uint64_t max_bytes) {
+    uint64_t want = sm_predict_bytes(max_bytes) / 2ull;
+    if (want < (8ull << 20)) want = 8ull << 20;
+    if (want > (24ull << 20)) want = 24ull << 20;
     return want;
 }
 
@@ -1331,7 +1370,7 @@ done:
     return ok;
 }
 
-sm_predict *sm_predict_attach(void *base, size_t bytes) {
+sm_predict *sm_predict_attach_with_prior(void *base, size_t bytes, const char *prior) {
     sm_predict *px;
     px_header *h;
     if (!base || bytes < (8ull << 20)) return NULL;
@@ -1342,7 +1381,6 @@ sm_predict *sm_predict_attach(void *base, size_t bytes) {
     h = px->h = (px_header *)base;
     if (h->magic != PX_MAGIC || h->version != PX_VERSION) {
         int migrated = (h->magic == PX_V2_MAGIC);
-        const char *prior = getenv("SEEDMIND_PREDICT_PRIOR");
         int loaded = 0;
         px_birth(px);
         h = px->h;
@@ -1380,6 +1418,10 @@ sm_predict *sm_predict_attach(void *base, size_t bytes) {
         return NULL;
     }
     return px;
+}
+
+sm_predict *sm_predict_attach(void *base, size_t bytes) {
+    return sm_predict_attach_with_prior(base, bytes, getenv("SEEDMIND_PREDICT_PRIOR"));
 }
 
 void sm_predict_detach(sm_predict *px) {
@@ -1904,9 +1946,10 @@ static void px_learn_text(sm_predict *px, const char *text, int weight) {
     px->h->tokens += (uint64_t)n;
     px->h->passages++;
     /* A model that keeps reading past the width it was born with is widened
-     * and deepened in place. Growth is checked on a coarse cadence because
-     * the check reads the loss and the token count, not the passage. */
-    if ((px->h->passages & 127u) == 0u) sm_predict_autogrow(px);
+     * and deepened in place, but only once its current shape is saturated.
+     * Growth is checked on a coarse cadence because the check reads the loss
+     * and the token count, not the passage. */
+    if ((px->h->passages & 63u) == 0u) sm_predict_autogrow(px);
     /* The half-width copy in the region trails the live weights by at most a
      * few passages, which is what a crash can cost. */
     if ((px->h->passages & 7u) == 0u) sm_predict_flush(px);
@@ -2735,6 +2778,12 @@ int sm_predict_grow(sm_predict *px, uint32_t nd, uint32_t nl) {
     px_expand_into(px, px->m, oldm, &oh, nd, nl, gain, 0.0f);
     px_expand_into(px, px->v, oldv, &oh, nd, nl, gain * gain, 0.0f);
     h->grow_count++;
+    /* The error and step counts belong to the shape that earned them: the new
+     * wider bucket starts empty until it too has been filled. */
+    h->loss_sum = 0.0;
+    h->loss_n = 0;
+    h->loss_hold = 0.0;
+    h->steps = 0;
     h->wactive = (uint32_t)px_params_for(h->dim, h->layers, px_vocab_used(h));
     /* The region still holds the old shape's weights until this lands. */
     sm_predict_flush(px);
@@ -2771,6 +2820,20 @@ static int px_next_shape(const sm_predict *px, uint32_t *nd, uint32_t *nl) {
     return 0;
 }
 
+/* Is the current capacity full? A bigger bucket only helps once the bucket it
+ * has stops paying: recent loss has caught up with the average for this shape
+ * (improvement has flattened), or the error has reached the floor a model this
+ * size can reach on real text. Token count alone is not saturation. */
+static int px_bucket_full(const sm_predict *px) {
+    const px_header *h = px->h;
+    double mean = h->loss_n ? h->loss_sum / (double)h->loss_n : 0.0;
+    double recent = h->loss_hold;
+    if (recent <= 0.0 || h->steps < 300) return 0;
+    if (mean > 0.0 && recent >= mean * 0.97) return 1;
+    if (recent <= 1.5) return 1;
+    return 0;
+}
+
 int sm_predict_autogrow(sm_predict *px) {
     uint32_t nd = 0, nl = 0;
     uint64_t need;
@@ -2783,7 +2846,7 @@ int sm_predict_autogrow(sm_predict *px) {
     /* Grow only when what it has is no longer the bottleneck: a model still
      * far from the data wants more steps, not more room. */
     if (px->h->loss_n && sm_predict_loss(px) > 4.2) return 0;
-    if (px->h->steps < 400) return 0;
+    if (!px_bucket_full(px)) return 0;
     if (!px_next_shape(px, &nd, &nl)) return 0;
     return sm_predict_grow(px, nd, nl);
 }

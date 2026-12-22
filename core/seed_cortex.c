@@ -138,6 +138,13 @@ typedef struct {
      * zeros and is given one on its next open. */
     uint64_t fold_off;
     uint64_t fold_len;
+    /* The study region: a second SeedNet that reads everything that is not
+     * dialogue. Chat and the digest gate train the base region only, so raw
+     * reading and what the seed can say live in separate weights. Appended
+     * like the fields above: an older cortex reads zeros and is given the
+     * region on its next open. */
+    uint64_t study_off;
+    uint64_t study_len;
 } sm_cx_header;
 
 struct sm_cortex {
@@ -154,6 +161,7 @@ struct sm_cortex {
     sm_cx_node *nodes;
     uint64_t node_cap;
     sm_predict *predict;
+    sm_predict *study;
     sm_fold *fold;
     void *old_base;
     size_t old_len;
@@ -262,10 +270,16 @@ void sm_cortex_predict_off(sm_cortex *cx) {
         sm_predict_detach(cx->predict);
         cx->predict = NULL;
     }
-    /* Growth rebinds the organ; clearing the region keeps it detached. */
+    if (cx->study) {
+        sm_predict_detach(cx->study);
+        cx->study = NULL;
+    }
+    /* Growth rebinds the organ; clearing the regions keeps them detached. */
     if (cx->h) {
         cx->h->predict_off = 0;
         cx->h->predict_len = 0;
+        cx->h->study_off = 0;
+        cx->h->study_len = 0;
     }
 }
 
@@ -281,10 +295,24 @@ static void cx_bind(sm_cortex *cx) {
         sm_predict_detach(cx->predict);
         cx->predict = NULL;
     }
+    if (cx->study) {
+        sm_predict_detach(cx->study);
+        cx->study = NULL;
+    }
     if (cx->h->predict_off && cx->h->predict_len &&
         cx->h->predict_off + cx->h->predict_len <= cx->map_len)
         cx->predict = sm_predict_attach((char *)cx->base + cx->h->predict_off,
                                         (size_t)cx->h->predict_len);
+    if (cx->h->study_off && cx->h->study_len &&
+        cx->h->study_off + cx->h->study_len <= cx->map_len) {
+        /* A newborn study region starts from the same language prior as the
+         * base when no separate study prior is named, so both know English
+         * at birth and then diverge with what each is trained on. */
+        const char *prior = getenv("SEEDMIND_STUDY_PRIOR");
+        if (!prior || !*prior) prior = getenv("SEEDMIND_PREDICT_PRIOR");
+        cx->study = sm_predict_attach_with_prior((char *)cx->base + cx->h->study_off,
+                                                 (size_t)cx->h->study_len, prior);
+    }
     if (cx->h->fold_off && cx->h->fold_len &&
         cx->h->fold_off + cx->h->fold_len <= cx->map_len)
         cx->fold = sm_fold_attach((char *)cx->base + cx->h->fold_off,
@@ -319,7 +347,11 @@ static void cx_layout(sm_cx_header *h, uint64_t max_bytes) {
      * address is fixed at layout time so it never moves as words arrive. */
     h->fold_off = (h->predict_off + h->predict_len + 4095ull) & ~4095ull;
     h->fold_len = sm_fold_bytes(max_bytes);
-    h->node_span = (h->fold_off - h->node_off) + h->fold_len;
+    /* The study region follows the folded table: a separate set of weights
+     * for raw reading, never reached by the speaking path. */
+    h->study_off = (h->fold_off + h->fold_len + 4095ull) & ~4095ull;
+    h->study_len = sm_predict_study_bytes(max_bytes);
+    h->node_span = (h->study_off - h->node_off) + h->study_len;
 }
 
 /* The smallest map that carries the index and a working node table. The
@@ -339,11 +371,15 @@ static uint64_t cx_initial_bytes(uint64_t max_bytes) {
 static int cx_map(sm_cortex *cx, uint64_t bytes) {
     void *base;
     if (bytes > cx->max_bytes) bytes = cx->max_bytes;
-    /* The predictor lives inside the map: let go of it while the map is still
-     * valid, or its final flush writes into an address that is gone. */
+    /* The predictors live inside the map: let go of them while the map is
+     * still valid, or their final flush writes into an address that is gone. */
     if (cx->predict) {
         sm_predict_detach(cx->predict);
         cx->predict = NULL;
+    }
+    if (cx->study) {
+        sm_predict_detach(cx->study);
+        cx->study = NULL;
     }
     if (ftruncate(cx->fd, (off_t)bytes) != 0) return -1;
     base = mmap(NULL, (size_t)bytes, PROT_READ | PROT_WRITE, MAP_SHARED, cx->fd, 0);
@@ -617,6 +653,35 @@ sm_cortex *sm_cortex_open(const char *path, uint64_t seed, uint64_t max_bytes, i
                 }
             }
         }
+        /* The study region is placed after the folded table on the same rule:
+         * a cortex from before the split gets one on its next open. It goes
+         * after the current node region too, because growth may have laid
+         * nodes past the folded table in the meantime. */
+        if ((!cx->h->study_off || !cx->h->study_len) && cx->h->node_off) {
+            uint64_t end = cx->h->node_off + cx->h->node_cap * sizeof(sm_cx_node);
+            uint64_t off, len = sm_predict_study_bytes(max_bytes);
+            if (cx->h->predict_off && end < cx->h->predict_off + cx->h->predict_len)
+                end = cx->h->predict_off + cx->h->predict_len;
+            if (cx->h->fold_off && end < cx->h->fold_off + cx->h->fold_len)
+                end = cx->h->fold_off + cx->h->fold_len;
+            if (end < cx->h->node_off + cx->h->node_span)
+                end = cx->h->node_off + cx->h->node_span;
+            off = (end + 4095ull) & ~4095ull;
+            if (off + len <= max_bytes) {
+                cx->h->study_off = off;
+                cx->h->study_len = len;
+                if (off + len > cx->h->node_off + cx->h->node_span)
+                    cx->h->node_span = (off - cx->h->node_off) + len;
+                if (off + len > (uint64_t)st.st_size) {
+                    uint64_t want2 = off + len + (1ull << 20);
+                    if (want2 > max_bytes) want2 = off + len;
+                    if (ftruncate(cx->fd, (off_t)want2) == 0 && cx_map(cx, want2) == 0)
+                        cx_bind(cx);
+                } else {
+                    cx_bind(cx);
+                }
+            }
+        }
         /* A file written by a build that reserved the whole grant is trimmed
          * back to the regions that actually hold its words and its model. */
         need = cx->h->node_off + cx->h->node_cap * sizeof(sm_cx_node);
@@ -625,6 +690,8 @@ sm_cortex *sm_cortex_open(const char *path, uint64_t seed, uint64_t max_bytes, i
             need = cx->h->predict_off + cx->h->predict_len;
         if (cx->h->fold_off && need < cx->h->fold_off + cx->h->fold_len)
             need = cx->h->fold_off + cx->h->fold_len;
+        if (cx->h->study_off && need < cx->h->study_off + cx->h->study_len)
+            need = cx->h->study_off + cx->h->study_len;
         if (need > CX_HEADER_BYTES && need < (uint64_t)st.st_size) {
             if (ftruncate(cx->fd, (off_t)need) == 0 && cx_map(cx, need) == 0)
                 cx_bind(cx);
@@ -640,6 +707,10 @@ void sm_cortex_close(sm_cortex *cx) {
     if (cx->predict) {
         sm_predict_detach(cx->predict);
         cx->predict = NULL;
+    }
+    if (cx->study) {
+        sm_predict_detach(cx->study);
+        cx->study = NULL;
     }
     if (cx->base) {
         msync(cx->base, cx->map_len, MS_SYNC);
@@ -776,6 +847,9 @@ static int cx_grow_nodes(sm_cortex *cx) {
     if (cx->h->fold_off && new_off <= cx->h->fold_off &&
         new_off + new_cap * sizeof(sm_cx_node) > cx->h->fold_off)
         new_off = (cx->h->fold_off + cx->h->fold_len + 4095ull) & ~4095ull;
+    if (cx->h->study_off && new_off <= cx->h->study_off &&
+        new_off + new_cap * sizeof(sm_cx_node) > cx->h->study_off)
+        new_off = (cx->h->study_off + cx->h->study_len + 4095ull) & ~4095ull;
     if (new_off + new_cap * sizeof(sm_cx_node) > cx->max_bytes) {
         uint64_t room = cx->max_bytes > new_off ? cx->max_bytes - new_off : 0;
         new_cap = room / sizeof(sm_cx_node);
@@ -894,8 +968,8 @@ int sm_cortex_learn(sm_cortex *cx, const char *text, const int *ids, int n) {
  * `weight` is how much more this passage counts than an ordinary read. A
  * conversation the seed took part in is worth several pages it merely
  * skimmed, which is how a few greetings teach it to greet. */
-int sm_cortex_learn_as(sm_cortex *cx, const char *text, const int *ids, int n,
-                       const char *domain, int weight) {
+static int cx_learn_into(sm_cortex *cx, const char *text, const int *ids, int n,
+                         const char *domain, sm_predict *target, int weight) {
     char w[64];
     size_t k = 0;
     const char *p;
@@ -937,10 +1011,11 @@ int sm_cortex_learn_as(sm_cortex *cx, const char *text, const int *ids, int n,
             if (r > 0) fresh++;
         }
     }
-    /* The same passage trains the predictive core: the next-token error at
-     * every word moves the vectors it came from, so language sharpens on
-     * every sentence the organ files. */
-    if (cx->predict) sm_predict_learn_weighted(cx->predict, text, weight);
+    /* The same passage trains one predictive region: the speaking region for
+     * dialogue or a digested concept, the study region for anything merely
+     * read. The caller chose `target`; a missing study region falls back to
+     * the base so a seed without the second region still learns. */
+    if (target) sm_predict_learn_weighted(target, text, weight);
     cx->h->learned += learned;
     cx->h->tick++;
     if (learned) {
@@ -953,6 +1028,25 @@ int sm_cortex_learn_as(sm_cortex *cx, const char *text, const int *ids, int n,
         c->node_count += fresh;
     }
     return (int)learned;
+}
+
+/* Two knows, one gate:
+ *   - dialogue trains the base/speaking region;
+ *   - everything read without a conversation trains the study region;
+ *   - a digested concept (short line written by the gate) trains the base
+ *     region, filed under the "concepts" trunk. */
+int sm_cortex_learn_as(sm_cortex *cx, const char *text, const int *ids, int n,
+                       const char *domain, int weight) {
+    int dialogue = domain && !strcmp(domain, "dialogue");
+    sm_predict *target;
+    if (!cx || !cx->h) return 0;
+    target = dialogue ? cx->predict : (cx->study ? cx->study : cx->predict);
+    return cx_learn_into(cx, text, ids, n, domain, target, weight);
+}
+
+int sm_cortex_digest_learn(sm_cortex *cx, const char *text, int weight) {
+    if (!cx || !cx->h) return 0;
+    return cx_learn_into(cx, text, NULL, 0, "concepts", cx->predict, weight);
 }
 
 /* Hot pinning: with a larger RAM budget the cortex's live clusters are pulled
@@ -1466,23 +1560,50 @@ void sm_cortex_predict_stats(const sm_cortex *cx, char *out, size_t cap) {
     sm_predict_stats(cx ? cx->predict : NULL, out, cap);
 }
 
-/* The night consolidates the neural core: mini-batch replay over what the
- * seed lived through, the lexicon learning new symbols, and an expansion when
- * the corpus has outgrown the model. */
+/* The night consolidates both neural regions: the speaking region on what it
+ * was told and digested, the study region on what it merely read. */
 int sm_cortex_predict_sleep(sm_cortex *cx, int steps) {
-    if (!cx || !cx->predict) return 0;
-    return sm_predict_sleep(cx->predict, steps);
+    int a = 0;
+    if (!cx) return 0;
+    if (cx->predict) a = sm_predict_sleep(cx->predict, steps);
+    if (cx->study) a += sm_predict_sleep(cx->study, steps);
+    return a;
 }
 
 uint64_t sm_cortex_predict_params(const sm_cortex *cx) {
     return cx && cx->predict ? sm_predict_params(cx->predict) : 0;
 }
 
-/* The honest size of the organ: the neural core's trained weights plus the
+/* ---- the study region's public face: stats and sleep only. There is no
+ * say/eval/recall wrapper here on purpose: the speaking path cannot reach
+ * the raw-reading weights. ---------------------------------------------- */
+int sm_cortex_study_ready(const sm_cortex *cx) {
+    return cx && cx->study && sm_predict_ready(cx->study);
+}
+
+double sm_cortex_study_loss(const sm_cortex *cx) {
+    return cx && cx->study ? sm_predict_loss(cx->study) : 0.0;
+}
+
+void sm_cortex_study_stats(const sm_cortex *cx, char *out, size_t cap) {
+    sm_predict_stats(cx ? cx->study : NULL, out, cap);
+}
+
+int sm_cortex_study_sleep(sm_cortex *cx, int steps) {
+    if (!cx || !cx->study) return 0;
+    return sm_predict_sleep(cx->study, steps);
+}
+
+uint64_t sm_cortex_study_params(const sm_cortex *cx) {
+    return cx && cx->study ? sm_predict_params(cx->study) : 0;
+}
+
+/* The honest size of the organ: both neural regions' trained weights plus the
  * synaptic nodes the map is actually holding. Not a clock, not a projection. */
 uint64_t sm_cortex_params(const sm_cortex *cx) {
     if (!cx || !cx->h) return 0;
-    return (uint64_t)cx->h->node_count + sm_cortex_predict_params(cx);
+    return (uint64_t)cx->h->node_count + sm_cortex_predict_params(cx) +
+           sm_cortex_study_params(cx);
 }
 
 void sm_cortex_stats(const sm_cortex *cx, const sm_brain *b, char *out, size_t cap) {
@@ -1549,11 +1670,12 @@ void sm_cortex_stats(const sm_cortex *cx, const sm_brain *b, char *out, size_t c
         off += n;
     }
     if (off > 0 && (size_t)off < cap) {
-        char px[1024], fd[512], route[128];
+        char px[1024], fd[512], route[128], st[1024];
         char labels[2][24];
         uint32_t slots[2];
         int nr2 = 0;
         sm_predict_stats(cx->predict, px, sizeof(px));
+        sm_predict_stats(cx->study, st, sizeof(st));
         sm_fold_stats(cx->fold, fd, sizeof(fd));
         route[0] = '\0';
         if (b && sm_cortex_route_top2(cx, (const sm_point *)b->pattern, labels, slots) > 0) {
@@ -1561,8 +1683,9 @@ void sm_cortex_stats(const sm_cortex *cx, const sm_brain *b, char *out, size_t c
             snprintf(route, sizeof(route), "[\"%s\",\"%s\"]", labels[0], labels[1]);
         }
         if (!nr2) snprintf(route, sizeof(route), "[]");
-        snprintf(out + off, cap - (size_t)off, "],\"predict\":%s,\"fold\":%s,\"route\":%s}",
-                 px, fd, route);
+        snprintf(out + off, cap - (size_t)off,
+                 "],\"predict\":%s,\"study\":%s,\"fold\":%s,\"route\":%s}", px, st, fd,
+                 route);
     }
 }
 

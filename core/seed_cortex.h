@@ -103,6 +103,14 @@ void sm_cortex_predict_stats(const sm_cortex *cx, char *out, size_t cap);
 int sm_cortex_predict_sleep(sm_cortex *cx, int steps);
 uint64_t sm_cortex_predict_params(const sm_cortex *cx);
 uint64_t sm_cortex_params(const sm_cortex *cx);
+/* The study region: a second SeedNet that reads everything that is not
+ * dialogue. It has stats, sleep and a readiness probe only; there is no
+ * say/eval/recall entry point, so chat cannot reach its weights. */
+int sm_cortex_study_ready(const sm_cortex *cx);
+double sm_cortex_study_loss(const sm_cortex *cx);
+void sm_cortex_study_stats(const sm_cortex *cx, char *out, size_t cap);
+int sm_cortex_study_sleep(sm_cortex *cx, int steps);
+uint64_t sm_cortex_study_params(const sm_cortex *cx);
 
 /* The anchors the seed currently holds, in index order. Returns how many were
  * written (at most `max`). */

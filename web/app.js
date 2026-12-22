@@ -524,6 +524,7 @@
         ` · fed ${fmt(st.fed_total || 0)} · declined ${fmt(st.declined_total || 0)}`;
     }
 
+    renderGate(s);
     renderUpbringing(s);
     renderDigest(s);
     renderDesk(s);
@@ -838,6 +839,35 @@
     }
     $("#grit-out").textContent =
       bias < -0.25 ? "nurture" : bias > 0.25 ? "high grit" : "balanced";
+  }
+
+  /* The digest gate: a progress bar for how much of the received reading has
+     been compressed into concept lines that the speaking region may learn.
+     Raw reading stays in the study region; the bar is the share processed. */
+  function renderGate(s) {
+    const g = (s && s.gate) || {};
+    const pct = clamp(Number(g.percent || 0), 0, 100);
+    const fill = $("#gate-fill"), bar = $("#gate-progress");
+    const pctEl = $("#gate-pct"), note = $("#gate-note");
+    if (fill) fill.style.width = pct.toFixed(1) + "%";
+    if (bar) bar.setAttribute("aria-valuenow", String(Math.round(pct)));
+    if (pctEl) pctEl.textContent = pct >= 100 ? "100%" : pct.toFixed(1) + "%";
+    if (!note) return;
+    const kb = (n) => {
+      n = Number(n) || 0;
+      return n >= 1048576 ? (n / 1048576).toFixed(2) + " MB" : (n / 1024).toFixed(1) + " KB";
+    };
+    if (!(g.received_bytes > 0)) {
+      note.textContent = "Nothing received yet. Reading trains the study region; only digested concept lines cross into what the seed can say.";
+      return;
+    }
+    let t = `${kb(g.received_bytes)} read into study → ${fmt(g.concepts || 0)} concepts ` +
+      `(${kb(g.concept_bytes)}) from ${fmt(g.digested_docs || 0)}/${fmt(g.received_docs || 0)} docs`;
+    if (g.pending_docs) t += ` · ${fmt(g.pending_docs)} queued (${kb(g.pending_bytes)})`;
+    if (g.compression) t += ` · ${Number(g.compression).toFixed(1)}× compressed`;
+    if (g.dropped_bytes) t += ` · ${kb(g.dropped_bytes)} skipped`;
+    t += " · rule-based extractor, gate trains the speaking region only";
+    note.textContent = t;
   }
 
   /* The autonomic rhythm, as a phase of life rather than a statistic: a
