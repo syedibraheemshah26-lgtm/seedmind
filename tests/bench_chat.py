@@ -46,7 +46,7 @@ GREETINGS = {"hey", "hello", "good morning", "good evening", "hi"}
 STOP = {"what", "is", "a", "an", "the", "are", "you", "your", "how", "do", "does",
         "can", "i", "me", "to", "of", "and", "in", "on", "it", "this", "that", "be",
         "with", "for", "my", "am", "about"}
-BAD_JUNK = re.compile(r"\b(?:[a-z]|[0-9]+)\b")
+BAD_JUNK = re.compile(r"\b(?![ai]\b)(?:[a-z]|[0-9]+)\b")
 
 
 def content_words(s: str) -> set[str]:
@@ -137,6 +137,14 @@ def run(corpus: Path, limit_docs: int, teach: bool = True, prior_reps: int = 64)
                 core.call(cmd="ingest", text=text[:4000], bias=0.03, salience=0.5)
                 for line in digest_mod.extract_concepts(text, limit=6):
                     core.call(cmd="digest", text=digest_mod.digest_line(line), weight=2)
+        # The unseen scoreboard first, before the taught prompts touch the
+        # weights: read-only probes from data/probes (never in the stream).
+        unseen = None
+        try:
+            import probes as probes_mod
+            unseen = probes_mod.evaluate(core)
+        except Exception as exc:  # a bench without a scoreboard still runs
+            unseen = {"error": f"{type(exc).__name__}: {exc}"[:120]}
         rows = []
         for p in PROMPTS:
             r = core.call(cmd="perceive", text=p, domain="dialogue", weight=5)
@@ -147,6 +155,7 @@ def run(corpus: Path, limit_docs: int, teach: bool = True, prior_reps: int = 64)
         cx = st.get("cortex", {})
         return {
             "rows": rows,
+            "unseen": unseen,
             "secs": round(time.time() - t0, 1),
             "base": {k: cx.get("predict", {}).get(k) for k in ("tokens", "loss", "params", "arch", "merges")},
             "study": {k: cx.get("study", {}).get(k) for k in ("tokens", "loss", "params", "arch", "merges")},
@@ -182,6 +191,17 @@ def main() -> int:
             print(f"  you> {r['prompt']}\n  seed> {r['reply'] or '(no reply)'}   [{flag}]")
     print(f"\nanswered {agg['answered']}/{n}  sentence {agg['sentence']}/{n}  "
           f"on_topic {agg['on_topic']}/{n}  no_stutter {agg['no_stutter']}/{n}  avg_words {agg['words']}")
+    u = res.get("unseen") or {}
+    if u.get("rows"):
+        m = u["count"]
+        print(f"UNSEEN  useful {u['good']}/{m}  answered {u['answered']}/{m}  clean {u['clean']}/{m}  "
+              f"on_topic {u['on_topic']}/{m}  babble {u['babble']}/{m}  "
+              f"held_out_loss {u['held_out_loss']}  top1 {u['top1_acc']}")
+        if not a.quiet:
+            for r in u["rows"]:
+                if r["reply"] or r["score"]["sentence"]:
+                    print(f"  unseen> {r['prompt']}\n  seed>   {r['reply'] or '(quiet)'}   "
+                          f"[babble={r['score']['babble']} loss={r['loss']}]")
     print(f"base  {res['base']}")
     print(f"study {res['study']}   secs {res['secs']}")
     if a.json:

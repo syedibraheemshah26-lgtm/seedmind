@@ -309,6 +309,79 @@ def extract_dialogue(text: str) -> list[str]:
     return []
 
 
+# --- self-questioning ------------------------------------------------------
+# The second way reading becomes talk: a definition-shaped sentence already
+# holds a question inside it ("A cache is a small fast store." -> "What is a
+# cache? A cache is a small fast store."). Turning it into a pair gives the
+# speaking region question/answer practice made from what the seed actually
+# read, instead of only from passages someone else wrote as dialogue. These
+# are learning pairs, never replies: nothing here is shown as the seed's own
+# words.
+_DEF_A = re.compile(r"^((?:a|an|the)\s+[A-Za-z][A-Za-z0-9' -]{1,38}?)\s+"
+                    r"(is|are|was|were|means|refers to)\b", re.IGNORECASE)
+_DEF_B = re.compile(r"^([A-Za-z][A-Za-z0-9'-]{1,22}(?:\s+[A-Za-z][A-Za-z0-9'-]{1,22})?)\s+"
+                    r"(is|are|means|refers to)\b", re.IGNORECASE)
+_DEF_NOT_SUBJECT = {"it", "this", "that", "there", "these", "those", "he", "she",
+                    "they", "we", "i", "you", "one", "its", "their", "which", "who", "what", "here",
+                    "then", "now", "and", "but", "so", "if", "as", "when", "where",
+                    "why", "how", "such", "some", "many", "most", "all", "each"}
+_DEF_NOT_HEAD = {"every", "each", "some", "any", "no", "all", "most", "many", "few",
+                 "both", "other", "another", "such", "one", "two", "three", "four",
+                 "five", "ten", "not", "only", "also", "just", "even", "still"}
+_SENT_SPLIT = re.compile(r"(?<=[.!?])\s+")
+_SELF_Q_MAX = 220
+
+
+def _is_plural(verb: str) -> bool:
+    return verb in ("are", "were")
+
+
+def self_questions(text: str, limit: int = 4) -> list[str]:
+    """Question/answer pairs the seed can ask itself about a passage it read.
+
+    Only definition-shaped declarative sentences qualify, the answer is always
+    the sentence as written (never invented), and prose yields at most
+    `limit` distinct pairs. Dialogue-labeled lines and questions are skipped.
+    """
+    raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    out: list[str] = []
+    seen: set[str] = set()
+    for para in raw.split("\n"):
+        s = para.strip()
+        if not s or _LABEL_LINE.match(para):
+            continue
+        for sent in _SENT_SPLIT.split(s):
+            if len(out) >= limit:
+                return out
+            sent = " ".join(sent.split()).strip()
+            if len(sent) < 28 or len(sent) > _SELF_Q_MAX:
+                continue
+            if sent.endswith("?") or _LABEL_LINE.match(sent) or ":" in sent[:24]:
+                continue
+            if not sent[0].isupper():
+                continue
+            sent = re.sub(r"[,;:]$", "", sent)
+            m = _DEF_A.match(sent) or _DEF_B.match(sent)
+            if not m:
+                continue
+            subject = m.group(1).strip().lower()
+            if subject in _DEF_NOT_SUBJECT:
+                continue
+            head = subject.split()[0]
+            if head in _DEF_NOT_SUBJECT or head in _DEF_NOT_HEAD:
+                continue
+            if head.endswith("ing"):
+                continue
+            if len(subject.split()) > 4:
+                continue
+            q = ("What are " if _is_plural(m.group(2)) else "What is ") + subject + "?"
+            pair = _pair_text(q, sent)
+            if pair and pair not in seen and len(out) < limit:
+                seen.add(pair)
+                out.append(pair)
+    return out
+
+
 def _clip(s: str) -> str:
     code = _is_code(s)
     if len(s) > MAX_LINE_CHARS:

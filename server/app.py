@@ -37,6 +37,7 @@ import organs  # noqa: E402
 import acuity  # noqa: E402
 import retina as retina_mod  # noqa: E402
 import pathway  # noqa: E402
+import probes as probes_mod  # noqa: E402
 import sensors  # noqa: E402
 import stream as stream_mod  # noqa: E402
 import tutor as tutor_mod  # noqa: E402
@@ -168,6 +169,18 @@ PURE_REPLY_SOURCES = ("predict", "code")
 # The first lesson is a one-off, heavier pass; a call that may trigger it is
 # allowed to take longer than an ordinary engine command.
 PRIOR_TIMEOUT = max(CORE_TIMEOUT, 180.0)
+# Self-questioning: definition-shaped sentences in what the seed read become
+# question/answer pairs it learns from (the speaking region, never a reply).
+SELF_QA_PER_DOC = 4
+SELF_QA_WEIGHT = 1
+# The unseen scoreboard is re-run at most this often (seconds) the first time
+# after the talk stage opens, and then while it keeps learning.
+PROBE_EVERY = 600.0
+# The beginner internet diet: while the speaking region is still young (fewer
+# thinking tokens than this), web reading comes from Simple English Wikipedia,
+# whose short plain sentences are what a beginner can actually digest. After
+# that the ordinary diet (full Wikipedia, Wikibooks, arXiv, docs) resumes.
+SIMPLE_FEED_TOKENS = 1_000_000
 # Cortex disk budget: 10 GB by default, custom above that, bounded only by the
 # free space of the drive the user picks.
 DEFAULT_CORTEX_MAX = int(os.environ.get("SEEDMIND_CORTEX_MAX", "10000000000"))
@@ -714,23 +727,11 @@ def spoken_reply(text: str) -> str:
 # A small speaking region answers prompts it was never taught with word-shaped
 # noise ("Ot Is meds defind meds..."). That babble is honestly what the model
 # produced, so it is shown; but it must never be filed back as dialogue, where
-# it would drill noise into the region that is learning language. A reply is
-# speech-like when most of its words exist in the vocabulary the seed has
-# actually read (or in the question itself).
-_WORD = re.compile(r"[A-Za-z][A-Za-z']+")
-BABBLE_KNOWN_RATIO = 0.75
-
-
-def speech_like(reply: str, question: str, vocab: set[str]) -> bool:
-    words = [w.lower() for w in _WORD.findall(str(reply or ""))]
-    if not words:
-        return False
-    if not vocab:
-        return True
-    qwords = {w.lower() for w in _WORD.findall(str(question or ""))}
-    known = sum(1 for w in words if w in vocab or w in qwords)
-    return known >= BABBLE_KNOWN_RATIO * len(words)
-
+# it would drill noise into the region that is learning language. The check
+# itself lives in probes.py, beside the unseen scoreboard that also uses it.
+_WORD = probes_mod.WORD
+BABBLE_KNOWN_RATIO = probes_mod.BABBLE_KNOWN_RATIO
+speech_like = probes_mod.speech_like
 
 _COUNT_UNITS = {"k": 10**3, "m": 10**6, "b": 10**9, "t": 10**12, "q": 10**15}
 
@@ -3019,6 +3020,56 @@ class Seed:
             score += 0.06
         return round(min(1.0, score), 3)
 
+    def evaluate_unseen(self, save: bool = True) -> dict:
+        """Score the seed on prompts it was never taught (read-only).
+
+        The probes are never in the stream, and the engine answers them
+        through the conversation path with nothing filed back. This is the
+        progress number that cannot be earned by repetition.
+        """
+        with self.lock:
+            if not self.core or not self.core.alive():
+                return {}
+            res = probes_mod.evaluate(self.core, vocab=self._vocab)
+            cx = (self.meta.get("cortex") or {}).get("predict") or {}
+            res["params"] = int(cx.get("params", 0) or 0)
+            res["tokens"] = int(cx.get("tokens", 0) or 0)
+            res["arch"] = str(cx.get("arch", "") or "")
+            res["talk_pairs"] = int(self.meta.get("talk_pairs", 0) or 0)
+            summary = {k: v for k, v in res.items() if k != "rows"}
+            hist = self.meta.setdefault("unseen", [])
+            hist.append(summary)
+            del hist[:-32]
+            self.meta["unseen_at"] = float(summary.get("at", 0) or 0)
+            if save:
+                self.save()
+            BUS.emit(self.id, "unseen", summary)
+            return res
+
+    def beginner_feed(self) -> bool:
+        """Is the speaking region still in its simple-English beginner phase?
+
+        Measured in speaking tokens, not wall-clock days: a phone that reads a
+        little each day stays on the simple diet for weeks; a workstation that
+        reads fast graduates in hours. Simple Wikipedia is the web's closest
+        thing to a child's first reading book.
+        """
+        cx = (self.meta.get("cortex") or {}).get("predict") or {}
+        ptok = int(cx.get("tokens", 0) or 0)
+        return ptok < SIMPLE_FEED_TOKENS
+
+    def _unseen_tick(self) -> None:
+        """Re-score the unseen probes now and then while the seed learns."""
+        if not self.talk_ready():
+            return
+        last = float(self.meta.get("unseen_at", 0) or 0)
+        if now() - last < PROBE_EVERY:
+            return
+        try:
+            self.evaluate_unseen(save=True)
+        except Exception as exc:
+            self.meta["unseen_error"] = f"{type(exc).__name__}: {exc}"[:160]
+
     def talk_ready(self) -> bool:
         """Has the speaking region been taught to talk yet?
 
@@ -3083,7 +3134,7 @@ class Seed:
         is already deduplicated and mixed by domain - and the engine decides
         what to keep. Nothing is blocked here except text that is not language.
         """
-        fed = blocked = declined = talked = 0
+        fed = blocked = declined = talked = self_qa = 0
         with self.lock:
             self.start()
             st = self.core.call(cmd="status")  # type: ignore[union-attr]
@@ -3104,7 +3155,7 @@ class Seed:
                 if done:
                     self.save()
                 return {"fed": 0, "blocked": 0, "declined": 0, "talked": 0,
-                        "empty": True, "digested": done}
+                        "self_qa": 0, "empty": True, "digested": done}
             t0 = now()
             for i, doc in enumerate(docs):
                 # A tick answers the UI, so it reads for as long as a tick may
@@ -3159,6 +3210,20 @@ class Seed:
                 # once the talk stage is established.
                 self.gate.receive(doc["text"], doc.get("source", "stream"),
                                   str(doc.get("domain", "") or ""))
+                # Self-questioning: a definition-shaped sentence in what was
+                # just read becomes a question the seed can ask itself, with
+                # the sentence itself as the answer. Reading turns into
+                # question/answer practice for the speaking region - never a
+                # reply, only a lesson. Held conversations still count as talk.
+                for pair in digest_mod.self_questions(doc["text"], limit=SELF_QA_PER_DOC):
+                    r2 = self.core.call(cmd="nurture", text=pair,  # type: ignore[union-attr]
+                                        domain="dialogue", weight=SELF_QA_WEIGHT,
+                                        timeout=PRIOR_TIMEOUT)
+                    self.sync_from(r2, save=False)
+                    self.meta["self_qa"] = int(self.meta.get("self_qa", 0) or 0) + 1
+                    self.meta["talk_pairs"] = int(self.meta.get("talk_pairs", 0) or 0) + 1
+                    self_qa += 1
+                self.talk_ready()
                 state["free_energy"] = float(r.get("free_energy", state["free_energy"]))
                 if not r.get("accepted", True):
                     declined += 1
@@ -3182,7 +3247,7 @@ class Seed:
             digested = self._digest_tick(drain=(fed == 0))
             self.save()
         return {"fed": fed, "blocked": blocked, "declined": declined,
-                "talked": talked, "digested": digested}
+                "talked": talked, "self_qa": self_qa, "digested": digested}
 
     def steer_from_questions(self, st: dict | None = None) -> str | None:
         """Let the seed's own open question become a topic it studies.
@@ -3217,6 +3282,12 @@ class Seed:
         """A training tick: keep the queue full, then read from it."""
         if not self.stream.online and not self.stream.paths:
             return {"fed": 0}
+        # Simple-English diet for the beginner phase: while the speaking
+        # region is still young, the crawler asks Simple Wikipedia - short,
+        # plain sentences are the right food for a region that is just
+        # starting out. Once it has thought through enough language, the
+        # ordinary diet resumes (full Wikipedia, Wikibooks, arXiv, docs).
+        self.stream.simple = self.beginner_feed()
         self.steer_from_questions()
         queued = sum(len(q) for q in self.stream.queues.values())
         if queued < count * 3:
@@ -3510,6 +3581,9 @@ class Seed:
                 self._entity_tick(st)
             except Exception as exc:
                 log(f"entity {self.id}: {type(exc).__name__}: {exc}")
+            # Score it on prompts it was never taught, now and then, so the
+            # unseen number moves with the seed instead of only when asked.
+            self._unseen_tick()
 
     def _cortex_view(self, st: dict) -> dict:
         view = dict(st.get("cortex", {"awake": False}) or {"awake": False})
@@ -3651,7 +3725,13 @@ class Seed:
                 "talk_ready": self.talk_ready(),
                 "talk_pairs": int(self.meta.get("talk_pairs", 0) or 0),
                 "talk_pairs_ready": TALK_PAIRS_READY,
+                "self_qa": int(self.meta.get("self_qa", 0) or 0),
+                "simple_feed": bool(getattr(self.stream, "simple", False)),
             },
+            # The unseen scoreboard: the latest run on prompts never trained
+            # on (data/probes/unseen.txt). The only honest progress number.
+            "unseen": ((self.meta.get("unseen") or [None])[-1]),
+            "unseen_runs": len(self.meta.get("unseen") or []),
             "tutor": self.tutor_view(),
             "age": int(st.get("age", 0)),
             "age_name": st.get("age_name", "infant"),
@@ -4363,6 +4443,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = seed.stream_drop_path(str(body.get("value", "")))
             elif what == "online":
                 result = seed.stream_online(body.get("value"))
+            elif what == "probe":
+                result = seed.evaluate_unseen()
             elif what == "paste":
                 result = seed.ingest_paste(str(body.get("title", "pasted")),
                                            str(body.get("text", "")),

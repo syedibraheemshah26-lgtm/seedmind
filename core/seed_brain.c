@@ -4927,6 +4927,30 @@ static int sm_code_reply(sm_brain *b, const char *said, const int *ids, int n, c
     return out[0] ? 1 : 0;
 }
 
+/* Speak one reply through the same path a conversation uses, without
+ * learning anything from it. This is the unseen scoreboard's mouth: the
+ * weights, greeting rules and self-judged loss are exactly the chat path's,
+ * but nothing is filed back and no state is kept. A quiet mouth is "". */
+size_t sm_probe_say(sm_brain *b, const char *said, char *out, size_t cap) {
+    char words[16][32], tmp[SM_REPLY_CAP];
+    int nw, intent, was;
+    if (!b || !b->cortex || !said || !out || cap < 8) return 0;
+    out[0] = '\0';
+    nw = sm_tokenize(said, words, 16);
+    intent = sm_detect_intent(words, nw);
+    was = sm_in_conversation;
+    sm_in_conversation = 1;
+    tmp[0] = '\0';
+    if (sm_predictive_reply(b, said, sm_speech_age(b), intent, tmp, sizeof(tmp))) {
+        sm_utf8_trim(tmp);
+        sm_dedupe_words(tmp);
+        sm_trim_tail(tmp);
+        snprintf(out, cap, "%s", tmp);
+    }
+    sm_in_conversation = was;
+    return strlen(out);
+}
+
 static void sm_reply(sm_brain *b, const int *ids, int n, int accepted, float fe, float harmony,
                      int intent, const char *said, char *out, size_t cap) {
     char tmp[SM_REPLY_CAP];

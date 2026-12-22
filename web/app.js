@@ -525,6 +525,7 @@
     }
 
     renderGate(s);
+    renderUnseen(s);
     renderUpbringing(s);
     renderDigest(s);
     renderDesk(s);
@@ -872,6 +873,26 @@
     if (g.compression) t += ` · ${Number(g.compression).toFixed(1)}× compressed`;
     if (g.dropped_bytes) t += ` · ${kb(g.dropped_bytes)} skipped`;
     t += " · rule-based extractor, gate trains the speaking region only";
+    note.textContent = t;
+  }
+
+  /* The unseen scoreboard: the one number repetition cannot earn. */
+  function renderUnseen(s) {
+    const chip = $("#unseen-chip"), note = $("#unseen-note");
+    if (!note) return;
+    const u = (s && s.unseen) || null;
+    if (!u || !u.count) {
+      if (chip) chip.textContent = "no run yet";
+      note.textContent = "Short prompts about things outside every corpus it has read. Nothing is learned while answering them; only the speaking region speaks.";
+      return;
+    }
+    const m = Number(u.count) || 0;
+    if (chip) chip.textContent = `${fmt(u.good || 0)}/${m} useful`;
+    let t = `useful (clean + on topic) ${fmt(u.good || 0)}/${m} · clean sentences ${fmt(u.clean || 0)}/${m} ` +
+      `· on topic ${fmt(u.on_topic || 0)}/${m} · answered ${fmt(u.answered || 0)}/${m} · babble ${fmt(u.babble || 0)}/${m}`;
+    if (u.held_out_loss != null) t += ` · held-out loss ${Number(u.held_out_loss).toFixed(2)}`;
+    if (u.top1_acc != null) t += ` · next-token hit ${Math.round(Number(u.top1_acc) * 100)}%`;
+    if (u.arch) t += ` · ${u.arch} ${fmt(u.params || 0)} params after ${fmt(u.tokens || 0)} tokens`;
     note.textContent = t;
   }
 
@@ -2617,6 +2638,19 @@
     if (topic) topic.addEventListener("keydown", (e) => { if (e.key === "Enter") addToStream(); });
     const online = $("#web-online");
     if (online) online.onchange = () => streamDo("online", online.checked);
+    const probeBtn = $("#unseen-run");
+    if (probeBtn) probeBtn.onclick = async () => {
+      probeBtn.disabled = true;
+      try {
+        const r = await streamDo("probe");
+        if (r && S.snap) {
+          const { rows, ...summary } = r;
+          S.snap.unseen = summary;
+          renderUnseen(S.snap);
+          toast(`Unseen: ${summary.good || 0}/${summary.count || 0} useful answers.`);
+        }
+      } finally { probeBtn.disabled = false; }
+    };
 
     $("#choices-more").onclick = () => {
       S.choiceLimit = Math.min(40, S.choiceLimit + 8);

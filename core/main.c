@@ -1047,6 +1047,32 @@ static void cmd_archive(sm_buf *sb, sm_brain *b, int limit) {
 
 /* Speak through the predictive core: the model decodes a continuation of the
  * prompt, biased towards what the cortex retrieved. */
+/* The unseen scoreboard: one reply from the conversation path with nothing
+ * learned, and the model's own error on held-out text. Both are read-only. */
+static void cmd_probe(sm_buf *sb, sm_brain *b, const char *line) {
+    char text[512] = "", reply[SM_REPLY_CAP];
+    json_get_str(line, "text", text, sizeof(text));
+    reply[0] = '\0';
+    if (text[0] && sm_probe_say(b, text, reply, sizeof(reply)) > 0u) {
+        sm_buf_puts(sb, "{\"ok\":true,\"source\":\"predict\",\"reply\":");
+        json_escape(sb, reply);
+        sm_buf_puts(sb, "}");
+    } else {
+        sm_buf_puts(sb, "{\"ok\":true,\"source\":\"none\",\"reply\":\"\"}");
+    }
+}
+
+static void cmd_predict_eval(sm_buf *sb, sm_brain *b, const char *line) {
+    char text[2048] = "";
+    double loss = 0.0, acc = 0.0;
+    json_get_str(line, "text", text, sizeof(text));
+    if (b->cortex && text[0]) {
+        loss = sm_cortex_predict_eval((sm_cortex *)b->cortex, text);
+        acc = sm_cortex_predict_eval_acc((sm_cortex *)b->cortex, text);
+    }
+    sm_buf_printf(sb, "{\"ok\":true,\"loss\":%.4f,\"acc\":%.4f}", loss, acc);
+}
+
 static void cmd_predict_say(sm_buf *sb, sm_brain *b, const char *line) {
     char prompt[512] = "", bias[512] = "", text[SM_REPLY_CAP];
     double sentences = 2, temp = 0.85;
@@ -1941,6 +1967,10 @@ static int serve(sm_brain *b) {
             cmd_lexicon(&sb, b, (int)lim);
         } else if (!strcmp(cmd, "predict_say")) {
             cmd_predict_say(&sb, b, line);
+        } else if (!strcmp(cmd, "probe")) {
+            cmd_probe(&sb, b, line);
+        } else if (!strcmp(cmd, "predict_eval")) {
+            cmd_predict_eval(&sb, b, line);
         } else if (!strcmp(cmd, "sync")) {
             sm_brain_sync(b);
             sm_buf_puts(&sb, "{\"ok\":true}");

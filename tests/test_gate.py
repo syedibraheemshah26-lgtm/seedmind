@@ -133,6 +133,61 @@ def test_purity() -> None:
           and "babble_skipped" in (ROOT / "server" / "app.py").read_text())
 
 
+def test_unseen_and_self_qa() -> None:
+    print("\n\033[1m1d. unseen scoreboard, self-questioning, simple feed\033[0m")
+    import probes as probes_mod
+    probes = probes_mod.load_probes()
+    check("the probe set is substantial", len(probes) >= 25, str(len(probes)))
+    corpus = " ".join(p.read_text(encoding="utf-8", errors="ignore").lower()
+                      for p in (ROOT / "data" / "corpus").glob("*.txt"))
+    leaked = [p for p in probes if p.lower() in corpus]
+    check("no probe appears in the training corpus", not leaked, str(leaked[:3]))
+    check("no probe is an exact taught question",
+          not any(p.lower() + "?" in corpus or p.lower() + "." in corpus for p in probes))
+    check("the probes folder is not a stream path",
+          "data\" / \"probes\"" not in (ROOT / "server" / "stream.py").read_text()
+          and "probes" not in (ROOT / "server" / "app.py").read_text().split("self.stream.paths.append")[0][-200:])
+    vocab = {"the", "moon", "is", "bright", "a", "and", "round", "what"}
+    good = probes_mod.score_reply("what is the moon", "The moon is bright and round.", vocab)
+    check("a clean on-topic sentence scores", good["sentence"] and good["on_topic"]
+          and not good["babble"], str(good))
+    junk = probes_mod.score_reply("what is the moon", "Thma ints br dt moon aa.", vocab)
+    check("babble is flagged and not a sentence", junk["babble"] or not junk["sentence"], str(junk))
+    check("a one-word reply is answered but not a sentence",
+          probes_mod.score_reply("hi", "Hello!", vocab)["answered"]
+          and not probes_mod.score_reply("hi", "Hello!", vocab)["sentence"])
+    check("'a' and 'i' are not junk",
+          probes_mod.score_reply("how are you", "I am a friend.", vocab)["sentence"])
+
+    sq = digest_mod.self_questions(
+        "A cache is a small fast store that keeps answers nearby. "
+        "What is a cache? It is a store. Memory holds data.", limit=4)
+    check("a definition becomes a question it asks itself",
+          any(q.startswith("What is a cache? A cache is") for q in sq), str(sq))
+    check("self-questions never invent the answer",
+          all(q.split("? ", 1)[1] in
+              "A cache is a small fast store that keeps answers nearby." for q in sq), str(sq))
+    check("a question is never its own lesson",
+          not any("What is a cache? What is a cache" in q for q in sq))
+
+    stream_src = (ROOT / "server" / "stream.py").read_text()
+    app_src = (ROOT / "server" / "app.py").read_text()
+    check("simple English is the beginner-phase feed",
+          "simple.wikipedia.org" in stream_src
+          and "self.stream.simple = self.beginner_feed()" in app_src
+          and "def beginner_feed" in app_src)
+    check("self-questions feed the speaking region in train",
+          "digest_mod.self_questions(doc[\"text\"]" in app_src and "\"self_qa\"" in app_src)
+    check("the unseen scoreboard is wired to state, tick and stream",
+          "def evaluate_unseen" in app_src and "self._unseen_tick()" in app_src
+          and '"unseen":' in app_src and 'what == "probe"' in app_src)
+    js = (ROOT / "web" / "app.js").read_text()
+    html = (ROOT / "web" / "index.html").read_text()
+    check("the dashboard shows the unseen score",
+          "function renderUnseen" in js and "unseen-run" in js
+          and 'id="unseen-box"' in html and "Unseen scoreboard" in html)
+
+
 def test_gate_accounting() -> None:
     print("\n\033[1m2. gate accounting and retry\033[0m")
     gate = digest_mod.DigestGate()
@@ -275,6 +330,7 @@ def main() -> int:
     test_extract()
     test_dialogue()
     test_purity()
+    test_unseen_and_self_qa()
     test_gate_accounting()
     test_engine_routing()
     test_ui()

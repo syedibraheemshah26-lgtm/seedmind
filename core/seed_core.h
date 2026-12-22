@@ -1216,6 +1216,8 @@ int sm_speech_age(const sm_brain *b);
 /* 1 when the last reply was decoded by the predictive core rather than
  * composed from the lexicon. */
 int sm_last_reply_source(void);
+/* One reply from the speaking region with no learning and no state kept. */
+size_t sm_probe_say(sm_brain *b, const char *said, char *out, size_t cap);
 /* 1 when a decoded reply was produced and then judged not worth saying, so the
  * composer spoke instead. */
 int sm_last_reply_held(void);

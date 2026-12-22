@@ -1541,6 +1541,10 @@ double sm_cortex_predict_eval(sm_cortex *cx, const char *text) {
     return cx && cx->predict ? sm_predict_eval(cx->predict, text) : 0.0;
 }
 
+double sm_cortex_predict_eval_acc(sm_cortex *cx, const char *text) {
+    return cx && cx->predict ? sm_predict_eval_acc(cx->predict, text) : 0.0;
+}
+
 size_t sm_cortex_predict_code(sm_cortex *cx, const char *prefix, char *out, size_t cap) {
     if (!cx || !cx->predict) return 0;
     return sm_predict_code(cx->predict, prefix, out, cap);

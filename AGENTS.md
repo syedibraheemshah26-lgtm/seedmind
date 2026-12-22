@@ -1184,3 +1184,35 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   `Core.call(timeout=...)`; preview runtime was wiped and rebuilt with the new
   binary (fresh seed tested: talk stage crossed at 346 pairs, gate reached
   100%, state survived restart).
+* Unseen scoreboard (Stage 1 of the learning-speed work): `data/probes/unseen.txt`
+  holds 34 short prompts about things outside every corpus; `data/probes` is
+  never a stream path. Engine commands `probe` (speaks through the same
+  `sm_predictive_reply` path as chat via `sm_probe_say`, learns nothing) and
+  `predict_eval` (read-only loss/top-1). `server/probes.py` scores replies
+  mechanically: useful = sentence + on_topic + not babble + no stutter;
+  also answered, clean, babble, held_out_loss, top1_acc. `Seed.evaluate_unseen`
+  stores the last 32 summaries in `meta["unseen"]`, auto-runs from `step()` via
+  `_unseen_tick()` every `PROBE_EVERY` (600 s) once `talk_ready()`, and is
+  callable from the stream endpoint (`{"do":"probe"}`) and the dashboard
+  "Unseen scoreboard" box with a "Probe now" button. `bench_chat.py` reports
+  the UNSEEN line (probes run before the taught prompts). Headline is "useful",
+  not "clean": a tiny model can emit one memorised clean sentence for every
+  question and score high on clean alone.
+* Stage 2a simple-English beginner feed: `Crawler.simple` (proxied as
+  `Stream.simple`) makes `_search_url` query simple.wikipedia.org only.
+  `Seed.beginner_feed()` = predict tokens < `SIMPLE_FEED_TOKENS` (1,000,000),
+  set in `train_auto` before crawling; state `diet.simple_feed`.
+* Stage 2b self-questioning: `digest.self_questions(text, limit=4)` turns
+  definition-shaped declarative sentences into "What is X? <the sentence>"
+  pairs (answer is never invented; gerunds, generic determiners, labels,
+  questions skipped). `Seed.train` feeds them to the speaking region
+  (`domain="dialogue"`, weight `SELF_QA_WEIGHT`=1, max `SELF_QA_PER_DOC`=4 per
+  doc), counting `meta["self_qa"]` and `talk_pairs`. They are lessons, never
+  replies. `speech_like` and the babble ratio now live in `server/probes.py`
+  (app.py aliases them).
+* Measured after this change (bench reps=8, fresh seed): UNSEEN useful 0/34,
+  clean 22/34, on_topic 1/34, babble 0/34, held_out_loss 2.60, top1 0.47 —
+  18/34 answered with the same memorised sentence, which is exactly the mode
+  collapse the scoreboard is for. Live fresh seed at ~25 s: unseen 0/34 useful,
+  answered 3, held_out_loss 4.42; self_qa 64 -> 251, simple.wikipedia.org
+  fetches confirmed in seen_urls.db.

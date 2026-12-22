@@ -389,6 +389,10 @@ class Crawler:
         self.fixtures = fixtures or bool(os.environ.get("SEEDMIND_WEB_FIXTURES", ""))
         self.urls: collections.deque[str] = collections.deque()
         self.topics: collections.deque[str] = collections.deque()
+        # Simple-English mode, set by the seed while it is still learning to
+        # talk: searches go to simple.wikipedia.org, whose short sentences are
+        # the right food for a speaking region that is just starting out.
+        self.simple = False
         self.backoff = 0.0
         self.failures = 0
         self.pages = 0
@@ -577,6 +581,14 @@ class Crawler:
         kind = rotor % 3
         offset = (rotor // 3) % 12
         q = urllib.parse.quote(self._query(topic))
+        if self.simple:
+            # The talk-stage diet: Simple English Wikipedia, where a page is a
+            # handful of short, plain sentences - the shape a beginner learns
+            # from. Deep archives stay for the study region, later.
+            return ("https://simple.wikipedia.org/w/api.php?action=query&format=json"
+                    "&generator=search&gsrlimit=3&prop=extracts|info&inprop=url"
+                    "&explaintext=1&exlimit=3&redirects=1&gsroffset="
+                    + str(offset % 24) + "&gsrsearch=" + q)
         if kind == 2 and not any(t in str(topic).lower() for t in TECHNICAL_TOPICS):
             kind, offset = 0, (offset + 6) % 24
         if kind == 0:
@@ -759,6 +771,15 @@ class Crawler:
 
 class Stream:
     """The training stream: crawl, dedup, mix, hand to the engine."""
+
+    @property
+    def simple(self) -> bool:
+        """Is web reading restricted to Simple English right now?"""
+        return bool(getattr(self.crawler, "simple", False))
+
+    @simple.setter
+    def simple(self, value: bool) -> None:
+        self.crawler.simple = bool(value)
 
     def __init__(self, directory: Path, library: pathway.Library | None = None,
                  online: bool = True) -> None:

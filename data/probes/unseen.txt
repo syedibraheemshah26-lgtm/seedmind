@@ -1,0 +1,39 @@
+# Unseen scoreboard probes.
+# Short prompts about things this seed was never taught: no line here appears
+# in data/corpus, and this folder is never in the training stream. The score
+# on these prompts is the only one that says whether the seed can answer
+# something it was not simply told. One prompt per line; '#' starts a comment.
+hi there
+good afternoon
+how have you been
+what are you afraid of
+are you awake
+how old are you
+where do you live
+can you sing
+what is your favorite color
+do you like the moon
+what did you eat today
+what makes you laugh
+do you have a family
+what is your dream
+how do you help me
+what is a bird
+what is the moon
+what is a guitar
+what is winter
+what is a bicycle
+what is a rainbow
+what is thunder
+what is a song
+what is food
+what is color
+what is a game
+what is a holiday
+what is an apple
+what is a cat
+what is a star
+what is the weather
+what is a window
+what is a door
+what is a clock
