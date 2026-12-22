@@ -65,6 +65,7 @@
 #define PX_ONLINE_STEPS 1
 #define PX_SLEEP_STEPS 48
 #define PX_GROW_TOKENS 24000ull /* tokens before a saturated shape may expand */
+#define PX_GROW_TOKENS_PER_PARAM 2ull /* tokens read per current weight before any growth */
 
 /* One learned byte-pair merge: ids `a` and `b` become 256+index. */
 typedef struct {
@@ -1107,17 +1108,34 @@ static int px_ws_alloc(sm_predict *px) {
 }
 
 /* --------------------------------------------------------------- the region */
+/* The region follows the machine's real budget: an eighth of the cortex grant,
+ * with a floor so a phone still has room to think, and no ceiling. Pages are
+ * only faulted in when written, so a large grant costs disk, not RAM, until
+ * the seed has actually learned enough to use it. SEEDMIND_PREDICT_BYTES
+ * overrides the derivation for a bench or an operator. */
 uint64_t sm_predict_bytes(uint64_t max_bytes) {
     uint64_t want = max_bytes / 8ull;
-    if (want < (12ull << 20)) want = 12ull << 20;
-    if (want > SM_PX_MAX_BYTES) want = SM_PX_MAX_BYTES;
+    const char *env = getenv("SEEDMIND_PREDICT_BYTES");
+    if (want < SM_PX_MIN_BYTES) want = SM_PX_MIN_BYTES;
+    if (env && *env) {
+        uint64_t v = strtoull(env, NULL, 10);
+        if (v >= SM_PX_MIN_BYTES) want = v;
+    }
+    if (want > max_bytes) want = max_bytes;
+    if (want < SM_PX_MIN_BYTES && max_bytes >= SM_PX_MIN_BYTES) want = SM_PX_MIN_BYTES;
     return want;
 }
 
+/* The reading region is half the speaking region, with its own floor and no
+ * ceiling: raw reading grows with the machine the same way speech does. */
 uint64_t sm_predict_study_bytes(uint64_t max_bytes) {
     uint64_t want = sm_predict_bytes(max_bytes) / 2ull;
-    if (want < (8ull << 20)) want = 8ull << 20;
-    if (want > (24ull << 20)) want = 24ull << 20;
+    const char *env = getenv("SEEDMIND_STUDY_BYTES");
+    if (want < SM_PX_MIN_STUDY_BYTES) want = SM_PX_MIN_STUDY_BYTES;
+    if (env && *env) {
+        uint64_t v = strtoull(env, NULL, 10);
+        if (v >= SM_PX_MIN_STUDY_BYTES) want = v;
+    }
     return want;
 }
 
@@ -1558,7 +1576,7 @@ static int px_bpe_learn(sm_predict *px, const char *corpus, int n, int want) {
             /* A lexicon cannot outrun the language it describes: a few
              * kilobytes of text support a few hundred symbols, not eight
              * thousand. */
-            room = (uint32_t)(n / 4) + 64u;
+            room = (uint32_t)(n / 16) + 64u;
             budget = px->h->merge_cap - px->h->merges;
             if (px->h->merges >= room || !budget) break;
             if (px->h->merges >= PX_LEXICON_MAX) break;
@@ -1800,16 +1818,6 @@ static const char *const PX_LITERACY[] = {
     "what is the internet? the internet is a network that connects computers.",
     "what is a question? a question is a sentence that asks for an answer.",
     "what is an answer? an answer is a reply to a question.",
-    "my name is seedmind. what is your name?",
-    "i am glad to see you. how was your day?",
-    "are you there? yes, i am here.",
-    "what do you like? i like to read, to learn, and to talk with you.",
-    "where do you live? i live in this computer, in my cortex.",
-    "how old are you? i am young, and i grow every day.",
-    "do you have a name? yes, my name is seedmind.",
-    "thanks. you are welcome.",
-    "sorry about that. it is alright, do not worry.",
-    "ok. alright, i understand.",
 };
 
 #define PX_ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
@@ -1843,7 +1851,7 @@ static void px_feed_priors(sm_predict *px, int reps) {
     for (i = 0; i < PX_ARRAY_LEN(PX_TALK); i++) px_replay_put(px, PX_TALK[i], 1);
     for (i = 0; i < PX_ARRAY_LEN(PX_LITERACY); i++) px_replay_put(px, PX_LITERACY[i], 1);
     for (i = 0; i < PX_ARRAY_LEN(PX_CODE); i++) px_replay_put(px, PX_CODE[i], 1);
-    for (r = 0; r < 8; r++) {
+    for (r = 0; r < 4; r++) {
         uint32_t before = px->h->merges;
         px_bpe_night(px, 64);
         if (px->h->merges == before) break;
@@ -1859,12 +1867,12 @@ static void px_feed_priors(sm_predict *px, int reps) {
          * the model does not forget the shape of a sentence. */
         float saved = px->h->lr;
         px->h->lr = saved * 1.2f;
-        for (r = 0; r < reps; r++)
-            for (i = 0; i < PX_ARRAY_LEN(PX_TALK); i++) px_learn_text(px, PX_TALK[i], 1);
-        for (r = 0; r < lit_reps; r++)
-            for (i = 0; i < PX_ARRAY_LEN(PX_LITERACY); i++) px_learn_text(px, PX_LITERACY[i], 1);
         for (r = 0; r < code_reps; r++)
             for (i = 0; i < PX_ARRAY_LEN(PX_CODE); i++) px_learn_text(px, PX_CODE[i], 1);
+        for (r = 0; r < lit_reps; r++)
+            for (i = 0; i < PX_ARRAY_LEN(PX_LITERACY); i++) px_learn_text(px, PX_LITERACY[i], 1);
+        for (r = 0; r < reps; r++)
+            for (i = 0; i < PX_ARRAY_LEN(PX_TALK); i++) px_learn_text(px, PX_TALK[i], 1);
         px->h->lr = saved;
     }
     px->h->flags &= ~PX_FLAG_PRIOR_FEED;
@@ -2036,6 +2044,17 @@ static void px_learn_text(sm_predict *px, const char *text, int weight) {
     free(lc);
 }
 
+/* Rehearse one line of the first conversation. Called after the speaking
+ * region digests a concept: the talk it was born with is rehearsed all its
+ * life instead of being overwritten by the last thing it read. */
+void sm_predict_rehearse(sm_predict *px) {
+    uint32_t k;
+    if (!px || !px->h) return;
+    if (!(px->h->flags & PX_FLAG_PRIORS) || (px->h->flags & PX_FLAG_PRIOR_FEED)) return;
+    k = px->h->passages % (uint32_t)PX_ARRAY_LEN(PX_TALK);
+    px_learn_text(px, PX_TALK[k], 1);
+}
+
 void sm_predict_prior(sm_predict *px, int reps) {
     if (!px || !px->h) return;
     if (px->h->flags & PX_FLAG_PRIORS) return;
@@ -2049,7 +2068,7 @@ void sm_predict_prior(sm_predict *px, int reps) {
     px->h->flags |= PX_FLAG_PRIORS;
     if (reps <= 0) {
         const char *rv = getenv("SM_PX_PRIOR_REPS");
-        reps = rv && *rv ? atoi(rv) : 32;
+        reps = rv && *rv ? atoi(rv) : 64;
     }
     if (reps > 0) px_feed_priors(px, reps);
 }
@@ -2192,8 +2211,11 @@ static size_t px_generate_once(sm_predict *px, const char *context, char *out, s
         if (made >= 4) {
             char tail[8] = {0};
             int got = px_expand(px, (uint32_t)pick, tail, sizeof(tail), 0);
-            if (got > 0 && (tail[0] == '.' || tail[0] == '!' || tail[0] == '?')) break;
-            if (got > 0 && tail[0] == '\n') break;
+            /* A whole word and its full stop can be one symbol ("you."), so
+             * the sentence ends when the piece contains the stop, not only
+             * when it begins with one. Otherwise the decoder talks past its
+             * own full stop into the next passage it half remembers. */
+            if (got > 0 && (tail[0] == '\n' || strpbrk(tail, ".?!"))) break;
         }
     }
     px_bpe_decode(px, gen, made, out, cap);
@@ -2879,7 +2901,9 @@ static int px_next_shape(const sm_predict *px, uint32_t *nd, uint32_t *nl) {
     /* A seed that speaks well at a million weights does not need a hundred
      * million to speak well: past this shape the lesson is data, not room,
      * and every extra row is a slower thought for no better sentence. */
-    static const uint32_t shapes[][2] = {{64, 2}, {96, 3}, {128, 3}};
+    static const uint32_t shapes[][2] = {{64, 2},  {96, 3},   {128, 3}, {160, 4}, {192, 4},
+                                          {256, 6}, {320, 6}, {384, 8}, {512, 8}, {640, 10},
+                                          {768, 10}, {1024, 12}};
     uint32_t i, d = px->h->dim, l = px->h->layers;
     for (i = 0; i < sizeof(shapes) / sizeof(*shapes); i++) {
         if (shapes[i][0] == d && shapes[i][1] == l) {
@@ -2922,6 +2946,12 @@ int sm_predict_autogrow(sm_predict *px) {
     if (px->h->flags & PX_FLAG_PRIOR_FEED) return 0;
     need = PX_GROW_TOKENS * (uint64_t)(px->h->grow_count + 1u);
     if (px->h->tokens < need) return 0;
+    /* Room has to be paid for. A shape may widen only once the seed has read
+     * at least PX_GROW_TOKENS_PER_PARAM tokens for every weight it already
+     * owns; parameters that arrive before the data to fill them dilute what
+     * was learned instead of adding capacity. */
+    if (px->h->tokens < (uint64_t)PX_GROW_TOKENS_PER_PARAM * (uint64_t)px->h->wactive)
+        return 0;
     /* Grow only when what it has is no longer the bottleneck: a model still
      * far from the data wants more steps, not more room. */
     if (px->h->loss_n && sm_predict_loss(px) > 4.2) return 0;

@@ -113,7 +113,7 @@ def read_corpus(corpus: Path, limit_docs: int) -> list[tuple[str, str]]:
     return docs
 
 
-def run(corpus: Path, limit_docs: int, teach: bool = True, prior_reps: int = 32) -> dict:
+def run(corpus: Path, limit_docs: int, teach: bool = True, prior_reps: int = 64) -> dict:
     scratch = Path(tempfile.mkdtemp(prefix="seedmind-bench-"))
     os.environ["SM_PX_PRIOR_REPS"] = str(prior_reps)
     core = Core(scratch)
@@ -153,7 +153,7 @@ def main() -> int:
     ap.add_argument("--docs", type=int, default=40)
     ap.add_argument("--json", default="")
     ap.add_argument("--teach", type=int, default=1)
-    ap.add_argument("--reps", type=int, default=32)
+    ap.add_argument("--reps", type=int, default=64)
     ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args()
     if not CORE.is_file():

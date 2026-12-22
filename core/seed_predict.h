@@ -33,8 +33,8 @@
 #define PX_COIN_LOSS 1.60     /* nats above which the lexicon is not grown */
 #define SM_PX_LOSS_GATE 2.6 /* nats below which a decode holds together */
 #define SM_PX_REPLY_LOSS 3.4 /* nats above which a decoded reply is not spoken */
-#define SM_PX_MIN_BYTES (12ull << 20)
-#define SM_PX_MAX_BYTES (48ull << 20)
+#define SM_PX_MIN_BYTES (12ull << 20)       /* floor, not a ceiling */
+#define SM_PX_MIN_STUDY_BYTES (8ull << 20)   /* floor, not a ceiling */
 
 typedef struct sm_predict sm_predict;
 
@@ -51,12 +51,15 @@ int sm_predict_prior_save(const sm_predict *px, const char *path);
 int sm_predict_prior_load(sm_predict *px, const char *path);
 
 /* The bytes a cortex grant sets aside for the model: an eighth of the grant,
- * between 8 and 48 MB. Sparse until written, so a big grant costs nothing. */
+ * never below 12 MB and with no ceiling. Sparse until written, so a big grant
+ * costs nothing until the seed has learned enough to use it. */
 uint64_t sm_predict_bytes(uint64_t max_bytes);
-/* The reading/study region is a second, smaller model: at most half the base
- * region and never more than 24 MB. Raw reading never trains the speaking
- * region directly, so the two know different things. */
+/* The reading/study region is a second, smaller model: half the speaking
+ * region, with an 8 MB floor and no ceiling. Raw reading never trains the
+ * speaking region directly, so the two know different things. */
 uint64_t sm_predict_study_bytes(uint64_t max_bytes);
+/* Rehearse one line of the first conversation in the speaking region. */
+void sm_predict_rehearse(sm_predict *px);
 
 /* Bind the model to its region inside the cortex map, creating it in place if
  * the magic is absent and migrating a v1 region if it finds one. Returns NULL

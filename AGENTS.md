@@ -1133,3 +1133,30 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
 * Run `tests/test_gate.py` for extraction, gate accounting, engine routing and
   dashboard checks. Never run `test_cortex.py` without cleaning `runtime/`
   afterwards: its mmap files filled the workspace storage limit once.
+* Speaking-region first lesson (2026-12): `px_feed_priors` puts PX_CODE,
+  then PX_LITERACY, then PX_TALK LAST (order matters: conversation learned
+  first and literacy/code last gets overwritten into code salad). The codec
+  is coined from all three arrays (room n/16+64, 4x64 rounds), then locked
+  with flag 4u before training. Reps default 64 (talk) / 6..12 (literacy) /
+  6..14 (code); `SM_PX_PRIOR_REPS` overrides.
+* Speaking-region diet: `sm_predict_rehearse` trains one PX_TALK line after
+  every concept/dialogue line learned by the base region, so digested
+  concepts cannot bury small talk. measured bench: on_topic 14 -> 16
+  of 20 with rehearsal, base stays d64x2.
+* Paid growth: `sm_predict_autogrow` now also needs tokens >=
+  PX_GROW_TOKENS_PER_PARAM (2) * wactive; without this the bench grew to
+  d96x3/409k on 89k tokens and forgot how to talk. Shapes ladder extended to
+  d1024x12 (region size decides what fits).
+* Region sizes: `sm_predict_bytes` = max_bytes/8 (floor 12 MB, no ceiling,
+  `SEEDMIND_PREDICT_BYTES` override); `sm_predict_study_bytes` = half of that
+  (floor 8 MB, no ceiling, `SEEDMIND_STUDY_BYTES` override). SM_PX_MAX_BYTES
+  is gone.
+* Decoder stop: `px_generate_once` stops when the picked piece contains
+  `.?!` anywhere (full stop can be merged into the word), not just at [0].
+* Compose fallback for GREET/FEELING is a last resort only (neural reply is
+  tried first); "how are you" must map to FEELING before YESNO in
+  `sm_detect_intent` or it gets the old yes/no composer ("You are energy?").
+  (Not yet done as of this note.)
+* Conversation bench: `python3 tests/bench_chat.py --json out.json`
+  (default reps 64, ~49 s on 2 cores). Never run `test_cortex.py` without
+  moving RUNTIME out of the project tree first.

@@ -1023,6 +1023,10 @@ static int cx_learn_into(sm_cortex *cx, const char *text, const int *ids, int n,
          * letters and greetings before its first concept or dialogue line. */
         if (target == cx->predict) sm_predict_prior(target, 0);
         sm_predict_learn_weighted(target, text, weight);
+        /* Every line the speaking region learns is followed by one line of
+         * the conversation it was born with, so a day of digested concepts
+         * cannot bury how to greet or answer "how are you". */
+        if (target == cx->predict) sm_predict_rehearse(target);
     }
     cx->h->learned += learned;
     cx->h->tick++;
