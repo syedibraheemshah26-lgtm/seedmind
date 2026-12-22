@@ -29,7 +29,7 @@
 #define SM_PX_VOCAB 8448    /* 256 byte symbols + 8192 byte-pair merges */
 #define SM_PX_NEXT 8        /* vocabulary growth rounds per passage */
 #define SM_PX_WEIGHT_MAX 8  /* most a lived passage is counted over a read one */
-#define PX_LEXICON_MAX 1024  /* symbols a growing seed's codec may coin */
+#define PX_LEXICON_MAX 8192  /* symbols a growing seed's codec may coin */
 #define PX_COIN_LOSS 1.60     /* nats above which the lexicon is not grown */
 #define SM_PX_LOSS_GATE 2.6 /* nats below which a decode holds together */
 #define SM_PX_REPLY_LOSS 3.4 /* nats above which a decoded reply is not spoken */

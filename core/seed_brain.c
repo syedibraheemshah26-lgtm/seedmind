@@ -5005,6 +5005,51 @@ int sm_perceive_trusted(sm_brain *b, const char *text, const char *domain, int w
     return r;
 }
 
+/* One mind, one mouth. With SEEDMIND_CORTEX_ONLY=1 a live turn goes straight
+ * from text into the speaking region and back out through it. Mentalese, the
+ * word lexicon, the affect basins and the episode log stay out of that path:
+ * the cortex is the only organ that learns and the only organ that speaks. */
+static int sm_cortex_only(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *v = getenv("SEEDMIND_CORTEX_ONLY");
+        cached = (v && *v && strcmp(v, "0") != 0) ? 1 : 0;
+    }
+    return cached;
+}
+
+static int sm_perceive_cortex_only(sm_brain *b, const char *text, const char *domain,
+                                   int weight, int intent, sm_result *out) {
+    sm_cortex *cx = (sm_cortex *)b->cortex;
+    int dialogue = domain && !strcmp(domain, "dialogue");
+    if (weight < 1) weight = 1;
+    b->meta.ticks++;
+    b->meta.wake_cycles++;
+    if (dialogue)
+        sm_cortex_learn_as(cx, text, NULL, 0, domain, weight);
+    else
+        sm_cortex_digest_learn(cx, text, weight);
+    if (!sm_suppress_reply) {
+        sm_in_conversation = dialogue;
+        sm_reading_passage = 0;
+        sm_reply(b, NULL, 0, 1, 0.0f, 0.0f, intent, text, out->reply, sizeof(out->reply));
+        sm_in_conversation = 0;
+    }
+    out->accepted = 1;
+    out->ticks = (int)b->meta.ticks;
+    out->stage = (int)b->meta.stage;
+    out->params = b->meta.params;
+    out->age = sm_speech_age(b);
+    snprintf(out->age_name, sizeof(out->age_name), "%s", sm_speech_age_name(out->age));
+    snprintf(out->intent, sizeof(out->intent), "%s", sm_intent_name(intent));
+    out->repeats = sm_consecutive_repeats(out->reply);
+    snprintf(out->reply_src, sizeof(out->reply_src), "%s",
+             sm_last_reply_source() == 3   ? "code"
+             : sm_last_reply_source() == 1 ? "predict"
+                                           : "none");
+    return 1;
+}
+
 int sm_perceive_as(sm_brain *b, const char *text, const char *domain, int weight,
                    sm_result *out) {
     int ids[SM_MAX_TRACE_IDS];
@@ -5019,6 +5064,10 @@ int sm_perceive_as(sm_brain *b, const char *text, const char *domain, int weight
 
     memset(out, 0, sizeof(*out));
     nw = sm_tokenize(text, words, 128);
+    if (b->cortex && sm_cortex_only()) {
+        intent = sm_detect_intent(words, nw);
+        return sm_perceive_cortex_only(b, text, domain, weight, intent, out);
+    }
     n = sm_mentalese_encode(b, text, ids, SM_MAX_TRACE_IDS);
     if (n > nw) n = nw;
 

@@ -31,8 +31,8 @@ import pathway as pathway_mod  # noqa: E402
 import probes as probes_mod  # noqa: E402
 
 PROSE_FILES = ("science.txt", "language.txt", "reading.txt", "engineering.txt",
-               "mathematics.txt", "computer_science.txt")
-DIALOGUE_FILES = ("conversation.txt", "dialogue.txt", "firstbook.txt")
+               "mathematics.txt", "computer_science.txt", "stories.txt")
+DIALOGUE_FILES = ("conversation.txt", "dialogue.txt", "firstbook.txt", "worldbook.txt")
 
 
 def corpus_vocab() -> set[str]:

@@ -334,6 +334,10 @@ class Core:
         # SEEDMIND_PREDICT_PRIOR). The engine only reads it when its region
         # holds no model yet, so seeds that already lived are never reset.
         env = dict(os.environ)
+        # The living seed has one mind: the cortex. Turns go straight from
+        # text to the speaking region and back. Mentalese and the legacy
+        # organs stay out of the live path unless an operator opts out.
+        env.setdefault("SEEDMIND_CORTEX_ONLY", "1")
         if not env.get("SEEDMIND_PREDICT_PRIOR", "").strip():
             prior = RUNTIME / "priors" / "birth.prior"
             if prior.is_file():

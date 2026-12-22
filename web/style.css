@@ -1587,3 +1587,8 @@ body.seed-asleep .live-dot { background: var(--violet); animation-duration: 4.5s
   .live-dot, .hero-pulse { animation: none; }
   .panel, .btn, .chat-chips button { transition: none; }
 }
+
+/* Retired organs: the living seed speaks with one mouth (the cortex), so the
+ * mood label and the invention shelf are no longer part of its face. */
+#invention-card, .invent-row, .inv-link { display: none !important; }
+.msg-tag.mood { display: none !important; }

@@ -1303,7 +1303,7 @@ static void px_birth(sm_predict *px) {
     h->version = PX_VERSION;
     h->dim = SM_PX_DIM_MIN;
     h->layers = SM_PX_LAYERS_MIN;
-    h->merge_cap = 1024;
+    h->merge_cap = PX_MERGE_MAX;
     h->merges = 0;
     h->ctx = PX_CTX;
     h->lr = PX_LR;
@@ -3109,9 +3109,17 @@ int sm_predict_autogrow(sm_predict *px) {
     if (px->h->tokens < (uint64_t)PX_GROW_TOKENS_PER_PARAM * (uint64_t)px->h->wactive)
         return 0;
     /* Grow only when what it has is no longer the bottleneck: a model still
-     * far from the data wants more steps, not more room. */
-    if (px->h->loss_n && sm_predict_loss(px) > 4.2) return 0;
-    if (!px_bucket_full(px)) return 0;
+     * far from the data wants more steps, not more room. A seed that already
+     * speaks well (loss at or below 1.8 nats) has earned the extra room as
+     * soon as it has paid the 8 tokens per weight: growth then does not wait
+     * for the loss curve to flatten. */
+    if (px->h->loss_n) {
+        double loss = sm_predict_loss(px);
+        if (loss > 4.2) return 0;
+        if (!px_bucket_full(px) && loss > 1.8) return 0;
+    } else if (!px_bucket_full(px)) {
+        return 0;
+    }
     if (!px_next_shape(px, &nd, &nl)) return 0;
     return sm_predict_grow(px, nd, nl);
 }

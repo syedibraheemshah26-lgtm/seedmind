@@ -674,7 +674,7 @@
     $("#seed-sub").textContent =
       `${s.stage_name} · ${s.age_name || "infant"} · ${s.stage_blurb}` +
       (s.bond && s.bond.callsign ? ` · with ${s.bond.callsign}` : "");
-    $("#mood-chip").textContent = s.mood;
+    { const mc = $("#mood-chip"); if (mc) mc.textContent = s.mood; }
     renderLife(s);
     const mparams = $("#seed-params");
     if (mparams) {
@@ -2638,7 +2638,6 @@
     if (m.meta && m.meta.lesion && m.meta.lesion !== "none") {
       tags.push(`<span class="msg-tag lesion">speech: ${esc(m.meta.lesion)}</span>`);
     }
-    if (m.meta && m.meta.mood) tags.push(`<span class="msg-tag mood">${esc(m.meta.mood)}</span>`);
     if (quiet) tags.push('<span class="msg-tag quiet">quiet · no words from the speaking region</span>');
     if (m.meta && m.meta.babble) tags.push('<span class="msg-tag babble">babble · not learned back</span>');
     const body = quiet ? "…" : m.text;
@@ -2655,15 +2654,6 @@
         note.textContent = "does not parse yet: " + m.meta.code_error;
         div.appendChild(note);
       }
-    }
-    if (m.meta && m.meta.invention && m.meta.invention.file) {
-      const a = document.createElement("a");
-      a.className = "inv-link";
-      a.href = `/api/seeds/${S.id}/creations/${encodeURIComponent(m.meta.invention.file)}`;
-      a.target = "_blank";
-      a.rel = "noopener";
-      a.textContent = `Open invention → ${m.meta.invention.title || ""}`;
-      div.appendChild(a);
     }
     if (m.meta && S.showMentalese) div.appendChild(buildXray(m.meta));
     return div;
