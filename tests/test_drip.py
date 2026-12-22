@@ -116,6 +116,25 @@ def test_drip_layer() -> None:
           not any(hasattr(drip_mod.DripLayer, m) for m in ("speak", "reply", "say", "answer")))
 
 
+def test_no_composer_fallback() -> None:
+    print("\n\033[1m1b. the engine reply path has no composer fallback\033[0m")
+    src = (ROOT / "core" / "seed_brain.c").read_text(encoding="utf-8")
+    body = src.split("static void sm_reply(sm_brain *b,", 1)[1].split("/* ------------------------------------------------------------- perceive */", 1)[0]
+    check("sm_reply never calls the composer", "sm_compose_age(" not in body)
+    check("sm_reply never calls the folded-spine fallback", "sm_spine_reply(" not in body)
+    check("sm_reply never calls the stock greeting state line", "sm_say_state(" not in body)
+    check("sm_reply speaks only via the code path or the predictive region",
+          "sm_code_reply(" in body and "sm_predictive_reply(" in body)
+    rs = src.split("snprintf(out->reply_src", 1)[1].split(");", 1)[0]
+    check("nothing in the engine reports a composed reply any more",
+          '"compose"' not in rs
+          and ': "compose"' not in (ROOT / "core" / "main.c").read_text(encoding="utf-8"),
+          rs.strip()[:60])
+    app_src = (ROOT / "server" / "app.py").read_text(encoding="utf-8")
+    check("the app labels a withheld non-reply as none, not compose",
+          'withheld_source"] = source or "none"' in app_src and 'withheld_source"] = src or "none"' in app_src)
+
+
 def test_purity_and_pair() -> None:
     print("\n\033[1m2. the layer never speaks\033[0m")
     app_src = (ROOT / "server" / "app.py").read_text(encoding="utf-8")
@@ -216,6 +235,16 @@ def test_engine_surface() -> None:
               f"lex {lex0} -> {st2.get('lex_count')}, study {st2['cortex']['study']['tokens']}")
         check("surface lessons leave the cortex node count as the only trace",
               r2.get("surface") is None and st2["cortex"]["predict"]["tokens"] >= st1["cortex"]["predict"]["tokens"])
+        # An unknown prompt has nothing from the speaking region: the engine
+        # itself returns silence and says so, instead of a composed sentence.
+        silent = 0
+        for q in ("what is the capital of peru", "quasar xylophone zzz", "tell me about the moon"):
+            rr = core.call(cmd="probe", text=q)
+            if not str(rr.get("reply", "")).strip():
+                silent += 1
+                check("a quiet probe reports source none", rr.get("source") in ("none", None), str(rr.get("source")))
+        check("an unanswered prompt gets silence, never a composed fallback line", silent >= 1,
+              f"{silent}/3 quiet at reps=4")
     finally:
         core.close()
         shutil.rmtree(d, ignore_errors=True)
@@ -248,6 +277,7 @@ def test_engine_surface() -> None:
 
 def main() -> int:
     test_drip_layer()
+    test_no_composer_fallback()
     test_purity_and_pair()
     test_ui()
     test_engine_surface()

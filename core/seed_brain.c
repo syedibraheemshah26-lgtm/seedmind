@@ -3986,6 +3986,10 @@ static void sm_say_thought(sm_brain *b, const uint32_t *cand, int nc, int age, i
     sm_utter_carry(b);
 }
 
+/* Not called any more: the composer used to stand in for the speaking region
+ * when its decode failed the self-judgment. Kept compiled out of the reply
+ * path so no fallback sentence can reach a companion under any configuration. */
+__attribute__((unused))
 static void sm_compose_age(sm_brain *b, const int *ids, int n, int accepted, float fe,
                            float harmony, int intent, uint32_t salt, int direct, sm_buf *sb) {
     uint32_t cand[12];
@@ -4509,6 +4513,9 @@ static int sm_spine_best(const sm_brain *b, const int *ids, int n, sm_spine *sp)
 /* Speak from the spine: the structure the weights hold, unfolded into the
  * clauses the relations imply. This is the seed saying what it knows rather
  * than what it read last. */
+/* Not called any more: the folded spine was a fallback fact line, never the
+ * speaking region's own sentence. Kept compiled out of the reply path. */
+__attribute__((unused))
 static int sm_spine_reply(sm_brain *b, const int *ids, int n, const char *said, char *out,
                           size_t cap) {
     sm_spine sp;
@@ -4954,7 +4961,10 @@ size_t sm_probe_say(sm_brain *b, const char *said, char *out, size_t cap) {
 static void sm_reply(sm_brain *b, const int *ids, int n, int accepted, float fe, float harmony,
                      int intent, const char *said, char *out, size_t cap) {
     char tmp[SM_REPLY_CAP];
-    int salt, direct = sm_direct_question(said);
+    (void)accepted;
+    (void)fe;
+    (void)harmony;
+    if (cap) out[0] = '\0';
     tmp[0] = '\0';
     sm_reply_held = 0;
     /* A request for code is answered with code before anything else speaks:
@@ -4968,6 +4978,10 @@ static void sm_reply(sm_brain *b, const int *ids, int n, int accepted, float fe,
         }
         tmp[0] = '\0';
     }
+    /* The speaking region is the only mouth. If it has nothing to say the
+     * seed is quiet: the composer, the folded spine and the stock greeting
+     * lines are the boundary talking, not the seed, so they never stand in
+     * for it and are never taught back. */
     if (sm_predictive_reply(b, said, sm_speech_age(b), intent, tmp, sizeof(tmp))) {
         sm_utf8_trim(tmp);
         sm_dedupe_words(tmp);
@@ -4979,91 +4993,9 @@ static void sm_reply(sm_brain *b, const int *ids, int n, int accepted, float fe,
             sm_reply_source = 1;
             return;
         }
-        tmp[0] = '\0';
         sm_reply_held = 1;
     }
     sm_reply_source = 0;
-    for (salt = 0; salt < 10; salt++) {
-        sm_buf sb;
-        sm_buf_init(&sb, tmp, sizeof(tmp));
-        /* The first re-rolls compose the way a conversation wants: fresh
-         * clauses over stock ones. Every second one is free to use the stock
-         * phrases again, so a seed that has nothing new to say still has
-         * another way to say it - and never repeats itself word for word. */
-        sm_surface_mode = (salt & 1u) == 0;
-        sm_compose_age(b, ids, n, accepted, fe, harmony, intent, (uint32_t)salt, direct, &sb);
-        if (!tmp[0]) continue;
-        /* Judge the sentence the way it will be spoken, not the symbols it
-         * was composed from: two replies that read the same are the same
-         * reply, however differently the seed encoded them. */
-        sm_utf8_trim(tmp);
-        sm_dedupe_words(tmp);
-        sm_trim_tail(tmp);
-        sm_speak_surface(b, tmp);
-        if (!tmp[0]) continue;
-        if (sm_said_recently(b, tmp, 3)) continue;
-        if (sm_echoes(tmp, said)) continue;
-        break;
-    }
-    sm_surface_mode = 0;
-    /* The folded weights speak only when nothing else could: the spine is one
-     * fact, and one fact repeated every turn is not a companion. The model and
-     * the composer get their chance first. */
-    if (!tmp[0] || sm_said_recently(b, tmp, 2) || !sm_reply_holds(tmp, said, 3)) {
-        char spine[SM_REPLY_CAP];
-        if (sm_spine_reply(b, ids, n, said, spine, sizeof(spine))) {
-            sm_utf8_trim(spine);
-            sm_dedupe_words(spine);
-            sm_trim_tail(spine);
-            sm_speak_surface(b, spine);
-            if (spine[0] && !sm_said_recently(b, spine, 4)) {
-                snprintf(out, cap, "%s", spine);
-                sm_remember(b, out);
-                sm_reply_source = 2;
-                return;
-            }
-        }
-    }
-    /* A greeting that came back as the visitor's own word is not a greeting,
-     * it is an echo. The seed says how it is instead, and how it is changes as
-     * it lives - a companion that answers "hey" with "hey" is a mirror. */
-    if (intent == SM_INTENT_GREET &&
-        (!tmp[0] || sm_echoes(tmp, said) || sm_said_recently(b, tmp, 2))) {
-        static const char *const wh[5] = {"why", "how", "what", "who", "where"};
-        sm_buf sb;
-        uint32_t q = 0;
-        tmp[0] = '\0';
-        sm_buf_init(&sb, tmp, sizeof(tmp));
-        if (b->proprio.returning) sm_buf_puts(&sb, "You return. ");
-        sm_say_state(b, &sb);
-        /* The seed turns the greeting back into its own wondering, and which
-         * thing it wonders about moves on as the conversation does. */
-        q = sm_gloss_id(b, wh[(uint32_t)b->history_head % 5u]);
-        if (!q) {
-            /* No question word yet: the seed offers a word of its own
-             * instead, and the word it offers moves on as it lives. */
-            uint32_t k2;
-            for (k2 = 0; k2 < 12u && b->meta.lex_count > 2u; k2++) {
-                uint32_t idx = ((uint32_t)b->history_head * 7919u + k2 * 104729u) %
-                               (b->meta.lex_count - 1u) + 1u;
-                if (b->lex[idx].gloss[0] && strlen(b->lex[idx].gloss) > 2) {
-                    q = idx;
-                    break;
-                }
-            }
-        }
-        if (q && q < b->meta.lex_count && b->lex[q].gloss[0]) {
-            sm_buf_putc(&sb, ' ');
-            sm_buf_puts(&sb, b->lex[q].gloss);
-            sm_buf_puts(&sb, ". ");
-        }
-        sm_utf8_trim(tmp);
-        sm_dedupe_words(tmp);
-        sm_trim_tail(tmp);
-        sm_speak_surface(b, tmp);
-    }
-    snprintf(out, cap, "%s", tmp);
-    sm_remember(b, out);
     if (intent == SM_INTENT_GREET || intent == SM_INTENT_SELF) sm_proprio_consume(b);
 }
 
@@ -5184,9 +5116,8 @@ int sm_perceive_as(sm_brain *b, const char *text, const char *domain, int weight
     }
     snprintf(out->reply_src, sizeof(out->reply_src), "%s",
              sm_last_reply_source() == 3   ? "code"
-             : sm_last_reply_source() == 2 ? "spine"
              : sm_last_reply_source() == 1 ? "predict"
-                                           : "compose");
+                                           : "none");
 
     /* Use-dependent depth. Perception itself deepens sensory; a thought whose
      * free energy fell sharply was an insight and deepens that wedge; a reply

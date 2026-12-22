@@ -2383,7 +2383,7 @@ class Seed:
             if not pure:
                 r["reply"] = ""
                 r["quiet"] = True
-                r["withheld_source"] = source or "compose"
+                r["withheld_source"] = source or "none"
                 r["source"] = "quiet"
             # Purity shows babble as babble: it is what the region produced.
             # It is flagged so the UI can say so, and it is not taught back.
@@ -2687,7 +2687,7 @@ class Seed:
                           if src in PURE_REPLY_SOURCES else "")
             if not r["reply"]:
                 r["quiet"] = True
-                r["withheld_source"] = src or "compose"
+                r["withheld_source"] = src or "none"
                 r["source"] = "quiet"
             self.sync_from(r)
             self.meta["last_greeting"] = r.get("reply", "")

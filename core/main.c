@@ -726,7 +726,7 @@ static void cmd_perceive(sm_buf *sb, sm_brain *b, const char *text, int with_rep
         sm_buf_puts(sb, ",\"reply\":");
         json_escape(sb, r.reply);
         sm_buf_printf(sb, ",\"source\":\"%s\",\"held\":%s",
-                      r.reply_src[0] ? r.reply_src : "compose",
+                      r.reply_src[0] ? r.reply_src : "none",
                       sm_last_reply_held() ? "true" : "false");
     }
     /* The passage just changed the cortex, so the dashboard is handed the
@@ -842,14 +842,12 @@ static void cmd_greet(sm_buf *sb, sm_brain *b) {
     put_result_fields(sb, &r);
     sm_buf_puts(sb, ",\"reply\":");
     json_escape(sb, r.reply);
-    /* Which part of the mind produced the greeting: the speaking region
-     * ("predict"/"code") or a non-neural fallback ("spine"/"compose"). The
-     * companion only speaks what the speaking region said. */
+    /* Which part of the mind produced the greeting: only the speaking region
+     * ("predict"/"code") can speak; anything else is "none" (quiet). */
     {
         int src = sm_last_reply_source();
         sm_buf_printf(sb, ",\"source\":\"%s\"",
-                      src == 3 ? "code" : src == 2 ? "spine"
-                      : src == 1 ? "predict" : "compose");
+                      src == 3 ? "code" : src == 1 ? "predict" : "none");
     }
     sm_buf_puts(sb, "}");
 }

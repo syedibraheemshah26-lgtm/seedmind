@@ -1281,3 +1281,19 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   433,824 once speech reads for itself. Stage remains womb (stage clock is a
   pace label, not capability). Mentalese is out of the speech path but still
   the perceive/episode/values/lexicon organ.
+* Composer stripped from chat for real: `sm_reply` (core/seed_brain.c) now
+  speaks only via `sm_code_reply` or `sm_predictive_reply`; the composer loop,
+  `sm_spine_reply` and the stock greeting state line are no longer called
+  (`sm_compose_age`/`sm_spine_reply` kept `__attribute__((unused))`). Source
+  label for a silent turn is "none" (was "compose") in main.c/seed_brain.c and
+  `withheld_source` in app.py. `tests/test_drip.py` 45 checks incl. engine
+  silence on an unanswered probe at reps=4.
+* Runtime persistence: the cloud preview runtime under /tmp is wiped whenever
+  the sandbox instance is recycled (seed 6900786919 lost at ~15:21 and a fresh
+  043a1e032a born). Honest demo: fresh seed grew by itself d64x2 155,968 ->
+  d96x3 409,248 at 1.25M speaking tokens (8 tok/param rule) and kept feeding
+  ~130k tok/min; study froze at 151,872.
+* Mentalese verdict: not required for speech/comprehension (hidden states do
+  that; speech path is mentalese-free). It remains the organ for mood/free
+  energy/episodes/values/lexicon; stripping it from ingest is a separate large
+  change that would also remove those traits.
