@@ -1015,7 +1015,15 @@ static int cx_learn_into(sm_cortex *cx, const char *text, const int *ids, int n,
      * dialogue or a digested concept, the study region for anything merely
      * read. The caller chose `target`; a missing study region falls back to
      * the base so a seed without the second region still learns. */
-    if (target) sm_predict_learn_weighted(target, text, weight);
+    if (target) {
+        /* The first lesson comes before any other teaching. Previously the
+         * priors were paid lazily at the first chat, so a seed whose reading
+         * was digested first had already learned from concepts and skipped
+         * its alphabet entirely. A region that has never spoken learns its
+         * letters and greetings before its first concept or dialogue line. */
+        if (target == cx->predict) sm_predict_prior(target, 0);
+        sm_predict_learn_weighted(target, text, weight);
+    }
     cx->h->learned += learned;
     cx->h->tick++;
     if (learned) {

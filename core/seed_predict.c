@@ -1558,7 +1558,7 @@ static int px_bpe_learn(sm_predict *px, const char *corpus, int n, int want) {
             /* A lexicon cannot outrun the language it describes: a few
              * kilobytes of text support a few hundred symbols, not eight
              * thousand. */
-            room = (uint32_t)(n / 16) + 64u;
+            room = (uint32_t)(n / 4) + 64u;
             budget = px->h->merge_cap - px->h->merges;
             if (px->h->merges >= room || !budget) break;
             if (px->h->merges >= PX_LEXICON_MAX) break;
@@ -1704,7 +1704,7 @@ static float px_lr_now(const sm_predict *px);
  * of a greeting and of a small function from them, then speaks in its own
  * distribution. Without them a seed that has only read encyclopedias has no
  * reason to answer "hey" with a greeting. */
-static const char *const PX_PRIORS[] = {
+static const char *const PX_TALK[] = {
     "hey. hello, how are you?",
     "hi. hello, it is good to see you.",
     "hello. hello, how is your day going?",
@@ -1734,6 +1734,9 @@ static const char *const PX_PRIORS[] = {
     "how do you learn? i learn by reading and by talking with you.",
     "can you help me? yes, i will try to help.",
     "do you understand? i understand a little, and i am learning.",
+};
+
+static const char *const PX_CODE[] = {
     "def double(x):\n    return x * 2\n\n",
     "def triple(x):\n    return x * 3\n\n",
     "def square(x):\n    return x * x\n\n",
@@ -1752,31 +1755,104 @@ static const char *const PX_PRIORS[] = {
     "int add(int a, int b) { return a + b; }\n",
 };
 
+/* Stage 0: literacy. A human is not handed a library on day one: they learn
+ * the symbols, blend them into words, join words into sentences, and only
+ * then read and answer. These lines are the same ladder for the speaking
+ * region. They are training text, not reply templates; the decoder learns the
+ * shapes from them. */
+static const char *const PX_LITERACY[] = {
+    "the letters are a b c d e f g h i j k l m n o p q r s t u v w x y z.",
+    "the alphabet begins with a, b, c, d, e, f, g.",
+    "after g come h, i, j, k, l, m, n.",
+    "a, e, i, o, u are vowels. the other letters are consonants.",
+    "a is for apple. b is for book. c is for cat.",
+    "d is for dog. e is for egg. f is for fish.",
+    "g is for garden. h is for house. i is for idea.",
+    "letters make sounds. sounds make words. words make sentences.",
+    "c, a, t. cat. the cat sat on the mat.",
+    "b, a, t. bat. the bat can fly.",
+    "d, o, g. dog. the dog can run.",
+    "m, a, p. map. the map shows the way.",
+    "s, u, n. sun. the sun is bright and warm.",
+    "r, e, d. red. the red ball is round.",
+    "a word is made of letters. a sentence is made of words.",
+    "a sentence starts with a capital letter and ends with a full stop.",
+    "a question ends with a question mark.",
+    "the boy reads a book. the girl writes a word.",
+    "i see a cat. the cat sees me.",
+    "we learn to read. we learn to write. we learn to speak.",
+    "what is this? this is a book.",
+    "what is that? that is a tree.",
+    "who is she? she is my friend.",
+    "where is the cat? the cat is on the mat.",
+    "the dog is in the house. the bird is on the roof.",
+    "a noun names a thing. a verb tells what happens.",
+    "the sky is blue. the grass is green.",
+    "one, two, three, four, five. i can count.",
+    "reading is fun. i read a little every day.",
+    "what is a word? a word is a sound with a meaning.",
+    "what is a sentence? a sentence tells a complete thought.",
+    "what is language? language is how we share ideas with words.",
+    "what is a seed? a seed is a small beginning that grows.",
+    "what is a computer? a computer is a machine that follows instructions.",
+    "what is a program? a program is a set of instructions for a computer.",
+    "what is data? data is information a computer can store and use.",
+    "what is the internet? the internet is a network that connects computers.",
+    "what is a question? a question is a sentence that asks for an answer.",
+    "what is an answer? an answer is a reply to a question.",
+    "my name is seedmind. what is your name?",
+    "i am glad to see you. how was your day?",
+    "are you there? yes, i am here.",
+    "what do you like? i like to read, to learn, and to talk with you.",
+    "where do you live? i live in this computer, in my cortex.",
+    "how old are you? i am young, and i grow every day.",
+    "do you have a name? yes, my name is seedmind.",
+    "thanks. you are welcome.",
+    "sorry about that. it is alright, do not worry.",
+    "ok. alright, i understand.",
+};
+
+#define PX_ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
+
 static void px_learn_text(sm_predict *px, const char *text, int weight);
 static void px_replay_put(sm_predict *px, const char *text, int weight);
 
 static void px_feed_priors(sm_predict *px, int reps) {
     size_t i;
     int r;
+    int lit_reps, code_reps;
     if (px->h->flags & PX_FLAG_PRIOR_FEED) return;
     /* A wide model needs fewer exposures, and a long first lesson on a model
      * that was loaded wide would stall the seed for minutes. */
     if (px->h->dim >= 192) reps = reps > 8 ? 8 : reps;
     else if (px->h->dim >= 128) reps = reps > 16 ? 16 : reps;
+    /* Conversation is overlearned because it is what the seed must answer
+     * from memory; the alphabet is read through faster, and code is practice
+     * rather than speech. */
+    lit_reps = reps / 4;
+    if (lit_reps < 6) lit_reps = 6;
+    if (lit_reps > 12) lit_reps = 12;
+    code_reps = reps / 3;
+    if (code_reps < 6) code_reps = 6;
+    if (code_reps > 14) code_reps = 14;
     px->h->flags |= PX_FLAG_PRIOR_FEED;
-    /* Coin the lexicon from the priors before training, so every repetition
-     * is spent on the final alphabet instead of half of them on one that is
-     * still growing. A tokenizer that changes under the model undoes the
-     * steps it has already taken. */
-    for (i = 0; i < sizeof(PX_PRIORS) / sizeof(PX_PRIORS[0]); i++)
-        px_replay_put(px, PX_PRIORS[i], 1);
-    /* The priors are a few kilobytes: the room limit stops the night long
-     * before the lexicon cap, so real reading still has an alphabet to grow. */
-    for (r = 0; r < 4; r++) {
+    /* Coin the lexicon from the whole first lesson before training, so every
+     * repetition is spent on the final alphabet instead of half of them on
+     * one that is still growing. A tokenizer that changes under the model
+     * undoes the steps it has already taken. */
+    for (i = 0; i < PX_ARRAY_LEN(PX_TALK); i++) px_replay_put(px, PX_TALK[i], 1);
+    for (i = 0; i < PX_ARRAY_LEN(PX_LITERACY); i++) px_replay_put(px, PX_LITERACY[i], 1);
+    for (i = 0; i < PX_ARRAY_LEN(PX_CODE); i++) px_replay_put(px, PX_CODE[i], 1);
+    for (r = 0; r < 8; r++) {
         uint32_t before = px->h->merges;
         px_bpe_night(px, 64);
         if (px->h->merges == before) break;
     }
+    /* Settle the codec for life: no split happens under the weights after
+     * this point. The old codec grew during a lifetime, and every new merge
+     * re-cut words the model had already learned, so a freshly trained seed
+     * still wrote near-words. */
+    px->h->flags |= 4u;
     {
         /* The first lesson is a small, fixed set and can take a slightly
          * larger step than a day of reading; it is still gentle enough that
@@ -1784,8 +1860,11 @@ static void px_feed_priors(sm_predict *px, int reps) {
         float saved = px->h->lr;
         px->h->lr = saved * 1.2f;
         for (r = 0; r < reps; r++)
-            for (i = 0; i < sizeof(PX_PRIORS) / sizeof(PX_PRIORS[0]); i++)
-                px_learn_text(px, PX_PRIORS[i], 1);
+            for (i = 0; i < PX_ARRAY_LEN(PX_TALK); i++) px_learn_text(px, PX_TALK[i], 1);
+        for (r = 0; r < lit_reps; r++)
+            for (i = 0; i < PX_ARRAY_LEN(PX_LITERACY); i++) px_learn_text(px, PX_LITERACY[i], 1);
+        for (r = 0; r < code_reps; r++)
+            for (i = 0; i < PX_ARRAY_LEN(PX_CODE); i++) px_learn_text(px, PX_CODE[i], 1);
         px->h->lr = saved;
     }
     px->h->flags &= ~PX_FLAG_PRIOR_FEED;
@@ -1970,7 +2049,7 @@ void sm_predict_prior(sm_predict *px, int reps) {
     px->h->flags |= PX_FLAG_PRIORS;
     if (reps <= 0) {
         const char *rv = getenv("SM_PX_PRIOR_REPS");
-        reps = rv && *rv ? atoi(rv) : 64;
+        reps = rv && *rv ? atoi(rv) : 32;
     }
     if (reps > 0) px_feed_priors(px, reps);
 }

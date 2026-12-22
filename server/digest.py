@@ -158,6 +158,41 @@ def extract_concepts(text: str, limit: int | None = None) -> list[str]:
     return out
 
 
+_DIALOG_RE = re.compile(
+    r"^(?:(?:a|an|the)\s+)?([A-Za-z][A-Za-z0-9_-]*(?:\s+[A-Za-z][A-Za-z0-9_-]*){0,2})\s+"
+    r"(?:is|are|means)\s+(.+)$",
+    re.IGNORECASE,
+)
+_DIALOG_BAD = ("it", "this", "that", "there", "they", "these", "those", "he", "she", "we", "i")
+
+
+def digest_line(s: str) -> str:
+    """Reshape a definitional concept line into the shape of a question and
+    its answer: "A cache is ..." -> "what is a cache? a cache is ...".
+
+    This is a spelling rule over the real sentence, not invention: the answer
+    half is the concept line unchanged (lower-cased first letter), and only
+    copular definitions are reshaped. Lines that are not definitions or that
+    open with a pronoun pass through as they are. The speaking region then
+    sees the question-to-answer shape it is expected to produce in chat.
+    """
+    s = _norm(s)
+    if not s or _is_code(s) or len(s) < 16:
+        return s
+    m = _DIALOG_RE.match(s)
+    if not m:
+        return s
+    subj = m.group(1).strip()
+    low_subj = subj.lower()
+    if low_subj.split()[0] in _DIALOG_BAD:
+        return s
+    answer = s[0].lower() + s[1:] if s[0].isupper() and not s[1:2].isupper() else s
+    line = f"what is {low_subj}? {answer}"
+    if len(line) > MAX_LINE_CHARS + 40:
+        return s
+    return line
+
+
 def _clip(s: str) -> str:
     code = _is_code(s)
     if len(s) > MAX_LINE_CHARS:
@@ -255,7 +290,8 @@ class DigestGate:
                 lines = extract_concepts(doc["text"])
                 ok = 0
                 failed = False
-                for line in lines:
+                for raw_line in lines:
+                    line = digest_line(raw_line)
                     try:
                         r = learn(line, GATE_WEIGHT)
                     except Exception:

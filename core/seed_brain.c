@@ -3573,7 +3573,7 @@ static void sm_say_state(sm_brain *b, sm_buf *sb) {
     int fid = sm_gloss_id(b, "feel");
     int sid = sm_gloss_id(b, w);
     if (fid > 0) sm_emit_word(b, (uint32_t)fid, 0, sb);
-    else sm_buf_puts(sb, "Feel");
+    else sm_buf_puts(sb, "I feel");
     sm_buf_putc(sb, ' ');
     if (sid > 0) sm_emit_word(b, (uint32_t)sid, 0, sb);
     else sm_buf_puts(sb, w);
@@ -4007,21 +4007,18 @@ static void sm_compose_age(sm_brain *b, const int *ids, int n, int accepted, flo
     }
     start = sb->len;
 
-    if (age >= SM_AGE_CHILD && intent == SM_INTENT_GREET) {
-        char nm[24];
-        sm_seed_name(b, nm, sizeof(nm));
-        sm_buf_printf(sb, "%s. ", nm);
-        start = sb->len;
-    }
-    if (intent == SM_INTENT_GREET && age >= SM_AGE_TODDLER) {
-        if (b->proprio.companion_set) {
-            sm_buf_printf(sb, "%s. ", b->proprio.companion);
-            start = sb->len;
+    /* When the speaking model has nothing to say to a greeting or a question
+     * about how the seed is, the fallback is a clean greeting and its own
+     * state read off the dials. It must never string focus words together
+     * into "Hey energy?" - that reads as broken speech, not as shyness. */
+    if (age >= SM_AGE_INFANT && (intent == SM_INTENT_GREET || intent == SM_INTENT_FEELING)) {
+        if (intent == SM_INTENT_GREET) {
+            if (b->proprio.companion_set) sm_buf_printf(sb, "%s. ", b->proprio.companion);
+            if (b->proprio.returning) sm_buf_puts(sb, "You return. ");
+            sm_buf_puts(sb, "Hello. ");
         }
-        if (b->proprio.returning) {
-            sm_buf_puts(sb, "You return. ");
-            start = sb->len;
-        }
+        sm_say_state(b, sb);
+        return;
     }
     if (nc == 0) {
         /* Nothing to recall. A concrete question still gets an answer built
@@ -4662,9 +4659,10 @@ static int sm_predictive_reply(sm_brain *b, const char *said, int age, int inten
     {
         int ok;
         if (intent == SM_INTENT_GREET)
-            ok = sm_greeting_ok(first);
+            ok = sm_greeting_ok(first) || sm_reply_holds(first, said, 3);
         else if (intent == SM_INTENT_PERSONAL || intent == SM_INTENT_FEELING)
-            ok = sm_greeting_ok(first) || strstr(first, "i am") || strstr(first, "i feel") ||
+            ok = sm_greeting_ok(first) || sm_reply_holds(first, said, 3) ||
+                 strstr(first, "i am") || strstr(first, "i feel") ||
                  strstr(first, "well") || strstr(first, "good") || strstr(first, "fine") ||
                  strstr(first, "glad") || strstr(first, "thank");
         else
