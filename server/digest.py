@@ -13,6 +13,12 @@ trains the base region only. That is honest about what it is; the benefit is
 that the speaking weights see distilled facts and plain sentences instead of
 whichever raw web page or source file happened to arrive.
 
+Dialogue documents are treated differently: a question and its answer are
+already the unit the speaking region needs, so ``extract_dialogue`` pulls the
+pairs out (stripping "Q:"/"A:" labels) and the server feeds them straight to
+the speaking region as talk practice. They are not sent through the concept
+gate.
+
 Accounting: every received byte is either digested (its concepts reached the
 gate) or dropped (queue overflow, empty text, or lost with the process on
 restart). Progress is the share that is no longer waiting, so the bar always
@@ -30,6 +36,7 @@ MAX_PENDING_BYTES = 384_000
 MAX_DOC_CHARS = 6_000
 CONCEPTS_PER_DOC = 4
 MAX_LINE_CHARS = 140
+MAX_PAIR_CHARS = 360
 GATE_WEIGHT = 2
 
 # Per-call budgets so a tick stays responsive: the UI asks for status between
@@ -108,6 +115,9 @@ def extract_concepts(text: str, limit: int | None = None) -> list[str]:
             continue
         code = _is_code(s)
         if s.endswith("?") and not code:
+            continue
+        # Speaker labels belong to dialogue, not to a concept line.
+        if _LABEL_LINE.match(s) and not code:
             continue
         low = " " + s.lower() + " "
         score = 0.0
@@ -191,6 +201,112 @@ def digest_line(s: str) -> str:
     if len(line) > MAX_LINE_CHARS + 40:
         return s
     return line
+
+
+# --- dialogue pairs --------------------------------------------------------
+# Two shapes occur in real corpora: explicit "Q: ... A: ..." blocks (answers
+# may wrap over several lines), and the plain one-pair-per-line shape of
+# conversation transcripts ("hey. hello, how are you?"). Prose is never
+# mistaken for a transcript: the unlabeled shape is accepted only when nearly
+# every line is short and pair-shaped, which wrapped paragraphs are not.
+_LABEL_LINE = re.compile(r"^\s*(?:Q|A|Question|Answer)\s*:", re.IGNORECASE)
+_Q_LABEL = re.compile(r"^\s*(?:Q|Question|You)\s*:\s*(.*)$", re.IGNORECASE)
+_A_LABEL = re.compile(r"^\s*(?:A|Answer|Seed)\s*:\s*(.*)$", re.IGNORECASE)
+_PAIR_LINE = re.compile(r"^(.{2,140}?[.?!])\s+(\S.*)$")
+_PAIR_Q_MAX = 70
+_PAIR_A_MAX = 300
+_PAIR_LINE_MAX = 200
+
+
+def _pair_text(q: str, a: str) -> str:
+    """One clean 'question answer' training line, or '' if either half is empty."""
+    q = " ".join(str(q or "").split())
+    a = " ".join(str(a or "").split())
+    if len(q) < 2 or len(a) < 2:
+        return ""
+    if len(q) > _PAIR_Q_MAX:
+        cut = q[:_PAIR_Q_MAX]
+        q = (cut[: cut.rfind(" ")] if " " in cut else cut).rstrip(" ,;:-") + "..."
+    if len(a) > _PAIR_A_MAX:
+        cut = a[:_PAIR_A_MAX]
+        a = (cut[: cut.rfind(" ")] if " " in cut else cut).rstrip(" ,;:-") + "."
+    if q[-1] not in ".?!":
+        q += "?"
+    if a[-1] not in ".?!":
+        a += "."
+    if q[:1].isalpha() and q[:1].islower():
+        q = q[:1].upper() + q[1:]
+    if a[:1].isalpha() and a[:1].islower():
+        a = a[:1].upper() + a[1:]
+    return f"{q} {a}"
+
+
+def extract_dialogue(text: str) -> list[str]:
+    """Pull question/answer pairs out of a dialogue-shaped document.
+
+    Labeled pairs win when present. Otherwise a document counts as a
+    transcript only if at least 80% of its non-empty lines are short lines of
+    the form "prompt. answer" (and there are at least three of them); a
+    wrapped prose article fails that test and yields nothing.
+    """
+    raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    if not raw.strip():
+        return []
+    lines = raw.split("\n")
+    pairs: list[str] = []
+    q = ""
+    ans: list[str] = []
+
+    def _flush() -> None:
+        nonlocal q, ans
+        if q and ans:
+            p = _pair_text(q, " ".join(ans))
+            if p:
+                pairs.append(p)
+        q, ans = "", []
+
+    for line in lines:
+        s = line.strip()
+        if not s:
+            if q and ans:
+                _flush()
+            continue
+        mq = _Q_LABEL.match(line)
+        if mq:
+            _flush()
+            q = mq.group(1).strip()
+            continue
+        ma = _A_LABEL.match(line)
+        if ma and q:
+            ans = [ma.group(1).strip()]
+            continue
+        if q and not _LABEL_LINE.match(line):
+            # A wrapped answer continues on the following line.
+            ans.append(s)
+    _flush()
+    if pairs:
+        return pairs
+
+    plain: list[str] = []
+    nonempty = 0
+    for line in lines:
+        s = " ".join(line.split())
+        if not s:
+            continue
+        nonempty += 1
+        if _LABEL_LINE.match(line):
+            continue
+        if len(s) > _PAIR_LINE_MAX:
+            continue
+        m = _PAIR_LINE.match(s)
+        if not m or len(m.group(1)) > _PAIR_Q_MAX:
+            continue
+        p = _pair_text(m.group(1), m.group(2))
+        if p:
+            plain.append(p)
+    if len(plain) >= 3 and len(plain) >= 0.8 * nonempty:
+        return plain
+    return []
 
 
 def _clip(s: str) -> str:

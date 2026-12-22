@@ -1160,3 +1160,27 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
 * Conversation bench: `python3 tests/bench_chat.py --json out.json`
   (default reps 64, ~49 s on 2 cores). Never run `test_cortex.py` without
   moving RUNTIME out of the project tree first.
+* Chat purity: the companion shows only what the speaking region generated
+  (`source` in `predict`/`code`). Everything else (compose frame, folded spine
+  fact, greeting fallback) is blanked, flagged `quiet=True`,
+  `withheld_source=<orig>`, `source="quiet"`, and never taught back or
+  remembered. `cmd_greet` now emits `source`; `Seed.greet` and
+  `_entity_reach_out` use the same filter and no longer append dream text or a
+  canned "still here" line.
+* Babble is shown as babble, never learned: `speech_like(reply, question,
+  vocab)` requires >=75% of reply words to be in the words the seed has read
+  (`Seed._vocab`, corpus + trained docs) or the question. `Seed.chat` sets
+  `babble=true` (UI tag "babble · not learned back"); `_learn_exchange` skips
+  the teach-back and counts `meta["babble_skipped"]`.
+* Staged diet ("talk first"): dialogue docs are detected by
+  `digest.extract_dialogue` (labeled Q:/A: pairs, or transcripts where >=80%
+  of lines are short `prompt. answer` lines) and fed pair-by-pair to the
+  speaking region (`domain="dialogue"`, weight 2, max 64 pairs/doc) instead of
+  going through ingest/concepts. Prose still goes to study + gate. The gate
+  holds concept digestion until `Seed.talk_ready()` (talk_pairs >= 24 or
+  predict tokens >= 80k or persisted flag); state exposes
+  `diet: {stage, talk_ready, talk_pairs, talk_pairs_ready}`.
+* First-lesson calls use `PRIOR_TIMEOUT` (max(CORE_TIMEOUT,180s)) via
+  `Core.call(timeout=...)`; preview runtime was wiped and rebuilt with the new
+  binary (fresh seed tested: talk stage crossed at 346 pairs, gate reached
+  100%, state survived restart).

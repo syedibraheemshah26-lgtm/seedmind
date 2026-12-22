@@ -810,6 +810,15 @@ static void cmd_greet(sm_buf *sb, sm_brain *b) {
     put_result_fields(sb, &r);
     sm_buf_puts(sb, ",\"reply\":");
     json_escape(sb, r.reply);
+    /* Which part of the mind produced the greeting: the speaking region
+     * ("predict"/"code") or a non-neural fallback ("spine"/"compose"). The
+     * companion only speaks what the speaking region said. */
+    {
+        int src = sm_last_reply_source();
+        sm_buf_printf(sb, ",\"source\":\"%s\"",
+                      src == 3 ? "code" : src == 2 ? "spine"
+                      : src == 1 ? "predict" : "compose");
+    }
     sm_buf_puts(sb, "}");
 }
 

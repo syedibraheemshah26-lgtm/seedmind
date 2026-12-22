@@ -63,6 +63,76 @@ def test_extract() -> None:
     check("a code line survives as code", bool(code) and "def double(x):" in code[0], str(code))
 
 
+def test_dialogue() -> None:
+    print("\n\033[1m1b. dialogue extraction (talk stage)\033[0m")
+    labeled = (
+        "Q: Why does a hash table need to be resized?\n"
+        "A: Because the load factor grows and collisions become frequent.\n"
+        "\n"
+        "Q: What should I do when I am wrong?\n"
+        "A: Say so plainly, repair what you broke, and write down\n"
+        "what the mistake taught you.\n"
+    )
+    pairs = digest_mod.extract_dialogue(labeled)
+    check("labeled pairs are extracted", len(pairs) == 2, str(pairs))
+    check("speaker labels are stripped",
+          all("Q:" not in p and "A:" not in p for p in pairs), str(pairs))
+    check("a wrapped answer is joined", any("write down what the mistake" in p for p in pairs),
+          str(pairs))
+    check("a pair keeps question then answer",
+          pairs and pairs[0].startswith("Why does a hash table") and
+          "? Because the load factor" in pairs[0], str(pairs[:1]))
+
+    plain = (
+        "hey. hello, how are you?\n"
+        "how are you? i am well, thank you for asking.\n"
+        "what is your name? my name is seedmind, and i am still becoming.\n"
+    )
+    pp = digest_mod.extract_dialogue(plain)
+    check("transcript pairs are extracted", len(pp) == 3, str(pp))
+    check("transcript pairs keep both turns",
+          pp and pp[0] == "Hey. Hello, how are you?", str(pp[:1]))
+
+    prose = (
+        "A cache is a small fast store that keeps answers close to the place "
+        "they are needed. It is used by every layer of a computer.\n"
+        "Memory holds the data a program is using right now. The operating "
+        "system gives each process its own space.\n"
+        "A loop repeats a block of work until a condition is met. Most "
+        "programs spend their time inside one.\n"
+    )
+    check("prose is never mistaken for a dialogue", digest_mod.extract_dialogue(prose) == [])
+    check("empty text yields no pairs", digest_mod.extract_dialogue("  ") == [])
+    cs = digest_mod.extract_concepts(
+        "Q: What is a cache?\nA: A cache stores the answer for the next request.\n"
+        "Memory holds the data a program is using.\n", limit=4)
+    check("concept extraction skips speaker labels",
+          not any(c.startswith(("A:", "Q:")) for c in cs), str(cs))
+
+
+def test_purity() -> None:
+    print("\n\033[1m1c. chat purity (speaking region only)\033[0m")
+    import app as app_mod
+    check("purity admits only the speaking region",
+          app_mod.PURE_REPLY_SOURCES == ("predict", "code"))
+    vocab = {"hello", "how", "are", "you", "memory", "holds", "the",
+             "data", "program", "is", "using", "a"}
+    check("a real sentence is speech-like",
+          app_mod.speech_like("Memory holds the data a program is using.",
+                              "what is data", vocab))
+    check("babble is not speech-like",
+          not app_mod.speech_like(
+              "Ot Is meds defind meds and memory uechaurites am olgain.",
+              "explain memory to me", vocab))
+    check("the question's own words count as known",
+          app_mod.speech_like("Apple. What is an apple?", "what is an apple", vocab))
+    js = (ROOT / "web" / "app.js").read_text()
+    css = (ROOT / "web" / "style.css").read_text()
+    check("babble is shown as babble and never learned back",
+          "msg-tag babble" in js and ".msg-tag.babble" in css
+          and "babble_skipped" in (ROOT / "server" / "app.py").read_text())
+
+
 def test_gate_accounting() -> None:
     print("\n\033[1m2. gate accounting and retry\033[0m")
     gate = digest_mod.DigestGate()
@@ -196,10 +266,15 @@ def test_ui() -> None:
           and 'role="progressbar"' in html and 'id="gate-pct"' in html)
     check("the gate renderer is wired", "function renderGate" in js and "renderGate(s)" in js)
     check("the bar is styled", ".gate-bar" in css and ".gate-head" in css)
+    check("the diet stage is shown beside the gate", "talk stage (" in js and "s.diet" in js)
+    check("quiet turns render as a non-verbal state",
+          "msg-tag quiet" in js and ".msg.quiet" in css)
 
 
 def main() -> int:
     test_extract()
+    test_dialogue()
+    test_purity()
     test_gate_accounting()
     test_engine_routing()
     test_ui()

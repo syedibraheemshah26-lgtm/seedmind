@@ -526,6 +526,10 @@ input[type="range"]:focus-visible { outline: 1px solid var(--accent); outline-of
   border: 1px solid rgba(145, 170, 200, .3); color: var(--muted); vertical-align: 1px; }
 .msg-tag.lesion { border-color: var(--bad); color: var(--bad); }
 .msg-tag.mood { border-color: rgba(143, 157, 255, .35); color: #aab5ff; }
+.msg-tag.quiet { border-color: rgba(145, 170, 200, .2); color: var(--muted); }
+.msg-tag.babble { border-color: rgba(255, 190, 120, .35); color: #e6b47a; }
+.msg.quiet { border-left-style: dashed; opacity: .82; }
+.msg.quiet .text { color: var(--muted); font-style: italic; letter-spacing: .2em; }
 .msg .text { white-space: pre-wrap; }
 /* Code the seed wrote, shown as code: monospaced, scrollable, and marked when
  * the syntax check on the server refused it. */

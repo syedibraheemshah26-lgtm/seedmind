@@ -153,6 +153,21 @@ CORE_TIMEOUT = float(os.environ.get("SEEDMIND_CORE_TIMEOUT", "30"))
 # A lived exchange counts five times as much as a passage merely read, so a
 # handful of greetings and answers can outweigh a shelf of encyclopedic prose.
 DIALOGUE_WEIGHT = max(1, min(8, int(os.environ.get("SEEDMIND_DIALOGUE_WEIGHT", "5"))))
+# A staged diet: first it learns to talk, then it learns from what it read.
+# Dialogue pairs from the corpus (or from chat, when the speaking region
+# answered) feed the speaking region directly; digested concept lines are held
+# back until the talk stage is established. The stage is crossed once the
+# speaking region has learned TALK_PAIRS_READY dialogue pairs, or once it has
+# already learned TALK_TOKENS_READY tokens (an older seed, or one that has
+# talked a lot). Priors alone land around 70k speaking tokens.
+TALK_PAIRS_READY = 24
+TALK_TOKENS_READY = 80_000
+TALK_PAIR_WEIGHT = 2
+MAX_TALK_PAIRS_PER_DOC = 64
+PURE_REPLY_SOURCES = ("predict", "code")
+# The first lesson is a one-off, heavier pass; a call that may trigger it is
+# allowed to take longer than an ordinary engine command.
+PRIOR_TIMEOUT = max(CORE_TIMEOUT, 180.0)
 # Cortex disk budget: 10 GB by default, custom above that, bounded only by the
 # free space of the drive the user picks.
 DEFAULT_CORTEX_MAX = int(os.environ.get("SEEDMIND_CORTEX_MAX", "10000000000"))
@@ -323,7 +338,7 @@ class Core:
         except Exception:
             return ""
 
-    def call(self, **payload) -> dict:
+    def call(self, timeout: float | None = None, **payload) -> dict:
         with self.lock:
             if not self.alive():
                 raise CoreError(f"core process is not running: {self._stderr_tail()}")
@@ -331,8 +346,9 @@ class Core:
             self.proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
             self.proc.stdin.flush()
             # A wedged core must surface as an error, never as a frozen UI:
-            # readline() on a pipe has no timeout of its own.
-            watchdog = threading.Timer(CORE_TIMEOUT, self._expire)
+            # readline() on a pipe has no timeout of its own. A call that may
+            # trigger the first lesson (a one-off training pass) gets longer.
+            watchdog = threading.Timer(timeout if timeout else CORE_TIMEOUT, self._expire)
             watchdog.daemon = True
             watchdog.start()
             try:
@@ -694,6 +710,28 @@ def spoken_reply(text: str) -> str:
     return out[0].upper() + out[1:]
 
 
+# --- babble check ----------------------------------------------------------
+# A small speaking region answers prompts it was never taught with word-shaped
+# noise ("Ot Is meds defind meds..."). That babble is honestly what the model
+# produced, so it is shown; but it must never be filed back as dialogue, where
+# it would drill noise into the region that is learning language. A reply is
+# speech-like when most of its words exist in the vocabulary the seed has
+# actually read (or in the question itself).
+_WORD = re.compile(r"[A-Za-z][A-Za-z']+")
+BABBLE_KNOWN_RATIO = 0.75
+
+
+def speech_like(reply: str, question: str, vocab: set[str]) -> bool:
+    words = [w.lower() for w in _WORD.findall(str(reply or ""))]
+    if not words:
+        return False
+    if not vocab:
+        return True
+    qwords = {w.lower() for w in _WORD.findall(str(question or ""))}
+    known = sum(1 for w in words if w in vocab or w in qwords)
+    return known >= BABBLE_KNOWN_RATIO * len(words)
+
+
 _COUNT_UNITS = {"k": 10**3, "m": 10**6, "b": 10**9, "t": 10**12, "q": 10**15}
 
 
@@ -829,6 +867,17 @@ class Seed:
         for shipped in (ROOT / "data" / "corpus", ROOT / "data" / "code"):
             if shipped.is_dir() and str(shipped) not in self.stream.paths:
                 self.stream.paths.append(str(shipped))
+        # The words the seed has actually read. Used only to tell speech from
+        # babble when deciding what may be taught back as dialogue.
+        self._vocab: set[str] = set()
+        for shipped in (ROOT / "data" / "corpus", ROOT / "data" / "code"):
+            if not shipped.is_dir():
+                continue
+            for p in sorted(shipped.glob("*.txt")):
+                try:
+                    self._note_vocab(p.read_text(encoding="utf-8", errors="replace"))
+                except OSError:
+                    pass
         self.tutor = tutor_mod.Tutor(pool=TUTOR_POOL,
                                      path=self.dir / "tutor.json")
         # The self: one persistent chooser with moods, goals and two memory
@@ -2181,13 +2230,13 @@ class Seed:
             r = {}
         if r.get("held"):
             r = {}
-        intact = spoken_reply(r.get("reply", ""))
-        thought = spoken_reply(r.get("thought", ""))
-        if len(intact.split()) < 3 and thought:
-            intact = (intact.rstrip() + " " + thought).strip()
-        source = "seed-greet" if intact else "mood-fallback"
-        if not intact:
-            intact = "I am still here. It has been quiet, and I wanted to say hello."
+        # Purity: it speaks first only when its speaking region produced the
+        # words. There is no canned "still here" line to fall back to; a
+        # quiet mouth is simply quiet.
+        src = str(r.get("source", "") or "")
+        intact = (spoken_reply(r.get("reply", ""))
+                  if src in PURE_REPLY_SOURCES else "")
+        source = "seed-greet" if intact else "quiet"
         if r:
             try:
                 self.sync_from(r)
@@ -2292,12 +2341,28 @@ class Seed:
             # and the predictive core see the greeting, the question and the
             # answer as lived language, not as one more page of prose.
             r = self.core.call(cmd="perceive", text=text, domain="dialogue",  # type: ignore[union-attr]
-                               weight=DIALOGUE_WEIGHT)
+                               weight=DIALOGUE_WEIGHT, timeout=PRIOR_TIMEOUT)
             # The engine already speaks in words; this is the boundary that
             # makes sure no invented symbol ever opens a sentence.
+            source = str(r.get("source", "") or "")
             r["reply"] = spoken_reply(r.get("reply", ""))
-            if r.get("source") == "code":
+            if source == "code":
                 r.update(self._verify_code(r["reply"]))
+            # Purity: the companion speaks only what its speaking region
+            # actually generated. A composer frame, a folded spine fact or a
+            # greeting fallback is the boundary talking, not the seed, so it
+            # is never shown and never taught back - the seed stays quiet.
+            pure = source in PURE_REPLY_SOURCES and bool(str(r.get("reply", "")).strip())
+            if not pure:
+                r["reply"] = ""
+                r["quiet"] = True
+                r["withheld_source"] = source or "compose"
+                r["source"] = "quiet"
+            # Purity shows babble as babble: it is what the region produced.
+            # It is flagged so the UI can say so, and it is not taught back.
+            babble = pure and not speech_like(r.get("reply", ""), text, self._vocab)
+            if babble:
+                r["babble"] = True
             intact = str(r.get("reply", ""))
             # The self books the arrival and the intention *before* the mouth
             # moves. A lesion can only damage what comes out, never the intent.
@@ -2311,11 +2376,13 @@ class Seed:
             r["reply"] = spoken
             # The exchange itself is lived language: the decoder sees the
             # question and the answer together, so it learns to answer rather
-            # than only to read. A lesioned output is never taught back.
-            self._learn_exchange(text, intact, str(r.get("source", "")))
+            # than only to read. Only speech the speaking region produced is
+            # taught back; a quiet turn or a lesioned output is never filed.
+            self._learn_exchange(text, intact, source if pure else "")
             self.sync_from(r)
             self._bond_after_chat(bool(r["accepted"]))
-            self._remember_talk(text, intact, "visitor")
+            if pure and not babble:
+                self._remember_talk(text, intact, "visitor")
             self.log_choice(text, bool(r["accepted"]), "conversation", r.get("thought", ""))
             if enabled:
                 ent.note_assistant(intact, delivered=bool(spoken.strip()),
@@ -2342,8 +2409,11 @@ class Seed:
         with self.lock:
             self.start()
             r = self.core.call(cmd="nurture", text=text[:4000], domain=domain,  # type: ignore[union-attr]
-                               weight=max(1, min(int(weight), 8)))
+                               weight=max(1, min(int(weight), 8)),
+                               timeout=PRIOR_TIMEOUT if domain == "dialogue" else None)
             self.sync_from(r)
+            if domain == "dialogue":
+                self.meta["talk_pairs"] = int(self.meta.get("talk_pairs", 0) or 0) + 1
             # Dialogue is filed straight into the speaking region; anything
             # else is raw reading, so it also enters the digest gate.
             if domain != "dialogue":
@@ -2352,6 +2422,10 @@ class Seed:
                 self._digest_tick()
                 self.save()
             return r
+
+    def _note_vocab(self, text: str) -> None:
+        """Remember the words this seed has read (for the babble check)."""
+        self._vocab.update(w.lower() for w in _WORD.findall(str(text or "")))
 
     def _learn_exchange(self, question: str, answer: str, source: str = "") -> None:
         """File one conversation as a passage the decoder can answer from.
@@ -2371,10 +2445,18 @@ class Seed:
             return
         if len(q) < 8 or len(a) < 8 or not self.core or not self.core.alive():
             return
+        if not speech_like(a, q, self._vocab):
+            # Babble: the region spoke, but not in words it has learned.
+            # Filing it back would drill noise into the organ learning speech.
+            self.meta["babble_skipped"] = int(self.meta.get("babble_skipped", 0) or 0) + 1
+            return
         text = f"{q[:400]} {a[:600]}"
         try:
-            r = self.core.call(cmd="nurture", text=text, domain="dialogue", weight=2)
+            r = self.core.call(cmd="nurture", text=text, domain="dialogue", weight=2,
+                               timeout=PRIOR_TIMEOUT)
             self.sync_from(r)
+            # A lived exchange is talk practice too.
+            self.meta["talk_pairs"] = int(self.meta.get("talk_pairs", 0) or 0) + 1
         except Exception as exc:
             self.meta["exchange_error"] = f"{type(exc).__name__}: {exc}"[:160]
 
@@ -2543,13 +2625,16 @@ class Seed:
                 r["reason"] = "low profile with an unrecognised visitor"
                 r["social"] = self.social_view()
                 return r
-            r["reply"] = spoken_reply(r.get("reply", ""))
-            # A greeting that is one bare word is a door opened an inch. If
-            # the night left the seed with a thought, it says that too.
-            thought = spoken_reply(r.get("thought", ""))
-            if (len(r["reply"].split()) < 3 and thought
-                    and any(len(w) > 2 and w.isalpha() for w in thought.split())):
-                r["reply"] = (r["reply"].rstrip() + " " + thought).strip()
+            # Purity: a greeting is shown only when the speaking region spoke
+            # it. The composer's greeting frame or a folded spine line is not
+            # the seed, and the night's dream text is not speech either.
+            src = str(r.get("source", "") or "")
+            r["reply"] = (spoken_reply(r.get("reply", ""))
+                          if src in PURE_REPLY_SOURCES else "")
+            if not r["reply"]:
+                r["quiet"] = True
+                r["withheld_source"] = src or "compose"
+                r["source"] = "quiet"
             self.sync_from(r)
             self.meta["last_greeting"] = r.get("reply", "")
             pending = self.meta.pop("pending_invention", None)
@@ -2934,6 +3019,27 @@ class Seed:
             score += 0.06
         return round(min(1.0, score), 3)
 
+    def talk_ready(self) -> bool:
+        """Has the speaking region been taught to talk yet?
+
+        The diet has two stages. First talk: the first lesson, dialogue pairs
+        from the corpus, and lived exchanges. Then concepts: digested concept
+        lines, held in the gate until talk is established, so the speaking
+        weights learn to answer before they are asked to hold facts. Once
+        crossed the stage never closes.
+        """
+        if self.meta.get("talk_ready"):
+            return True
+        pairs = int(self.meta.get("talk_pairs", 0) or 0)
+        cortex = self.meta.get("cortex") or {}
+        ptok = int(((cortex.get("predict") or {}).get("tokens", 0)) or 0)
+        if pairs >= TALK_PAIRS_READY or ptok >= TALK_TOKENS_READY:
+            self.meta["talk_ready"] = True
+            self.meta["talk_ready_at"] = now()
+            BUS.emit(self.id, "diet", {"stage": "concepts", "talk_pairs": pairs})
+            return True
+        return False
+
     def _digest_tick(self, drain: bool = False) -> int:
         """Digest a bounded slice of queued reading into concept lines.
 
@@ -2941,8 +3047,15 @@ class Seed:
         line goes to the engine's `digest` command, which trains the base
         (speaking) region only. `drain=True` allows a bigger slice when the
         stream is idle, so a backlog clears without new reading arriving.
+
+        While the seed is still in its talk stage the queue is simply held:
+        reading keeps reaching the study region, and the concepts cross once
+        the speaking region has learned to talk.
         """
         if not self.gate.pending or not self.core or not self.core.alive():
+            self.meta["gate"] = self.gate.state()
+            return 0
+        if not self.talk_ready():
             self.meta["gate"] = self.gate.state()
             return 0
         budget = digest_mod.GATE_DRAIN_BYTES if drain else digest_mod.GATE_TICK_BYTES
@@ -2970,7 +3083,7 @@ class Seed:
         is already deduplicated and mixed by domain - and the engine decides
         what to keep. Nothing is blocked here except text that is not language.
         """
-        fed = blocked = declined = 0
+        fed = blocked = declined = talked = 0
         with self.lock:
             self.start()
             st = self.core.call(cmd="status")  # type: ignore[union-attr]
@@ -2990,14 +3103,15 @@ class Seed:
                 done = self._digest_tick(drain=True)
                 if done:
                     self.save()
-                return {"fed": 0, "blocked": 0, "declined": 0, "empty": True,
-                        "digested": done}
+                return {"fed": 0, "blocked": 0, "declined": 0, "talked": 0,
+                        "empty": True, "digested": done}
             t0 = now()
             for i, doc in enumerate(docs):
                 # A tick answers the UI, so it reads for as long as a tick may
                 # take and no longer. The rest of the batch waits for the next.
                 if fed and now() - t0 > TICK_SECONDS:
                     break
+                self._note_vocab(doc["text"])
                 verdict = pathway.filter_doc(doc["text"])
                 if verdict["verdict"] == "blocked":
                     blocked += 1
@@ -3013,12 +3127,36 @@ class Seed:
                              {"active": True, "free_energy": round(state["free_energy"], 3),
                               "after": fed, "predicted": True})
                     break
+                # A dialogue document is talk practice, not reading: each
+                # question/answer pair goes straight to the speaking region,
+                # clean and on its own. Sending the whole chunk through
+                # ingest diluted the turn-taking shape, and the concept gate
+                # turned "A:" lines into concept facts stripped of their
+                # question, which is not how a conversation is learned.
+                pairs = digest_mod.extract_dialogue(doc["text"])
+                if pairs:
+                    ok = 0
+                    for pair in pairs[:MAX_TALK_PAIRS_PER_DOC]:
+                        r = self.core.call(cmd="nurture", text=pair,  # type: ignore[union-attr]
+                                           domain="dialogue", weight=TALK_PAIR_WEIGHT,
+                                           timeout=PRIOR_TIMEOUT)
+                        ok += 1
+                        self.sync_from(r, save=False)
+                        self.meta["talk_pairs"] = int(self.meta.get("talk_pairs", 0) or 0) + 1
+                        state["free_energy"] = float(r.get("free_energy", state["free_energy"]))
+                    fed += 1
+                    talked += 1
+                    self.talk_ready()
+                    self.log_choice(doc["text"], True, doc.get("source", "stream"),
+                                    f"talk: {ok} dialogue pairs to the speaking region")
+                    continue
                 r = self.core.call(cmd="ingest", text=doc["text"], bias=bias,
                                    salience=self._salience(doc, doc.get("source", "")))  # type: ignore[union-attr]
                 fed += 1
                 self.sync_from(r, save=False)
                 # Raw text was filed in the study region; queue it for the
-                # gate so a few concept lines can cross into the base region.
+                # gate so a few concept lines can cross into the base region
+                # once the talk stage is established.
                 self.gate.receive(doc["text"], doc.get("source", "stream"),
                                   str(doc.get("domain", "") or ""))
                 state["free_energy"] = float(r.get("free_energy", state["free_energy"]))
@@ -3044,7 +3182,7 @@ class Seed:
             digested = self._digest_tick(drain=(fed == 0))
             self.save()
         return {"fed": fed, "blocked": blocked, "declined": declined,
-                "digested": digested}
+                "talked": talked, "digested": digested}
 
     def steer_from_questions(self, st: dict | None = None) -> str | None:
         """Let the seed's own open question become a topic it studies.
@@ -3507,6 +3645,13 @@ class Seed:
             # The digest gate: how much received text has crossed from the
             # study region into concept lines the speaking region can learn.
             "gate": self.gate.snapshot(),
+            # The staged diet: talk first, then concepts from reading.
+            "diet": {
+                "stage": "concepts" if self.talk_ready() else "talk",
+                "talk_ready": self.talk_ready(),
+                "talk_pairs": int(self.meta.get("talk_pairs", 0) or 0),
+                "talk_pairs_ready": TALK_PAIRS_READY,
+            },
             "tutor": self.tutor_view(),
             "age": int(st.get("age", 0)),
             "age_name": st.get("age_name", "infant"),

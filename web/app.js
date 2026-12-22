@@ -857,11 +857,16 @@
       n = Number(n) || 0;
       return n >= 1048576 ? (n / 1048576).toFixed(2) + " MB" : (n / 1024).toFixed(1) + " KB";
     };
+    const d = (s && s.diet) || {};
+    const talkStage = d.stage === "talk";
+    const talkNote = talkStage
+      ? `talk stage (${fmt(d.talk_pairs || 0)}/${fmt(d.talk_pairs_ready || 0)} dialogue pairs): concepts held back · `
+      : "";
     if (!(g.received_bytes > 0)) {
-      note.textContent = "Nothing received yet. Reading trains the study region; only digested concept lines cross into what the seed can say.";
+      note.textContent = talkNote + "Nothing received yet. Reading trains the study region; only digested concept lines cross into what the seed can say.";
       return;
     }
-    let t = `${kb(g.received_bytes)} read into study → ${fmt(g.concepts || 0)} concepts ` +
+    let t = talkNote + `${kb(g.received_bytes)} read into study → ${fmt(g.concepts || 0)} concepts ` +
       `(${kb(g.concept_bytes)}) from ${fmt(g.digested_docs || 0)}/${fmt(g.received_docs || 0)} docs`;
     if (g.pending_docs) t += ` · ${fmt(g.pending_docs)} queued (${kb(g.pending_bytes)})`;
     if (g.compression) t += ` · ${Number(g.compression).toFixed(1)}× compressed`;
@@ -2356,7 +2361,9 @@
   }
   function chatMessageNode(m) {
     const div = document.createElement("div");
-    div.className = "msg " + m.role + (m.meta && m.meta.accepted === 0 ? " declined" : "");
+    const quiet = !!(m.meta && m.meta.quiet);
+    div.className = "msg " + m.role + (m.meta && m.meta.accepted === 0 ? " declined" : "")
+      + (quiet ? " quiet" : "");
     const who = m.role === "seed" ? (S.snap ? S.snap.name : "seed")
       : m.role === "tutor" ? "tutor" : "you";
     const tags = [];
@@ -2365,7 +2372,10 @@
       tags.push(`<span class="msg-tag lesion">speech: ${esc(m.meta.lesion)}</span>`);
     }
     if (m.meta && m.meta.mood) tags.push(`<span class="msg-tag mood">${esc(m.meta.mood)}</span>`);
-    div.innerHTML = `<div class="who">${esc(who)} ${tags.join(" ")}</div><div class="text">${esc(m.text)}</div>`;
+    if (quiet) tags.push('<span class="msg-tag quiet">quiet · no words from the speaking region</span>');
+    if (m.meta && m.meta.babble) tags.push('<span class="msg-tag babble">babble · not learned back</span>');
+    const body = quiet ? "…" : m.text;
+    div.innerHTML = `<div class="who">${esc(who)} ${tags.join(" ")}</div><div class="text">${esc(body)}</div>`;
     /* Code the seed wrote is shown as code, not as a sentence with fences. */
     if (m.meta && m.meta.code) {
       const pre = document.createElement("pre");
@@ -2477,8 +2487,8 @@
     try {
       const r = await post(`/api/seeds/${S.id}/chat`, { text });
       const ent = r.entity || {};
-      const lesioned = ent.lesion && ent.lesion !== "none";
-      pushSeedMessage(r.reply || (lesioned ? "…" : ""), {
+      const quiet = !!r.quiet || !r.reply;
+      pushSeedMessage(quiet ? "…" : r.reply, {
         trace: r.trace, free_energy: r.free_energy, harmony: r.harmony,
         ticks: r.ticks, spikes: r.spikes, accepted: r.accepted,
         basin: r.basin, basin_resonance: r.basin_resonance,
@@ -2487,7 +2497,10 @@
         code_error: r.code_error || "",
         lesion: ent.lesion, lesion_note: ent.lesion_note,
         mood: ent.mood, goal: ent.goal,
+        quiet, quiet_source: quiet ? (r.withheld_source || "") : "",
+        babble: !!r.babble,
       });
+      if (quiet) toast("Quiet — its speaking region produced no words.");
       if (!r.accepted) toast("The seed declined that input on its own judgment.");
       refreshState();
     } catch (e) {

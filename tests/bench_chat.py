@@ -120,11 +120,21 @@ def run(corpus: Path, limit_docs: int, teach: bool = True, prior_reps: int = 64)
     t0 = time.time()
     try:
         if teach:
-            for name, text in read_corpus(corpus, limit_docs):
-                # Raw reading: the engine files it in the study region.
+            docs = read_corpus(corpus, limit_docs)
+            prose: list[tuple[str, str]] = []
+            # Stage 1, talk: dialogue documents go to the speaking region as
+            # clean question/answer pairs, one pair at a time.
+            for name, text in docs:
+                pairs = digest_mod.extract_dialogue(text)
+                if pairs:
+                    for pair in pairs[:64]:
+                        core.call(cmd="nurture", text=pair, domain="dialogue", weight=2)
+                else:
+                    prose.append((name, text))
+            # Stage 2, concepts: raw reading reaches the study region, and
+            # only dialogized concept lines cross into the speaking region.
+            for name, text in prose:
                 core.call(cmd="ingest", text=text[:4000], bias=0.03, salience=0.5)
-                # The gate: concept lines (definition sentences, dialogized)
-                # are the only reading that crosses into the speaking region.
                 for line in digest_mod.extract_concepts(text, limit=6):
                     core.call(cmd="digest", text=digest_mod.digest_line(line), weight=2)
         rows = []
