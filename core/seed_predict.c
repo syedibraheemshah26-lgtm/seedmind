@@ -215,6 +215,18 @@ static uint32_t px_idx_cap(uint32_t merges) {
     return cap;
 }
 
+/* Context grows with the stream, one 32-token step per 96 dimensions of width,
+ * so a wider model can hold a longer thought. Growth waits a few widenings
+ * because a longer window is new ground: the model must have room to learn it
+ * without losing what the shorter window already taught. */
+static uint32_t px_ctx_for(uint32_t dim) {
+    uint32_t steps = dim >= 64u ? (dim - 64u) / 96u : 0u;
+    uint32_t c = PX_CTX + 32u * steps;
+    if (c < PX_CTX) c = PX_CTX;
+    if (c > PX_TOKENS) c = PX_TOKENS;
+    return c;
+}
+
 /* Bytes a model of this shape needs: weights, Adam moments and replay. */
 static uint64_t px_bytes_for(uint32_t dim, uint32_t layers, uint32_t vocab) {
     uint64_t p = px_params_for(dim, layers, vocab);
@@ -230,6 +242,7 @@ static int px_layout(sm_predict *px) {
     uint64_t off = px_align_up(sizeof(px_header));
     uint64_t need;
     if (h->dim < 8 || h->layers < 1) return -1;
+    h->ctx = px_ctx_for(h->dim);
     if (h->merge_cap < PX_MERGE_MIN) h->merge_cap = PX_MERGE_MIN;
     if (h->merges > h->merge_cap) h->merges = h->merge_cap;
     h->hid = px_hid_for(h->dim);
@@ -2321,10 +2334,15 @@ static void px_utf8_clean(char *s) {
     while (*p) {
         int n, i;
         unsigned char c = *p;
+        if (c < 0x20 && c != '\n' && c != '\t') {
+            /* Control bytes are not text; a reply must be readable. */
+            p++;
+            continue;
+        }
         if (c < 0x80) n = 1;
-        else if ((c & 0xe0) == 0xc0) n = 2;
-        else if ((c & 0xf0) == 0xe0) n = 3;
-        else if ((c & 0xf8) == 0xf0) n = 4;
+        else if (c >= 0xc2 && c <= 0xdf) n = 2;
+        else if (c >= 0xe0 && c <= 0xef) n = 3;
+        else if (c >= 0xf0 && c <= 0xf4) n = 4;
         else {
             p++;
             continue;
@@ -2332,6 +2350,12 @@ static void px_utf8_clean(char *s) {
         for (i = 1; i < n; i++)
             if ((p[i] & 0xc0) != 0x80) break;
         if (i < n) {
+            p++;
+            continue;
+        }
+        /* Reject overlong forms and surrogates: a decoder must not see them. */
+        if ((c == 0xe0 && p[1] < 0xa0) || (c == 0xed && p[1] >= 0xa0) ||
+            (c == 0xf0 && p[1] < 0x90) || (c == 0xf4 && p[1] >= 0x90)) {
             p++;
             continue;
         }
@@ -2417,6 +2441,7 @@ static size_t px_generate_once(sm_predict *px, const char *context, char *out, s
     }
     px_dec_free(&dc);
     px_bpe_decode(px, gen, made, out, cap);
+    px_utf8_clean(out);
     if (getenv("SM_GEN_DEBUG"))
         fprintf(stderr, "[gen] made=%d out='%s'\n", made, out);
     {
@@ -2632,69 +2657,6 @@ static int px_topic_word(const char *question, char *out, size_t cap) {
     return 1;
 }
 
-/* The grounded realization: the retrieved fact that shares the most with the
- * question, delivered as a sentence. When the model is still early, this is
- * what keeps a reply on topic instead of letting a half-trained decoder
- * wander; when the model is good it is never needed. */
-/* A recalled passage often opens with the question it answers. That sentence
- * is on topic but it is not the answer; it is skipped. */
-static int px_is_just_question(const char *sentence, const char *question) {
-    char w[64][32], qw[64][32];
-    int n = sm_tokenize_words(sentence, w, 64), nq = sm_tokenize_words(question, qw, 64);
-    int i, j, fresh = 0;
-    for (i = 0; i < n; i++) {
-        int found = 0;
-        if (strlen(w[i]) < 3) continue;
-        for (j = 0; j < nq; j++)
-            if (!strcmp(w[i], qw[j])) {
-                found = 1;
-                break;
-            }
-        if (!found) fresh++;
-    }
-    return fresh == 0;
-}
-
-static size_t px_grounded(const char *question, const char *facts, char *out, size_t cap) {
-    const char *p = facts;
-    char best[1024] = "", sent[1024];
-    int best_score = -1;
-    if (!facts || !*facts || cap < 8) return 0;
-    while (*p) {
-        const char *end = p;
-        size_t len;
-        int score;
-        while (*end && *end != '.' && *end != '!' && *end != '?' && *end != '\n') end++;
-        len = (size_t)(end - p);
-        if (len >= sizeof(sent)) len = sizeof(sent) - 1;
-        memcpy(sent, p, len);
-        sent[len] = '\0';
-        /* Each sentence is scored on its own. Scoring the tail of the
-         * paragraph as if it were one sentence lets a later clause decide
-         * what an earlier one is worth. */
-        score = px_topical(sent, question);
-        if (len > 12 && !px_is_just_question(sent, question) &&
-            (score > best_score ||
-             (score == best_score && best[0] && px_reads(sent) > px_reads(best)))) {
-            best_score = score;
-            memcpy(best, sent, len + 1);
-        }
-        p = *end ? end + 1 : end;
-    }
-    if (!best[0]) return 0;
-    snprintf(out, cap, "%s", best);
-    {
-        size_t w = strlen(out);
-        while (w && out[w - 1] == ' ') out[--w] = '\0';
-        if (w && out[w - 1] != '.' && out[w - 1] != '!' && out[w - 1] != '?' && w + 1 < cap) {
-            out[w++] = '.';
-            out[w] = '\0';
-        }
-    }
-    if (out[0] >= 'a' && out[0] <= 'z') out[0] = (char)(out[0] - 'a' + 'A');
-    return strlen(out);
-}
-
 size_t sm_predict_answer(sm_predict *px, const char *question, const char *facts, char *out,
                          size_t cap, int sentences, float temperature) {
     char ctx[1200], raw[1200];
@@ -2702,17 +2664,10 @@ size_t sm_predict_answer(sm_predict *px, const char *question, const char *facts
     int words = 0, vowels = 0;
     (void)sentences;
     if (!px || !out || !question) return 0;
-    /* What the seed recalls ends where its answer begins, so the decode
-     * continues from there. With nothing recalled the question itself is the
-     * context, and the model has to find its own way in. */
-    /* A recalled definition already holds the answer. Returning the sentence
-     * that answers the question is retrieval, not a template: it is the text
-     * the seed actually read. Generation is for what memory does not hold. */
-    if (facts && *facts) {
-        size_t g = px_grounded(question, facts, out, cap);
-        if (g > 0 && px_topical(out, question)) return g;
-        out[0] = '\0';
-    }
+    /* Every word of the reply comes from the decoder. Recall only sets the
+     * context: what the seed remembers ends where its answer begins, and with
+     * nothing recalled the question itself is the context. A recalled
+     * sentence is memory, not speech, so it is never returned as a reply. */
     snprintf(ctx, sizeof(ctx), "%s", (facts && *facts) ? facts : question);
     /* An answer has to be about the question, so a few draws are made and the
      * one that actually uses the question's words wins; reading well is the
@@ -2760,25 +2715,20 @@ size_t sm_predict_answer(sm_predict *px, const char *question, const char *facts
         }
     }
     if (words < 2 || vowels < 2 || !px_topical(out, question)) {
-        /* The decode did not answer the question. First choice is the
-         * retrieval the cortex handed over, which is on topic by
-         * construction; with nothing retrieved, the answer is anchored on the
-         * question's own subject and the model continues from there. */
-        size_t g = px_grounded(question, facts, out, cap);
-        if (!g) {
-            char topic[48], seed[96], cont[900];
-            if (px_topic_word(question, topic, sizeof(topic)) &&
-                snprintf(seed, sizeof(seed), "the %s", topic) > 0 &&
-                px_generate_once(px, seed, cont, sizeof(cont), 48, temperature)) {
-                size_t k = strlen(cont);
-                while (k && (cont[k - 1] == ' ' || cont[k - 1] == ',')) cont[--k] = '\0';
-                snprintf(out, cap, "The %s %s", topic, cont);
-                if (!px_topical(out, question)) return 0;
-                return strlen(out);
-            }
+        /* The decode did not answer the question. There is no retrieval to
+         * fall back on: the answer is anchored on the question's own subject
+         * and the model continues from there, or the seed stays quiet. */
+        char topic[48], seed[96], cont[900];
+        if (px_topic_word(question, topic, sizeof(topic)) &&
+            snprintf(seed, sizeof(seed), "the %s", topic) > 0 &&
+            px_generate_once(px, seed, cont, sizeof(cont), 48, temperature)) {
+            size_t k = strlen(cont);
+            while (k && (cont[k - 1] == ' ' || cont[k - 1] == ',')) cont[--k] = '\0';
+            snprintf(out, cap, "The %s %s", topic, cont);
+            if (!px_topical(out, question)) return 0;
+            return strlen(out);
         }
-        if (!g) return 0;
-        return g;
+        return 0;
     }
     if (out[0] >= 'a' && out[0] <= 'z') out[0] = (char)(out[0] - 'a' + 'A');
     for (i = 0; i < w; i++)
@@ -3091,31 +3041,23 @@ int sm_predict_grow(sm_predict *px, uint32_t nd, uint32_t nl) {
     return 1;
 }
 
-/* The next shape the model is allowed to grow into, if the region holds it. */
+/* The next shape the model is allowed to grow into, if the region holds it.
+ * There is no fixed ceiling: the size of the region decides how far it can
+ * grow, and widening and deepening take turns so both get the new room. */
 static int px_next_shape(const sm_predict *px, uint32_t *nd, uint32_t *nl) {
-    /* A seed that speaks well at a million weights does not need a hundred
-     * million to speak well: past this shape the lesson is data, not room,
-     * and every extra row is a slower thought for no better sentence. */
-    static const uint32_t shapes[][2] = {{64, 2},  {96, 3},   {128, 3}, {160, 4}, {192, 4},
-                                          {256, 6}, {320, 6}, {384, 8}, {512, 8}, {640, 10},
-                                          {768, 10}, {1024, 12}};
-    uint32_t i, d = px->h->dim, l = px->h->layers;
-    for (i = 0; i < sizeof(shapes) / sizeof(*shapes); i++) {
-        if (shapes[i][0] == d && shapes[i][1] == l) {
-            uint32_t j;
-            for (j = i + 1; j < sizeof(shapes) / sizeof(*shapes); j++) {
-                if (px_bytes_for(shapes[j][0], shapes[j][1], px->h->vocab_alloc) <= px->len) {
-                    *nd = shapes[j][0];
-                    *nl = shapes[j][1];
-                    return 1;
-                }
-            }
-            return 0;
-        }
+    uint32_t d = px->h->dim, l = px->h->layers;
+    uint32_t td = d, tl = l;
+    if ((px->h->grow_count & 1u) == 0u) td = d + 32u;
+    else tl = l + 1u;
+    if (px_bytes_for(td, tl, px->h->vocab_alloc) > px->len) {
+        /* If the preferred side does not fit, try the other before giving up. */
+        if (td != d) { td = d; tl = l + 1u; }
+        else { tl = l; td = d + 32u; }
+        if (px_bytes_for(td, tl, px->h->vocab_alloc) > px->len) return 0;
     }
-    *nd = d;
-    *nl = l;
-    return 0;
+    *nd = td;
+    *nl = tl;
+    return 1;
 }
 
 /* Is the current capacity full? A bigger bucket only helps once the bucket it

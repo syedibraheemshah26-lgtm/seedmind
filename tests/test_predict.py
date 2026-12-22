@@ -263,7 +263,9 @@ def persistence_tests(corpus: Path, tmp: Path) -> None:
         )
         return [json.loads(ln) for ln in out.stdout.splitlines() if ln.strip()]
 
-    first = session([{"cmd": "nurture", "text": ln} for ln in lines] + [{"cmd": "status"}])
+    # speak=1: once the seed can talk, reading trains the speaking region.
+    first = session([{"cmd": "ingest", "text": ln, "speak": 1} for ln in lines]
+                    + [{"cmd": "status"}])
     st = [r for r in first if "cortex" in r][-1]["cortex"]["predict"]
     check("the model trains as the organ reads", st["tokens"] > 1000, f"{st['tokens']} tokens")
     check("the model is written into the cortex map",
@@ -306,37 +308,29 @@ def server_tests(corpus: Path) -> None:
         check("the dashboard sees the vocabulary", px["vocab"] > 40, f"{px['vocab']} words")
 
         client.req("POST", f"/api/seeds/{sid}/advance", {"params": 6_000_000_000_000})
+        gate = float(px.get("loss_gate", 3.5))
+        check("the gate travels with the model", 0 < gate <= 4.0, str(gate))
+        # One mouth: a reply comes only from the speaking region (or the code
+        # path), never from a composer, spine or stored sentence.
+        _, reply = client.req("POST", f"/api/seeds/{sid}/chat",
+                              {"text": "how does the memory cache work?"})
+        check("a turn is answered by the speaking region or not at all",
+              str(reply.get("source")) in ("predict", "code", "none", "quiet"),
+              str(reply.get("source")))
+        # A conversation is learned five times over, so a few hundred
+        # sentences it actually lived through teach it to speak.
+        for ln in lines[:450]:
+            client.req("POST", f"/api/seeds/{sid}/chat", {"text": ln})
+        _, st = client.req("GET", f"/api/seeds/{sid}/state")
+        px = st["cortex"]["predict"]
+        check("enough conversation brings the error under the gate",
+              px["loss"] <= gate, f"{px['loss']:.2f} nats")
         _, reply = client.req("POST", f"/api/seeds/{sid}/chat",
                               {"text": "how does the memory cache work?"})
         text = str(reply.get("reply", ""))
-        # The decoder only speaks once it has earned it: its own next-token
-        # error has to be below the gate. Above it, the composer's sentence
-        # stands rather than being overwritten with words the seed merely read.
-        gate = float(px.get("loss_gate", 3.5))
-        check("the gate travels with the model", 0 < gate <= 4.0, str(gate))
-        if px["loss"] > gate:
-            check("above the loss gate the composer speaks, not the decoder",
-                  reply.get("source") == "compose", str(reply.get("source")))
-            # A conversation is learned five times over, so a few hundred
-            # sentences it actually lived through teach it to speak.
-            for ln in lines[:450]:
-                client.req("POST", f"/api/seeds/{sid}/chat", {"text": ln})
-            _, st = client.req("GET", f"/api/seeds/{sid}/state")
-            px = st["cortex"]["predict"]
-            check("enough conversation brings the error under the gate",
-                  px["loss"] <= gate, f"{px['loss']:.2f} nats")
-            _, reply = client.req("POST", f"/api/seeds/{sid}/chat",
-                                  {"text": "how does the memory cache work?"})
-            text = str(reply.get("reply", ""))
-        # Which faculty answers is the seed's own judgement - the decoder when
-        # its sentence holds, the composer otherwise - so the server test asks
-        # only that one of them spoke. That the decoder itself answers from
-        # what it read is tested directly in `engine_tests` (section 1).
-        check("a fluent seed answers from its own faculties",
-              str(reply.get("source")) in ("predict", "spine", "compose"),
-              str(reply.get("source")))
-        # A decode that holds together may be a single sentence; the composer
-        # always says more than one thing.
+        check("the speaking region answers the question",
+              str(reply.get("source")) == "predict" and len(text.split()) >= 4,
+              f"{reply.get('source')}: {text[:70]}")
         check("the reply is at least one full sentence",
               text.count(".") + text.count("?") + text.count("!") >= 1
               and len(text.split()) >= 6, text[:80])
@@ -415,8 +409,10 @@ def relevance_tests(corpus: Path, tmp: Path) -> None:
     cortex = tmp / "rel" / "cortex.mmap"
     state.parent.mkdir(parents=True, exist_ok=True)
     lines = [json.dumps({"cmd": "setparams", "params": 3e12})]
+    # The speaking region learns prose once the seed can talk: reading is fed
+    # with speak=1, the same path the live seed uses (see test_gate).
     for ln in corpus.read_text().splitlines()[:1500]:
-        lines.append(json.dumps({"cmd": "nurture", "text": ln}))
+        lines.append(json.dumps({"cmd": "ingest", "text": ln, "speak": 1}))
     questions = ["what is a language model?", "why does memory matter?",
                  "how does a cache work?", "tell me about creativity",
                  "what does the kernel do?", "what is a cache?"]
