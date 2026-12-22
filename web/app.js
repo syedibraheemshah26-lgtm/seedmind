@@ -490,7 +490,6 @@
     if (line) {
       const bits = [];
       bits.push(s.stage_name || "womb");
-      if (s.mood) bits.push(s.mood);
       if (ws) bits.push(`${fmt(ws)} speaking weights`);
       if (loss > 0) bits.push(`loss ${loss.toFixed(2)}`);
       line.textContent = bits.join(" · ");
