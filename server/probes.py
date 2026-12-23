@@ -48,12 +48,17 @@ GREET_OPENERS = {"hello", "hey", "hi", "morning", "afternoon", "evening",
                   "welcome", "glad", "nice", "back", "again"}
 GREET_GOOD_NEXT = {"morning", "afternoon", "evening", "day", "night", "to"}
 BAD_PUNCT = re.compile(r"\s[.,!?;:]")
+DEFINITION_Q = re.compile(r"^(?:what is|what are) (?:a |an |the )?[a-z]+$")
+
+
+def is_definition_prompt(prompt: str) -> bool:
+    return bool(DEFINITION_Q.match((prompt or "").lower().strip()))
 
 
 def definition_useful(prompt: str, reply: str) -> bool:
     """A definition answers with its own subject, a copula and real detail."""
     p = prompt.lower().strip()
-    if not (p.startswith("what is ") or p.startswith("what are ")):
+    if not is_definition_prompt(p):
         return False
     subject_words = [w for w in content_words(p)]
     if not subject_words:
@@ -149,11 +154,17 @@ def score_reply(prompt: str, reply: str, vocab: set[str] | None = None) -> dict:
     clean = bool(r) and not BAD_PUNCT.search(r)
     if p_low in GREETINGS:
         out["useful"] = greeting_useful(r)
-    elif p_low.startswith("what is ") or p_low.startswith("what are "):
+    elif is_definition_prompt(p_low):
         out["useful"] = definition_useful(prompt, r)
     else:
         out["useful"] = (out["sentence"] and out["on_topic"] and
                          out["no_stutter"] and not out["babble"] and clean)
+        if out["useful"] and vocab:
+            known = {str(w).lower().strip(".,!?;:\"'()[]{}") for w in vocab}
+            known.update(w.lower() for w in re.findall(r"[a-z]+", p_low))
+            weird = [w for w in toks if len(w) > 2 and w not in STOP and w not in known]
+            if weird:
+                out["useful"] = False
     return out
 
 

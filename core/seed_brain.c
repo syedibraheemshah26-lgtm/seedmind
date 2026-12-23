@@ -4704,25 +4704,29 @@ static int sm_predictive_reply(sm_brain *b, const char *said, int age, int inten
             n1 = sm_cortex_predict_answer(cx, said_lc, facts, first, sizeof(first), 1, atemp);
         if (!n1)
             n1 = sm_cortex_predict_say(cx, said_lc, said_lc, first, sizeof(first), 1, atemp);
-        /* A greeting that does not greet is not an answer. Give the model a
-         * sentence boundary and a warmer draw before staying quiet. */
+        /* A greeting that does not greet is not an answer. Try the prompts
+         * with a sentence boundary and a few draws, and keep only a real
+         * greeting the model produces; otherwise stay quiet. */
         if (intent == SM_INTENT_GREET &&
             (!n1 || !sm_greeting_ok(first) || !sm_reply_clean(first))) {
+            static const char *const suffix[] = {"", ".", "?"};
+            static const float temps[] = {0.04f, 0.18f};
             char alt[540], altout[SM_REPLY_CAP / 2];
-            size_t sl = strlen(said_lc), al = 0;
-            if (sl && said_lc[sl - 1] != '.' && said_lc[sl - 1] != '?' && said_lc[sl - 1] != '!')
-                snprintf(alt, sizeof(alt), "%s.", said_lc);
-            else
-                snprintf(alt, sizeof(alt), "%s", said_lc);
-            al = sm_cortex_predict_say(cx, alt, "", altout, sizeof(altout), 1, 0.2f);
-            if (al && sm_greeting_ok(altout) && sm_reply_clean(altout)) {
-                snprintf(first, sizeof(first), "%s", altout);
-                n1 = al;
-            } else {
-                al = sm_cortex_predict_say(cx, said_lc, "", altout, sizeof(altout), 1, 0.2f);
-                if (al && sm_greeting_ok(altout) && sm_reply_clean(altout)) {
-                    snprintf(first, sizeof(first), "%s", altout);
-                    n1 = al;
+            size_t sl = strlen(said_lc);
+            int si, ti, found = 0;
+            for (si = 0; si < 3 && !found; si++) {
+                if (suffix[si][0] && sl && strchr(".?!", said_lc[sl - 1]))
+                    snprintf(alt, sizeof(alt), "%s", said_lc);
+                else
+                    snprintf(alt, sizeof(alt), "%s%s", said_lc, suffix[si]);
+                for (ti = 0; ti < 2 && !found; ti++) {
+                    size_t al = sm_cortex_predict_say(cx, alt, "", altout, sizeof(altout),
+                                                      1, temps[ti]);
+                    if (al && sm_greeting_ok(altout) && sm_reply_clean(altout)) {
+                        snprintf(first, sizeof(first), "%s", altout);
+                        n1 = al;
+                        found = 1;
+                    }
                 }
             }
         }
