@@ -1,0 +1,45 @@
+name: ci
+
+# Build the seed and run its focused predictive-core suite on every push to
+# main and on demand. The bench sweep stays in predict-bench.yml.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build
+        run: |
+          # Portable build: runner CPUs can make gcc warn about -march=native,
+          # and the warning gate must still cover project code.
+          make -j"$(nproc)" SIMD_NATIVE=0 2>&1 | tee build.log
+          if grep -n warning: build.log; then
+            echo "build is not warning-free" >&2
+            exit 1
+          fi
+
+      - name: Self-test
+        run: ./bin/seedmind-core --selftest
+
+      - name: Predictive core tests
+        env:
+          SEEDMIND_OFFLINE: "1"
+        run: python3 -u tests/test_predict.py
+
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-logs
+          path: build.log
+          if-no-files-found: warning

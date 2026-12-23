@@ -495,8 +495,8 @@ def main() -> int:
         gid = made_g.get("id", "")
         client.req("POST", f"/api/seeds/{gid}/nurture", {"docs": 8})
         _, sg3 = client.req("GET", f"/api/seeds/{gid}/state")
-        check("no ceiling is granted by default",
-              int(sg3["max_ram_mb"]) == 0 and sg3["adaptive_ram"] is False,
+        check("a ceiling is granted by default (half of free RAM)",
+              int(sg3["max_ram_mb"]) >= 120 and sg3["adaptive_ram"] is True,
               f"{sg3['max_ram_mb']}")
         check("the default workspace sits on the floor",
               int(sg3["ram_mb"]) <= 120, str(sg3["ram_mb"]))

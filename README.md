@@ -441,17 +441,16 @@ header, live lexicon, the neurons and synapses in use) are pinned with
 `mlock`/`madvise` so they never fault back out.
 
 `{"auto": true}` harvests half of what `GET /api/host` reports as free — the
-**⇱ Auto-harvest free RAM** button — and is never on by default, so a phone
-that cannot spare the memory is never asked to.
+**⇱ Auto-harvest free RAM** button — and that is also the default ceiling of a
+new seed, so a host with no spare room still keeps the 120 MB floor.
 
 **Adaptive ceiling.** `POST /api/seeds/<id>/ram_ceiling` (`{"mb": 2048}`, `0`
-to revoke) grants *permission* rather than a setting: a graduated seed then
-scales its own workspace between the 120 MB floor and that ceiling on every
-tick, following what it is actually carrying — working-memory fill, episodic
-backlog, consolidation debt and night depth (`adapt_workspace`). A quiet
-companion hands the room back; a busy one takes more. With no ceiling granted
-(the default) it stays on the floor forever, which is what a phone wants, and
-the dashboard shows `off — floor only`.
+to revoke) grants *permission* rather than a setting: a seed scales its own
+workspace between the 120 MB floor and that ceiling on every tick, following
+what it is actually carrying — working-memory fill, episodic backlog,
+consolidation debt and night depth (`adapt_workspace`). A quiet companion hands
+the room back; a busy one takes more. Revoking the ceiling puts it back on the
+floor at once.
 
 The seed reads from two sources:
 

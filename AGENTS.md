@@ -151,9 +151,10 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   directories and nothing else - no README, no starter files, no templates.
   `desk_file()` rejects `/`, `..` and dotfiles, and the handler serves
   `.html`/`.svg` with `default-src 'none'`.
-* `max_ram_mb` is permission, not a setting: 0 (default) keeps the floor.
-  Revoking it calls `set_ram(RAM_FLOOR_MB)` immediately, and `adapt_workspace`
-  never runs below graduation.
+* `max_ram_mb` is permission, not a setting: a new seed gets half of the RAM
+  the host reports free (`auto_ram_ceiling`), and 0 keeps the floor forever.
+  Revoking it calls `set_ram(RAM_FLOOR_MB)` immediately. `adapt_workspace` has
+  no stage gate: what the mind carries sets the desk at any age.
 
 ## The living world (regions, attention, heard prosody)
 

@@ -667,6 +667,10 @@ def seed_meta_defaults(sid: str, name: str = "Seed") -> dict:
         "auto_pause_disk": True,
         "min_free_disk_mb": 500,
         "ram_mb": DEFAULT_RAM_MB,
+        # Adaptive RAM is on from birth: the seed may scale up to half of the
+        # RAM the host reports free right now, and the floor still holds it
+        # at 120 MB when there is nothing to carry.
+        "max_ram_mb": auto_ram_ceiling(),
         "entity_enabled": True,
         "last_active": 0.0,
     }
@@ -1956,14 +1960,11 @@ class Seed:
 
         The width follows what the mind is actually carrying: a full working
         memory, a long episodic backlog and a deep night ask for room; a quiet
-        companion gives it back. Below graduation the workspace stays where
-        the owner put it - a child is not handed a bigger desk because it is
-        busy. Nothing is allocated up front: the engine maps lazily and pins
-        only what it touches."""
+        companion gives it back. There is no stage gate: what it carries sets
+        the desk at any age. Nothing is allocated up front: the engine maps
+        lazily and pins only what it touches."""
         cap = self.max_ram_mb()
         if cap <= RAM_FLOOR_MB:
-            return None
-        if int(self.meta.get("params", 0)) < int(self.meta["xy_params"]):
             return None
         if now() - self._last_ram_adapt < RAM_ADAPT_MIN_MS:
             return None
@@ -3988,6 +3989,16 @@ def available_ram_mb() -> int:
     except Exception:
         pass
     return host_ram_mb()
+
+
+def auto_ram_ceiling() -> int:
+    """The default ceiling: half of the RAM the host says is free right now.
+
+    It is permission, not an allocation: the seed still starts on the 120 MB
+    floor and only widens with what it is carrying. A host with no spare room
+    keeps the ceiling at the floor, so adaptive scaling stays off.
+    """
+    return max(RAM_FLOOR_MB, int(available_ram_mb() * 0.5))
 
 
 # ----------------------------------------------------------------- manager
