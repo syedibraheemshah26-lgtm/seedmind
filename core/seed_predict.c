@@ -18,6 +18,7 @@
 #endif
 #include "seed_predict.h"
 #include "seed_bridge.h"
+#include "seed_sparse.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -327,47 +328,63 @@ static float px_bf16_to_float(uint16_t h) {
     return f;
 }
 
-/* The float32 working set. When the region is half width these buffers are
- * the only place the exact weights exist, so they are allocated once and kept
- * for the life of the handle. They live in the disk bridge when one can be
- * opened: w, m, v and grad share one file-backed mapping, so the kernel can
- * page them out and the seed keeps only its active core in RAM. */
+/* Free the live working buffers without touching the cortex region. */
+static void px_free_working(sm_predict *px) {
+    if (px->bridge) {
+        sm_bridge_close(px->bridge);
+        px->bridge = NULL;
+    } else {
+        free(px->w);
+        free(px->m);
+        free(px->v);
+        free(px->grad);
+    }
+    px->w = px->m = px->v = NULL;
+    px->grad = NULL;
+    px->w_cap = 0;
+    px->grad_len = 0;
+}
+
+/* Give the untrained bf16 rows back to the filesystem. The reserved rows
+ * between the live symbols and the dense block are layout, not weights; an
+ * old seed that had those pages allocated gets them released on open. */
+static void px_release_untrained(sm_predict *px) {
+    px_header *h;
+    size_t live, emb, total;
+    if (!px || !px->h || !px->hw) return;
+    h = px->h;
+    live = (size_t)px_vocab_used(h) * h->dim;
+    emb = (size_t)h->vocab_alloc * h->dim;
+    total = h->wcap;
+    if (emb > total) emb = total;
+    if (live >= emb) return;
+    sm_pages_release((char *)px->hw + live * sizeof(uint16_t),
+                     (emb - live) * sizeof(uint16_t));
+}
+
+/* Build the live working set, on the disk bridge when one can be opened. The
+ * bridge files only the trained extents; the gap stays lazy anonymous zero
+ * memory. A region that holds float32 weights needs no mirror. */
 static int px_w_alloc(sm_predict *px, int load) {
     px_header *h = px->h;
     size_t n = h->wcap ? h->wcap : 1u;
-    /* A float32 region holds the weights itself: there is nothing to mirror. */
+    size_t live, emb, end;
     if (!(h->flags & PX_FLAG_HALF)) return 0;
-    /* px_layout() clears these pointers every time it re-lays the region, so
-     * the size alone is not enough: after a re-layout the buffers must be
-     * rebuilt even when the shape (and so w_cap) is unchanged. */
     if (px->w_cap != n || !px->w || !px->m || !px->v) {
         int use_bridge = 1;
         const char *bv = getenv("SEEDMIND_BRIDGE");
         if (bv && *bv && !strcmp(bv, "0")) use_bridge = 0;
+        px_free_working(px);
+        live = (size_t)px_vocab_used(h) * h->dim;
+        emb = (size_t)h->vocab_alloc * h->dim;
+        end = h->wcap;
+        if (use_bridge) px->bridge = sm_bridge_open(n, live, emb, end);
         if (px->bridge) {
-            sm_bridge_close(px->bridge);
-            px->bridge = NULL;
-            px->w = px->m = px->v = NULL;
-            px->grad = NULL;
-            px->grad_len = 0;
-        } else {
-            free(px->w);
-            free(px->m);
-            free(px->v);
-            free(px->grad);
-            px->grad = NULL;
-            px->grad_len = 0;
-        }
-        px->w = px->m = px->v = NULL;
-        px->w_cap = 0;
-        if (use_bridge) px->bridge = sm_bridge_open(n * 4u * sizeof(float));
-        if (px->bridge) {
-            float *b = (float *)sm_bridge_base(px->bridge);
-            px->w = b;
-            px->m = b + n;
-            px->v = b + 2u * n;
-            px->grad = b + 3u * n;
-            px->grad_len = n;
+            px->w = (float *)sm_bridge_array(px->bridge, 0);
+            px->m = (float *)sm_bridge_array(px->bridge, 1);
+            px->v = (float *)sm_bridge_array(px->bridge, 2);
+            px->grad = (float *)sm_bridge_array(px->bridge, 3);
+            px->grad_len = end;
             px->w_cap = n;
         } else {
             px->w = (float *)calloc(n, sizeof(float));
@@ -381,10 +398,66 @@ static int px_w_alloc(sm_predict *px, int load) {
         /* Only the weights the model actually uses come back from disk: the
          * live embedding rows and the dense blocks. The reserved rows for
          * symbols the lexicon never coined stay zero and are never read. */
-        uint32_t i, live = px_vocab_used(h) * h->dim;
-        uint32_t emb = h->vocab_alloc * h->dim;
-        for (i = 0; i < live && i < h->wcap; i++) px->w[i] = px_bf16_to_float(px->hw[i]);
-        for (i = emb; i < h->wcap; i++) px->w[i] = px_bf16_to_float(px->hw[i]);
+        uint32_t i, live_rows = px_vocab_used(h) * h->dim;
+        uint32_t emb_rows = h->vocab_alloc * h->dim;
+        for (i = 0; i < live_rows && i < h->wcap; i++) px->w[i] = px_bf16_to_float(px->hw[i]);
+        for (i = emb_rows; i < h->wcap; i++) px->w[i] = px_bf16_to_float(px->hw[i]);
+    }
+    return 0;
+}
+
+/* Widen the bridge's live extents after the lexicon coined new symbols. The
+ * new rows may sit in pages that were still anonymous, so they are flushed to
+ * the half copy first, then the new pages are mapped from the file and the
+ * rows are read back into the file-backed live extent. */
+static int px_bridge_fit(sm_predict *px, size_t old_live) {
+    px_header *h;
+    size_t live, emb, end, i, n;
+    if (!px || !px->h || !px->bridge) return 0;
+    h = px->h;
+    live = (size_t)px_vocab_used(h) * h->dim;
+    emb = (size_t)h->vocab_alloc * h->dim;
+    end = h->wcap;
+    n = end ? end : 1u;
+    if (live > end) live = end;
+    if (live <= old_live) return 0;
+    sm_predict_flush(px);
+    if (sm_bridge_grow(px->bridge, live) == 0) {
+        for (i = old_live; i < live; i++) {
+            px->w[i] = px_bf16_to_float(px->hw[i]);
+            px->m[i] = 0.0f;
+            px->v[i] = 0.0f;
+            px->grad[i] = 0.0f;
+        }
+        return 0;
+    }
+    /* The dense block is too close to overlap the live extents of a fresh
+     * file: reopen with the wider live extent and reload the trained rows. */
+    sm_bridge_close(px->bridge);
+    px->bridge = NULL;
+    px->w = px->m = px->v = px->grad = NULL;
+    px->w_cap = 0;
+    px->grad_len = 0;
+    px->bridge = sm_bridge_open(n, live, emb, end);
+    if (px->bridge) {
+        px->w = (float *)sm_bridge_array(px->bridge, 0);
+        px->m = (float *)sm_bridge_array(px->bridge, 1);
+        px->v = (float *)sm_bridge_array(px->bridge, 2);
+        px->grad = (float *)sm_bridge_array(px->bridge, 3);
+        px->grad_len = end;
+        px->w_cap = n;
+    } else {
+        px->w = (float *)calloc(n, sizeof(float));
+        px->m = (float *)calloc(n, sizeof(float));
+        px->v = (float *)calloc(n, sizeof(float));
+        px->grad = (float *)calloc(n, sizeof(float));
+        if (!px->w || !px->m || !px->v || !px->grad) return -1;
+        px->w_cap = n;
+        px->grad_len = end ? end : 1u;
+    }
+    if (px->hw) {
+        for (i = 0; i < live; i++) px->w[i] = px_bf16_to_float(px->hw[i]);
+        for (i = emb; i < end; i++) px->w[i] = px_bf16_to_float(px->hw[i]);
     }
     return 0;
 }
@@ -1513,11 +1586,10 @@ static int px_grad_alloc(sm_predict *px) {
     size_t n = px->h->wcap;
     if (px->grad && px->grad_len == n) return 0;
     if (px->bridge) {
-        /* The bridge already carries grad right after w, m and v. */
-        float *b = (float *)sm_bridge_base(px->bridge);
-        px->grad = b + 3u * n;
+        /* The bridge already carries grad as its fourth array. */
+        px->grad = (float *)sm_bridge_array(px->bridge, 3);
         px->grad_len = n;
-        return 0;
+        return px->grad ? 0 : -1;
     }
     free(px->grad);
     px->grad = (float *)calloc(n ? n : 1, sizeof(float));
@@ -1747,6 +1819,9 @@ sm_predict *sm_predict_attach_with_prior(void *base, size_t bytes, const char *p
         free(px);
         return NULL;
     }
+    /* Only after any old float32 weights have been lifted to the half layout:
+     * the released gap pages would otherwise clear weights not yet copied. */
+    px_release_untrained(px);
     return px;
 }
 
@@ -1845,12 +1920,14 @@ static int px_bpe_learn(sm_predict *px, const char *corpus, int n, int want) {
     uint32_t *keys, *cnts;
     int i, added = 0, rounds, len;
     uint32_t mid;
+    size_t old_live;
     if (!px || !px->h || !corpus || n < 8) return 0;
     if (px->h->flags & 4u) return 0; /* the lexicon has settled */
     if (px->h->merges >= PX_LEXICON_MAX) {
         px->h->flags |= 4u;
         return 0;
     }
+    old_live = (size_t)px_vocab_used(px->h) * px->h->dim;
     ids = (uint16_t *)malloc(((size_t)n * 2 + 2) * sizeof(uint16_t));
     keys = (uint32_t *)calloc(SLOTS, sizeof(uint32_t));
     cnts = (uint32_t *)calloc(SLOTS, sizeof(uint32_t));
@@ -1936,6 +2013,12 @@ static int px_bpe_learn(sm_predict *px, const char *corpus, int n, int want) {
         }
         px->h->wactive = (uint32_t)px_params_for(px->h->dim, px->h->layers,
                                                  px_vocab_used(px->h));
+    }
+    if (px_bridge_fit(px, old_live) != 0) {
+        free(ids);
+        free(keys);
+        free(cnts);
+        return added;
     }
     free(ids);
     free(keys);
@@ -3367,6 +3450,7 @@ int sm_predict_grow(sm_predict *px, uint32_t nd, uint32_t nl) {
     free(oldv);
     free(oldreplay);
     if (px_grad_alloc(px) != 0 || px_ws_alloc(px) != 0) return -1;
+    px_release_untrained(px);
     return 1;
 }
 
@@ -3460,6 +3544,7 @@ int sm_predict_sleep(sm_predict *px, int steps) {
 /* -------------------------------------------------------------- statistics */
 void sm_predict_stats(const sm_predict *px, char *out, size_t cap) {
     char arch[48];
+    uint64_t bridge_bytes = 0, bridge_resident = 0;
     if (!out || !cap) return;
     out[0] = '\0';
     if (!px || !px->h) {
@@ -3467,6 +3552,10 @@ void sm_predict_stats(const sm_predict *px, char *out, size_t cap) {
                            "\"loss\":0,\"tokens\":0,\"ready\":false,\"loss_gate\":%.2f}",
                  (double)SM_PX_LOSS_GATE);
         return;
+    }
+    if (px->bridge) {
+        bridge_bytes = (uint64_t)sm_bridge_logical_bytes(px->bridge);
+        bridge_resident = sm_bridge_resident_bytes(px->bridge);
     }
     snprintf(arch, sizeof(arch), "d%ux%u", px->h->dim, px->h->layers);
     snprintf(out, cap,
@@ -3477,7 +3566,8 @@ void sm_predict_stats(const sm_predict *px, char *out, size_t cap) {
              "\"kv_heads\":%u,\"kv_dim\":%u,\"tied\":true,\"hid\":%u,"
              "\"window\":%u,\"order\":%u,\"params\":%llu,\"params_cap\":%llu,\"arch\":\"%s\","
              "\"growth\":%u,\"replay\":%u,\"loss_gate\":%.2f,\"speaks\":%s,\"migrated\":%s,"
-             "\"disk\":%llu,\"bridge\":%s,\"bridge_disk\":%llu,\"ram\":%llu}",
+             "\"disk\":%llu,\"bridge\":%s,\"bridge_disk\":%llu,\"bridge_bytes\":%llu,"
+             "\"bridge_resident\":%llu,\"ram\":%llu}",
              (unsigned long long)px->h->tokens, (unsigned long long)px->h->passages,
              (unsigned long long)px->h->updates, (unsigned long long)px->h->steps,
              px_vocab_used(px->h), px->h->merges, px->h->merges, sm_predict_loss(px),
@@ -3493,6 +3583,7 @@ void sm_predict_stats(const sm_predict *px, char *out, size_t cap) {
              (px->h->flags & 1u) ? "true" : "false",
              (unsigned long long)sm_predict_disk_bytes(px), px->bridge ? "true" : "false",
              (unsigned long long)(px->bridge ? sm_bridge_disk_bytes(px->bridge) : 0),
+             (unsigned long long)bridge_bytes, (unsigned long long)bridge_resident,
              (unsigned long long)sm_predict_ram_bytes(px));
     /* A status view is an idle moment: hand the pages back to disk. */
     sm_predict_park((sm_predict *)px);

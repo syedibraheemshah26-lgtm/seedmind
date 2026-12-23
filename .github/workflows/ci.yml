@@ -36,6 +36,9 @@ jobs:
           SEEDMIND_OFFLINE: "1"
         run: python3 -u tests/test_predict.py
 
+      - name: Folded unit tests
+        run: python3 -u tests/test_fold.py
+
       - name: Upload logs
         if: failure()
         uses: actions/upload-artifact@v4

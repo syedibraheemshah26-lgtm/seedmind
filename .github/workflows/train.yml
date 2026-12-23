@@ -1,0 +1,101 @@
+name: train
+
+# Train a seed on a GitHub runner and read its growth curve and unseen-probe
+# scoreboard. Run by hand:
+#   gh workflow run train -f epochs=2 -f core_weight=6 -f weight=2
+# or POST /repos/<owner>/<repo>/actions/workflows/train.yml/dispatches with
+# {"ref":"main","inputs":{...}}. The curve, per-epoch rows and the log are
+# uploaded as an artifact; the last epoch and the M3 gate are in the summary.
+on:
+  workflow_dispatch:
+    inputs:
+      epochs:
+        description: Passes over the corpus (scripts/train_seed.py --epochs)
+        required: true
+        default: "2"
+      core_weight:
+        description: Extra exposures for the core dialogue/definitions (0..8)
+        required: true
+        default: "6"
+      weight:
+        description: Exposures for every dialogue pair (1..8)
+        required: true
+        default: "2"
+      no_prior:
+        description: "1 = start from random weights (no birth prior)"
+        required: true
+        default: "1"
+      grow_lexicon:
+        description: "1 = let the byte-pair alphabet grow during training"
+        required: true
+        default: "1"
+      cortex_max:
+        description: Cortex map size in bytes
+        required: true
+        default: "1073741824"
+
+permissions:
+  contents: read
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build
+        run: |
+          make -j"$(nproc)" SIMD_NATIVE=0 2>&1 | tee build.log
+          if grep -n warning: build.log; then
+            echo "build is not warning-free" >&2
+            exit 1
+          fi
+
+      - name: Train and score
+        env:
+          EPOCHS: ${{ inputs.epochs }}
+          CORE_WEIGHT: ${{ inputs.core_weight }}
+          WEIGHT: ${{ inputs.weight }}
+          NO_PRIOR: ${{ inputs.no_prior }}
+          GROW_LEXICON: ${{ inputs.grow_lexicon }}
+          CORTEX_MAX: ${{ inputs.cortex_max }}
+        run: |
+          set -eu
+          mkdir -p runtime/trained
+          args="--dir runtime/trained --fresh --epochs $EPOCHS --core-weight $CORE_WEIGHT --weight $WEIGHT --cortex-max $CORTEX_MAX"
+          if [ "$NO_PRIOR" = "1" ]; then args="$args --no-prior"; fi
+          if [ "$GROW_LEXICON" = "1" ]; then args="$args --grow-lexicon"; fi
+          # The working-set bridge lives beside the seed, as it does in the server.
+          export SEEDMIND_BRIDGE_DIR="$PWD/runtime/trained"
+          export OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"
+          python3 -u scripts/train_seed.py $args 2>&1 | tee train.log
+
+      - name: Probe the greeting
+        if: always()
+        run: |
+          if [ -f runtime/trained/brain.mmap ]; then
+            printf '{"cmd":"probe","text":"hey"}\n{"cmd":"quit"}\n' | \
+              SEEDMIND_CORTEX_ONLY=1 ./bin/seedmind-core \
+                --state runtime/trained/brain.mmap \
+                --cortex runtime/trained/cortex.mmap \
+                --cortex-max "${{ inputs.cortex_max }}" --serve | tee hey.log || true
+          fi
+
+      - name: Growth summary and M3 gate
+        if: always()
+        run: python3 -u scripts/train_report.py --log train.log --dir runtime/trained
+
+      - name: Upload curve and probe rows
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: train-run
+          path: |
+            train.log
+            build.log
+            hey.log
+            runtime/trained/curve.jsonl
+            runtime/trained/rows-*.json
+            runtime/trained/err.log
+          if-no-files-found: warn

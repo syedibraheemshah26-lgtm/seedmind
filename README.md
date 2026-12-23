@@ -687,23 +687,40 @@ answers.
 weights it actually trains: the live symbol rows and the dense blocks. The
 reserved alphabet rows the lexicon never coined stay zero holes and cost no
 disk. The float32 working set (weights, Adam moments, gradients) lives in a
-disk bridge: an unlinked file next to the seed, mapped shared, so the kernel
-pages blocks in on use and drops them when the seed is idle. `sm_predict_park()`
-flushes the bf16 copy and releases the pages; `sm_cortex_park()` also gives the
-memory store's pages back to disk while the small folded core stays resident.
-The status JSON reports `disk` (trained weight bytes), `ram` (trained working
-set), `bridge`, `bridge_disk` (real blocks the bridge file holds), and the fold
-reports `bytes` as header plus the units that were actually learned. Measured
-on the shipped `Primer` seed (d160x6, 2.61M trained weights): process RSS at
-rest fell from **281 MB to 14 MB** after a status park (it returns to about
-253 MB while a reply is being generated, then parks again), the predictor's
-stored weights fell from **6.95 MB to 5.22 MB**, and the fold table's written
-size fell from **3.15 MB to 128 bytes** (it has no units yet). On a fresh
-d64x2 seed the predictor writes **279 KB instead of 1.33 MB**, and a 15-unit
-fold writes **3.4 KB** instead of the whole 0.84 MB table. Caveat: on a
-filesystem that preallocates on `ftruncate` (the VM used for these numbers),
-real file blocks show the full map size; the savings above are the bytes the
-code writes, and a sparse-capable filesystem shows them as holes.
+disk bridge: a temporary file next to the seed (removed on close), mapped
+shared, so the kernel pages blocks in on use and drops them when the seed is
+idle. The bridge file
+is **compact**: only the two trained extents of each array are file-backed;
+the reserved gap stays lazy anonymous zero memory, so the bridge holds the
+trained working set and not the capacity cap. When the lexicon coins a new
+symbol, `sm_bridge_grow()` widens the live extent and maps the new pages from
+the file as the model grows. `sm_predict_park()` flushes the bf16 copy and
+releases the pages; `sm_cortex_park()` also gives the memory store's pages
+back to disk while the small folded core stays resident.
+
+Old seed files are compacted on open: `sm_pages_release()` uses `MADV_REMOVE`
+to give back the untrained predictor rows and every fold page with no live
+unit, so a seed written by the older dense layout stops carrying those blocks
+(the call degrades to a normal clear where the filesystem does not support
+it). The status JSON reports `disk` (trained weight bytes), `ram` (trained
+working set), `bridge`, `bridge_disk` (real blocks the bridge file holds),
+`bridge_bytes` (logical bytes the mapped extents need), `bridge_resident`
+(mapped pages in RAM right now), and the fold reports `bytes` as header plus
+the units that were actually learned. Measured on the shipped `Primer` seed
+(d160x6, 2.61M trained weights): process RSS at rest fell from **281 MB to
+14 MB** after a status park (it returns to about 253 MB while a reply is being
+generated, then parks again), the predictor's stored weights fell from
+**6.95 MB to 5.22 MB**, and the fold table's written size fell from **3.15 MB
+to 128 bytes** (it has no units yet). On a fresh d64x2 seed the predictor
+writes **279 KB instead of 1.33 MB**, the bridge needs **2.24 MB instead of
+10.62 MB** (the full cap), and a 15-unit fold writes **3.4 KB instead of the
+whole 0.84 MB table**. The bridge file is sparse while parked: on a sparse-
+capable filesystem its blocks are the pages touched, and `bridge_bytes` shows
+the full compact extent size.
+
+`.github/workflows/train.yml` runs `scripts/train_seed.py` on a runner, prints
+the growth curve and the M3 gate from `scripts/train_report.py`, and uploads
+the per-epoch rows and log (`gh workflow run train -f epochs=2`).
 
 ### Vita: the agency core beside SeedNet
 
@@ -806,9 +823,11 @@ sm_fold_unit {
   live passage into units keyed by a stable word hash, storing the word in the
   unit itself, so the fold needs no second lexicon. `sm_fold_answer()` finds
   the strongest learned relation about a concept in the question (evidence at
-  least 2) and unfolds it through `sm_fold_unfold()`; a repeated sentence is
-  held and the speaking core answers instead. The predictor remains the
-  fluency engine when the fold holds no confident claim.
+  least 2) and unfolds it through `sm_fold_unfold()`. A question that names a
+  relation ("why", "need", "become") gets that relation when the unit holds
+  one; otherwise the definition leads and a second learned relation follows
+  the first clause. A repeated sentence is held and the speaking core answers
+  instead. The predictor remains the fluency engine for longer conversation.
 * **The spine is the thought before the words.** `sm_introspect_circuit()`
   assembles subject, relation, object, precondition and second relation out of
   the weights; `sm_unfold_thought()` turns that into clauses.

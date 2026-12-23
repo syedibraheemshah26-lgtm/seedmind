@@ -318,6 +318,10 @@ def server_tests(corpus: Path) -> None:
         check("the working set counts only the trained weights",
               0 < px.get("ram", 0) < px.get("params_cap", 0) * 16,
               f"{px.get('ram', 0)} bytes")
+        check("the bridge file holds only the trained extents",
+              px.get("bridge_bytes", 0) >= px.get("ram", 0)
+              and px.get("bridge_bytes", 0) <= px.get("ram", 0) + 16 * 4096,
+              f"{px.get('bridge_bytes', 0)} bytes for a {px.get('ram', 0)} byte working set")
 
         client.req("POST", f"/api/seeds/{sid}/advance", {"params": 6_000_000_000_000})
         gate = float(px.get("loss_gate", 3.5))

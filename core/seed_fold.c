@@ -1,5 +1,6 @@
 /* Folded weights: a weight that carries its own meaning. See seed_fold.h. */
 #include "seed_fold.h"
+#include "seed_sparse.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -358,8 +359,9 @@ static void fold_migrate(void *base, size_t len, fold_header *h, uint32_t old_ve
     h->circuits = circuits;
     h->count = 0;
     h->pad = 0;
-    /* The new unit area overlaps the old one, so clear it before filing. */
-    memset((char *)base + new_head, 0, (size_t)new_cap * sizeof(sm_fold_unit));
+    /* The new unit area overlaps the old one, so clear it before filing.
+     * Releasing the blocks also gives back the pages the old table used. */
+    sm_pages_release_zero((char *)base + new_head, (size_t)new_cap * sizeof(sm_fold_unit));
     view.h = h;
     view.cap = new_cap;
     view.seed = seed;
@@ -376,6 +378,40 @@ static void fold_migrate(void *base, size_t len, fold_header *h, uint32_t old_ve
         nu->word[0] = '\0';
     }
     free(tmp);
+}
+
+/* Give every full page of the unit area that holds no live unit back to the
+ * filesystem. An old table that was stored densely shrinks on attach; a
+ * newly formatted one already has no blocks on those pages. */
+static void fold_release_unused(sm_fold *f) {
+    size_t page, np, i;
+    uintptr_t u0, u1, p0, p1;
+    unsigned char *used;
+    if (!f || !f->h || !f->u || !f->cap) return;
+    page = sm_pages_size();
+    u0 = (uintptr_t)f->u;
+    u1 = u0 + (size_t)f->cap * sizeof(sm_fold_unit);
+    p0 = (u0 + page - 1u) & ~(uintptr_t)(page - 1u);
+    p1 = u1 & ~(uintptr_t)(page - 1u);
+    if (p1 <= p0) return;
+    np = (size_t)(p1 - p0) / page;
+    used = (unsigned char *)calloc(np, 1u);
+    if (!used) return;
+    for (i = 0; i < f->cap; i++) {
+        uintptr_t a, b;
+        size_t j0, j1, j;
+        if (f->u[i].used != 1) continue;
+        a = (uintptr_t)&f->u[i];
+        b = a + sizeof(sm_fold_unit) - 1u;
+        if (a >= p1 || b < p0) continue;
+        j0 = a < p0 ? 0 : (size_t)((a - p0) / page);
+        j1 = (b >= p1) ? np - 1u : (size_t)((b - p0) / page);
+        if (j1 >= np) j1 = np - 1u;
+        for (j = j0; j <= j1; j++) used[j] = 1;
+    }
+    for (i = 0; i < np; i++)
+        if (!used[i]) sm_pages_release((void *)(p0 + (uintptr_t)i * page), page);
+    free(used);
 }
 
 sm_fold *sm_fold_attach(void *base, size_t len, uint64_t seed) {
@@ -407,6 +443,7 @@ sm_fold *sm_fold_attach(void *base, size_t len, uint64_t seed) {
     view->cap = h->cap;
     view->u = (sm_fold_unit *)((char *)base + ((sizeof(fold_header) + 63u) & ~(size_t)63u));
     view->seed = h->seed ? h->seed : seed;
+    fold_release_unused(view);
     return view;
 }
 
@@ -768,6 +805,22 @@ int sm_fold_spine(const sm_fold *f, uint32_t concept, const sm_fold_lex *lex, sm
     out->condition = cond >= 0 ? u->tgt[cond] : 0;
     out->second = 0;
     out->second_rel = 0;
+    /* One more true relation makes the thought complete: an effect or a
+     * transformation is worth saying after the definition. */
+    {
+        float secw = 0.0f;
+        for (i = 0; i < (int)u->n_links; i++) {
+            uint32_t r = u->rel[i];
+            if (i == best || i == cond || !u->tgt[i]) continue;
+            if (r == SM_REL_NONE || r == SM_REL_IS_A) continue;
+            if (cond >= 0 && r == SM_REL_REQUIRES) continue;
+            if (out->second == 0 || u->lw[i] > secw) {
+                secw = u->lw[i];
+                out->second = u->tgt[i];
+                out->second_rel = r;
+            }
+        }
+    }
     out->n_circuit = sm_fold_circuit(f, u->concept, out->circuit, SM_FOLD_CIRCUIT);
     out->stiffness = u->stiffness;
     out->evidence = u->evidence;
@@ -850,12 +903,11 @@ int sm_fold_unfold(const sm_fold *f, const sm_fold_lex *lex, const sm_spine *sp,
      * the first clause depends on. */
     if (sp->second) {
         char sub[192];
-        snprintf(sub, sizeof(sub), " It %s %s.",
-                 sp->second_rel == SM_REL_TRANSFORMS ? "becomes"
-                 : sp->second_rel == SM_REL_CONTRADICTS ? "contradicts"
-                                                        : "causes",
-                 fold_word(lex, sp->second));
+        fold_clause(sp->second_rel, s, fold_word(lex, sp->second), 1, sub, sizeof(sub));
+        fold_cap_first(sub);
+        at = fold_put(out, cap, at, " ");
         at = fold_put(out, cap, at, sub);
+        at = fold_put(out, cap, at, ".");
     }
     if (sp->condition) {
         char sub[192];
@@ -1122,26 +1174,90 @@ void sm_fold_lex_self(const sm_fold *f, sm_fold_lex *lex) {
     lex->ctx = (void *)f;
 }
 
+/* Whether the question asks the fold something it can answer: a named
+ * relation, or a definition ("what is/are X", "tell me about X"). A
+ * preference or an opinion ("do you like the moon") is for the speaking core,
+ * not a place to repeat the moon's definition. */
+static int fold_question_asks(char w[][32], int n, uint32_t want) {
+    int i;
+    if (want != SM_REL_NONE) return 1;
+    if (n >= 3 && !strcmp(w[0], "tell") && !strcmp(w[1], "me") && !strcmp(w[2], "about"))
+        return 1;
+    if (n >= 3 && !strcmp(w[0], "do") && !strcmp(w[1], "you") && !strcmp(w[2], "have"))
+        return 1;
+    if (n < 2 || (strcmp(w[0], "what") && strcmp(w[0], "which"))) return 0;
+    for (i = 1; i < n && i <= 3; i++)
+        if (!strcmp(w[i], "is") || !strcmp(w[i], "are")) return 1;
+    return 0;
+}
+
+/* What relation a question asks for. "Why" asks for a cause, "need" for a
+ * precondition, and a plain "what is" asks for the definition. */
+static uint32_t fold_question_rel(char w[][32], int n) {
+    int i;
+    for (i = 0; i < n; i++) {
+        if (!strcmp(w[i], "why") || !strcmp(w[i], "cause") || !strcmp(w[i], "causes"))
+            return SM_REL_CAUSES;
+        if (!strcmp(w[i], "require") || !strcmp(w[i], "requires") ||
+            !strcmp(w[i], "need") || !strcmp(w[i], "needs"))
+            return SM_REL_REQUIRES;
+        if (!strcmp(w[i], "become") || !strcmp(w[i], "becomes") ||
+            !strcmp(w[i], "turn") || !strcmp(w[i], "turns"))
+            return SM_REL_TRANSFORMS;
+        if (!strcmp(w[i], "contradict") || !strcmp(w[i], "contradicts"))
+            return SM_REL_CONTRADICTS;
+    }
+    return SM_REL_NONE;
+}
+
 int sm_fold_answer(const sm_fold *f, const char *question, char *out, size_t cap) {
     char w[48][32];
     sm_fold_lex lex;
     sm_spine best;
-    int n, i, best_i = -1;
-    float best_conf = 0.0f;
+    int n, i, j, best_i = -1;
+    uint32_t want;
+    float best_score = -1.0f;
     if (!f || !question || !out || cap < 16) return 0;
     out[0] = '\0';
     n = fold_words(question, w, 48);
     if (n <= 0) return 0;
     sm_fold_lex_self(f, &lex);
+    want = fold_question_rel(w, n);
+    if (!fold_question_asks(w, n, want)) return 0;
     memset(&best, 0, sizeof(best));
     for (i = 0; i < n; i++) {
         uint32_t id = sm_fold_concept(w[i]);
         const sm_fold_unit *u;
         sm_spine sp;
         const char *ow;
+        float sc;
         if (fold_stopword(w[i]) || sm_fold_glue(w[i]) || sm_fold_category(w[i])) continue;
         u = sm_fold_get(f, id);
         if (!u || u->used != 1 || !u->n_links || !u->word[0]) continue;
+        /* A question that names a relation gets that relation when the unit
+         * holds one, instead of only its definition. */
+        if (want != SM_REL_NONE) {
+            for (j = 0; j < (int)u->n_links; j++) {
+                sm_spine d;
+                if (u->rel[j] != want || !u->tgt[j]) continue;
+                if (u->evidence < 2u) continue;
+                ow = fold_word(&lex, u->tgt[j]);
+                if (ow && !strcmp(ow, w[i])) continue;
+                memset(&d, 0, sizeof(d));
+                d.subject = u->concept;
+                d.relation = want;
+                d.object = u->tgt[j];
+                d.evidence = u->evidence;
+                d.stiffness = u->stiffness;
+                d.n_circuit = sm_fold_circuit(f, u->concept, d.circuit, SM_FOLD_CIRCUIT);
+                sc = 0.5f + 0.5f * u->lw[j];
+                if (best_i < 0 || sc > best_score) {
+                    best = d;
+                    best_score = sc;
+                    best_i = i;
+                }
+            }
+        }
         if (!sm_fold_spine(f, id, &lex, &sp)) continue;
         if (sp.subject != id || !sp.object || sp.relation == SM_REL_NONE) continue;
         /* One encounter is a coincidence, not a claim. */
@@ -1149,10 +1265,14 @@ int sm_fold_answer(const sm_fold *f, const char *question, char *out, size_t cap
         if (sp.confidence < 0.08f) continue;
         ow = fold_word(&lex, sp.object);
         if (ow && !strcmp(ow, w[i])) continue; /* "a cache is a cache" */
-        if (best_i < 0 || sp.confidence > best_conf ||
-            (sp.relation == SM_REL_IS_A && best.relation != SM_REL_IS_A)) {
+        sc = sp.confidence;
+        if (want != SM_REL_NONE && sp.relation == want) sc += 0.5f;
+        if (sp.relation == SM_REL_IS_A) sc += 0.02f;
+        if (best_i < 0 || sc > best_score + 1e-6f ||
+            (fabsf(sc - best_score) <= 1e-6f && sp.relation == SM_REL_IS_A &&
+             best.relation != SM_REL_IS_A)) {
             best = sp;
-            best_conf = sp.confidence;
+            best_score = sc;
             best_i = i;
         }
     }

@@ -4958,15 +4958,18 @@ size_t sm_probe_say(sm_brain *b, const char *said, char *out, size_t cap) {
     was = sm_in_conversation;
     sm_in_conversation = 1;
     tmp[0] = '\0';
+    sm_reply_source = 0;
     /* The folded weights speak first when they hold a learned relation. */
     if (sm_cortex_fold_answer((sm_cortex *)b->cortex, said, tmp, sizeof(tmp))) {
         sm_utf8_trim(tmp);
         snprintf(out, cap, "%s", tmp);
+        sm_reply_source = 4;
     } else if (sm_predictive_reply(b, said, sm_speech_age(b), intent, tmp, sizeof(tmp))) {
         sm_utf8_trim(tmp);
         sm_dedupe_words(tmp);
         sm_trim_tail(tmp);
         snprintf(out, cap, "%s", tmp);
+        sm_reply_source = 1;
     }
     sm_in_conversation = was;
     return strlen(out);

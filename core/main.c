@@ -1183,7 +1183,9 @@ static void cmd_probe(sm_buf *sb, sm_brain *b, const char *line) {
     json_get_str(line, "text", text, sizeof(text));
     reply[0] = '\0';
     if (text[0] && sm_probe_say(b, text, reply, sizeof(reply)) > 0u) {
-        sm_buf_puts(sb, "{\"ok\":true,\"source\":\"predict\",\"reply\":");
+        int src = sm_last_reply_source();
+        sm_buf_printf(sb, "{\"ok\":true,\"source\":\"%s\",\"reply\":",
+                      src == 4 ? "fold" : src == 1 ? "predict" : "none");
         json_escape(sb, reply);
         sm_buf_puts(sb, "}");
     } else {
@@ -2382,7 +2384,7 @@ static uint64_t pb_rand(uint64_t *s) {
 }
 
 static int predictbench(const char *file, int epochs, uint64_t budget) {
-    char path[512], out[4096], stats[512], probe_out[1200], probe_prompt[64] = "";
+    char path[512], out[4096], stats[2048], probe_out[1200], probe_prompt[64] = "";
     size_t len = 0, cap = 0, i, nb = 0, capb = 0, train_n = 0, hold_n = 0;
     size_t hold_len = 0, train_len = 0, cur_cap = 0, cur_len = 0, codec_len = 0;
     char *corpus = NULL, *hold = NULL, *cur = NULL, *codec = NULL;
