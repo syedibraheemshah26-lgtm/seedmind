@@ -1329,6 +1329,11 @@ extern int sm_cortex_speak_reading;
  * trains the speaking (base) region only. This is the gate between reading
  * and speech: raw reading goes to the study region, concepts cross over. */
 int sm_cortex_digest_learn(sm_cortex *cx, const char *text, int weight);
+/* A batch of lessons for the speaking region: one accumulated gradient step
+ * over all of them, so live reading and replay do not erase speech. */
+int sm_cortex_batch_learn(sm_cortex *cx, const char *const *texts,
+                          const int *weights, int n, int epochs);
+uint64_t sm_cortex_predict_tokens(const sm_cortex *cx);
 int sm_cortex_sleep(sm_cortex *cx);
 int sm_cortex_set_max(sm_cortex *cx, uint64_t max_bytes);
 int sm_cortex_save(sm_cortex *cx);

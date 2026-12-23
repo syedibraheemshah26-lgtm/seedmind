@@ -1070,6 +1070,20 @@ int sm_cortex_digest_learn(sm_cortex *cx, const char *text, int weight) {
     return cx_learn_into(cx, text, NULL, 0, "concepts", cx->predict, weight);
 }
 
+int sm_cortex_batch_learn(sm_cortex *cx, const char *const *texts,
+                          const int *weights, int n, int epochs) {
+    int got;
+    if (!cx || !cx->h || !cx->predict || !texts || n <= 0) return 0;
+    sm_predict_prior(cx->predict, 0);
+    got = sm_predict_batch_learn(cx->predict, texts, weights, n, epochs);
+    if (got > 0) cx->h->tick++;
+    return got;
+}
+
+uint64_t sm_cortex_predict_tokens(const sm_cortex *cx) {
+    return (cx && cx->predict) ? sm_predict_tokens(cx->predict) : 0;
+}
+
 /* Hot pinning: with a larger RAM budget the cortex's live clusters are pulled
  * into resident memory up front, so cluster growth and lookup run at memory
  * speed instead of stalling on page faults. Returns the bytes advised. */

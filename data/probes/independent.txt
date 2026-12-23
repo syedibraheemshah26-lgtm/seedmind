@@ -1,0 +1,39 @@
+# Independent audit probes.
+# These prompts are held out from training and are not the 34 M3 probes.
+# Each covers a topic or small-talk intent that the seed learned to speak
+# about, but in wording that was never written into the corpus. They check
+# whether the speaking region generalises beyond the original scoreboard.
+good evening to you
+how are things with you
+what is your biggest fear
+do you ever sleep
+how many days old are you
+where is your room
+would you sing for me
+what color is your favorite
+do you enjoy the moon
+what did you have for dinner
+what brings you joy
+who is in your family
+what do you hope to do
+how can you help someone
+explain what a horse is
+explain what rain is
+explain what a mountain is
+explain what a library is
+explain what bread is
+explain what a key is
+explain what snow is
+explain what a doctor is
+explain what a story is
+explain what summer is
+explain what a river is
+explain what a pillow is
+explain what a cloud is
+explain what a friend is
+explain what a lamp is
+explain what a sheep is
+explain what a flower is
+explain what a table is
+explain what a house is
+explain what a teacher is

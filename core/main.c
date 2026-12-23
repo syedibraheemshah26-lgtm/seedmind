@@ -895,6 +895,89 @@ static void cmd_digest(sm_buf *sb, sm_brain *b, const char *line) {
     sm_buf_printf(sb, "{\"ok\":true,\"learned\":%d,\"lex_count\":%u,\"params\":%llu}",
                   learned, b->meta.lex_count, (unsigned long long)sm_cortex_params((sm_cortex *)b->cortex));
 }
+/* A batch of lessons for the speaking region: newline-separated items, each
+ * optionally prefixed with "<weight>\t". One accumulated optimizer step trains
+ * the whole batch, so live reading and its replay land as one gentle update. */
+static void cmd_batch(sm_buf *sb, sm_brain *b, const char *line) {
+    static char items[131072];
+    char *texts[256];
+    int weights[256];
+    int n = 0, learned;
+    double ep = 1;
+    char *p;
+    sm_result r;
+    if (!json_get_str(line, "items", items, sizeof(items)) || !items[0]) {
+        sm_buf_puts(sb, "{\"ok\":false,\"error\":\"items required\"}");
+        return;
+    }
+    if (!b->cortex) {
+        sm_buf_puts(sb, "{\"ok\":false,\"error\":\"no cortex\"}");
+        return;
+    }
+    json_get_num(line, "epochs", &ep);
+    if (ep < 1) ep = 1;
+    if (ep > 8) ep = 8;
+    p = items;
+    while (*p && n < 256) {
+        char *nl = strchr(p, '\n');
+        char *tab;
+        size_t len;
+        if (nl) *nl = '\0';
+        len = strlen(p);
+        while (len && (p[len - 1] == '\r' || p[len - 1] == ' ' || p[len - 1] == '\t'))
+            p[--len] = '\0';
+        if (*p) {
+            tab = strchr(p, '\t');
+            if (tab && tab > p && strspn(p, "0123456789") == (size_t)(tab - p)) {
+                long wv = strtol(p, NULL, 10);
+                if (wv >= 1) {
+                    if (wv > 8) wv = 8;
+                    texts[n] = tab + 1;
+                    weights[n] = (int)wv;
+                    if (*texts[n]) n++;
+                }
+            } else {
+                texts[n] = (char *)p;
+                weights[n] = 1;
+                n++;
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    {
+        uint64_t tok0 = sm_cortex_predict_tokens((sm_cortex *)b->cortex);
+        uint64_t tok1;
+        learned = n ? sm_cortex_batch_learn((sm_cortex *)b->cortex, (const char *const *)texts,
+                                            weights, n, (int)(ep + 0.5)) : 0;
+        tok1 = sm_cortex_predict_tokens((sm_cortex *)b->cortex);
+        /* Development pays for the learning that happened: a batch of real
+         * passages still moves the seed's own growth counter. */
+        if (tok1 > tok0)
+            sm_grow_params(b, (tok1 - tok0) * 12ull + (uint64_t)learned * 64ull);
+    }
+    memset(&r, 0, sizeof(r));
+    r.accepted = 1;
+    r.ticks = (int)b->meta.ticks;
+    r.stage = (int)b->meta.stage;
+    r.params = b->meta.params;
+    r.free_energy = b->meta.free_energy;
+    r.harmony = b->meta.harmony;
+    r.curiosity = b->meta.curiosity;
+    r.energy = b->meta.energy;
+    r.mood_id = b->meta.mood_id;
+    sm_buf_printf(sb, "{\"ok\":true,\"surface\":true,\"learned\":%d,", learned);
+    put_result_fields(sb, &r);
+    {
+        char cstats[16384];
+        sm_cortex_stats((sm_cortex *)b->cortex, b, cstats, sizeof(cstats));
+        sm_buf_printf(sb, ",\"cortex\":%s", cstats);
+    }
+    sm_buf_printf(sb, ",\"lex_count\":%u,\"coined_count\":%u,\"rule_count\":%u,\"stage_name\":\"%s\"}",
+                  b->meta.lex_count, b->meta.coined_count, b->meta.rule_count,
+                  stage_name((int)b->meta.stage));
+}
+
 static void cmd_ingest(sm_buf *sb, sm_brain *b, const char *line) {
     char text[8192];
     sm_result r;
@@ -1886,6 +1969,8 @@ static int serve(sm_brain *b) {
             cmd_status(&sb, b);
         } else if (!strcmp(cmd, "digest")) {
             cmd_digest(&sb, b, line);
+        } else if (!strcmp(cmd, "batch")) {
+            cmd_batch(&sb, b, line);
         } else if (!strcmp(cmd, "perceive") || !strcmp(cmd, "nurture")) {
             /* `domain` names the trunk the passage is filed under. A tutor
              * exchange arrives as a dialogue whatever its words look like.

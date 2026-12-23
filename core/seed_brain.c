@@ -5047,10 +5047,11 @@ static int sm_perceive_cortex_only(sm_brain *b, const char *text, const char *do
     if (weight < 1) weight = 1;
     b->meta.ticks++;
     b->meta.wake_cycles++;
-    if (dialogue)
-        sm_cortex_learn_as(cx, text, NULL, 0, domain, weight);
-    else
-        sm_cortex_digest_learn(cx, text, weight);
+    /* Dialogue trains the speaking region. Raw reading goes to the study
+     * region (unless the caller marked it `speak=1`), exactly as it does in
+     * the absorb path: a focused page must never train the speaking weights
+     * with one unbatched passage and undo the speech already learned. */
+    sm_cortex_learn_as(cx, text, NULL, 0, dialogue ? domain : NULL, weight);
     if (!sm_suppress_reply) {
         sm_in_conversation = dialogue;
         sm_reading_passage = 0;

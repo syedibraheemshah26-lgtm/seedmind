@@ -46,7 +46,7 @@
 #define PX_MERGE_MIN 2048u    /* merges at birth */
 #define PX_MERGE_MAX 8192u    /* merges the vocabulary may grow to */
 #define PX_MERGE_ROUNDS 48    /* merge passes per passage (bounded work) */
-#define PX_TOKENS 256         /* tokens encoded per passage */
+#define PX_TOKENS 2048u       /* token buffer; the window itself grows with width */
 #define PX_CTX SM_PX_CTX      /* tokens of context the attention reads */
 #define PX_REPLAY_BYTES (4096u * PX_REPLAY_SLOT) /* sleep replay ring */
 #define PX_REPLAY_SLOT 768u   /* bytes per replay entry */
@@ -225,6 +225,14 @@ static uint32_t px_ctx_for(uint32_t dim) {
     if (c < PX_CTX) c = PX_CTX;
     if (c > PX_TOKENS) c = PX_TOKENS;
     return c;
+}
+
+/* One reply's generation budget follows the model's own window instead of a
+ * fixed number: a wider mind can hold a longer thought, and the decoder still
+ * stops at the first sentence end. */
+static int px_gen_budget(const sm_predict *px) {
+    if (px && px->h && px->h->ctx > 8) return (int)px->h->ctx;
+    return 96;
 }
 
 /* Bytes a model of this shape needs: weights, Adam moments and replay. */
@@ -2316,6 +2324,103 @@ void sm_predict_learn_weighted(sm_predict *px, const char *text, int weight) {
     px_learn_text(px, text, weight);
 }
 
+/* Batched learning: one accumulated, clipped AdamW step over a whole set of
+ * lessons. Unbatched live teaching took one step per passage, which let a
+ * noisy page outweigh the speech already learned; accumulating the batch and
+ * weighting it as a mean keeps replay and new reading moving in one direction
+ * at the gentle rate the age of the model asks for. */
+int sm_predict_batch_learn(sm_predict *px, const char *const *texts,
+                           const int *weights, int n, int epochs) {
+    px_header *h;
+    uint16_t **ids;
+    int *lens, *ws;
+    int i, e, done = 0, total_w = 0;
+    uint64_t prev_passages;
+    size_t k;
+    if (!px || !px->h || !texts || n <= 0) return 0;
+    if (epochs < 1) epochs = 1;
+    if (epochs > 8) epochs = 8;
+    h = px->h;
+    ids = (uint16_t **)calloc((size_t)n, sizeof(*ids));
+    lens = (int *)calloc((size_t)n, sizeof(*lens));
+    ws = (int *)calloc((size_t)n, sizeof(*ws));
+    if (!ids || !lens || !ws) {
+        free(ids);
+        free(lens);
+        free(ws);
+        return 0;
+    }
+    for (i = 0; i < n; i++) {
+        const char *t = texts[i];
+        char *lc;
+        size_t len;
+        int w = weights ? weights[i] : 1;
+        if (!t || !*t) continue;
+        if (w < 1) w = 1;
+        if (w > SM_PX_WEIGHT_MAX) w = SM_PX_WEIGHT_MAX;
+        len = strlen(t);
+        lc = (char *)malloc(len + 1);
+        if (!lc) continue;
+        for (k = 0; k < len; k++) lc[k] = (char)tolower((unsigned char)t[k]);
+        lc[len] = '\0';
+        ids[i] = px_encode_all(px, lc, &lens[i]);
+        free(lc);
+        if (!ids[i] || lens[i] < 2) {
+            free(ids[i]);
+            ids[i] = NULL;
+            lens[i] = 0;
+            continue;
+        }
+        ws[i] = w;
+        total_w += w;
+    }
+    if (total_w <= 0) {
+        free(ids);
+        free(lens);
+        free(ws);
+        return 0;
+    }
+    prev_passages = h->passages;
+    for (e = 0; e < epochs; e++) {
+        int first = 1;
+        for (i = 0; i < n; i++) {
+            double l;
+            if (!ids[i] || lens[i] < 2) continue;
+            l = px_train_windows(px, ids[i], lens[i], (float)ws[i] / (float)total_w, first);
+            first = 0;
+            px_note_loss(px, l);
+            h->tokens += (uint64_t)lens[i] * (uint64_t)ws[i];
+            h->passages++;
+            done++;
+        }
+        if (first) break;
+        {
+            /* Live batches are a gentle top-up on a mind that already speaks:
+             * one hundredth of the ordinary rate kept every M3 probe steady
+             * across 300 live batches in testing. SM_PX_LIVE_LR overrides it. */
+            float live = 0.01f;
+            const char *lv = getenv("SM_PX_LIVE_LR");
+            if (lv && *lv) {
+                double f = atof(lv);
+                if (f > 0.0 && f <= 2.0) live = (float)f;
+            }
+            px_adam(px, px_lr_now(px) * live, 1.0f);
+        }
+        h->updates++;
+    }
+    for (i = 0; i < n; i++)
+        if (ids[i]) px_replay_put_text(px, texts[i], ws[i]);
+    for (i = 0; i < n; i++) free(ids[i]);
+    free(ids);
+    free(lens);
+    free(ws);
+    if (done) {
+        if (prev_passages / 64u != h->passages / 64u) sm_predict_autogrow(px);
+        if (prev_passages / 8u != h->passages / 8u) sm_predict_flush(px);
+    }
+    return done;
+}
+
 /* --------------------------------------------------------------- inference */
 /* Top-k sampling. A small model's tail is noise, so the draw is restricted to
  * the k most probable symbols and the temperature shapes what is left: that is
@@ -2325,7 +2430,7 @@ static int px_pick(sm_predict *px, const float *lg, int used, float temp, int to
     int ids[16];
     int v, k, i, n = 0;
     float sum = 0.0f, r;
-    if (temp < 0.05f) top_k = 1;
+    if (temp <= 0.05f) top_k = 1;
     if (top_k > 16) top_k = 16;
     if (top_k < 1) top_k = 1;
     for (v = 0; v < used; v++) {
@@ -2457,7 +2562,7 @@ static size_t px_generate_once(sm_predict *px, const char *context, char *out, s
     if (!px_dec_start(px, &dc, n + max_tokens + 2)) return 0;
     lg = dc.lg;
     for (i = 0; i < n; i++) lg = px_dec_step(px, &dc, ids[i]);
-    for (i = 0; i < max_tokens && made < PX_TOKENS - 1; i++) {
+    for (i = 0; i < max_tokens && made < (int)PX_TOKENS - 1; i++) {
         int pick;
         /* A small model that runs out of thread repeats its last word until
          * the sentence stops being one. What it has just said is discounted,
@@ -2514,7 +2619,7 @@ static size_t px_generate_code(sm_predict *px, const char *prefix, char *out, si
     if (!px_dec_start(px, &dc, n + max_tokens + 2)) return 0;
     lg = dc.lg;
     for (i = 0; i < n; i++) lg = px_dec_step(px, &dc, ids[i]);
-    for (i = 0; i < max_tokens && made < PX_TOKENS - 1; i++) {
+    for (i = 0; i < max_tokens && made < (int)PX_TOKENS - 1; i++) {
         int pick;
         char tail[8] = {0};
         int got;
@@ -2616,15 +2721,17 @@ size_t sm_predict_code(sm_predict *px, const char *prefix, char *out, size_t cap
     if (!px || !prefix) return 0;
     /* Code is not a place to explore: a wrong token breaks the program, so
      * the decoder takes its best continuation instead of a sampled one. */
-    return px_generate_code(px, prefix, out, cap, 96, 0.12f);
+    return px_generate_code(px, prefix, out, cap, px_gen_budget(px), 0.12f);
 }
 
 size_t sm_predict_say(sm_predict *px, const char *prompt, const char *bias, char *out,
                       size_t cap, int sentences, float temperature) {
     char ctx[1024];
     size_t got;
-    int max_tokens = sentences > 1 ? 128 : 96;
+    int max_tokens;
     if (!px) return 0;
+    max_tokens = px_gen_budget(px) * (sentences > 1 ? sentences : 1);
+    if (max_tokens > (int)PX_TOKENS - 2) max_tokens = (int)PX_TOKENS - 2;
     snprintf(ctx, sizeof(ctx), "%s%s%s", bias && *bias ? bias : "",
              (bias && *bias) ? ". " : "", prompt ? prompt : "");
     got = px_generate(px, ctx, out, cap, max_tokens, temperature);
@@ -2708,20 +2815,24 @@ size_t sm_predict_answer(sm_predict *px, const char *question, const char *facts
      * context: what the seed remembers ends where its answer begins, and with
      * nothing recalled the question itself is the context. A recalled
      * sentence is memory, not speech, so it is never returned as a reply. */
+    int got_ctx = 0;
     if (facts && *facts) {
         /* The recalled line is usually the question and its old answer
          * together ("what is a bird? a bird is ..."). Continuing after the
          * whole line would speak the text that followed it in training, not
-         * an answer; the answer is what comes after the question mark. */
+         * an answer; the answer is what comes after the question mark.
+         * A focus-word gloss is not the question: taking it as context
+         * replaces the question and makes the answer wander. Only a recalled
+         * line that opens with this question may seed the context. */
         const char *q = strchr(facts, '?');
         size_t qlen = q ? (size_t)(q - facts + 1) : 0;
         if (q && qlen < sizeof(ctx) && qlen >= 4u && !strncasecmp(facts, question, 3)) {
             memcpy(ctx, facts, qlen);
             ctx[qlen] = '\0';
-        } else {
-            snprintf(ctx, sizeof(ctx), "%s", facts);
+            got_ctx = 1;
         }
-    } else {
+    }
+    if (!got_ctx) {
         /* The decoder learned questions with their mark ("what is a dog?"
          * before its answer). A bare prompt puts it in the middle of a
          * sentence instead, so a question gets its mark back before the
@@ -2752,10 +2863,10 @@ size_t sm_predict_answer(sm_predict *px, const char *question, const char *facts
      * tie-break, not the goal. */
     {
         char cand[3][1200];
-        int best = -1, best_score = -1000000, k;
+        int best = -1, best_score = -1000000, k, budget = px_gen_budget(px);
         for (k = 0; k < 3; k++) {
             int score;
-            if (!px_generate_once(px, ctx, cand[k], sizeof(cand[k]), 128,
+            if (!px_generate_once(px, ctx, cand[k], sizeof(cand[k]), budget,
                                   temperature + 0.05f * (float)k))
                 continue;
             score = 12 * px_topical(cand[k], question) + px_reads(cand[k]);
@@ -2799,7 +2910,7 @@ size_t sm_predict_answer(sm_predict *px, const char *question, const char *facts
         char topic[48], seed[96], cont[900];
         if (px_topic_word(question, topic, sizeof(topic)) &&
             snprintf(seed, sizeof(seed), "the %s", topic) > 0 &&
-            px_generate_once(px, seed, cont, sizeof(cont), 96, temperature)) {
+            px_generate_once(px, seed, cont, sizeof(cont), px_gen_budget(px), temperature)) {
             size_t k = strlen(cont);
             while (k && (cont[k - 1] == ' ' || cont[k - 1] == ',')) cont[--k] = '\0';
             snprintf(out, cap, "The %s %s", topic, cont);
@@ -3028,8 +3139,13 @@ static void px_expand_into(sm_predict *px, float *dst, const float *src, const p
                                   2ull * (size_t)od * ohid,
                               ohid, od, ohid);
         }
-        for (k = 0; k < 2u * nd; k++)
+        /* Each block has two RMSNorm gains of length dim; when the stream widens
+         * the second gain moves from offset od to offset nd, so copy both
+         * halves by their own offsets. */
+        for (k = 0; k < nd; k++) {
             dst[dgo + k] = k < od ? src[sgo + k] * gain : new_gain;
+            dst[dgo + nd + k] = k < od ? src[sgo + od + k] * gain : new_gain;
+        }
     }
     for (k = 0; k < nd; k++)
         dst[px_gf_off(h) + k] =

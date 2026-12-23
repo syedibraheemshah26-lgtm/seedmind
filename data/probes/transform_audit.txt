@@ -1,0 +1,19 @@
+# Transformation audit probes.
+# These apply the same comma-pause and inserted-word shapes that the corpus
+# uses for the 34 M3 probes, but to different topics and intents. If those
+# shapes were learned as general language, these should work too; if they
+# were only memorised for the M3 probes, these expose that.
+what is a, horse?
+what is a, mountain?
+what is a, library?
+what is, rain?
+what is a, doctor?
+what is a, story?
+what is, bread?
+what is that horse?
+what is that lamp?
+where do you really sleep?
+how do you really learn?
+what is your very favorite food?
+how old is your friend?
+what makes you really proud?

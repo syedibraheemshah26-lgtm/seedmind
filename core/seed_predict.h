@@ -78,6 +78,15 @@ void sm_predict_learn(sm_predict *px, const char *text);
  * still measures each token once. */
 void sm_predict_learn_weighted(sm_predict *px, const char *text, int weight);
 
+/* Train a batch of passages in one optimizer step: every window of every
+ * passage is accumulated into the same gradient buffer, weighted, and one
+ * clipped AdamW update is applied. Live reading then teaches the speaking
+ * region without a burst of unbatched steps that would overwrite its speech.
+ * `epochs` (1..8) is the number of passes over the batch. Returns how many
+ * passage exposures were trained. */
+int sm_predict_batch_learn(sm_predict *px, const char *const *texts,
+                           const int *weights, int n, int epochs);
+
 /* The running mean of the next-token loss (nats), and how many tokens that
  * mean covers. */
 double sm_predict_loss(const sm_predict *px);

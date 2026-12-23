@@ -12,6 +12,7 @@ import json
 import math
 import os
 import queue
+import random
 import re
 import shutil
 import signal
@@ -177,21 +178,38 @@ SELF_QA_WEIGHT = 1
 # Each page the live stream teaches is followed by a few core lessons, so new
 # reading adds to what the seed can say instead of overwriting it.
 CORE_REPLAY_PER_DOC = int(os.environ.get("SEEDMIND_CORE_REPLAY", "8"))
+# Live lessons are trained as one weighted batch: gradients are accumulated over
+# the new material and its replay together and applied in a single gentle step.
+LIVE_BATCH_EPOCHS = max(1, min(4, int(os.environ.get("SEEDMIND_BATCH_EPOCHS", "1"))))
 _CORE_REPLAY_CACHE: list[str] | None = None
 _CORE_REPLAY_I = 0
 
 
 def core_replay_pairs() -> list[str]:
-    """The shipped core lessons, kept for replay while the seed reads new text."""
+    """The shipped core lessons, kept for replay while the seed reads new text.
+
+    The files are interleaved and then shuffled with a fixed seed, so every
+    replay slice mixes small-talk, first-book facts and everyday paraphrases.
+    Reading them in file order spent a whole session on one slice and let the
+    rest of the speech drift.
+    """
     global _CORE_REPLAY_CACHE
     if _CORE_REPLAY_CACHE is None:
-        pairs: list[str] = []
+        sources: list[list[str]] = []
         for name in ("core.txt", "firstbook.txt", "worldbook.txt"):
             path = ROOT / "data" / "corpus" / name
             if not path.is_file():
                 continue
-            pairs.extend(digest_mod.extract_dialogue(
+            sources.append(digest_mod.extract_dialogue(
                 path.read_text(encoding="utf-8", errors="replace")))
+        pairs: list[str] = []
+        i = 0
+        while any(i < len(s) for s in sources):
+            for s in sources:
+                if i < len(s):
+                    pairs.append(s[i])
+            i += 1
+        random.Random(20261223).shuffle(pairs)
         _CORE_REPLAY_CACHE = pairs
     return _CORE_REPLAY_CACHE
 # The unseen scoreboard is re-run at most this often (seconds) the first time
@@ -3212,10 +3230,12 @@ class Seed:
     def _digest_tick(self, drain: bool = False) -> int:
         """Digest a bounded slice of queued reading into concept lines.
 
-        Called with `self.lock` already held (it is an RLock). Each concept
-        line goes to the engine's `digest` command, which trains the base
-        (speaking) region only. `drain=True` allows a bigger slice when the
-        stream is idle, so a backlog clears without new reading arriving.
+        Called with `self.lock` already held (it is an RLock). The concept
+        lines of this slice are collected and trained on the speaking region as
+        one weighted batch beside replay, so a busy reading tick lands as one
+        gentle step instead of one update per line. `drain=True` allows a bigger
+        slice when the stream is idle, so a backlog clears without new reading
+        arriving.
 
         While the seed is still in its talk stage the queue is simply held:
         reading keeps reaching the study region, and the concepts cross once
@@ -3229,39 +3249,69 @@ class Seed:
             return 0
         budget = digest_mod.GATE_DRAIN_BYTES if drain else digest_mod.GATE_TICK_BYTES
         secs = digest_mod.GATE_DRAIN_SECONDS if drain else digest_mod.GATE_TICK_SECONDS
-        last: list[dict] = []
+        lines: list[tuple[str, int]] = []
 
         def learn(text: str, weight: int) -> dict | None:
-            try:
-                r = self.core.call(cmd="digest", text=text, weight=weight)  # type: ignore[union-attr]
-            except Exception:
-                return None
-            last.append(r)
-            return r
+            lines.append((text, weight))
+            return {"ok": True}
 
         n = self.gate.digest_tick(learn, budget_bytes=budget, seconds=secs)
         self.meta["gate"] = self.gate.state()
-        if n:
-            self.sync_from(last[-1], save=False)
+        if n and lines:
+            # Concept lines carry GATE_WEIGHT each; the replay around them is
+            # larger so one new definition never outweighs the speech it joins.
+            replay = self._replay_batch(max(CORE_REPLAY_PER_DOC, len(lines) * 12))
+            try:
+                r = self._batch_learn(lines + replay)
+            except Exception as exc:
+                self.meta["digest_error"] = f"{type(exc).__name__}: {exc}"[:160]
+                r = None
+            if r is not None:
+                self.sync_from(r, save=False)
         return n
+
+    def _replay_batch(self, count: int) -> list[tuple[str, int]]:
+        """A round-robin slice of core lessons, ready to join a live batch."""
+        global _CORE_REPLAY_I
+        pairs = core_replay_pairs()
+        out: list[tuple[str, int]] = []
+        if not pairs or count <= 0:
+            return out
+        for _ in range(count):
+            out.append((pairs[_CORE_REPLAY_I % len(pairs)], 1))
+            _CORE_REPLAY_I += 1
+        return out
+
+    def _batch_learn(self, items: list[tuple[str, int]],
+                     epochs: int | None = None) -> dict | None:
+        """Teach the speaking region one weighted batch in a single step."""
+        if self.core is None or not self.core.alive():
+            return None
+        lines: list[str] = []
+        for text, weight in items:
+            clean = " ".join(str(text or "").split())
+            if not clean:
+                continue
+            w = max(1, min(8, int(weight)))
+            lines.append(f"{w}\t{clean}")
+        if not lines:
+            return None
+        r = self.core.call(cmd="batch", items="\n".join(lines),
+                           epochs=int(epochs or LIVE_BATCH_EPOCHS),
+                           timeout=max(CORE_TIMEOUT, 60.0))
+        self.sync_from(r, save=False)
+        return r
 
     def _replay_core(self, count: int) -> int:
         """Rehearse a few core lessons so live reading cannot erase them."""
-        global _CORE_REPLAY_I
-        pairs = core_replay_pairs()
-        if not pairs or count <= 0 or self.core is None:
+        items = self._replay_batch(count)
+        if not items:
             return 0
-        done = 0
-        for _ in range(count):
-            pair = pairs[_CORE_REPLAY_I % len(pairs)]
-            _CORE_REPLAY_I += 1
-            try:
-                self.core.call(cmd="nurture", text=pair, domain="dialogue",
-                               weight=1, surface=1, timeout=PRIOR_TIMEOUT)
-                done += 1
-            except Exception:
-                break
-        return done
+        try:
+            r = self._batch_learn(items)
+        except Exception:
+            return 0
+        return len(items) if r is not None else 0
 
     def train(self, count: int) -> dict:
         """Read `count` passages from the stream into the engine.
@@ -3329,22 +3379,20 @@ class Seed:
                 # question, which is not how a conversation is learned.
                 pairs = digest_mod.extract_dialogue(doc["text"])
                 if pairs:
-                    ok = 0
-                    for pair in pairs[:MAX_TALK_PAIRS_PER_DOC]:
-                        r = self.core.call(cmd="nurture", text=pair,  # type: ignore[union-attr]
-                                           domain="dialogue", weight=TALK_PAIR_WEIGHT,
-                                           surface=1, timeout=PRIOR_TIMEOUT)
-                        ok += 1
-                        self.sync_from(r, save=False)
+                    chosen = pairs[:MAX_TALK_PAIRS_PER_DOC]
+                    items = [(pair, TALK_PAIR_WEIGHT) for pair in chosen]
+                    items += self._replay_batch(CORE_REPLAY_PER_DOC)
+                    r = self._batch_learn(items) or {}
+                    ok = len(chosen)
+                    for pair in chosen:
                         self.meta["talk_pairs"] = int(self.meta.get("talk_pairs", 0) or 0) + 1
                         self._drip_observe(pair, weight=TALK_PAIR_WEIGHT, kind="lesson")
-                        state["free_energy"] = float(r.get("free_energy", state["free_energy"]))
+                    state["free_energy"] = float(r.get("free_energy", state["free_energy"]))
                     fed += 1
                     talked += 1
                     self.talk_ready()
-                    self._replay_core(CORE_REPLAY_PER_DOC)
                     self.log_choice(doc["text"], True, doc.get("source", "stream"),
-                                    f"talk: {ok} dialogue pairs to the speaking region")
+                                    f"talk: {ok} dialogue pairs plus replay in one batch")
                     continue
                 # Raw reading goes to the study region only. The speaking
                 # region learns from the self-questions below and from the
@@ -3364,18 +3412,17 @@ class Seed:
                 # the sentence itself as the answer. Reading turns into
                 # question/answer practice for the speaking region - never a
                 # reply, only a lesson. Held conversations still count as talk.
-                for pair in digest_mod.self_questions(doc["text"], limit=SELF_QA_PER_DOC):
-                    r2 = self.core.call(cmd="nurture", text=pair,  # type: ignore[union-attr]
-                                        domain="dialogue", weight=SELF_QA_WEIGHT,
-                                        surface=1, timeout=PRIOR_TIMEOUT)
-                    self.sync_from(r2, save=False)
+                qa_pairs = digest_mod.self_questions(doc["text"], limit=SELF_QA_PER_DOC)
+                items = [(pair, SELF_QA_WEIGHT) for pair in qa_pairs]
+                items += self._replay_batch(CORE_REPLAY_PER_DOC)
+                r2 = self._batch_learn(items)
+                for pair in qa_pairs:
                     self.meta["self_qa"] = int(self.meta.get("self_qa", 0) or 0) + 1
                     self.meta["talk_pairs"] = int(self.meta.get("talk_pairs", 0) or 0) + 1
                     self._drip_observe(pair, weight=SELF_QA_WEIGHT, kind="lesson")
                     self_qa += 1
                 self.talk_ready()
-                self._replay_core(CORE_REPLAY_PER_DOC)
-                state["free_energy"] = float(r.get("free_energy", state["free_energy"]))
+                state["free_energy"] = float((r2 or {}).get("free_energy", state["free_energy"]))
                 if not r.get("accepted", True):
                     declined += 1
                 reason = verdict["hint"] or "own judgment"
