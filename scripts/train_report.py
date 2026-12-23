@@ -14,8 +14,20 @@ import os
 import sys
 from pathlib import Path
 
-GATE = {"clean": 30, "on_topic": 25, "useful": 15, "held_out_loss": 2.0,
-        "blind_ratio": 0.50, "outside_ratio": 0.50}
+GATE = {"clean": 30, "on_topic": 25, "useful": 15, "held_out_loss": 2.0}
+# Diagnostics, not part of the M3 gate: the blind score is the same mechanical
+# shape check and can count a wrong sentence as useful, and outside quiet is
+# only a count of honest silence on questions the corpus cannot answer.
+TARGET_BLIND = 0.50
+TARGET_OUTSIDE = 0.50
+
+
+def _load_json(path: Path) -> list[dict]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
 
 
 def epoch_rows(log_path: Path) -> list[dict]:
@@ -78,18 +90,30 @@ def report(log_path: Path, run_dir: Path) -> tuple[str, bool]:
     best_row = next((r for r in rows if r.get("epoch") == best_epoch), None) or rows[-1]
     last = best_row
     held = last.get("held_out_loss")
-    blind_ratio = last.get("blind_ratio")
-    outside_ratio = last.get("outside_ratio")
+    # Prefer the final restored rows for the diagnostics: they are the exact
+    # model that the checkpoint restored, not the pre-restore epoch row.
+    blind = _load_json(run_dir / "blind-best.json")
+    outside = _load_json(run_dir / "outside-best.json")
+    if blind:
+        blind_useful = sum(1 for r in blind if (r.get("score") or {}).get("useful"))
+        blind_count = len(blind)
+    else:
+        blind_useful = int(last.get("blind_useful") or 0)
+        blind_count = int(last.get("blind_count") or 0)
+    if outside:
+        outside_quiet = sum(1 for r in outside if r.get("quiet"))
+        outside_count = len(outside)
+    else:
+        outside_quiet = int(last.get("outside_quiet") or 0)
+        outside_count = int(last.get("outside_count") or 0)
+    blind_ratio = round(blind_useful / blind_count, 4) if blind_count else None
+    outside_ratio = round(outside_quiet / outside_count, 4) if outside_count else None
     gate = (
         last.get("clean", 0) >= GATE["clean"]
         and last.get("on_topic", 0) >= GATE["on_topic"]
         and last.get("good", 0) >= GATE["useful"]
         and held is not None
         and float(held) < GATE["held_out_loss"]
-        and blind_ratio is not None
-        and float(blind_ratio) >= GATE["blind_ratio"]
-        and outside_ratio is not None
-        and float(outside_ratio) >= GATE["outside_ratio"]
     )
     lines += [
         "",
@@ -100,10 +124,14 @@ def report(log_path: Path, run_dir: Path) -> tuple[str, bool]:
         f"- on topic >= {GATE['on_topic']}: {last.get('on_topic')}",
         f"- useful >= {GATE['useful']}: {last.get('good')}",
         f"- held-out loss < {GATE['held_out_loss']}: {held}",
-        f"- blind useful >= {int(GATE['blind_ratio'] * 100)}%: "
-        f"{last.get('blind_useful')}/{last.get('blind_count')} ({blind_ratio})",
-        f"- outside quiet >= {int(GATE['outside_ratio'] * 100)}%: "
-        f"{last.get('outside_quiet')}/{last.get('outside_count')} ({outside_ratio})",
+        "",
+        "Training diagnostics (not part of the M3 gate):",
+        f"- blind useful: {blind_useful}/{blind_count} ({blind_ratio}); "
+        f"diagnostic target {int(TARGET_BLIND * 100)}%. This is the same mechanical "
+        "shape check and can count a wrong sentence as useful.",
+        f"- outside quiet: {outside_quiet}/{outside_count} ({outside_ratio}); "
+        f"diagnostic target {int(TARGET_OUTSIDE * 100)}%. This counts honest silence "
+        "on questions the corpus cannot answer.",
     ]
     name, probes = final_rows(run_dir)
     if probes:

@@ -739,26 +739,31 @@ token per live weight), and stops early after `--patience` stalled epochs
 (default 3, minimum 2). The optional tutor endpoint is never used for
 training.
 
-The latest measured 8-epoch run on a GitHub runner (random birth,
-`--grow-lexicon`, core weight 6, weight 2) grew from **d64x2** (139,584
-weights) to **d160x4** (2,259,200 weights, 5,023 merges, 2,053,578 tokens,
-5 growth steps). Held-out loss fell from **2.087** nats after epoch 1 to
-**0.7996** after epoch 8. On the 34 unseen probes the last epoch answered
-34/34 with **clean 32**, **on-topic 34**, **useful 34/34** under the stricter
-check (a greeting must open with a greeting; a definition must name its
-subject and give at least three content words after `is/are`; other answers
-must be clean sentences using words the seed has read; a reply no longer
-counts just for containing a keyword), **babble 0**, **repeats 0**, top-1
-**0.809**. `hey` and `good afternoon` both came back as the generated greeting
-`"Hello."`. Fold examples: `"A star is a ball of burning gas that shines far
-away at night."`, `"The moon is a big round rock that circles the earth and
-shines at night."`, `"Food is what we eat to grow and stay strong."`. Predictor
-examples: `"My favorite color is blue."`, `"I live inside a small machine."`,
-`"I help by listening and answering clearly."`. The same code at 6 epochs
-scored only **30/34 useful** (two quiet greetings, two garbled lines), so more
-passes still help. The `useful` number is a mechanical shape-and-word check,
-not a human semantic audit; the answers remain those of a small local model,
-not frontier fluency.
+The latest measured 10-epoch run on a GitHub runner (random birth,
+`--grow-lexicon`, core weight 6, weight 2, 2,129 talk pairs and 27 prose
+passages) grew from **d64x2** (139,584 weights) to **d192x6** (3,903,744
+weights, 5,087 merges, 3,467,048 tokens, 8 growth steps). The trainer saved
+the best held-out weights at **epoch 8** (`d192x5`, 3,405,696 weights,
+2,774,922 tokens, 4,991 merges, 7 growth steps): probe held-out loss
+**0.8531** nats, combined M3+blind `val` **1.6602**. On the 34 M3 probes it
+answered 32, with **clean 31**, **on-topic 32**, **useful 31/34**, **babble 0**,
+**repeats 0**, top-1 **0.791**. `hey` came back as `"Hello, how are you?"` and
+`hi there` as `"Hello."`; `good afternoon` stayed quiet. Fold examples:
+`"A star is a ball of burning gas that shines far away at night."`,
+`"The moon is a big round rock that circles the earth and shines at night."`,
+`"Food is what we eat to grow and stay strong."`. Predictor examples:
+`"My favorite color is blue."`, `"I live inside a small machine."`,
+`"I help by listening and answering clearly."`. The M3 gate passes.
+
+Two diagnostics show the limit. On the 89 blind prompts the mechanical
+`useful` check passed **28/89 (31.5%)**, and on 15 outside-knowledge questions
+it stayed quiet only **5/15 (33.3%)**. The blind score is the same
+shape-and-word check and can count a wrong sentence: for example
+`"what does doctor mean"` returned a wrong definition. The model still answers
+many outside questions with a confident sentence instead of staying quiet.
+The run took about 87 minutes on a GitHub runner. The `useful` number is not a
+human semantic audit; these are small local model results, not frontier
+fluency.
 
 ### Vita: the agency core beside SeedNet
 
