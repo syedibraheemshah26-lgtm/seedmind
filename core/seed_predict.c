@@ -2854,6 +2854,22 @@ static size_t px_generate_code(sm_predict *px, const char *prefix, char *out, si
     return strlen(out);
 }
 
+/* Proper punctuation: no space before a mark, no double space, and the reply
+ * starts on a word. A small model sometimes writes "the food . i am ...";
+ * that is a broken fragment, not an answer, so it is never chosen. */
+static int px_punct_ok(const char *s) {
+    int i, letters = 0;
+    if (!s) return 0;
+    while (*s == ' ') s++;
+    if (!isalnum((unsigned char)*s)) return 0;
+    for (i = 0; s[i]; i++) {
+        if (isalpha((unsigned char)s[i])) letters++;
+        if (s[i] == ' ' && s[i + 1] && strchr(".,;:!?", s[i + 1])) return 0;
+        if (s[i] == ' ' && s[i + 1] == ' ') return 0;
+    }
+    return letters >= 3;
+}
+
 /* How much a candidate reads like language: whole words of three letters or
  * more earn, characters no sentence uses cost. A small model's samples vary a
  * lot in quality, so the seed says the best of a few rather than the first. */
@@ -2870,6 +2886,8 @@ static int px_reads(const char *s) {
             else if (run == 2) score += 0;
             else if (run == 1) score -= 2;
             run = 0;
+            if (c == ' ' && s[i + 1] && strchr(".,;:!?", s[i + 1])) score -= 12;
+            if (c == ' ' && s[i + 1] == ' ') score -= 4;
             if (c != ' ' && c != '.' && c != ',' && c != '!' && c != '?' && c != '\'' &&
                 c != '-' && c != '(' && c != ')' && c != ':' && c != '_' && c != '=' &&
                 c != '\n' && c != ';' && c != '[' && c != ']' && c != '{' && c != '}' &&
@@ -2991,27 +3009,6 @@ static int px_topical(const char *text, const char *question) {
     return hits;
 }
 
-/* The question's subject: the longest word that is not grammar. */
-static int px_topic_word(const char *question, char *out, size_t cap) {
-    char w[32][32];
-    int n = sm_tokenize_words(question, w, 32), i, best = -1;
-    static const char *const stop[] = {"what", "why", "how", "does", "do", "the", "about",
-                                       "tell", "me", "is", "are", "a", "an", "of", "to",
-                                       "you", "your", "and", "in", "it", "that", "this",
-                                       "work", "matter", "mean", "means"};
-    for (i = 0; i < n; i++) {
-        int j, skip = 0;
-        if (strlen(w[i]) < 3) continue;
-        for (j = 0; j < (int)(sizeof(stop) / sizeof(*stop)); j++)
-            if (!strcmp(w[i], stop[j])) skip = 1;
-        if (skip) continue;
-        if (best < 0 || strlen(w[i]) > strlen(w[best])) best = i;
-    }
-    if (best < 0 || strlen(w[best]) + 1 > cap) return 0;
-    snprintf(out, cap, "%s", w[best]);
-    return 1;
-}
-
 size_t sm_predict_answer(sm_predict *px, const char *question, const char *facts, char *out,
                          size_t cap, int sentences, float temperature) {
     char ctx[1200], raw[1200];
@@ -3077,6 +3074,7 @@ size_t sm_predict_answer(sm_predict *px, const char *question, const char *facts
             if (!px_generate_once(px, ctx, cand[k], sizeof(cand[k]), budget,
                                   temperature + 0.05f * (float)k))
                 continue;
+            if (!px_punct_ok(cand[k])) continue;
             score = 12 * px_topical(cand[k], question) + px_reads(cand[k]);
             if (score > best_score) {
                 best_score = score;
@@ -3111,20 +3109,11 @@ size_t sm_predict_answer(sm_predict *px, const char *question, const char *facts
             out[w] = '\0';
         }
     }
-    if (words < 2 || vowels < 2 || !px_topical(out, question)) {
-        /* The decode did not answer the question. There is no retrieval to
-         * fall back on: the answer is anchored on the question's own subject
-         * and the model continues from there, or the seed stays quiet. */
-        char topic[48], seed[96], cont[900];
-        if (px_topic_word(question, topic, sizeof(topic)) &&
-            snprintf(seed, sizeof(seed), "the %s", topic) > 0 &&
-            px_generate_once(px, seed, cont, sizeof(cont), px_gen_budget(px), temperature)) {
-            size_t k = strlen(cont);
-            while (k && (cont[k - 1] == ' ' || cont[k - 1] == ',')) cont[--k] = '\0';
-            snprintf(out, cap, "The %s %s", topic, cont);
-            if (!px_topical(out, question)) return 0;
-            return strlen(out);
-        }
+    if (words < 2 || vowels < 2 || !px_topical(out, question) || !px_punct_ok(out)) {
+        /* The decode did not answer the question. There is no composer and
+         * no "The <topic> ..." glued fallback: the seed stays quiet rather
+         * than say a broken line. */
+        out[0] = '\0';
         return 0;
     }
     if (out[0] >= 'a' && out[0] <= 'z') out[0] = (char)(out[0] - 'a' + 'A');

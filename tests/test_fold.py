@@ -86,6 +86,15 @@ def introspection_tests(tmp: Path) -> None:
           (d.get("thought") or "")[:70])
     check("stiffness is reported as a number the dashboard can draw",
           isinstance(d.get("stiffness"), (int, float)), str(d.get("stiffness")))
+    probe = run(["--state", str(state), "--cortex", str(cortex), "--cortex-max", "268435456",
+                 "--serve"],
+                json.dumps({"cmd": "probe", "text": "what is a cache"}) + "\n" +
+                json.dumps({"cmd": "quit"}) + "\n")
+    sp = [r for r in probe if "reply" in r][-1]
+    reply = str(sp.get("reply") or "").lower()
+    check("a definition speaks the whole sentence it learned",
+          "memory structure that stores answers" in reply and
+          len(reply.split()) >= 8, reply)
 
 
 def grouped_query_tests(tmp: Path) -> None:

@@ -16,6 +16,10 @@ Scores are mechanical so they cannot be gamed:
   answered   - a non-empty reply came back from the speaking region
   sentence   - ends in . ! or ?, at least three words, no one-letter junk
   on_topic   - uses a content word from the prompt (or greets a greeting)
+  useful     - a real answer, not just keyword overlap: a greeting opens with
+               a greeting word; a definition names its subject and gives at
+               least three content words after "is/are"; other answers are
+               clean sentences with the prompt's topic and proper punctuation
   no_stutter - no word three times in a row, no repeated 3-gram
   babble     - most words are outside the vocabulary the seed has read
   held_out   - mean next-token loss of the speaking region on the probe text
@@ -40,6 +44,45 @@ STOP = {"what", "is", "a", "an", "the", "are", "you", "your", "how", "do", "does
 BAD_JUNK = re.compile(r"\b(?![ai]\b)(?:[a-z]|[0-9]+)\b")
 WORD = re.compile(r"[A-Za-z][A-Za-z']+")
 BABBLE_KNOWN_RATIO = 0.75
+GREET_OPENERS = {"hello", "hey", "hi", "morning", "afternoon", "evening",
+                  "welcome", "glad", "nice", "back", "again"}
+GREET_GOOD_NEXT = {"morning", "afternoon", "evening", "day", "night", "to"}
+BAD_PUNCT = re.compile(r"\s[.,!?;:]")
+
+
+def definition_useful(prompt: str, reply: str) -> bool:
+    """A definition answers with its own subject, a copula and real detail."""
+    p = prompt.lower().strip()
+    if not (p.startswith("what is ") or p.startswith("what are ")):
+        return False
+    subject_words = [w for w in content_words(p)]
+    if not subject_words:
+        return False
+    subject = subject_words[-1]
+    toks = re.findall(r"[a-z']+", (reply or "").lower())
+    if len(toks) < 6 or BAD_PUNCT.search(reply):
+        return False
+    if subject not in toks[:4]:
+        return False
+    at = toks.index(subject)
+    cue = -1
+    for i in range(at + 1, min(len(toks), at + 5)):
+        if toks[i] in ("is", "are", "was", "were"):
+            cue = i
+            break
+    if cue < 0:
+        return False
+    tail = [w for w in toks[cue + 1:] if len(w) > 2 and w not in STOP]
+    return len(tail) >= 3
+
+
+def greeting_useful(reply: str) -> bool:
+    toks = re.findall(r"[a-z']+", (reply or "").lower())
+    if not toks or BAD_PUNCT.search(reply):
+        return False
+    if toks[0] in GREET_OPENERS:
+        return True
+    return toks[0] == "good" and len(toks) > 1 and toks[1] in GREET_GOOD_NEXT
 
 
 def load_probes(path: str | Path | None = None) -> list[str]:
@@ -83,12 +126,13 @@ def score_reply(prompt: str, reply: str, vocab: set[str] | None = None) -> dict:
     low = " " + r.lower() + " "
     p_low = prompt.lower().strip()
     out = {"answered": bool(r), "sentence": False, "on_topic": False,
-           "no_stutter": False, "babble": False, "words": len(words)}
+           "no_stutter": False, "babble": False, "useful": False, "words": len(words)}
     if not r:
         return out
     out["sentence"] = (
         len(words) >= 3 and r[-1] in ".?!" and
-        not BAD_JUNK.search(r) and any(ch.isalpha() for ch in r)
+        not BAD_JUNK.search(r) and not BAD_PUNCT.search(r) and
+        any(ch.isalpha() for ch in r)
     )
     if p_low in GREETINGS:
         out["on_topic"] = any(g in low for g in ("hello", "hi.", "hi ", "hey", "good morning",
@@ -100,9 +144,16 @@ def score_reply(prompt: str, reply: str, vocab: set[str] | None = None) -> dict:
     triples = [tuple(toks[i:i + 3]) for i in range(len(toks) - 2)]
     out["no_stutter"] = (
         not any(toks[i] == toks[i + 1] == toks[i + 2] for i in range(len(toks) - 2)) and
-        len(triples) == len(set(triples))
-    )
+        len(triples) == len(set(triples)))
     out["babble"] = not speech_like(r, prompt, vocab or set())
+    clean = bool(r) and not BAD_PUNCT.search(r)
+    if p_low in GREETINGS:
+        out["useful"] = greeting_useful(r)
+    elif p_low.startswith("what is ") or p_low.startswith("what are "):
+        out["useful"] = definition_useful(prompt, r)
+    else:
+        out["useful"] = (out["sentence"] and out["on_topic"] and
+                         out["no_stutter"] and not out["babble"] and clean)
     return out
 
 
@@ -112,17 +163,16 @@ def summarize(rows: list[dict]) -> dict:
            ("answered", "sentence", "on_topic", "no_stutter", "babble")}
     losses = [r["loss"] for r in rows if r.get("loss")]
     accs = [r["acc"] for r in rows if r.get("acc") is not None]
-    # The headline: a clean sentence that is actually about the prompt and is
-    # not babble. A model that answers every question with one memorised
-    # sentence scores high on "clean" and near zero here, which is the truth.
-    good = sum(1 for r in rows
-               if r["score"]["sentence"] and r["score"]["on_topic"]
-               and not r["score"]["babble"] and r["score"]["no_stutter"])
+    # The headline: a reply that really answers the prompt (greeting, full
+    # definition, or clean on-topic sentence), not one that merely contains a
+    # keyword from the question.
+    good = sum(1 for r in rows if r["score"]["useful"])
     return {
         "at": time.time(),
         "count": n,
         "answered": agg["answered"],
         "good": good,
+        "useful": good,
         "clean": agg["sentence"] - sum(1 for r in rows if r["score"]["sentence"]
                                        and r["score"]["babble"]),
         "sentence": agg["sentence"],

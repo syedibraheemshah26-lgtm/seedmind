@@ -86,6 +86,7 @@ uint32_t sm_role_from_cues(const char *word, const char *left, const char *right
 #define SM_FOLD_LINKS 4   /* relations one concept carries */
 #define SM_FOLD_CIRCUIT 8 /* members returned by one circuit walk */
 #define SM_FOLD_WORD 24   /* letters of the concept's own word */
+#define SM_FOLD_MEANING 192 /* letters of the definition the seed read for it */
 /* Strength at which repeated co-occurrence (support 3) may become a claim. */
 #define SM_FOLD_CLAIM_SUPPORT 0.74f
 
@@ -110,6 +111,7 @@ typedef struct {
     uint32_t used;
     uint32_t pad;
     char word[SM_FOLD_WORD]; /* the concept's own word, so a fold can read itself */
+    char meaning[SM_FOLD_MEANING]; /* the definition sentence learned with it */
 } sm_fold_unit;
 
 /* How a folded id is turned back into a word. The fold table knows ids, not

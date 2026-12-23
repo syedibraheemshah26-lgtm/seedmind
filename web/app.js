@@ -485,12 +485,13 @@
     set("#hero-loss", loss > 0 ? loss.toFixed(2) : "—");
     set("#hero-arch", sp.arch ? `${sp.arch} · ${sp.window || 0}` : "—");
     set("#hero-tokens", fmt(tokens));
+    set("#hero-passes", fmt(Number((s.stream && s.stream.passes) || 0)));
     set("#hero-unseen", u && u.count ? `${u.good || 0}/${u.count} useful` : (sp.ready ? "ready" : "learning"));
     const line = $("#hero-line");
     if (line) {
       const bits = [];
       bits.push(s.stage_name || "womb");
-      if (ws) bits.push(`${fmt(ws)} speaking weights`);
+      if (ws) bits.push(`${fmt(ws)} speaking params`);
       if (loss > 0) bits.push(`loss ${loss.toFixed(2)}`);
       line.textContent = bits.join(" · ");
     }
@@ -512,6 +513,7 @@
     set("#grow-vocab", fmt(sp.vocab || 0));
     set("#grow-window", sp.window || 0);
     set("#grow-growth", sp.growth || 0);
+    set("#grow-passes", fmt(Number((s.stream && s.stream.passes) || 0)));
     set("#grow-loss", loss > 0 ? loss.toFixed(2) : "—");
     const chip = $("#curve-chip");
     if (chip) {
@@ -522,9 +524,9 @@
     if (note) {
       note.textContent = hist.length > 1
         ? `${hist.length} points · loss ${Number(hist[0].loss || 0).toFixed(2)} → ${Number(hist[hist.length - 1].loss || 0).toFixed(2)} nats · `
-          + `weights ${fmt(hist[0].params || 0)} → ${fmt(hist[hist.length - 1].params || 0)} · `
-          + `tokens ${fmt(hist[hist.length - 1].tokens || 0)}. The line is the speaking region's own error; the bars are its real weights.`
-        : "As it reads and talks, its next-word loss falls and its speaking weights grow. The line appears after the first few passages.";
+          + `params ${fmt(hist[0].params || 0)} → ${fmt(hist[hist.length - 1].params || 0)} · `
+          + `tokens ${fmt(hist[hist.length - 1].tokens || 0)}. Params are learned weights; an epoch is one full pass over the lessons. The line is the speaking region's own error; the bars are its real params.`
+        : "As it reads and talks, its next-word loss falls and its speaking params grow. Params are learned weights, not a clock; an epoch is one full pass over the lessons. The line appears after the first few passages.";
     }
     const list = $("#unseen-history");
     if (list) {
@@ -1105,7 +1107,7 @@
     }
     const m = Number(u.count) || 0;
     if (chip) chip.textContent = `${fmt(u.good || 0)}/${m} useful`;
-    let t = `useful (clean + on topic) ${fmt(u.good || 0)}/${m} · clean sentences ${fmt(u.clean || 0)}/${m} ` +
+    let t = `useful (a real answer) ${fmt(u.good || 0)}/${m} · clean sentences ${fmt(u.clean || 0)}/${m} ` +
       `· on topic ${fmt(u.on_topic || 0)}/${m} · answered ${fmt(u.answered || 0)}/${m} · babble ${fmt(u.babble || 0)}/${m}`;
     if (u.held_out_loss != null) t += ` · held-out loss ${Number(u.held_out_loss).toFixed(2)}`;
     if (u.top1_acc != null) t += ` · next-token hit ${Math.round(Number(u.top1_acc) * 100)}%`;

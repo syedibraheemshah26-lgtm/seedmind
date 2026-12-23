@@ -1980,6 +1980,12 @@ static int sm_detect_intent(char words[][32], int nw) {
     if (fl && (you || asks)) return SM_INTENT_FEELING;
     if (se || (se2 && you)) return SM_INTENT_SELF;
     if (you && can && !cr) return SM_INTENT_SELF;
+    /* "good afternoon" is a greeting, not a moral judgement about "good". */
+    if (nw >= 2 && !strcmp(words[0], "good") &&
+        (!strcmp(words[1], "morning") || !strcmp(words[1], "afternoon") ||
+         !strcmp(words[1], "evening") || !strcmp(words[1], "day") ||
+         !strcmp(words[1], "night") || !strcmp(words[1], "to")))
+        return SM_INTENT_GREET;
     if (first_greet) return SM_INTENT_GREET;
     if (mo) return SM_INTENT_MORAL;
     if (cr && !cu) return SM_INTENT_CREATIVE;
@@ -4370,27 +4376,40 @@ int sm_last_reply_held(void) { return sm_reply_held; }
 /* A greeting is short by nature: "hello, how are you?" carries one content
  * word and is still exactly the right thing to say. It is judged by whether it
  * greets and turns to the companion, not by the statement rule. */
-static int sm_greeting_ok(const char *reply) {
-    static const char *const greet[] = {"hello", "hey", "hi", "morning", "evening",
-                                        "welcome", "glad", "good", "nice", "back",
-                                        "again", "there", "friend"};
-    char w[48][32];
-    int n = sm_tokenize(reply ? reply : "", w, 48), i, j, g = 0, q = 0;
-    if (n < 1) return 0;
-    for (i = 0; i < n; i++) {
-        /* The greeting has to open the reply. A "glad" or "good" buried at
-         * the end of a noisy sentence does not make that sentence a greeting,
-         * and accepting it let near-word decodes through as hellos. */
-        if (i < 2)
-            for (j = 0; j < (int)(sizeof(greet) / sizeof(greet[0])); j++)
-                if (!strcmp(w[i], greet[j])) g = 1;
-        if (!strcmp(w[i], "you") || !strcmp(w[i], "your") || !strcmp(w[i], "we"))
-            q = 1;
+/* Spoken punctuation: no space before a mark, no double space, and the reply
+ * starts on a word. "the food . i am ..." is a broken fragment, not a reply. */
+static int sm_reply_clean(const char *s) {
+    int i, letters = 0;
+    if (!s) return 0;
+    while (*s == ' ') s++;
+    if (!isalnum((unsigned char)*s)) return 0;
+    for (i = 0; s[i]; i++) {
+        if (isalpha((unsigned char)s[i])) letters++;
+        if (s[i] == ' ' && s[i + 1] && strchr(".,;:!?", s[i + 1])) return 0;
+        if (s[i] == ' ' && s[i + 1] == ' ') return 0;
     }
-    /* A bare "hello." is still a greeting; a longer one should also ask
-     * about the person, which is what q tracks. */
-    if (n == 1) return g;
-    return g && q;
+    return letters >= 1;
+}
+
+static int sm_greeting_ok(const char *reply) {
+    static const char *const opengreet[] = {"hello", "hey", "hi", "morning", "afternoon",
+                                             "evening", "welcome", "glad", "nice", "back",
+                                             "again"};
+    static const char *const good_next[] = {"morning", "afternoon", "evening", "day",
+                                           "night", "to"};
+    char w[48][32];
+    int n = sm_tokenize(reply ? reply : "", w, 48), i;
+    if (n < 1) return 0;
+    /* The greeting has to open the reply. "The afternoon ..." does not: the
+     * time-of-day word only greets when the reply opens with it or with "good". */
+    for (i = 0; i < (int)(sizeof(opengreet) / sizeof(opengreet[0])); i++)
+        if (!strcmp(w[0], opengreet[i])) return 1;
+    if (!strcmp(w[0], "good")) {
+        if (n == 1) return 1;
+        for (i = 0; i < (int)(sizeof(good_next) / sizeof(good_next[0])); i++)
+            if (!strcmp(w[1], good_next[i])) return 1;
+    }
+    return 0;
 }
 
 static int sm_reply_holds(const char *reply, const char *said, int min_words) {
@@ -4685,6 +4704,28 @@ static int sm_predictive_reply(sm_brain *b, const char *said, int age, int inten
             n1 = sm_cortex_predict_answer(cx, said_lc, facts, first, sizeof(first), 1, atemp);
         if (!n1)
             n1 = sm_cortex_predict_say(cx, said_lc, said_lc, first, sizeof(first), 1, atemp);
+        /* A greeting that does not greet is not an answer. Give the model a
+         * sentence boundary and a warmer draw before staying quiet. */
+        if (intent == SM_INTENT_GREET &&
+            (!n1 || !sm_greeting_ok(first) || !sm_reply_clean(first))) {
+            char alt[540], altout[SM_REPLY_CAP / 2];
+            size_t sl = strlen(said_lc), al = 0;
+            if (sl && said_lc[sl - 1] != '.' && said_lc[sl - 1] != '?' && said_lc[sl - 1] != '!')
+                snprintf(alt, sizeof(alt), "%s.", said_lc);
+            else
+                snprintf(alt, sizeof(alt), "%s", said_lc);
+            al = sm_cortex_predict_say(cx, alt, "", altout, sizeof(altout), 1, 0.2f);
+            if (al && sm_greeting_ok(altout) && sm_reply_clean(altout)) {
+                snprintf(first, sizeof(first), "%s", altout);
+                n1 = al;
+            } else {
+                al = sm_cortex_predict_say(cx, said_lc, "", altout, sizeof(altout), 1, 0.2f);
+                if (al && sm_greeting_ok(altout) && sm_reply_clean(altout)) {
+                    snprintf(first, sizeof(first), "%s", altout);
+                    n1 = al;
+                }
+            }
+        }
     }
     if (!n1) return 0;
     if (getenv("SM_REPLY_DEBUG"))
@@ -4693,9 +4734,10 @@ static int sm_predictive_reply(sm_brain *b, const char *said, int age, int inten
     /* A greeting is answered with a greeting; a question about how one is
      * may be answered with a state ("i am well") as well as with "hello". */
     {
-        int ok;
-        if (intent == SM_INTENT_GREET)
-            ok = sm_greeting_ok(first) || sm_reply_holds(first, said, 3);
+        int ok = 0;
+        if (!sm_reply_clean(first)) ok = 0;
+        else if (intent == SM_INTENT_GREET)
+            ok = sm_greeting_ok(first);
         else if (intent == SM_INTENT_PERSONAL || intent == SM_INTENT_FEELING)
             ok = sm_greeting_ok(first) || sm_reply_holds(first, said, 3) ||
                  strstr(first, "i am") || strstr(first, "i feel") ||
@@ -4769,7 +4811,7 @@ static int sm_predictive_reply(sm_brain *b, const char *said, int age, int inten
             if (age >= SM_AGE_FLUENT) {
                 if (sm_reply_asks(second, said) &&
                     sm_reply_overlap(first, second) <= 0.5f) break;
-            } else if (sm_reply_holds(second, said, 2) &&
+            } else if (sm_reply_clean(second) && sm_reply_holds(second, said, 2) &&
                        sm_reply_overlap(first, second) <= 0.5f) break;
             second[0] = '\0';
             n2 = 0;

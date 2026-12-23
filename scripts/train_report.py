@@ -48,6 +48,9 @@ def report(log_path: Path, run_dir: Path) -> tuple[str, bool]:
         lines.append("No epoch rows found in the training log.")
         return "\n".join(lines), False
     lines += [
+        "Each row is one epoch = one full pass over the dialogue and prose corpus. "
+        "`params` is the count of learned speaking weights, not a clock.",
+        "",
         "| epoch | secs | tokens | params | arch | vocab | merges | loss | "
         "held-out | clean | on topic | useful |",
         "|---|---|---|---|---|---|---|---|---|---|---|---|",
@@ -69,7 +72,8 @@ def report(log_path: Path, run_dir: Path) -> tuple[str, bool]:
     )
     lines += [
         "",
-        "M3 gate on the 34 unseen probes: " + ("PASS" if gate else "FAIL"),
+        "M3 gate on the 34 unseen probes (useful = a real answer, not keyword overlap): " +
+        ("PASS" if gate else "FAIL"),
         f"- clean >= {GATE['clean']}: {last.get('clean')}",
         f"- on topic >= {GATE['on_topic']}: {last.get('on_topic')}",
         f"- useful >= {GATE['useful']}: {last.get('good')}",
@@ -85,12 +89,14 @@ def report(log_path: Path, run_dir: Path) -> tuple[str, bool]:
             "",
             f"Repeated lines: {len(replies) - unique} across {len(replies)} replies.",
             "",
-            "| prompt | reply | source |",
-            "|---|---|---|",
+            "| prompt | reply | source | useful |",
+            "|---|---|---|---|",
         ]
         for r in probes:
             reply = str(r.get("reply", "")).replace("|", "/").replace("\n", " ")[:120]
-            lines.append(f"| {r.get('prompt')} | {reply} | {r.get('source')} |")
+            useful = (r.get("score") or {}).get("useful", False)
+            lines.append(f"| {r.get('prompt')} | {reply} | {r.get('source')} | "
+                         f"{'yes' if useful else 'no'} |")
     return "\n".join(lines), gate
 
 

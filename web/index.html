@@ -92,7 +92,7 @@
           <div class="hero-sub" id="hero-sub">Reading word by word. Every answer it gives is its own.</div>
           <div class="hero-stats">
             <div class="hero-stat">
-              <b id="hero-weights">0</b><span>speaking weights</span>
+              <b id="hero-weights">0</b><span>speaking params</span>
             </div>
             <div class="hero-stat">
               <b id="hero-loss">—</b><span>next-word loss</span>
@@ -105,6 +105,9 @@
             </div>
             <div class="hero-stat accent">
               <b id="hero-unseen">—</b><span>unseen probes</span>
+            </div>
+            <div class="hero-stat">
+              <b id="hero-passes">0</b><span>full passes</span>
             </div>
           </div>
         </div>
@@ -121,14 +124,15 @@
             <h3>Learning curve</h3>
             <span id="curve-chip" class="chip">growing</span>
           </div>
-          <p class="muted small" id="curve-note">The speaking region's own loss and weight count as it learns. No counter here is a clock.</p>
+          <p class="muted small" id="curve-note">The speaking region's own loss and weight count as it learns. Params are learned weights; one epoch is one full pass over the lessons. No counter here is a clock.</p>
           <canvas id="curve-canvas" width="900" height="190"></canvas>
           <div class="stat-row grow-stats">
-            <div class="stat"><span id="grow-weights">0</span><label>speaking weights</label></div>
+            <div class="stat"><span id="grow-weights">0</span><label>speaking params</label></div>
             <div class="stat"><span id="grow-tokens">0</span><label>tokens learned</label></div>
             <div class="stat"><span id="grow-vocab">0</span><label>words in its alphabet</label></div>
             <div class="stat"><span id="grow-window">0</span><label>token window</label></div>
             <div class="stat"><span id="grow-growth">0</span><label>growth steps</label></div>
+            <div class="stat"><span id="grow-passes">0</span><label>full passes (epochs)</label></div>
             <div class="stat"><span id="grow-loss">—</span><label>next-word loss</label></div>
           </div>
           <ul id="unseen-history" class="unseen-history"></ul>

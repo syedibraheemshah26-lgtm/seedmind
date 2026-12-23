@@ -9,12 +9,15 @@
 #include <string.h>
 
 #define FOLD_MAGIC 0x464c4431u /* "FLD1" */
-#define FOLD_VERSION 3u
+#define FOLD_VERSION 4u
 #define FOLD_V1 1u
 #define FOLD_V2 2u
+#define FOLD_V3 3u
 #define FOLD_HEAD_BYTES ((sizeof(fold_header) + 63u) & ~(size_t)63u)
 /* The unit before the word field was added: v1 and v2 shared this layout. */
 #define FOLD_UNIT_OLD ((size_t)offsetof(sm_fold_unit, word))
+/* v3 had the word but not yet the learned definition. */
+#define FOLD_UNIT_V3 ((size_t)offsetof(sm_fold_unit, meaning))
 #define FOLD_MIN_UNITS 4096u
 #define FOLD_MAX_UNITS 65536u
 #define FOLD_STIFF_MAX 0.99f
@@ -325,6 +328,7 @@ static sm_fold_unit *fold_upsert(sm_fold *f, uint32_t concept);
 static void fold_migrate(void *base, size_t len, fold_header *h, uint32_t old_ver) {
     const size_t new_head = FOLD_HEAD_BYTES;
     const size_t old_off = old_ver == FOLD_V1 ? 64u : new_head;
+    const size_t old_unit = old_ver == FOLD_V3 ? FOLD_UNIT_V3 : FOLD_UNIT_OLD;
     uint32_t old_cap = h->cap, new_cap, i;
     uint64_t seed = h->seed, tick = h->tick, touches = h->touches;
     uint64_t pruned = h->pruned, hardened = h->hardened;
@@ -334,12 +338,12 @@ static void fold_migrate(void *base, size_t len, fold_header *h, uint32_t old_ve
     uint8_t *tmp;
     sm_fold view;
     if (len <= new_head + 64u * sizeof(sm_fold_unit)) return;
-    if (old_cap > (uint32_t)((len - old_off) / FOLD_UNIT_OLD))
-        old_cap = (uint32_t)((len - old_off) / FOLD_UNIT_OLD);
+    if (old_cap > (uint32_t)((len - old_off) / old_unit))
+        old_cap = (uint32_t)((len - old_off) / old_unit);
     if (!old_cap) return;
-    tmp = (uint8_t *)malloc((size_t)old_cap * FOLD_UNIT_OLD);
+    tmp = (uint8_t *)malloc((size_t)old_cap * old_unit);
     if (!tmp) return;
-    memcpy(tmp, (char *)base + old_off, (size_t)old_cap * FOLD_UNIT_OLD);
+    memcpy(tmp, (char *)base + old_off, (size_t)old_cap * old_unit);
     new_cap = (uint32_t)((len - new_head) / sizeof(sm_fold_unit));
     if (new_cap < 64u) {
         free(tmp);
@@ -367,15 +371,16 @@ static void fold_migrate(void *base, size_t len, fold_header *h, uint32_t old_ve
     view.seed = seed;
     view.u = (sm_fold_unit *)((char *)base + new_head);
     for (i = 0; i < old_cap; i++) {
-        const sm_fold_unit *ou = (const sm_fold_unit *)(tmp + (size_t)i * FOLD_UNIT_OLD);
+        const sm_fold_unit *ou = (const sm_fold_unit *)(tmp + (size_t)i * old_unit);
         sm_fold_unit *nu;
         if (ou->used != 1) continue;
         nu = fold_upsert(&view, ou->concept);
         if (!nu) continue;
         memset(nu, 0, sizeof(*nu));
-        memcpy(nu, ou, FOLD_UNIT_OLD);
+        memcpy(nu, ou, old_unit);
         nu->used = 1;
-        nu->word[0] = '\0';
+        if (old_ver != FOLD_V3) nu->word[0] = '\0';
+        nu->meaning[0] = '\0';
     }
     free(tmp);
 }
@@ -423,7 +428,8 @@ sm_fold *sm_fold_attach(void *base, size_t len, uint64_t seed) {
     uint32_t cap;
     int i;
     if (!base || len < sizeof(fold_header)) return NULL;
-    if (h->magic == FOLD_MAGIC && (h->version == FOLD_V1 || h->version == FOLD_V2)) {
+    if (h->magic == FOLD_MAGIC &&
+        (h->version == FOLD_V1 || h->version == FOLD_V2 || h->version == FOLD_V3)) {
         fold_migrate(base, len, h, h->version);
     } else if (h->magic != FOLD_MAGIC || h->version != FOLD_VERSION) {
         if (sm_fold_format(base, len, seed) != 0) return NULL;
@@ -1091,13 +1097,103 @@ static void fold_name_unit(sm_fold *f, uint32_t id, const char *word) {
     u->word[n] = '\0';
 }
 
+/* A definition the seed reads is more than one relation word: "a star is a
+ * ball of burning gas that shines far away at night" keeps the whole claim.
+ * Find the subject of a statement that defines it, and keep that sentence. */
+static int fold_definition_subject(const char *sentence, char *subject, size_t cap) {
+    char w[96][32];
+    int n, i, l, k, content;
+    if (!sentence || !subject || cap < 2) return 0;
+    if (strchr(sentence, '?')) return 0;
+    n = fold_words(sentence, w, 96);
+    if (n < 4) return 0;
+    for (i = 1; i + 1 < n; i++) {
+        if (strcmp(w[i], "is") && strcmp(w[i], "are")) continue;
+        l = -1;
+        for (k = i - 1; k >= 0 && k >= i - 3; k--)
+            if (!fold_stopword(w[k]) && sm_fold_claimant(w[k])) {
+                l = k;
+                break;
+            }
+        if (l < 0) continue;
+        /* "a word game is ..." defines a word game, not game: only a word
+         * that opens the noun phrase (or follows a determiner) is the
+         * subject. A content word right before it means the subject is a
+         * compound phrase this single-word unit cannot stand for. */
+        if (l > 0) {
+            const char *pv = w[l - 1];
+            if (strcmp(pv, "a") && strcmp(pv, "an") && strcmp(pv, "the") &&
+                strcmp(pv, "this") && strcmp(pv, "that") && strcmp(pv, "each") &&
+                strcmp(pv, "every") && strcmp(pv, "no") && strcmp(pv, "some") &&
+                strcmp(pv, "any"))
+                continue;
+        }
+        content = 0;
+        for (k = i + 1; k < n; k++)
+            if (!fold_stopword(w[k]) && sm_fold_claimant(w[k])) content++;
+        if (content < 2) continue;
+        if (strlen(w[l]) + 1 > cap) continue;
+        snprintf(subject, cap, "%s", w[l]);
+        return 1;
+    }
+    return 0;
+}
+
+/* Store the whole definition sentence with the concept it defines. A longer
+ * reading wins over a shorter one, so a fuller definition replaces a bare
+ * shape rather than the other way around. */
+static int fold_learn_definitions(sm_fold *f, const char *text) {
+    const char *p = text;
+    int learned = 0;
+    while (p && *p) {
+        const char *end = p;
+        char clean[SM_FOLD_MEANING], subject[32];
+        size_t cn = 0, k;
+        const char *q;
+        sm_fold_unit *u;
+        uint32_t id;
+        while (*end && *end != '.' && *end != '!' && *end != '?' && *end != '\n') end++;
+        if (*end == '.' || *end == '!' || *end == '?') end++;
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+        q = end;
+        while (q > p && (q[-1] == ' ' || q[-1] == '\t' || q[-1] == '\r' || q[-1] == '\n')) q--;
+        if (q > p && q[-1] == '.' && (size_t)(q - p) < sizeof(clean)) {
+            for (k = 0; p + k < q && cn + 1 < sizeof(clean); k++) {
+                unsigned char c = (unsigned char)p[k];
+                if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+                    if (cn && clean[cn - 1] != ' ') clean[cn++] = ' ';
+                    continue;
+                }
+                clean[cn++] = (char)tolower(c);
+            }
+            while (cn && clean[cn - 1] == ' ') cn--;
+            clean[cn] = '\0';
+            if (cn >= 8 && fold_definition_subject(clean, subject, sizeof(subject))) {
+                id = sm_fold_concept(subject);
+                u = fold_upsert(f, id);
+                if (u) {
+                    fold_name_unit(f, id, subject);
+                    if (u->meaning[0] == '\0' || strlen(clean) > strlen(u->meaning)) {
+                        snprintf(u->meaning, sizeof(u->meaning), "%s", clean);
+                        learned++;
+                    }
+                }
+            }
+        }
+        p = end;
+        while (p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+    }
+    return learned;
+}
+
 int sm_fold_learn_text(sm_fold *f, const char *text) {
     char w[96][32];
     uint32_t ids[96];
     int n, i, k, touched = 0;
     if (!f || !text || !*text) return 0;
+    touched += fold_learn_definitions(f, text);
     n = fold_words(text, w, 96);
-    if (n <= 0) return 0;
+    if (n <= 0) return touched;
     for (i = 0; i < n; i++) ids[i] = sm_fold_concept(w[i]);
     /* Every content word is a concept the fold now holds, with the role its
      * shape suggests; grammar and numbers are not concepts. */
@@ -1233,6 +1329,41 @@ int sm_fold_answer(const sm_fold *f, const char *question, char *out, size_t cap
     sm_fold_lex_self(f, &lex);
     want = fold_question_rel(w, n);
     if (!fold_question_asks(w, n, want)) return 0;
+    /* A definition is spoken as the whole definition the seed read into the
+     * unit, not as a bare "kind of" skeleton. The sentence is the unit's own
+     * learned meaning; the relation spine stays as the fallback. */
+    if (want == SM_REL_NONE) {
+        const sm_fold_unit *pick = NULL;
+        float pick_score = -1.0f;
+        for (i = 0; i < n; i++) {
+            uint32_t id = sm_fold_concept(w[i]);
+            const sm_fold_unit *u;
+            float sc;
+            if (fold_stopword(w[i]) || sm_fold_glue(w[i]) || sm_fold_category(w[i])) continue;
+            u = sm_fold_get(f, id);
+            if (!u || u->used != 1 || !u->meaning[0] || !u->word[0]) continue;
+            if (strcmp(u->word, w[i])) continue;
+            sc = (float)u->evidence / ((float)u->evidence + 4.0f) +
+                 0.01f * (float)strlen(u->meaning);
+            if (pick_score < 0.0f || sc > pick_score) {
+                pick_score = sc;
+                pick = u;
+            }
+        }
+        if (pick) {
+            snprintf(out, cap, "%s", pick->meaning);
+            fold_cap_first(out);
+            if (out[0] && out[strlen(out) - 1] != '.' && out[strlen(out) - 1] != '!' &&
+                out[strlen(out) - 1] != '?') {
+                size_t len = strlen(out);
+                if (len + 1 < cap) {
+                    out[len] = '.';
+                    out[len + 1] = '\0';
+                }
+            }
+            return out[0] ? 1 : 0;
+        }
+    }
     memset(&best, 0, sizeof(best));
     for (i = 0; i < n; i++) {
         uint32_t id = sm_fold_concept(w[i]);

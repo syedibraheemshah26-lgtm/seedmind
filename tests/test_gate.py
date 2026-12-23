@@ -151,6 +151,18 @@ def test_unseen_and_self_qa() -> None:
     good = probes_mod.score_reply("what is the moon", "The moon is bright and round.", vocab)
     check("a clean on-topic sentence scores", good["sentence"] and good["on_topic"]
           and not good["babble"], str(good))
+    check("a full definition counts as useful",
+          probes_mod.score_reply("what is a star",
+                                 "A star is a ball of burning gas that shines far away at night.",
+                                 vocab)["useful"])
+    check("a keyword-bearing broken fragment is not useful",
+          not probes_mod.score_reply("what is food",
+                                     "The food . i am the wake and read to talk.", vocab)["useful"])
+    check("a bare kind-of skeleton is not useful",
+          not probes_mod.score_reply("what is a star", "Star is a kind of burning.",
+                                     vocab)["useful"])
+    check("a one-word greeting is useful",
+          probes_mod.score_reply("hi there", "Hello.", vocab)["useful"])
     junk = probes_mod.score_reply("what is the moon", "Thma ints br dt moon aa.", vocab)
     check("babble is flagged and not a sentence", junk["babble"] or not junk["sentence"], str(junk))
     check("a one-word reply is answered but not a sentence",
