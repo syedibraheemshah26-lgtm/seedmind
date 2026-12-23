@@ -720,7 +720,19 @@ the full compact extent size.
 
 `.github/workflows/train.yml` runs `scripts/train_seed.py` on a runner, prints
 the growth curve and the M3 gate from `scripts/train_report.py`, and uploads
-the per-epoch rows and log (`gh workflow run train -f epochs=2`).
+the per-epoch rows and log (`gh workflow run train -f epochs=6`). A measured
+6-epoch run on a GitHub runner (random birth, `--grow-lexicon`, core weight 6,
+weight 2) grew from **d64x2** (139,584 weights) to **d128x4** (1,561,600
+weights, 5,023 merges, 1,541,732 tokens). Held-out loss fell from **2.087**
+nats after epoch 1 to **0.823** after epoch 6; on the 34 unseen probes the
+last epoch answered 34/34 with **clean 33**, **on-topic 33**, **good 32**,
+**babble 0**, **repeats 0** and top-1 **0.814**. `hey` came back as the
+generated word `"There."`. The replies show real limits: personal answers such
+as `"I live inside a small machine."` and `"My favorite color is blue."` are
+fluent, while some probes still get a short or imperfect answer (for example
+`"Star is a kind of burning."`, `"Rainbow is a kind of colors."` or
+`"The food . i am the wake and read to talk."`). The `good` number is the
+mechanical score; it is not an audited claim that every reply is useful.
 
 ### Vita: the agency core beside SeedNet
 
@@ -826,8 +838,12 @@ sm_fold_unit {
   least 2) and unfolds it through `sm_fold_unfold()`. A question that names a
   relation ("why", "need", "become") gets that relation when the unit holds
   one; otherwise the definition leads and a second learned relation follows
-  the first clause. A repeated sentence is held and the speaking core answers
-  instead. The predictor remains the fluency engine for longer conversation.
+  the first clause. It only answers definition and relation questions: a
+  preference or possessive question ("do you like the moon", "what is your
+  dream") goes to the speaking core, so the core can answer with what it
+  learned about the companion instead of repeating a dictionary line. A
+  repeated sentence is held and the speaking core answers instead. The
+  predictor remains the fluency engine for longer conversation.
 * **The spine is the thought before the words.** `sm_introspect_circuit()`
   assembles subject, relation, object, precondition and second relation out of
   the weights; `sm_unfold_thought()` turns that into clauses.
