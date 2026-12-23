@@ -64,8 +64,6 @@
 #define PX_LOSS_ALPHA 0.02
 #define PX_ONLINE_STEPS 1
 #define PX_SLEEP_STEPS 48
-#define PX_GROW_TOKENS 24000ull /* tokens before a saturated shape may expand */
-#define PX_GROW_TOKENS_PER_PARAM 8ull /* unique tokens read per weight before more room is paid for */
 
 /* One learned byte-pair merge: ids `a` and `b` become 256+index. */
 typedef struct {
@@ -1311,7 +1309,9 @@ static int px_ws_alloc(sm_predict *px) {
  * the seed has actually learned enough to use it. SEEDMIND_PREDICT_BYTES
  * overrides the derivation for a bench or an operator. */
 uint64_t sm_predict_bytes(uint64_t max_bytes) {
-    uint64_t want = max_bytes / 8ull;
+    /* Half the grant, not an eighth: the one model that reads and speaks gets
+     * the room the machine was given. Pages stay sparse until learned into. */
+    uint64_t want = max_bytes / 2ull;
     const char *env = getenv("SEEDMIND_PREDICT_BYTES");
     if (want < SM_PX_MIN_BYTES) want = SM_PX_MIN_BYTES;
     if (env && *env) {
@@ -1694,7 +1694,7 @@ uint64_t sm_predict_tokens(const sm_predict *px) { return px ? px->h->tokens : 0
 
 int sm_predict_ready(const sm_predict *px) {
     if (!px || !px->h) return 0;
-    return px->h->tokens >= 1200 && px->h->updates >= 24 && sm_predict_loss(px) < 9.5;
+    return px->h->tokens > 0 && px->h->updates > 0;
 }
 
 /* One BPE training pass over a sample of the replay buffer. This is the
@@ -2281,7 +2281,7 @@ static void px_learn_text(sm_predict *px, const char *text, int weight) {
      * and deepened in place, but only once its current shape is saturated.
      * Growth is checked on a coarse cadence because the check reads the loss
      * and the token count, not the passage. */
-    if ((px->h->passages & 63u) == 0u) sm_predict_autogrow(px);
+    if ((px->h->passages & 7u) == 0u) sm_predict_autogrow(px);
     /* The half-width copy in the region trails the live weights by at most a
      * few passages, which is what a crash can cost. */
     if ((px->h->passages & 7u) == 0u) sm_predict_flush(px);
@@ -2415,7 +2415,7 @@ int sm_predict_batch_learn(sm_predict *px, const char *const *texts,
     free(lens);
     free(ws);
     if (done) {
-        if (prev_passages / 64u != h->passages / 64u) sm_predict_autogrow(px);
+        if (prev_passages / 8u != h->passages / 8u) sm_predict_autogrow(px);
         if (prev_passages / 8u != h->passages / 8u) sm_predict_flush(px);
     }
     return done;
@@ -3238,9 +3238,10 @@ int sm_predict_grow(sm_predict *px, uint32_t nd, uint32_t nl) {
     return 1;
 }
 
-/* The next shape the model is allowed to grow into, if the region holds it.
- * There is no fixed ceiling: the size of the region decides how far it can
- * grow, and widening and deepening take turns so both get the new room. */
+/* The next shape the model grows into, if the region holds it. There is no
+ * token ladder, no tokens-per-weight rule and no parameter ceiling: the room
+ * the machine gave the seed is the only limit, and widening and deepening
+ * take turns so both get the new room. */
 static int px_next_shape(const sm_predict *px, uint32_t *nd, uint32_t *nl) {
     uint32_t d = px->h->dim, l = px->h->layers;
     uint32_t td = d, tl = l;
@@ -3257,47 +3258,31 @@ static int px_next_shape(const sm_predict *px, uint32_t *nd, uint32_t *nl) {
     return 1;
 }
 
-/* Is the current capacity full? A bigger bucket only helps once the bucket it
- * has stops paying: recent loss has caught up with the average for this shape
- * (improvement has flattened), or the error has reached the floor a model this
- * size can reach on real text. Token count alone is not saturation. */
+/* Saturation, not a ladder: the shape it has stops paying once recent loss
+ * has caught up with the average for this shape (improvement has flattened),
+ * or once the error has reached the floor a model this size reaches on real
+ * text. There is no token target to wait for. */
 static int px_bucket_full(const sm_predict *px) {
     const px_header *h = px->h;
     double mean = h->loss_n ? h->loss_sum / (double)h->loss_n : 0.0;
     double recent = h->loss_hold;
-    if (recent <= 0.0 || h->steps < 300) return 0;
-    if (mean > 0.0 && recent >= mean * 0.97) return 1;
-    if (recent <= 1.5) return 1;
-    return 0;
+    if (recent <= 0.0 || h->steps < 64) return 0;
+    if (mean <= 0.0) return 0;
+    /* Only a real plateau: recent error has caught up with the mean for this
+     * shape. A low loss that is still falling is learning, not fullness. */
+    return recent >= mean * 0.99;
 }
 
 int sm_predict_autogrow(sm_predict *px) {
     uint32_t nd = 0, nl = 0;
-    uint64_t need;
     if (!px || !px->h) return 0;
-    /* The priors are a fixed, small curriculum: growing in the middle of it
-     * only makes the first lesson slower. Growth waits for real reading. */
     if (px->h->flags & PX_FLAG_PRIOR_FEED) return 0;
-    need = PX_GROW_TOKENS * (uint64_t)(px->h->grow_count + 1u);
-    if (px->h->tokens < need) return 0;
-    /* Room has to be paid for. A shape may widen only once the seed has read
-     * at least PX_GROW_TOKENS_PER_PARAM tokens for every weight it already
-     * owns; parameters that arrive before the data to fill them dilute what
-     * was learned instead of adding capacity. */
-    if (px->h->tokens < (uint64_t)PX_GROW_TOKENS_PER_PARAM * (uint64_t)px->h->wactive)
-        return 0;
-    /* Grow only when what it has is no longer the bottleneck: a model still
-     * far from the data wants more steps, not more room. A seed that already
-     * speaks well (loss at or below 1.8 nats) has earned the extra room as
-     * soon as it has paid the 8 tokens per weight: growth then does not wait
-     * for the loss curve to flatten. */
-    if (px->h->loss_n) {
-        double loss = sm_predict_loss(px);
-        if (loss > 4.2) return 0;
-        if (!px_bucket_full(px) && loss > 1.8) return 0;
-    } else if (!px_bucket_full(px)) {
-        return 0;
-    }
+    /* Two conditions, both about learning: the shape it has has stopped
+     * improving, and the seed has actually lived through at least one token
+     * for every weight it owns. There is no token target to wait for, no
+     * tokens-per-weight multiplier and no parameter ceiling. */
+    if (!px_bucket_full(px)) return 0;
+    if (px->h->tokens < (uint64_t)px->h->wactive) return 0;
     if (!px_next_shape(px, &nd, &nl)) return 0;
     return sm_predict_grow(px, nd, nl);
 }

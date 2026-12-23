@@ -2483,7 +2483,9 @@ class Seed:
             # moves. A lesion can only damage what comes out, never the intent.
             now_ts = now()
             ent = self.entity
-            enabled = bool(self.meta.get("entity_enabled", True))
+            # The old self-policy layer stays off the live path: the seed is
+            # one growing model, not a script of needs and goals.
+            enabled = False
             banter = ent.note_user(text, now=now_ts) if enabled else {}
             lesion = ent.lesion if enabled else "none"
             decision = ent.begin_reply(now=now_ts) if enabled else None
@@ -3371,63 +3373,21 @@ class Seed:
                              {"active": True, "free_energy": round(state["free_energy"], 3),
                               "after": fed, "predicted": True})
                     break
-                # A dialogue document is talk practice, not reading: each
-                # question/answer pair goes straight to the speaking region,
-                # clean and on its own. Sending the whole chunk through
-                # ingest diluted the turn-taking shape, and the concept gate
-                # turned "A:" lines into concept facts stripped of their
-                # question, which is not how a conversation is learned.
-                pairs = digest_mod.extract_dialogue(doc["text"])
-                if pairs:
-                    chosen = pairs[:MAX_TALK_PAIRS_PER_DOC]
-                    items = [(pair, TALK_PAIR_WEIGHT) for pair in chosen]
-                    items += self._replay_batch(CORE_REPLAY_PER_DOC)
-                    r = self._batch_learn(items) or {}
-                    ok = len(chosen)
-                    for pair in chosen:
-                        self.meta["talk_pairs"] = int(self.meta.get("talk_pairs", 0) or 0) + 1
-                        self._drip_observe(pair, weight=TALK_PAIR_WEIGHT, kind="lesson")
-                    state["free_energy"] = float(r.get("free_energy", state["free_energy"]))
-                    fed += 1
-                    talked += 1
-                    self.talk_ready()
-                    self.log_choice(doc["text"], True, doc.get("source", "stream"),
-                                    f"talk: {ok} dialogue pairs plus replay in one batch")
-                    continue
-                # Raw reading goes to the study region only. The speaking
-                # region learns from the self-questions below and from the
-                # core replay, so a long article cannot overwrite its speech.
+                # One model, one mouth. Every passage the seed takes in is
+                # digested by the same weights that speak: no study mirror, no
+                # extracted lessons, no replay crutch. What it reads is what
+                # it becomes.
                 r = self.core.call(cmd="ingest", text=doc["text"], bias=bias,
-                                   speak=0,
+                                   speak=1,
                                    salience=self._salience(doc, doc.get("source", "")))  # type: ignore[union-attr]
                 fed += 1
                 self.sync_from(r, save=False)
-                # Raw text was filed in the study region; queue it for the
-                # gate so a few concept lines can cross into the base region
-                # once the talk stage is established.
-                self.gate.receive(doc["text"], doc.get("source", "stream"),
-                                  str(doc.get("domain", "") or ""))
-                # Self-questioning: a definition-shaped sentence in what was
-                # just read becomes a question the seed can ask itself, with
-                # the sentence itself as the answer. Reading turns into
-                # question/answer practice for the speaking region - never a
-                # reply, only a lesson. Held conversations still count as talk.
-                qa_pairs = digest_mod.self_questions(doc["text"], limit=SELF_QA_PER_DOC)
-                items = [(pair, SELF_QA_WEIGHT) for pair in qa_pairs]
-                items += self._replay_batch(CORE_REPLAY_PER_DOC)
-                r2 = self._batch_learn(items)
-                for pair in qa_pairs:
-                    self.meta["self_qa"] = int(self.meta.get("self_qa", 0) or 0) + 1
-                    self.meta["talk_pairs"] = int(self.meta.get("talk_pairs", 0) or 0) + 1
-                    self._drip_observe(pair, weight=SELF_QA_WEIGHT, kind="lesson")
-                    self_qa += 1
                 self.talk_ready()
-                state["free_energy"] = float((r2 or {}).get("free_energy", state["free_energy"]))
                 if not r.get("accepted", True):
                     declined += 1
-                reason = verdict["hint"] or "own judgment"
                 self.log_choice(doc["text"], bool(r.get("accepted", True)),
-                                doc.get("source", "stream"), reason)
+                                doc.get("source", "stream"),
+                                verdict["hint"] or "own judgment")
                 if (not self._fe_guard and self.pace() > 1.0 and i + 1 < len(docs)
                         and float(r.get("free_energy", 0.0) or 0.0) > FE_GOVERNOR_HIGH):
                     self._fe_guard = True
@@ -3441,9 +3401,7 @@ class Seed:
             self.meta["fed_total"] = int(self.meta.get("fed_total", 0) or 0) + fed
             self.meta["declined_total"] = int(self.meta.get("declined_total", 0) or 0) + declined
             self.meta["weak_domains"] = self.stream.weak_domains()
-            # Digest a bounded slice of what arrived this tick. The rest waits
-            # for the next tick, so the bar visibly fills instead of jumping.
-            digested = self._digest_tick(drain=(fed == 0))
+            digested = 0
             self.save()
         return {"fed": fed, "blocked": blocked, "declined": declined,
                 "talked": talked, "self_qa": self_qa, "digested": digested}
@@ -3729,28 +3687,8 @@ class Seed:
                 return
             fed = self.train_auto(docs)
             self._fed_last = int(fed.get("fed", 0) or 0)
-            # Between passages the mind keeps moving on its own. One wave per
-            # ten passages read, however wide the batch: at 10x a tick reads a
-            # couple of hundred passages, and a single wave would let the
-            # reading outrun the thinking and drift toward entropy.
-            waves = max(1, int(round(int(fed.get("fed", 0) or 0) / REFLECT_EVERY)))
-            for _ in range(waves):
-                self.contemplate()
-                self._reflections += 1
             if self._fe_guard:
                 self.settle()
-            # Phonetic self-practice rides along on every tick. It never blocks
-            # a feeding tick and never runs while the user is speaking.
-            if not self.sensor_view()["mic_active"]:
-                self.practice(12000, reps=max(1, int(round(self.pace()))))
-            # The visual cortex also practises on its own, and its cycles scale
-            # with the clock for the same reason the voice's samples do: at 20x
-            # the seed sees twenty times as much, so it must imagine twenty
-            # times as many shapes or the eye falls behind the mind.
-            if (self._tick % 5 == 0 and (self.meta.get("cortex") or {}).get("awake")
-                    and not self.sensor_view()["cam_active"]):
-                cycles = max(2, min(64, int(round(2 * self.pace()))))
-                self.core.call(cmd="vision_practice", cycles=cycles)  # type: ignore[union-attr]
             st = self.core.call(cmd="status")
             self.sync_from(st)
             # The governor reads free energy on every tick, awake or asleep,
@@ -3763,23 +3701,14 @@ class Seed:
                     self._sleep_pending = True
             if self._tick % 3 == 0:
                 BUS.emit(self.id, "growth", self.snapshot(st))
-            if self._tick % 96 == 0:
-                self._dream_invent()
-            # The crawler and the local walker run off the tick path, and the
-            # tutor asks on its own clock while the seed is awake.
+            # The crawler and the local walker run off the tick path: they
+            # feed the one model more to read. No invention loop, no tutor, no
+            # self-policy layer.
             if self._tick % 20 == 10:
                 self._crawl_async()
-            if self._tick % 2 == 0:
-                self._tutor_step_async(st)
             # A granted ceiling lets a matured mind widen and narrow its own
             # workspace. Without one, the floor is where it stays.
             self.adapt_workspace(st)
-            # The self chooses what to do with the quiet moments. It only ever
-            # acts through real effects; direct chat never passes through here.
-            try:
-                self._entity_tick(st)
-            except Exception as exc:
-                log(f"entity {self.id}: {type(exc).__name__}: {exc}")
             # Score it on prompts it was never taught, now and then, so the
             # unseen number moves with the seed instead of only when asked.
             self._unseen_tick()

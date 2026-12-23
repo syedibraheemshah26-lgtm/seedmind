@@ -347,11 +347,12 @@ static void cx_layout(sm_cx_header *h, uint64_t max_bytes) {
      * address is fixed at layout time so it never moves as words arrive. */
     h->fold_off = (h->predict_off + h->predict_len + 4095ull) & ~4095ull;
     h->fold_len = sm_fold_bytes(max_bytes);
-    /* The study region follows the folded table: a separate set of weights
-     * for raw reading, never reached by the speaking path. */
-    h->study_off = (h->fold_off + h->fold_len + 4095ull) & ~4095ull;
-    h->study_len = sm_predict_study_bytes(max_bytes);
-    h->node_span = (h->study_off - h->node_off) + h->study_len;
+    /* One model reads and speaks. There is no second study region: raw
+     * reading trains the same weights that answer, so nothing is learned
+     * twice and nothing is withheld from the mouth. */
+    h->study_off = 0;
+    h->study_len = 0;
+    h->node_span = (h->fold_off + h->fold_len) - h->node_off;
 }
 
 /* The smallest map that carries the index and a working node table. The
@@ -1016,17 +1017,9 @@ static int cx_learn_into(sm_cortex *cx, const char *text, const int *ids, int n,
      * read. The caller chose `target`; a missing study region falls back to
      * the base so a seed without the second region still learns. */
     if (target) {
-        /* The first lesson comes before any other teaching. Previously the
-         * priors were paid lazily at the first chat, so a seed whose reading
-         * was digested first had already learned from concepts and skipped
-         * its alphabet entirely. A region that has never spoken learns its
-         * letters and greetings before its first concept or dialogue line. */
-        if (target == cx->predict) sm_predict_prior(target, 0);
+        /* No built-in nursery lines and no rehearsed greeting: the seed
+         * starts empty and learns only from what it actually meets. */
         sm_predict_learn_weighted(target, text, weight);
-        /* Every line the speaking region learns is followed by one line of
-         * the conversation it was born with, so a day of digested concepts
-         * cannot bury how to greet or answer "how are you". */
-        if (target == cx->predict) sm_predict_rehearse(target);
     }
     cx->h->learned += learned;
     cx->h->tick++;
@@ -1052,17 +1045,14 @@ static int cx_learn_into(sm_cortex *cx, const char *text, const int *ids, int n,
  * question-and-answer pairs it was drilled on. The reading then goes to the
  * speaking region itself rather than to the silent study mirror, so every
  * second of reading buys speech instead of being paid for twice. */
-int sm_cortex_speak_reading = 0;
+int sm_cortex_speak_reading = 1;
 
 int sm_cortex_learn_as(sm_cortex *cx, const char *text, const int *ids, int n,
                        const char *domain, int weight) {
-    int dialogue = domain && !strcmp(domain, "dialogue");
-    sm_predict *target;
-    if (!cx || !cx->h) return 0;
-    if (sm_cortex_speak_reading && !dialogue && cx->predict)
-        return cx_learn_into(cx, text, ids, n, domain, cx->predict, weight);
-    target = dialogue ? cx->predict : (cx->study ? cx->study : cx->predict);
-    return cx_learn_into(cx, text, ids, n, domain, target, weight);
+    if (!cx || !cx->h || !cx->predict) return 0;
+    /* One mind, one mouth: dialogue, reading and lessons all train the same
+     * weights that speak. There is no separate study mirror. */
+    return cx_learn_into(cx, text, ids, n, domain, cx->predict, weight);
 }
 
 int sm_cortex_digest_learn(sm_cortex *cx, const char *text, int weight) {
@@ -1074,7 +1064,6 @@ int sm_cortex_batch_learn(sm_cortex *cx, const char *const *texts,
                           const int *weights, int n, int epochs) {
     int got;
     if (!cx || !cx->h || !cx->predict || !texts || n <= 0) return 0;
-    sm_predict_prior(cx->predict, 0);
     got = sm_predict_batch_learn(cx->predict, texts, weights, n, epochs);
     if (got > 0) cx->h->tick++;
     return got;

@@ -5286,24 +5286,11 @@ int sm_absorb(sm_brain *b, const char *text, int *new_lex, int *new_phrases) {
     if (!text || !*text) return 0;
     nw = sm_tokenize(text, words, 128);
     if (nw <= 0) return 0;
-    /* Uni-stream reading: when this passage is food for the speaking region
-     * (`speak=1`), it goes straight into the same distributed weights that
-     * talk. No mentalese encoding, no phases, no episodes: a mind learning
-     * to speak does not send every page through a second language first. */
-    if (sm_cortex_speak_reading && b->cortex) {
-        n = nw;
-        sm_cortex_learn_as((sm_cortex *)b->cortex, text, NULL, 0, NULL, 1);
-    } else {
-        n = sm_mentalese_encode(b, text, ids, SM_MAX_TRACE_IDS);
-        if (n > nw) n = nw;
-        if (n <= 0) return 0;
-        sm_phrases_observe(b, ids, n);
-        sm_syntax_observe(b, text, ids, n);
-        /* Reading is reading: overheard prose still teaches the predictive core
-         * how the language goes, even when the passage was not attended to.
-         * Judgment decides what the seed believes, not whether it can spell. */
-        if (b->cortex) sm_cortex_learn_as((sm_cortex *)b->cortex, text, ids, n, NULL, 1);
-    }
+    n = nw;
+    (void)ids;
+    /* Everything read goes straight into the one model that also speaks. No
+     * mentalese detour, no second region, no phrase tables. */
+    if (b->cortex) sm_cortex_learn_as((sm_cortex *)b->cortex, text, NULL, 0, NULL, 1);
     b->meta.absorbed_docs++;
     b->meta.absorbed_tokens += (uint32_t)n;
     /* Immersion builds the map at the same rate attention does, because most

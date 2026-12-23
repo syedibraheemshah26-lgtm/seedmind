@@ -62,8 +62,8 @@ def spark(lexicon: list[dict], cortex: dict, mood_id: int, salt: int, params: in
     words = [
         e for e in real if len(str(e.get("gloss", "")).split()) == 1
     ][:48]
-    anchor = _pick(coined, salt) or {"glyph": "\u2726", "gloss": f"{domain} spark"}
     domain = DOMAINS[(salt + int(cortex.get("clusters", 0))) % len(DOMAINS)]
+    anchor = _pick(coined, salt) or {"glyph": "\u2726", "gloss": f"{domain} spark"}
     motif = MOTIF_BY_DOMAIN[domain]
     palette = [
         (str(w.get("glyph", "")), str(w.get("gloss", "")))
