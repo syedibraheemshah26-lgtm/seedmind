@@ -117,6 +117,10 @@ def main() -> int:
           "telemetry" in prompt and "weakest domain" in prompt)
     check("it asks for plain words, not metaphor",
           "plain words" in prompt and "no metaphor" in prompt)
+    check("it monitors the held-out and blind training measures",
+          "held-out" in prompt and "blind" in prompt and "outside quiet" in prompt)
+    check("it is told never to invent scores",
+          "Never invent scores" in prompt)
 
     print("\n\033[1m2. the snapshot the tutor reads\033[0m")
     snapshot = tutor_mod.Tutor().snapshot(
@@ -132,6 +136,8 @@ def main() -> int:
                         {"label": "values", "words": 0},
                     ]}},
         {"weak_domains": ["mathematics", "code"],
+         "unseen": [{"held_out_loss": 1.23, "blind_useful": 20, "blind_count": 30,
+                     "outside_quiet": 8, "outside_count": 15}],
          "tutor_talk": [{"you": "What is a cache?", "seed": "It keeps copies."}]},
         {"topics": ["memory caches", "erosion"]},
     )
@@ -144,6 +150,8 @@ def main() -> int:
           and "values=" not in snapshot)
     check("it carries the predictive loss", "loss=5.86" in snapshot)
     check("it names the weakest domains", "weak=mathematics,code" in snapshot)
+    check("it carries the held-out training measures",
+          "held-out: held_out=1.23 blind=20/30 outside_quiet=8/15" in snapshot)
     check("it carries the last exchanges", "q: What is a cache?" in snapshot)
 
     print("\n\033[1m3. the dashboard carries the controls\033[0m")

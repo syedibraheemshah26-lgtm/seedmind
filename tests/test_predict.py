@@ -282,6 +282,30 @@ def persistence_tests(corpus: Path, tmp: Path) -> None:
     text = [r for r in said if "text" in r][-1]
     check("it can still speak after the restart", len(text["text"].split()) >= 4,
           text["text"][:70] or "(nothing)")
+    ckpt = tmp / "best.ckpt"
+    exp = session([{"cmd": "predict_export", "path": str(ckpt)}])
+    check("a training checkpoint can be saved",
+          bool(exp) and exp[-1].get("ok") is True and ckpt.is_file(),
+          f"{ckpt.stat().st_size if ckpt.is_file() else 0} bytes")
+    grew = session([{"cmd": "predict_grow"}])
+    check("the trainer can ask for one growth step",
+          bool(grew) and grew[-1].get("ok") is True and "grew" in grew[-1],
+          str(grew[-1] if grew else {}))
+    changed = session([{"cmd": "ingest", "text": ln, "speak": 1} for ln in lines[:12]]
+                      + [{"cmd": "status"}])
+    st_changed = [r for r in changed if "cortex" in r][-1]["cortex"]["predict"]
+    check("more reading moves the model away from the checkpoint",
+          st_changed["tokens"] > st2["tokens"],
+          f"{st2['tokens']} -> {st_changed['tokens']} tokens")
+    restored = session([{"cmd": "predict_import", "path": str(ckpt)}, {"cmd": "status"}])
+    check("the best checkpoint can be restored",
+          any(r.get("ok") is True and "path" in r for r in restored),
+          str(restored[0] if restored else {}))
+    st_back = [r for r in restored if "cortex" in r][-1]["cortex"]["predict"]
+    check("restoring returns the exact saved weights and counts",
+          st_back["tokens"] == st2["tokens"] and st_back["vocab"] == st2["vocab"]
+          and abs(st_back["loss"] - st2["loss"]) < 0.02,
+          f"tokens {st_back['tokens']}, loss {st_back['loss']:.3f}")
 
 
 def server_tests(corpus: Path) -> None:

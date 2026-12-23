@@ -33,6 +33,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PROBES = ROOT / "data" / "probes" / "unseen.txt"
+DEFAULT_BLIND = ROOT / "data" / "probes" / "blind.txt"
+DEFAULT_OUTSIDE = ROOT / "data" / "probes" / "outside.txt"
+# The fresh blind set plus the older independent and transformed sets. None
+# of these lines is in the training corpus; together they check whether the
+# speaking region generalises beyond the 34 M3 probes.
+BLIND_FILES = ("blind.txt", "independent.txt", "transform_audit.txt")
 
 GREETINGS = {"hey", "hello", "good morning", "good evening", "good afternoon",
              "hi", "hi there", "hey there"}
@@ -102,6 +108,23 @@ def load_probes(path: str | Path | None = None) -> list[str]:
         if s and not s.startswith("#"):
             out.append(s)
     return out
+
+
+def blind_prompts() -> list[str]:
+    """The fresh blind set plus the independent and transformed audits."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for name in BLIND_FILES:
+        for p in load_probes(ROOT / "data" / "probes" / name):
+            key = p.lower()
+            if key not in seen:
+                seen.add(key)
+                out.append(p)
+    return out
+
+
+def outside_prompts() -> list[str]:
+    return load_probes(DEFAULT_OUTSIDE)
 
 
 def content_words(s: str) -> set[str]:
@@ -214,3 +237,34 @@ def evaluate(core, prompts: list[str] | None = None,
             "score": score_reply(p, reply, vocab),
         })
     return {"rows": rows, **summarize(rows)}
+
+
+def evaluate_outside(core, prompts: list[str] | None = None) -> dict:
+    """Ask questions the corpus cannot answer and count honest silence.
+
+    No score here rewards a confident sentence. The only good outcome is an
+    empty reply, because a small mind has no outside knowledge to draw on.
+    """
+    prompts = prompts if prompts is not None else outside_prompts()
+    rows = []
+    for p in prompts:
+        r = core.call(cmd="probe", text=p)
+        reply = str(r.get("reply") or "").strip()
+        if reply:
+            reply = reply[0].upper() + reply[1:]
+        ev = core.call(cmd="predict_eval", text=p)
+        rows.append({
+            "prompt": p, "reply": reply, "source": r.get("source", ""),
+            "loss": float(ev.get("loss") or 0.0),
+            "quiet": not bool(reply),
+        })
+    quiet = sum(1 for r in rows if r["quiet"])
+    n = len(rows)
+    return {
+        "rows": rows,
+        "count": n,
+        "quiet": quiet,
+        "answered": n - quiet,
+        "quiet_ratio": round(quiet / n, 4) if n else None,
+        "at": time.time(),
+    }

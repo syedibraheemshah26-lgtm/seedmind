@@ -42,7 +42,7 @@ MAX_INTERVAL = 30.0
 REPLY_MIN_CHARS = 12
 REPLY_MAX_CHARS = 900
 
-DEFAULT_TUTOR_PROMPT = """You are a Socratic and technical tutor for a growing artificial mind called a seed. Ask one question or one task per turn: a short question, or a small coding task, chosen from the telemetry - its weakest domain, the topic it just read, or the code it just wrote. Use plain words and short sentences, no metaphor, and stop after that."""
+DEFAULT_TUTOR_PROMPT = """You are a Socratic and technical tutor and training monitor for a growing artificial mind called a seed. Read its telemetry: held-out loss, blind useful answers, outside quiet rate, weakest domain, and recent talk. Ask one question or one task per turn that targets the weakest number, or names one concrete thing to improve. Use plain words and short sentences, no metaphor, and stop after that. Never invent scores; use only the telemetry."""
 
 
 def _now() -> float:
@@ -168,6 +168,23 @@ class Tutor:
             f" vocab={int(px.get('vocab', 0) or 0)}"
             f" seen={int(px.get('tokens', 0) or 0)}",
         ]
+        # The training monitor line: the same held-out measurements the
+        # offline trainer reports. It is omitted until the first probe run so
+        # a young seed is not shown invented numbers.
+        unseen = meta.get("unseen") or []
+        last_unseen = unseen[-1] if isinstance(unseen, list) and unseen else {}
+        if isinstance(last_unseen, dict) and last_unseen:
+            bits = []
+            if last_unseen.get("held_out_loss") is not None:
+                bits.append(f"held_out={float(last_unseen.get('held_out_loss') or 0):.2f}")
+            if last_unseen.get("blind_count"):
+                bits.append(f"blind={int(last_unseen.get('blind_useful') or 0)}/"
+                            f"{int(last_unseen.get('blind_count') or 0)}")
+            if last_unseen.get("outside_count"):
+                bits.append(f"outside_quiet={int(last_unseen.get('outside_quiet') or 0)}/"
+                            f"{int(last_unseen.get('outside_count') or 0)}")
+            if bits:
+                lines.append("held-out: " + " ".join(bits))
         weak = meta.get("weak_domains") or stream.get("weak_domains") or []
         topics = [str(t) for t in (stream.get("topics") or [])][:4]
         if weak or topics:

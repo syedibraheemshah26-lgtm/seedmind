@@ -1204,6 +1204,28 @@ static void cmd_predict_eval(sm_buf *sb, sm_brain *b, const char *line) {
     sm_buf_printf(sb, "{\"ok\":true,\"loss\":%.4f,\"acc\":%.4f}", loss, acc);
 }
 
+/* Grow one shape because the held-out score stalled. The engine still checks
+ * that learning paid for the room (one token per live weight). */
+static void cmd_predict_grow(sm_buf *sb, sm_brain *b, const char *line) {
+    int grew = 0;
+    (void)line;
+    if (b->cortex) grew = sm_cortex_predict_grow_next((sm_cortex *)b->cortex);
+    sm_buf_printf(sb, "{\"ok\":true,\"grew\":%d}", grew);
+}
+
+static void cmd_predict_checkpoint(sm_buf *sb, sm_brain *b, const char *line, int load) {
+    char path[512] = "";
+    int rc = -1;
+    json_get_str(line, "path", path, sizeof(path));
+    if (b->cortex && path[0]) {
+        rc = load ? sm_cortex_predict_checkpoint_load((sm_cortex *)b->cortex, path)
+                  : sm_cortex_predict_checkpoint_save((sm_cortex *)b->cortex, path);
+    }
+    sm_buf_puts(sb, rc == 0 ? "{\"ok\":true,\"path\":" : "{\"ok\":false,\"path\":");
+    json_escape(sb, path);
+    sm_buf_puts(sb, rc == 0 ? "}" : ",\"error\":\"checkpoint failed\"}");
+}
+
 static void cmd_predict_say(sm_buf *sb, sm_brain *b, const char *line) {
     char prompt[512] = "", bias[512] = "", text[SM_REPLY_CAP];
     double sentences = 2, temp = 0.85;
@@ -2115,6 +2137,12 @@ static int serve(sm_brain *b) {
             cmd_probe(&sb, b, line);
         } else if (!strcmp(cmd, "predict_eval")) {
             cmd_predict_eval(&sb, b, line);
+        } else if (!strcmp(cmd, "predict_grow")) {
+            cmd_predict_grow(&sb, b, line);
+        } else if (!strcmp(cmd, "predict_export")) {
+            cmd_predict_checkpoint(&sb, b, line, 0);
+        } else if (!strcmp(cmd, "predict_import")) {
+            cmd_predict_checkpoint(&sb, b, line, 1);
         } else if (!strcmp(cmd, "sync")) {
             sm_brain_sync(b);
             sm_buf_puts(&sb, "{\"ok\":true}");

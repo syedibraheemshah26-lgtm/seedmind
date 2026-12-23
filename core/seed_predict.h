@@ -157,6 +157,18 @@ void sm_predict_park(sm_predict *px);
 int sm_predict_grow(sm_predict *px, uint32_t dim, uint32_t layers);
 /* Grow when the corpus has outgrown the model. 1 when it grew. */
 int sm_predict_autogrow(sm_predict *px);
+/* Grow one step because the held-out score stalled. It still refuses until
+ * the model has trained on at least one token for every live weight, so
+ * growth is paid for by learning. 1 when it grew. */
+int sm_predict_grow_next(sm_predict *px);
+
+/* A training checkpoint: save the speaking model's shape, lexicon and weights
+ * to a standalone file, and put a saved checkpoint back into the live model.
+ * Unlike the birth prior, a checkpoint restore keeps the model's current
+ * region flags and zeroes the optimizer moments so training can continue from
+ * the exact weights that scored best. */
+int sm_predict_checkpoint_save(const sm_predict *px, const char *path);
+int sm_predict_checkpoint_load(sm_predict *px, const char *path);
 
 /* Coin up to `want` byte-pair merges directly from a corpus string held in
  * memory, without waiting for the replay ring to fill. The bench learns its

@@ -1553,6 +1553,18 @@ void sm_cortex_predict_prior(sm_cortex *cx, int reps) {
     if (cx && cx->predict) sm_predict_prior(cx->predict, reps);
 }
 
+int sm_cortex_predict_grow_next(sm_cortex *cx) {
+    return cx && cx->predict ? sm_predict_grow_next(cx->predict) : 0;
+}
+
+int sm_cortex_predict_checkpoint_save(sm_cortex *cx, const char *path) {
+    return cx && cx->predict ? sm_predict_checkpoint_save(cx->predict, path) : -1;
+}
+
+int sm_cortex_predict_checkpoint_load(sm_cortex *cx, const char *path) {
+    return cx && cx->predict ? sm_predict_checkpoint_load(cx->predict, path) : -1;
+}
+
 double sm_cortex_predict_eval(sm_cortex *cx, const char *text) {
     return cx && cx->predict ? sm_predict_eval(cx->predict, text) : 0.0;
 }

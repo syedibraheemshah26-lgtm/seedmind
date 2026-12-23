@@ -147,6 +147,16 @@ def test_unseen_and_self_qa() -> None:
     check("the probes folder is not a stream path",
           "data\" / \"probes\"" not in (ROOT / "server" / "stream.py").read_text()
           and "probes" not in (ROOT / "server" / "app.py").read_text().split("self.stream.paths.append")[0][-200:])
+    blind = probes_mod.blind_prompts()
+    outside = probes_mod.outside_prompts()
+    check("the blind sets are substantial", len(blind) >= 60, str(len(blind)))
+    check("the outside set is substantial", len(outside) >= 10, str(len(outside)))
+    held = [p.lower() for p in blind + outside]
+    check("no blind or outside prompt appears in the corpus",
+          not [p for p in held if p in corpus], str([p for p in held if p in corpus][:3]))
+    check("the trainer scores blind and outside prompts each epoch",
+          "evaluate_all(core" in (ROOT / "scripts" / "train_seed.py").read_text()
+          and "predict_grow" in (ROOT / "scripts" / "train_seed.py").read_text())
     vocab = {"the", "moon", "is", "bright", "a", "and", "round", "what"}
     good = probes_mod.score_reply("what is the moon", "The moon is bright and round.", vocab)
     check("a clean on-topic sentence scores", good["sentence"] and good["on_topic"]

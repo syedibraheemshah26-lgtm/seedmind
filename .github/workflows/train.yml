@@ -97,5 +97,8 @@ jobs:
             hey.log
             runtime/trained/curve.jsonl
             runtime/trained/rows-*.json
+            runtime/trained/blind-*.json
+            runtime/trained/outside-*.json
+            runtime/trained/best.ckpt
             runtime/trained/err.log
           if-no-files-found: warn

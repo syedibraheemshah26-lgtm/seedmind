@@ -1,0 +1,47 @@
+# Fresh blind probes.
+# Written before the adaptive trainer was added and never used for training or
+# for tuning the corpus. Each prompt asks about something the seed has read in
+# another wording, so the score checks generalisation rather than recall of one
+# exact line. '#' starts a comment.
+how would you describe a horse
+can you define a river
+what should i know about snow
+give me a simple definition of a mountain
+how do you explain a pillow
+tell me the meaning of a lamp
+what kind of thing is a table
+describe a flower in one sentence
+what does bread mean
+how would you define a doctor
+explain the idea of a cloud
+what does a library mean
+could you describe a sheep
+what does the word library mean
+how should i describe a mountain
+what is a pillow like
+tell me in simple words what a flower is
+what is the meaning of a key
+what does doctor mean
+how would you explain bread
+what is a cloud like
+describe a lamp for me
+what kind of animal is a sheep
+what kind of food is bread
+what kind of place is a library
+what kind of person is a doctor
+how are you feeling today
+what scares you most
+are you awake now
+how many days old are you
+tell me where you live
+would you like to sing a song
+what color makes you happy
+do you enjoy looking at the moon
+what did you eat for dinner today
+do you have any family
+what is your biggest wish
+what can you do for a person
+what do you do when you are sad
+can you tell me something happy
+what do you think about music
+how do you feel when you learn

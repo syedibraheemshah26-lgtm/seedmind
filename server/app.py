@@ -3174,12 +3174,30 @@ class Seed:
             if not self.core or not self.core.alive():
                 return {}
             res = probes_mod.evaluate(self.core, vocab=self._vocab)
+            blind = probes_mod.evaluate(self.core, prompts=probes_mod.blind_prompts(),
+                                        vocab=self._vocab)
+            outside = probes_mod.evaluate_outside(self.core)
             cx = (self.meta.get("cortex") or {}).get("predict") or {}
             res["params"] = int(cx.get("params", 0) or 0)
             res["tokens"] = int(cx.get("tokens", 0) or 0)
             res["arch"] = str(cx.get("arch", "") or "")
             res["talk_pairs"] = int(self.meta.get("talk_pairs", 0) or 0)
-            summary = {k: v for k, v in res.items() if k != "rows"}
+            pn = int(res.get("count") or 0)
+            bn = int(blind.get("count") or 0)
+            p_loss = float(res.get("held_out_loss") or 0.0)
+            b_loss = float(blind.get("held_out_loss") or 0.0)
+            res["blind_count"] = bn
+            res["blind_useful"] = int(blind.get("good") or 0)
+            res["blind_ratio"] = round(res["blind_useful"] / bn, 4) if bn else None
+            res["blind_held_out_loss"] = blind.get("held_out_loss")
+            res["outside_count"] = int(outside.get("count") or 0)
+            res["outside_quiet"] = int(outside.get("quiet") or 0)
+            res["outside_ratio"] = outside.get("quiet_ratio")
+            res["val_loss"] = round(((p_loss * pn + b_loss * bn) / (pn + bn))
+                                    if (pn + bn) else 0.0, 4)
+            res["blind"] = {k: v for k, v in blind.items() if k != "rows"}
+            res["outside"] = {k: v for k, v in outside.items() if k != "rows"}
+            summary = {k: v for k, v in res.items() if k not in ("rows", "blind", "outside")}
             hist = self.meta.setdefault("unseen", [])
             hist.append(summary)
             del hist[:-32]

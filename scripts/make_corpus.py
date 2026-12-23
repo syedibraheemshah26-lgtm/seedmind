@@ -549,6 +549,15 @@ WHO_WHAT = [
     ("tell me about {s}.", "{a}"),
     ("describe {s}.", "{a}"),
     ("what do you know about {s}?", "{a}"),
+    # More natural ways to ask for the same fact. These are deliberately
+    # different from the held-out probe wordings: the model learns that a
+    # definition is a definition however the question is phrased.
+    ("how would you explain {s}?", "{a}"),
+    ("what should someone know about {s}?", "{a}"),
+    ("in simple words, what is {s}?", "{a}"),
+    ("tell me about {s} in a short sentence.", "{a}"),
+    ("give a simple explanation of {s}.", "{a}"),
+    ("how can you describe {s}?", "{a}"),
 ]
 
 SUBJECTS = ["the child", "the farmer", "my friend", "the old man",
@@ -586,11 +595,13 @@ STORY_TEMPLATES = [
 
 
 def probe_lines() -> list[str]:
+    """Every held-out prompt, not only the 34 M3 lines."""
     out: list[str] = []
-    for raw in PROBES.read_text(encoding="utf-8").splitlines():
-        s = raw.strip()
-        if s and not s.startswith("#"):
-            out.append(s.lower())
+    for path in sorted(PROBES.parent.glob("*.txt")):
+        for raw in path.read_text(encoding="utf-8").splitlines():
+            s = raw.strip()
+            if s and not s.startswith("#"):
+                out.append(s.lower())
     return out
 
 

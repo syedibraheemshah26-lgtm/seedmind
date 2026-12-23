@@ -94,6 +94,9 @@ double sm_cortex_predict_eval(sm_cortex *cx, const char *text);
 /* Top-1 token accuracy on a text, read-only (no learning). */
 double sm_cortex_predict_eval_acc(sm_cortex *cx, const char *text);
 void sm_cortex_predict_prior(sm_cortex *cx, int reps);
+int sm_cortex_predict_grow_next(sm_cortex *cx);
+int sm_cortex_predict_checkpoint_save(sm_cortex *cx, const char *path);
+int sm_cortex_predict_checkpoint_load(sm_cortex *cx, const char *path);
 size_t sm_cortex_predict_code(sm_cortex *cx, const char *prefix, char *out, size_t cap);
 size_t sm_cortex_predict_say(sm_cortex *cx, const char *prompt, const char *bias, char *out,
                              size_t cap, int sentences, float temperature);

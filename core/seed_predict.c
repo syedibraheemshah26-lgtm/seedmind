@@ -1772,6 +1772,95 @@ done:
     return ok;
 }
 
+int sm_predict_checkpoint_save(const sm_predict *px, const char *path) {
+    return sm_predict_prior_save(px, path);
+}
+
+/* Put a saved speaking model back into the live region. The checkpoint is read
+ * and validated in full before the header is touched, so a bad file leaves the
+ * model exactly as it was. The optimizer moments are cleared: this is a fresh
+ * start from the best weights, not a continuation of stale momentum. */
+int sm_predict_checkpoint_load(sm_predict *px, const char *path) {
+    px_header *h;
+    px_prior p;
+    px_merge *mgs = NULL;
+    float *ws = NULL;
+    FILE *f;
+    uint64_t need;
+    uint32_t flags, rng, live, emb;
+    float lr;
+    int ok = -1;
+    if (!px || !px->h || !path || !*path) return -1;
+    h = px->h;
+    f = fopen(path, "rb");
+    if (!f) return -1;
+    if (fread(&p, sizeof(p), 1, f) != 1 || p.magic != PX_PRIOR_MAGIC ||
+        p.version != PX_PRIOR_VERSION)
+        goto done;
+    if (p.dim < 8 || p.dim > 1024 || p.layers < 1 || p.layers > 16) goto done;
+    if (p.ctx < 4 || p.ctx > PX_TOKENS) goto done;
+    if (p.merge_cap < PX_MERGE_MIN || p.merge_cap > PX_MERGE_MAX) goto done;
+    if (p.merges > p.merge_cap) goto done;
+    if (p.wcount != px_params_for(p.dim, p.layers, PX_BASE + p.merge_cap)) goto done;
+    need = px_bytes_for(p.dim, p.layers, PX_BASE + p.merge_cap);
+    if (need > px->len) goto done;
+    mgs = (px_merge *)malloc(((size_t)p.merges ? (size_t)p.merges : 1u) * sizeof(*mgs));
+    ws = (float *)malloc((size_t)p.wcount * sizeof(*ws));
+    if (!mgs || !ws) goto done;
+    if (p.merges && fread(mgs, sizeof(*mgs), p.merges, f) != p.merges) goto done;
+    if (fread(ws, sizeof(*ws), p.wcount, f) != p.wcount) goto done;
+
+    flags = h->flags;
+    rng = h->rng;
+    lr = h->lr;
+    memset(h, 0, sizeof(*h));
+    h->magic = PX_MAGIC;
+    h->version = PX_VERSION;
+    h->dim = p.dim;
+    h->layers = p.layers;
+    h->ctx = p.ctx;
+    h->merge_cap = p.merge_cap;
+    h->merges = p.merges;
+    h->opt = 1;
+    h->lr = lr;
+    h->rng = rng ? rng : 0x9e3779b97f4a7c15ull;
+    h->flags = flags & ~PX_FLAG_PRIOR_FEED;
+    if (px_layout(px) != 0) goto done;
+    if (px_w_alloc(px, 0) != 0) goto done;
+    memset(px->mg, 0, (size_t)h->merge_cap * sizeof(px_merge));
+    memset(px->idx, 0, (size_t)h->idx_cap * sizeof(uint32_t));
+    if (p.merges) memcpy(px->mg, mgs, (size_t)p.merges * sizeof(px_merge));
+    live = px_vocab_used(h) * h->dim;
+    emb = h->vocab_alloc * h->dim;
+    if (px->w) {
+        memset(px->w, 0, (size_t)h->wcap * sizeof(float));
+        memcpy(px->w, ws, (size_t)live * sizeof(float));
+        if (h->wcap > emb)
+            memcpy(px->w + emb, ws + emb, (size_t)(h->wcap - emb) * sizeof(float));
+    }
+    if ((h->flags & PX_FLAG_HALF) && px->m && px->v) {
+        memset(px->m, 0, (size_t)h->wcap * sizeof(float));
+        memset(px->v, 0, (size_t)h->wcap * sizeof(float));
+    }
+    if (px->grad) memset(px->grad, 0, (size_t)h->wcap * sizeof(float));
+    px_idx_rebuild(px);
+    h->tokens = p.tokens;
+    h->passages = p.passages;
+    h->updates = p.updates;
+    h->steps = p.steps;
+    h->grow_count = (uint32_t)p.grow_count;
+    h->loss_n = p.loss_n;
+    h->loss_sum = p.loss_sum;
+    h->loss_hold = p.loss_hold;
+    sm_predict_flush(px);
+    ok = 0;
+done:
+    free(mgs);
+    free(ws);
+    fclose(f);
+    return ok;
+}
+
 sm_predict *sm_predict_attach_with_prior(void *base, size_t bytes, const char *prior) {
     sm_predict *px;
     px_header *h;
@@ -3526,18 +3615,25 @@ static int px_bucket_full(const sm_predict *px) {
     return recent >= mean * 0.99;
 }
 
-int sm_predict_autogrow(sm_predict *px) {
+int sm_predict_grow_next(sm_predict *px) {
     uint32_t nd = 0, nl = 0;
     if (!px || !px->h) return 0;
     if (px->h->flags & PX_FLAG_PRIOR_FEED) return 0;
-    /* Two conditions, both about learning: the shape it has has stopped
-     * improving, and the seed has actually lived through at least one token
-     * for every weight it owns. There is no token target to wait for, no
-     * tokens-per-weight multiplier and no parameter ceiling. */
-    if (!px_bucket_full(px)) return 0;
+    /* Growth is still paid for by learning: the model must have trained on
+     * at least one token for every live weight before it gets more room. */
     if (px->h->tokens < (uint64_t)px->h->wactive) return 0;
     if (!px_next_shape(px, &nd, &nl)) return 0;
     return sm_predict_grow(px, nd, nl);
+}
+
+int sm_predict_autogrow(sm_predict *px) {
+    if (!px || !px->h) return 0;
+    /* The shape it has stops paying once recent loss has caught up with the
+     * average for this shape. There is no token target to wait for and no
+     * parameter ceiling; sm_predict_grow_next checks that learning paid for
+     * the new room. */
+    if (!px_bucket_full(px)) return 0;
+    return sm_predict_grow_next(px);
 }
 
 /* ---------------------------------------------------------------- the night */
