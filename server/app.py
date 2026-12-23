@@ -164,16 +164,36 @@ DIALOGUE_WEIGHT = max(1, min(8, int(os.environ.get("SEEDMIND_DIALOGUE_WEIGHT", "
 # talked a lot). Priors alone land around 70k speaking tokens.
 TALK_PAIRS_READY = 24
 TALK_TOKENS_READY = 80_000
-TALK_PAIR_WEIGHT = 2
-MAX_TALK_PAIRS_PER_DOC = 64
+TALK_PAIR_WEIGHT = 1
+MAX_TALK_PAIRS_PER_DOC = 1
 PURE_REPLY_SOURCES = ("predict", "code")
 # The first lesson is a one-off, heavier pass; a call that may trigger it is
 # allowed to take longer than an ordinary engine command.
 PRIOR_TIMEOUT = max(CORE_TIMEOUT, 180.0)
 # Self-questioning: definition-shaped sentences in what the seed read become
 # question/answer pairs it learns from (the speaking region, never a reply).
-SELF_QA_PER_DOC = 8
-SELF_QA_WEIGHT = 2
+SELF_QA_PER_DOC = 1
+SELF_QA_WEIGHT = 1
+# Each page the live stream teaches is followed by a few core lessons, so new
+# reading adds to what the seed can say instead of overwriting it.
+CORE_REPLAY_PER_DOC = int(os.environ.get("SEEDMIND_CORE_REPLAY", "8"))
+_CORE_REPLAY_CACHE: list[str] | None = None
+_CORE_REPLAY_I = 0
+
+
+def core_replay_pairs() -> list[str]:
+    """The shipped core lessons, kept for replay while the seed reads new text."""
+    global _CORE_REPLAY_CACHE
+    if _CORE_REPLAY_CACHE is None:
+        pairs: list[str] = []
+        for name in ("core.txt", "firstbook.txt", "worldbook.txt"):
+            path = ROOT / "data" / "corpus" / name
+            if not path.is_file():
+                continue
+            pairs.extend(digest_mod.extract_dialogue(
+                path.read_text(encoding="utf-8", errors="replace")))
+        _CORE_REPLAY_CACHE = pairs
+    return _CORE_REPLAY_CACHE
 # The unseen scoreboard is re-run at most this often (seconds) the first time
 # after the talk stage opens, and then while it keeps learning.
 PROBE_EVERY = 600.0
@@ -3225,6 +3245,24 @@ class Seed:
             self.sync_from(last[-1], save=False)
         return n
 
+    def _replay_core(self, count: int) -> int:
+        """Rehearse a few core lessons so live reading cannot erase them."""
+        global _CORE_REPLAY_I
+        pairs = core_replay_pairs()
+        if not pairs or count <= 0 or self.core is None:
+            return 0
+        done = 0
+        for _ in range(count):
+            pair = pairs[_CORE_REPLAY_I % len(pairs)]
+            _CORE_REPLAY_I += 1
+            try:
+                self.core.call(cmd="nurture", text=pair, domain="dialogue",
+                               weight=1, surface=1, timeout=PRIOR_TIMEOUT)
+                done += 1
+            except Exception:
+                break
+        return done
+
     def train(self, count: int) -> dict:
         """Read `count` passages from the stream into the engine.
 
@@ -3304,11 +3342,15 @@ class Seed:
                     fed += 1
                     talked += 1
                     self.talk_ready()
+                    self._replay_core(CORE_REPLAY_PER_DOC)
                     self.log_choice(doc["text"], True, doc.get("source", "stream"),
                                     f"talk: {ok} dialogue pairs to the speaking region")
                     continue
+                # Raw reading goes to the study region only. The speaking
+                # region learns from the self-questions below and from the
+                # core replay, so a long article cannot overwrite its speech.
                 r = self.core.call(cmd="ingest", text=doc["text"], bias=bias,
-                                   speak=1 if self.talk_ready() else 0,
+                                   speak=0,
                                    salience=self._salience(doc, doc.get("source", "")))  # type: ignore[union-attr]
                 fed += 1
                 self.sync_from(r, save=False)
@@ -3332,6 +3374,7 @@ class Seed:
                     self._drip_observe(pair, weight=SELF_QA_WEIGHT, kind="lesson")
                     self_qa += 1
                 self.talk_ready()
+                self._replay_core(CORE_REPLAY_PER_DOC)
                 state["free_energy"] = float(r.get("free_energy", state["free_energy"]))
                 if not r.get("accepted", True):
                     declined += 1
