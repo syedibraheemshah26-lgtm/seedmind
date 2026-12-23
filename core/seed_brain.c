@@ -4376,7 +4376,7 @@ static int sm_greeting_ok(const char *reply) {
                                         "again", "there", "friend"};
     char w[48][32];
     int n = sm_tokenize(reply ? reply : "", w, 48), i, j, g = 0, q = 0;
-    if (n < 2) return 0;
+    if (n < 1) return 0;
     for (i = 0; i < n; i++) {
         /* The greeting has to open the reply. A "glad" or "good" buried at
          * the end of a noisy sentence does not make that sentence a greeting,
@@ -4387,6 +4387,9 @@ static int sm_greeting_ok(const char *reply) {
         if (!strcmp(w[i], "you") || !strcmp(w[i], "your") || !strcmp(w[i], "we"))
             q = 1;
     }
+    /* A bare "hello." is still a greeting; a longer one should also ask
+     * about the person, which is what q tracks. */
+    if (n == 1) return g;
     return g && q;
 }
 
@@ -4668,7 +4671,7 @@ static int sm_predictive_reply(sm_brain *b, const char *said, int age, int inten
         /* A greeting is answered from the greeting itself, not from whatever
          * encyclopedic passage happens to contain the word "hey". A small
          * model's tail is noise, so the draw is cool. */
-        float atemp = 0.20f;
+        float atemp = 0.05f;
         {
             const char *tv = getenv("SM_ANSWER_TEMP");
             if (tv && *tv) {
