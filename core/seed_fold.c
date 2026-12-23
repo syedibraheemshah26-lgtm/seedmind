@@ -1183,11 +1183,20 @@ static int fold_question_asks(char w[][32], int n, uint32_t want) {
     if (want != SM_REL_NONE) return 1;
     if (n >= 3 && !strcmp(w[0], "tell") && !strcmp(w[1], "me") && !strcmp(w[2], "about"))
         return 1;
-    if (n >= 3 && !strcmp(w[0], "do") && !strcmp(w[1], "you") && !strcmp(w[2], "have"))
-        return 1;
     if (n < 2 || (strcmp(w[0], "what") && strcmp(w[0], "which"))) return 0;
-    for (i = 1; i < n && i <= 3; i++)
-        if (!strcmp(w[i], "is") || !strcmp(w[i], "are")) return 1;
+    for (i = 1; i < n && i <= 3; i++) {
+        if (!strcmp(w[i], "is") || !strcmp(w[i], "are")) {
+            if (i + 1 < n) {
+                const char *nx = w[i + 1];
+                /* "what is your dream" asks about the one who speaks; it is
+                 * a conversation with the core, not a dictionary lookup. */
+                if (!strcmp(nx, "you") || !strcmp(nx, "your") || !strcmp(nx, "my") ||
+                    !strcmp(nx, "i") || !strcmp(nx, "we") || !strcmp(nx, "me"))
+                    return 0;
+            }
+            return 1;
+        }
+    }
     return 0;
 }
 
