@@ -12,11 +12,12 @@ generated. Nothing else is allowed to be the mouth.
 
 ### Non-negotiables
 
-1. **One mouth.** A chat reply comes only from the speaking region
-   (`predict`/`code`). No composer, folded-spine line, canned greeting,
-   template, or sentence retrieval may stand in for generation. If the
-   region has nothing, the seed is quiet (`source: "none"`), and a quiet turn
-   is never taught back.
+1. **One mouth.** A chat reply comes only from the speaking region: the
+   folded weights (`fold`) when they hold a learned relation about the
+   question, or the speaking core (`predict`/`code`) otherwise. No composer,
+   stored line, canned greeting, template, or sentence retrieval may stand in
+   for generation. If the region has nothing, the seed is quiet
+   (`source: "none"`), and a quiet turn is never taught back.
 2. **Retrieval is not speech.** A sentence copied from something the seed
    read (`px_grounded`) is memory, not a reply. It is useful for study, but
    it must leave the reply path: the scoreboard may drop when it does, and we

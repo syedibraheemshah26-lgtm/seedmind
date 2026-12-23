@@ -306,6 +306,18 @@ def server_tests(corpus: Path) -> None:
         check("nurture trains the predictive core", px["tokens"] > 500, f"{px['tokens']} tokens")
         check("the dashboard sees the loss", 0 < px["loss"] < 12, f"{px['loss']:.2f} nats")
         check("the dashboard sees the vocabulary", px["vocab"] > 40, f"{px['vocab']} words")
+        fd = st["cortex"].get("fold") or {}
+        check("the folded units learn from the live text", fd.get("units", 0) > 0,
+              f"{fd.get('units')} units")
+        check("only trained weights are stored on disk",
+              px.get("disk", 0) > 0 and px.get("disk", 0) < px.get("params_cap", 0) * 2,
+              f"{px.get('disk', 0)} of {px.get('params_cap', 0) * 2} bytes")
+        check("the predictor working set is disk-backed",
+              px.get("bridge") is True and px.get("bridge_disk", 0) > 0,
+              f"bridge {px.get('bridge')}, {px.get('bridge_disk', 0)} bytes")
+        check("the working set counts only the trained weights",
+              0 < px.get("ram", 0) < px.get("params_cap", 0) * 16,
+              f"{px.get('ram', 0)} bytes")
 
         client.req("POST", f"/api/seeds/{sid}/advance", {"params": 6_000_000_000_000})
         gate = float(px.get("loss_gate", 3.5))
@@ -315,7 +327,7 @@ def server_tests(corpus: Path) -> None:
         _, reply = client.req("POST", f"/api/seeds/{sid}/chat",
                               {"text": "how does the memory cache work?"})
         check("a turn is answered by the speaking region or not at all",
-              str(reply.get("source")) in ("predict", "code", "none", "quiet"),
+              str(reply.get("source")) in ("predict", "fold", "code", "none", "quiet"),
               str(reply.get("source")))
         # A conversation is learned five times over, so a few hundred
         # sentences it actually lived through teach it to speak.
@@ -329,7 +341,7 @@ def server_tests(corpus: Path) -> None:
                               {"text": "how does the memory cache work?"})
         text = str(reply.get("reply", ""))
         check("the speaking region answers the question",
-              str(reply.get("source")) == "predict" and len(text.split()) >= 4,
+              str(reply.get("source")) in ("predict", "fold") and len(text.split()) >= 4,
               f"{reply.get('source')}: {text[:70]}")
         check("the reply is at least one full sentence",
               text.count(".") + text.count("?") + text.count("!") >= 1

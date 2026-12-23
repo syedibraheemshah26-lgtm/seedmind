@@ -100,6 +100,11 @@ size_t sm_cortex_predict_say(sm_cortex *cx, const char *prompt, const char *bias
 size_t sm_cortex_predict_answer(sm_cortex *cx, const char *question, const char *facts,
                                 char *out, size_t cap, int sentences, float temperature);
 float sm_cortex_predict_confidence(sm_cortex *cx, const char *prompt);
+/* The folded weights speak when they hold a learned relation about the
+ * question; 0 when they hold none and the speaking core must answer. */
+size_t sm_cortex_fold_answer(const sm_cortex *cx, const char *said, char *out, size_t cap);
+/* Give the memory store's pages back to disk; the fold core stays in RAM. */
+void sm_cortex_park(sm_cortex *cx);
 size_t sm_cortex_predict_recall(sm_cortex *cx, const char *query, char *out, size_t cap);
 void sm_cortex_predict_stats(const sm_cortex *cx, char *out, size_t cap);
 int sm_cortex_predict_sleep(sm_cortex *cx, int steps);

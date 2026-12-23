@@ -8,8 +8,12 @@
 #include <string.h>
 
 #define FOLD_MAGIC 0x464c4431u /* "FLD1" */
-#define FOLD_VERSION 2u
+#define FOLD_VERSION 3u
 #define FOLD_V1 1u
+#define FOLD_V2 2u
+#define FOLD_HEAD_BYTES ((sizeof(fold_header) + 63u) & ~(size_t)63u)
+/* The unit before the word field was added: v1 and v2 shared this layout. */
+#define FOLD_UNIT_OLD ((size_t)offsetof(sm_fold_unit, word))
 #define FOLD_MIN_UNITS 4096u
 #define FOLD_MAX_UNITS 65536u
 #define FOLD_STIFF_MAX 0.99f
@@ -137,40 +141,44 @@ int sm_fold_glue(const char *word) {
     return 0;
 }
 
-/* Exercises the v1 -> v2 migration on scratch buffers: learn a couple of
- * units, rewrite the table in the old layout, attach the copy, and check the
- * units came back. Returns the units recovered, or -1. */
+/* Exercises the v2 -> v3 migration on scratch buffers: learn a couple of
+ * units, rewrite the table in the old layout (units without their word),
+ * attach the copy, and check the units came back. Returns the units recovered,
+ * or -1. */
 int sm_fold_migrate_selftest(void) {
     size_t len = sm_fold_bytes(1u << 20);
-    void *v2 = calloc(1, len), *v1;
+    void *v3 = calloc(1, len), *v2;
     sm_fold *f;
     fold_header *h;
-    uint32_t before, after, cap;
-    if (!v2) return -1;
-    f = sm_fold_attach(v2, len, 7);
+    uint32_t before, after, cap, i;
+    if (!v3) return -1;
+    f = sm_fold_attach(v3, len, 7);
     if (!f) {
-        free(v2);
+        free(v3);
         return -1;
     }
     sm_fold_touch(f, 101, SM_FROLE_ENTITY, SM_REL_IS_A, 202, 0.9f);
     sm_fold_touch(f, 303, SM_FROLE_ACTION, SM_REL_CAUSES, 101, 0.8f);
     before = sm_fold_count(f);
-    h = (fold_header *)v2;
+    h = (fold_header *)v3;
     cap = h->cap;
-    v1 = calloc(1, len);
-    if (!v1) {
-        free(v2);
+    v2 = calloc(1, len);
+    if (!v2) {
+        free(v3);
         return -1;
     }
-    memcpy(v1, v2, 56); /* the header fields v1 had */
-    ((fold_header *)v1)->version = FOLD_V1;
-    ((fold_header *)v1)->cap = cap;
-    memcpy((char *)v1 + 64, (char *)v2 + 128, (size_t)cap * sizeof(sm_fold_unit));
-    f = sm_fold_attach(v1, len, 7);
+    memcpy(v2, v3, FOLD_HEAD_BYTES);
+    ((fold_header *)v2)->version = FOLD_V2;
+    ((fold_header *)v2)->cap = cap;
+    for (i = 0; i < cap; i++)
+        memcpy((char *)v2 + FOLD_HEAD_BYTES + (size_t)i * FOLD_UNIT_OLD,
+               (char *)v3 + FOLD_HEAD_BYTES + (size_t)i * sizeof(sm_fold_unit),
+               FOLD_UNIT_OLD);
+    f = sm_fold_attach(v2, len, 7);
     after = f ? sm_fold_count(f) : 0;
     /* A different base, so the view cache cannot hide a failed migration. */
+    free(v3);
     free(v2);
-    free(v1);
     return before && after == before ? (int)after : -1;
 }
 
@@ -279,8 +287,7 @@ size_t sm_fold_bytes(uint64_t budget) {
     uint64_t cap = budget / (64ull * 1024ull);
     if (cap < FOLD_MIN_UNITS) cap = FOLD_MIN_UNITS;
     if (cap > FOLD_MAX_UNITS) cap = FOLD_MAX_UNITS;
-    return (size_t)((sizeof(fold_header) + 63ull) & ~63ull) +
-           (size_t)cap * sizeof(sm_fold_unit);
+    return (size_t)FOLD_HEAD_BYTES + (size_t)cap * sizeof(sm_fold_unit);
 }
 
 static uint32_t fold_cap_for(size_t len) {
@@ -289,11 +296,14 @@ static uint32_t fold_cap_for(size_t len) {
     return (uint32_t)((len - head) / sizeof(sm_fold_unit));
 }
 
+/* A fresh table writes only its header. The unit area is left as it came:
+ * a fresh cortex map is a sparse zero-filled file, so pages exist on disk
+ * only when a unit is actually learned into them. */
 int sm_fold_format(void *base, size_t len, uint64_t seed) {
     fold_header *h;
     uint32_t cap = fold_cap_for(len);
     if (!base || cap < 64) return -1;
-    memset(base, 0, len);
+    memset(base, 0, FOLD_HEAD_BYTES);
     h = (fold_header *)base;
     h->magic = FOLD_MAGIC;
     h->version = FOLD_VERSION;
@@ -306,22 +316,36 @@ int sm_fold_format(void *base, size_t len, uint64_t seed) {
  * process, so each region gets its own handle and re-attaching returns the
  * same one. */
 #define FOLD_VIEWS 8
-/* A v1 table was laid out with a 56-byte header and 64 bytes of padding before
- * the units. The two counters added since then move the units to 128 bytes, so
- * the table is shifted up one slot: a seed that learned before the upgrade
- * keeps every unit it earned except the one the new header sits on. */
-static void fold_migrate_v1(void *base, size_t len, fold_header *h) {
-    const size_t old_head = 64u, new_head = (sizeof(fold_header) + 63u) & ~(size_t)63u;
-    uint32_t old_cap = h->cap, new_cap;
-    uint64_t tick = h->tick, touches = h->touches;
+static sm_fold_unit *fold_upsert(sm_fold *f, uint32_t concept);
+
+/* Lift a v1 or v2 table into the current layout. The unit grew a word field,
+ * so the slots cannot stay in place: the old units are copied aside and
+ * re-filed by concept hash into the new table. Every live unit survives. */
+static void fold_migrate(void *base, size_t len, fold_header *h, uint32_t old_ver) {
+    const size_t new_head = FOLD_HEAD_BYTES;
+    const size_t old_off = old_ver == FOLD_V1 ? 64u : new_head;
+    uint32_t old_cap = h->cap, new_cap, i;
+    uint64_t seed = h->seed, tick = h->tick, touches = h->touches;
     uint64_t pruned = h->pruned, hardened = h->hardened;
-    uint64_t seed = h->seed;
-    if (new_head <= old_head || len <= new_head) return;
+    uint64_t gated = old_ver == FOLD_V1 ? 0 : h->gated;
+    uint64_t baked = old_ver == FOLD_V1 ? 0 : h->baked;
+    uint64_t circuits = h->circuits;
+    uint8_t *tmp;
+    sm_fold view;
+    if (len <= new_head + 64u * sizeof(sm_fold_unit)) return;
+    if (old_cap > (uint32_t)((len - old_off) / FOLD_UNIT_OLD))
+        old_cap = (uint32_t)((len - old_off) / FOLD_UNIT_OLD);
+    if (!old_cap) return;
+    tmp = (uint8_t *)malloc((size_t)old_cap * FOLD_UNIT_OLD);
+    if (!tmp) return;
+    memcpy(tmp, (char *)base + old_off, (size_t)old_cap * FOLD_UNIT_OLD);
     new_cap = (uint32_t)((len - new_head) / sizeof(sm_fold_unit));
-    if (new_cap > old_cap) new_cap = old_cap;
-    if (!new_cap) return;
-    memmove((char *)base + new_head, (char *)base + old_head,
-            (size_t)new_cap * sizeof(sm_fold_unit));
+    if (new_cap < 64u) {
+        free(tmp);
+        return;
+    }
+    memset(base, 0, new_head);
+    h->magic = FOLD_MAGIC;
     h->version = FOLD_VERSION;
     h->cap = new_cap;
     h->seed = seed;
@@ -329,9 +353,29 @@ static void fold_migrate_v1(void *base, size_t len, fold_header *h) {
     h->touches = touches;
     h->pruned = pruned;
     h->hardened = hardened;
-    h->gated = 0;
-    h->baked = 0;
+    h->gated = gated;
+    h->baked = baked;
+    h->circuits = circuits;
+    h->count = 0;
     h->pad = 0;
+    /* The new unit area overlaps the old one, so clear it before filing. */
+    memset((char *)base + new_head, 0, (size_t)new_cap * sizeof(sm_fold_unit));
+    view.h = h;
+    view.cap = new_cap;
+    view.seed = seed;
+    view.u = (sm_fold_unit *)((char *)base + new_head);
+    for (i = 0; i < old_cap; i++) {
+        const sm_fold_unit *ou = (const sm_fold_unit *)(tmp + (size_t)i * FOLD_UNIT_OLD);
+        sm_fold_unit *nu;
+        if (ou->used != 1) continue;
+        nu = fold_upsert(&view, ou->concept);
+        if (!nu) continue;
+        memset(nu, 0, sizeof(*nu));
+        memcpy(nu, ou, FOLD_UNIT_OLD);
+        nu->used = 1;
+        nu->word[0] = '\0';
+    }
+    free(tmp);
 }
 
 sm_fold *sm_fold_attach(void *base, size_t len, uint64_t seed) {
@@ -343,8 +387,8 @@ sm_fold *sm_fold_attach(void *base, size_t len, uint64_t seed) {
     uint32_t cap;
     int i;
     if (!base || len < sizeof(fold_header)) return NULL;
-    if (h->magic == FOLD_MAGIC && h->version == FOLD_V1) {
-        fold_migrate_v1(base, len, h);
+    if (h->magic == FOLD_MAGIC && (h->version == FOLD_V1 || h->version == FOLD_V2)) {
+        fold_migrate(base, len, h, h->version);
     } else if (h->magic != FOLD_MAGIC || h->version != FOLD_VERSION) {
         if (sm_fold_format(base, len, seed) != 0) return NULL;
         h = (fold_header *)base;
@@ -921,7 +965,200 @@ uint32_t sm_fold_circuits(const sm_fold *f) {
 
 uint64_t sm_fold_bytes_used(const sm_fold *f) {
     if (!f) return 0;
-    return ((sizeof(fold_header) + 63ull) & ~63ull) + (uint64_t)f->cap * sizeof(sm_fold_unit);
+    /* What was actually learned: header plus the units that exist. The rest
+     * of the reserved table is sparse and costs no disk. */
+    return (uint64_t)FOLD_HEAD_BYTES + (uint64_t)f->h->count * sizeof(sm_fold_unit);
+}
+
+/* ---- the self-contained fold ------------------------------------------- */
+/* A stable concept id from a word: the same word is the same concept across
+ * restarts, and no lexicon is needed to resolve it. */
+uint32_t sm_fold_concept(const char *word) {
+    uint64_t h = 1469598103934665603ull;
+    size_t i;
+    uint32_t id;
+    if (!word) return 0;
+    for (i = 0; word[i]; i++) {
+        unsigned char c = (unsigned char)word[i];
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+        h ^= c;
+        h *= 1099511628211ull;
+    }
+    id = (uint32_t)((h ^ (h >> 32)) & 0x7fffffffu);
+    return id ? id : 1u;
+}
+
+static int fold_words(const char *text, char w[][32], int cap) {
+    int n = 0;
+    size_t i = 0;
+    while (text && text[i] && n < cap) {
+        size_t j = 0;
+        while (text[i] && !isalnum((unsigned char)text[i])) i++;
+        while (text[i] && isalnum((unsigned char)text[i]) && j + 1 < 32) {
+            w[n][j++] = (char)tolower((unsigned char)text[i]);
+            i++;
+        }
+        if (j) {
+            w[n][j] = '\0';
+            n++;
+        }
+    }
+    return n;
+}
+
+/* Grammar and function words are not concepts: they shape a sentence, they
+ * do not stand for a thing the fold can hold a relation about. */
+static int fold_stopword(const char *w) {
+    static const char *const stop[] = {
+        "the", "and", "for", "are", "but", "not", "you", "all", "any", "can", "had", "her",
+        "was", "one", "our", "out", "has", "his", "how", "its", "may", "who", "did", "get",
+        "she", "too", "use", "that", "this", "with", "have", "from", "they", "will", "would",
+        "there", "their", "what", "about", "which", "when", "them", "than", "then", "these",
+        "were", "been", "being", "should", "must", "might", "shall", "does", "done", "doing",
+        "having", "am", "be", "is", "of", "to", "in", "on", "at", "by", "or", "as", "if",
+        "it", "he", "we", "us", "me", "my", "your", "those", "here", "where", "why", "whom",
+        "whose", "each", "every", "both", "few", "many", "much", "more", "most", "other",
+        "another", "such", "same", "own", "some", "no", "yes", "into", "onto", "upon", "over",
+        "under", "between", "among", "through", "during", "before", "after", "above", "below",
+        "against", "across", "along", "around", "because", "since", "while", "unless", "although",
+        "though", "whereas", "whether", "nor", "so", "yet"};
+    size_t i;
+    if (!w || !*w) return 1;
+    for (i = 0; i < sizeof(stop) / sizeof(stop[0]); i++)
+        if (!strcmp(w, stop[i])) return 1;
+    return 0;
+}
+
+static void fold_name_unit(sm_fold *f, uint32_t id, const char *word) {
+    sm_fold_unit *u = fold_slot(f, id);
+    size_t n;
+    if (!u || !word || !*word || u->word[0]) return;
+    n = strlen(word);
+    if (n >= sizeof(u->word)) n = sizeof(u->word) - 1u;
+    memcpy(u->word, word, n);
+    u->word[n] = '\0';
+}
+
+int sm_fold_learn_text(sm_fold *f, const char *text) {
+    char w[96][32];
+    uint32_t ids[96];
+    int n, i, k, touched = 0;
+    if (!f || !text || !*text) return 0;
+    n = fold_words(text, w, 96);
+    if (n <= 0) return 0;
+    for (i = 0; i < n; i++) ids[i] = sm_fold_concept(w[i]);
+    /* Every content word is a concept the fold now holds, with the role its
+     * shape suggests; grammar and numbers are not concepts. */
+    for (i = 0; i < n; i++) {
+        const char *left = i > 0 ? w[i - 1] : NULL;
+        const char *right = i + 1 < n ? w[i + 1] : NULL;
+        if (fold_stopword(w[i]) || !sm_fold_claimant(w[i])) continue;
+        sm_fold_touch(f, ids[i], sm_role_from_cues(w[i], left, right), SM_REL_NONE, 0, 0.4f);
+        fold_name_unit(f, ids[i], w[i]);
+        touched++;
+    }
+    /* Relations the cues state. The right end is the farthest content word
+     * before the phrase closes, so "a cache is a small fast structure" says
+     * cache is a kind of structure, not cache is a kind of small. */
+    for (i = 1; i + 1 < n; i++) {
+        uint32_t rel = sm_rel_from_cue(w[i]);
+        int l = -1, r = -1;
+        if (!rel) continue;
+        /* "is" only makes a kind when a definition follows: "a cache is a
+         * kind of memory". "memory is bounded" states a property, not a
+         * kind, and is not turned into one. */
+        if (rel == SM_REL_IS_A && (!strcmp(w[i], "is") || !strcmp(w[i], "are"))) {
+            const char *nx = i + 1 < n ? w[i + 1] : "";
+            if (strcmp(nx, "a") && strcmp(nx, "an") && strcmp(nx, "the") &&
+                strcmp(nx, "kind") && strcmp(nx, "type") && strcmp(nx, "sort") &&
+                strcmp(nx, "one") && strcmp(nx, "part") && strcmp(nx, "form") &&
+                strcmp(nx, "example") && strcmp(nx, "instance") && strcmp(nx, "case"))
+                continue;
+        }
+        for (k = i - 1; k >= 0 && k >= i - 3; k--)
+            if (sm_fold_claimant(w[k]) && !fold_stopword(w[k])) {
+                l = k;
+                break;
+            }
+        for (k = i + 1; k < n && k <= i + 4; k++) {
+            if (!strcmp(w[k], "of") || !strcmp(w[k], "a") || !strcmp(w[k], "an") ||
+                !strcmp(w[k], "the"))
+                continue;
+            if (fold_stopword(w[k])) break;
+            if (sm_fold_claimant(w[k])) {
+                r = k;
+                continue;
+            }
+            if (sm_fold_category(w[k])) continue;
+            break;
+        }
+        if (l < 0 || r < 0) continue;
+        if (!strcmp(w[i], "because") || !strcmp(w[i], "since")) {
+            sm_fold_touch(f, ids[r], sm_role_from_cues(w[r], NULL, NULL), SM_REL_CAUSES, ids[l],
+                          0.7f);
+            fold_name_unit(f, ids[r], w[r]);
+            fold_name_unit(f, ids[l], w[l]);
+            touched++;
+            continue;
+        }
+        sm_fold_touch(f, ids[l], sm_role_from_cues(w[l], NULL, NULL), rel, ids[r], 0.7f);
+        fold_name_unit(f, ids[l], w[l]);
+        fold_name_unit(f, ids[r], w[r]);
+        touched++;
+    }
+    return touched;
+}
+
+static const char *fold_self_word(void *ctx, uint32_t id) {
+    const sm_fold *f = (const sm_fold *)ctx;
+    const sm_fold_unit *u = sm_fold_get(f, id);
+    if (u && u->word[0]) return u->word;
+    return NULL;
+}
+
+void sm_fold_lex_self(const sm_fold *f, sm_fold_lex *lex) {
+    if (!lex) return;
+    lex->text = fold_self_word;
+    lex->ctx = (void *)f;
+}
+
+int sm_fold_answer(const sm_fold *f, const char *question, char *out, size_t cap) {
+    char w[48][32];
+    sm_fold_lex lex;
+    sm_spine best;
+    int n, i, best_i = -1;
+    float best_conf = 0.0f;
+    if (!f || !question || !out || cap < 16) return 0;
+    out[0] = '\0';
+    n = fold_words(question, w, 48);
+    if (n <= 0) return 0;
+    sm_fold_lex_self(f, &lex);
+    memset(&best, 0, sizeof(best));
+    for (i = 0; i < n; i++) {
+        uint32_t id = sm_fold_concept(w[i]);
+        const sm_fold_unit *u;
+        sm_spine sp;
+        const char *ow;
+        if (fold_stopword(w[i]) || sm_fold_glue(w[i]) || sm_fold_category(w[i])) continue;
+        u = sm_fold_get(f, id);
+        if (!u || u->used != 1 || !u->n_links || !u->word[0]) continue;
+        if (!sm_fold_spine(f, id, &lex, &sp)) continue;
+        if (sp.subject != id || !sp.object || sp.relation == SM_REL_NONE) continue;
+        /* One encounter is a coincidence, not a claim. */
+        if (sp.evidence < 2u) continue;
+        if (sp.confidence < 0.08f) continue;
+        ow = fold_word(&lex, sp.object);
+        if (ow && !strcmp(ow, w[i])) continue; /* "a cache is a cache" */
+        if (best_i < 0 || sp.confidence > best_conf ||
+            (sp.relation == SM_REL_IS_A && best.relation != SM_REL_IS_A)) {
+            best = sp;
+            best_conf = sp.confidence;
+            best_i = i;
+        }
+    }
+    if (best_i < 0) return 0;
+    if (!sm_fold_unfold(f, &lex, &best, out, cap)) return 0;
+    return out[0] ? 1 : 0;
 }
 
 void sm_fold_stats(const sm_fold *f, char *out, size_t cap) {

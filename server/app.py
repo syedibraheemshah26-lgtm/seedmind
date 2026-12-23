@@ -167,7 +167,7 @@ TALK_PAIRS_READY = 24
 TALK_TOKENS_READY = 80_000
 TALK_PAIR_WEIGHT = 1
 MAX_TALK_PAIRS_PER_DOC = 1
-PURE_REPLY_SOURCES = ("predict", "code")
+PURE_REPLY_SOURCES = ("predict", "code", "fold")
 # The first lesson is a one-off, heavier pass; a call that may trigger it is
 # allowed to take longer than an ordinary engine command.
 PRIOR_TIMEOUT = max(CORE_TIMEOUT, 180.0)
@@ -376,6 +376,10 @@ class Core:
         # text to the speaking region and back. Mentalese and the legacy
         # organs stay out of the live path unless an operator opts out.
         env.setdefault("SEEDMIND_CORTEX_ONLY", "1")
+        # The predictor's float32 working set lives in a disk bridge file next
+        # to the seed, so idle pages go back to disk and only the active core
+        # stays in RAM.
+        env.setdefault("SEEDMIND_BRIDGE_DIR", str(self.state_path.parent))
         if not env.get("SEEDMIND_PREDICT_PRIOR", "").strip():
             prior = RUNTIME / "priors" / "birth.prior"
             if prior.is_file():
@@ -2578,7 +2582,7 @@ class Seed:
         noise in the region that is meant to learn language from real talk."""
         q = str(question or "").strip()
         a = str(answer or "").strip()
-        if source != "predict":
+        if source not in PURE_REPLY_SOURCES:
             return
         if len(q) < 8 or len(a) < 8 or not self.core or not self.core.alive():
             return

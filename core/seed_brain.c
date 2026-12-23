@@ -4958,7 +4958,11 @@ size_t sm_probe_say(sm_brain *b, const char *said, char *out, size_t cap) {
     was = sm_in_conversation;
     sm_in_conversation = 1;
     tmp[0] = '\0';
-    if (sm_predictive_reply(b, said, sm_speech_age(b), intent, tmp, sizeof(tmp))) {
+    /* The folded weights speak first when they hold a learned relation. */
+    if (sm_cortex_fold_answer((sm_cortex *)b->cortex, said, tmp, sizeof(tmp))) {
+        sm_utf8_trim(tmp);
+        snprintf(out, cap, "%s", tmp);
+    } else if (sm_predictive_reply(b, said, sm_speech_age(b), intent, tmp, sizeof(tmp))) {
         sm_utf8_trim(tmp);
         sm_dedupe_words(tmp);
         sm_trim_tail(tmp);
@@ -4984,6 +4988,19 @@ static void sm_reply(sm_brain *b, const int *ids, int n, int accepted, float fe,
             snprintf(out, cap, "%s", tmp);
             sm_remember(b, out);
             sm_reply_source = 3;
+            return;
+        }
+        tmp[0] = '\0';
+    }
+    /* The folded weights think and speak first: a relation the seed learned
+     * about the question is unfolded from the units themselves. When the fold
+     * holds no confident thought, the speaking core answers. */
+    if (b->cortex && sm_cortex_fold_answer((sm_cortex *)b->cortex, said, tmp, sizeof(tmp))) {
+        sm_utf8_trim(tmp);
+        if (tmp[0] && !sm_said_recently(b, tmp, 3) && !sm_echoes(tmp, said)) {
+            snprintf(out, cap, "%s", tmp);
+            sm_remember(b, out);
+            sm_reply_source = 4;
             return;
         }
         tmp[0] = '\0';
@@ -5067,7 +5084,8 @@ static int sm_perceive_cortex_only(sm_brain *b, const char *text, const char *do
     snprintf(out->intent, sizeof(out->intent), "%s", sm_intent_name(intent));
     out->repeats = sm_consecutive_repeats(out->reply);
     snprintf(out->reply_src, sizeof(out->reply_src), "%s",
-             sm_last_reply_source() == 3   ? "code"
+             sm_last_reply_source() == 4   ? "fold"
+             : sm_last_reply_source() == 3 ? "code"
              : sm_last_reply_source() == 1 ? "predict"
                                            : "none");
     return 1;
@@ -5175,7 +5193,8 @@ int sm_perceive_as(sm_brain *b, const char *text, const char *domain, int weight
         sm_in_conversation = 0;
     }
     snprintf(out->reply_src, sizeof(out->reply_src), "%s",
-             sm_last_reply_source() == 3   ? "code"
+             sm_last_reply_source() == 4   ? "fold"
+             : sm_last_reply_source() == 3 ? "code"
              : sm_last_reply_source() == 1 ? "predict"
                                            : "none");
 

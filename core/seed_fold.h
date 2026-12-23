@@ -85,6 +85,7 @@ uint32_t sm_role_from_cues(const char *word, const char *left, const char *right
 
 #define SM_FOLD_LINKS 4   /* relations one concept carries */
 #define SM_FOLD_CIRCUIT 8 /* members returned by one circuit walk */
+#define SM_FOLD_WORD 24   /* letters of the concept's own word */
 /* Strength at which repeated co-occurrence (support 3) may become a claim. */
 #define SM_FOLD_CLAIM_SUPPORT 0.74f
 
@@ -108,6 +109,7 @@ typedef struct {
     uint64_t stamp;     /* last touch, in cortex ticks */
     uint32_t used;
     uint32_t pad;
+    char word[SM_FOLD_WORD]; /* the concept's own word, so a fold can read itself */
 } sm_fold_unit;
 
 /* How a folded id is turned back into a word. The fold table knows ids, not
@@ -193,6 +195,21 @@ void sm_fold_ident(const char *gloss, char *out, size_t cap);
 uint32_t sm_fold_compact(sm_fold *f);
 
 uint32_t sm_fold_count(const sm_fold *f);
+
+/* ---- the self-contained fold -------------------------------------------
+ * The live seed reads and speaks without a second symbolic language, so the
+ * fold carries its own words: each unit stores the word it is about, and the
+ * concept id is a stable hash of that word. Only units that were touched are
+ * ever written, so the table costs disk in proportion to what was learned. */
+uint32_t sm_fold_concept(const char *word);
+/* Read a passage straight into the folded weights: concepts and the relations
+ * its cues state. Returns how many units or links were touched. */
+int sm_fold_learn_text(sm_fold *f, const char *text);
+/* A word callback that reads the words the units carry. */
+void sm_fold_lex_self(const sm_fold *f, sm_fold_lex *lex);
+/* Think and speak from the fold: the strongest learned relation about a
+ * concept in the question, unfolded into a sentence. 1 when one was spoken. */
+int sm_fold_answer(const sm_fold *f, const char *question, char *out, size_t cap);
 
 /* Rewrites a scratch table in the v1 layout, re-attaches it, and returns the
  * units that survived; -1 if the migration lost any. */

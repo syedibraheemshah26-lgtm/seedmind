@@ -712,6 +712,10 @@ static void cmd_status(sm_buf *sb, sm_brain *b) {
     put_cognition(sb, b);
     sm_buf_printf(sb, ",\"rss_kb\":%ld,\"footprint\":%zu}", rss_kb("VmRSS:"),
                   sm_brain_footprint(b));
+    /* An explicit status view is an idle moment: give the memory store's
+     * pages back to disk. They stay in the files and fault back on use. */
+    if (b->cortex) sm_cortex_park((sm_cortex *)b->cortex);
+    sm_brain_park(b);
 }
 
 static void cmd_perceive(sm_buf *sb, sm_brain *b, const char *text, int with_reply,
@@ -843,11 +847,11 @@ static void cmd_greet(sm_buf *sb, sm_brain *b) {
     sm_buf_puts(sb, ",\"reply\":");
     json_escape(sb, r.reply);
     /* Which part of the mind produced the greeting: only the speaking region
-     * ("predict"/"code") can speak; anything else is "none" (quiet). */
+     * ("fold"/"predict"/"code") can speak; anything else is "none" (quiet). */
     {
         int src = sm_last_reply_source();
         sm_buf_printf(sb, ",\"source\":\"%s\"",
-                      src == 3 ? "code" : src == 1 ? "predict" : "none");
+                      src == 4 ? "fold" : src == 3 ? "code" : src == 1 ? "predict" : "none");
     }
     sm_buf_puts(sb, "}");
 }

@@ -162,6 +162,16 @@ int sm_brain_open(sm_brain **out, const char *path, uint64_t seed, int create) {
     return 0;
 }
 
+/* Idle: write the arena back and let the kernel drop its pages from RAM.
+ * The mind stays in the file and faults back in on the next touch. */
+void sm_brain_park(sm_brain *b) {
+    const char *v = getenv("SEEDMIND_PARK");
+    if (!b || !b->mapped || !b->map_base) return;
+    if (v && *v && !strcmp(v, "0")) return;
+    msync(b->map_base, b->map_len, MS_SYNC);
+    madvise(b->map_base, b->map_len, MADV_DONTNEED);
+}
+
 void sm_brain_sync(sm_brain *b) {
     if (!b) return;
     b->meta.magic = SM_MAGIC;

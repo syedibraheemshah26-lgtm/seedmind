@@ -1021,6 +1021,10 @@ static int cx_learn_into(sm_cortex *cx, const char *text, const int *ids, int n,
          * starts empty and learns only from what it actually meets. */
         sm_predict_learn_weighted(target, text, weight);
     }
+    /* The folded weights read the same passage: relations the cues state
+     * become meaning-bearing units. Only the units this passage touches are
+     * written, so the fold grows in proportion to what was learned. */
+    if (cx->fold && text && *text) sm_fold_learn_text(cx->fold, text);
     cx->h->learned += learned;
     cx->h->tick++;
     if (learned) {
@@ -1579,6 +1583,34 @@ float sm_cortex_predict_confidence(sm_cortex *cx, const char *prompt) {
     return sm_predict_confidence(cx->predict, prompt);
 }
 
+/* The folded weights think and speak first: a relation they learned about
+ * the question is unfolded into its sentence. Returns 0 when the fold holds
+ * no confident thought about it, so the speaking core answers instead. */
+size_t sm_cortex_fold_answer(const sm_cortex *cx, const char *said, char *out, size_t cap) {
+    if (!cx || !cx->fold || !out || cap < 16) return 0;
+    return sm_fold_answer(cx->fold, said, out, cap) ? strlen(out) : 0;
+}
+
+void sm_cortex_park(sm_cortex *cx) {
+    const char *v = getenv("SEEDMIND_PARK");
+    uint64_t head = 4096ull, end;
+    if (!cx || !cx->base || !cx->h || !cx->map_len) return;
+    if (v && *v && !strcmp(v, "0")) return;
+    if (cx->predict) sm_predict_park(cx->predict);
+    if (cx->study) sm_predict_park(cx->study);
+    /* Drop the memory store from RAM: the nodes stay in the file and fault
+     * back in on the next look. The folded core (small) stays resident. */
+    msync(cx->base, cx->map_len, MS_SYNC);
+    end = (cx->h->fold_off && cx->h->fold_off > head) ? cx->h->fold_off : cx->map_len;
+    if (end > cx->map_len) end = cx->map_len;
+    if (end > head) madvise((char *)cx->base + head, (size_t)(end - head), MADV_DONTNEED);
+    if (cx->h->fold_off && cx->h->fold_len) {
+        uint64_t after = (cx->h->fold_off + cx->h->fold_len + 4095ull) & ~4095ull;
+        if (after < cx->map_len)
+            madvise((char *)cx->base + after, (size_t)(cx->map_len - after), MADV_DONTNEED);
+    }
+}
+
 size_t sm_cortex_predict_recall(sm_cortex *cx, const char *query, char *out, size_t cap) {
     if (!cx || !cx->predict) return 0;
     return sm_predict_recall(cx->predict, query, out, cap);
@@ -1635,6 +1667,7 @@ uint64_t sm_cortex_params(const sm_cortex *cx) {
 }
 
 void sm_cortex_stats(const sm_cortex *cx, const sm_brain *b, char *out, size_t cap) {
+    /* Read-only view; parking happens on the explicit status command. */
     sm_cx_trunk roots[SM_CX_MAX_TRUNKS];
     int per[CX_NTRUNKS];
     int branches = 0, t, nr = 0, i, off;

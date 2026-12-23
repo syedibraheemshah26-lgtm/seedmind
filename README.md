@@ -676,11 +676,34 @@ instead of random noise, then keeps learning in its own region.
 `migrated`) is part of `/api/seeds/<id>/state` under `cortex.predict`, and the
 dashboard's `params` is the trained weight count, never a wall-clock tick.
 
-Every reply says where it came from: `"source": "predict"` when the decoder
-spoke, `"compose"` when the lexicon composer did, `"spine"` when the folded
-weights answered, and `"code"` when the request was to write or implement
-something and the seed returned runnable Python instead of prose. The composer
-is the fallback for a seed that has not read enough yet, never a cage.
+Every reply says where it came from: `"source": "fold"` when the folded
+weights answered from a learned relation, `"predict"` when the speaking core
+spoke, and `"code"` when the request was to write or implement something and
+the seed returned runnable Python instead of prose. The folded units are tried
+first; when they hold no confident relation about the question, the core
+answers.
+
+**Trained weights only, and a bridge to disk.** The predictor writes only the
+weights it actually trains: the live symbol rows and the dense blocks. The
+reserved alphabet rows the lexicon never coined stay zero holes and cost no
+disk. The float32 working set (weights, Adam moments, gradients) lives in a
+disk bridge: an unlinked file next to the seed, mapped shared, so the kernel
+pages blocks in on use and drops them when the seed is idle. `sm_predict_park()`
+flushes the bf16 copy and releases the pages; `sm_cortex_park()` also gives the
+memory store's pages back to disk while the small folded core stays resident.
+The status JSON reports `disk` (trained weight bytes), `ram` (trained working
+set), `bridge`, `bridge_disk` (real blocks the bridge file holds), and the fold
+reports `bytes` as header plus the units that were actually learned. Measured
+on the shipped `Primer` seed (d160x6, 2.61M trained weights): process RSS at
+rest fell from **281 MB to 14 MB** after a status park (it returns to about
+253 MB while a reply is being generated, then parks again), the predictor's
+stored weights fell from **6.95 MB to 5.22 MB**, and the fold table's written
+size fell from **3.15 MB to 128 bytes** (it has no units yet). On a fresh
+d64x2 seed the predictor writes **279 KB instead of 1.33 MB**, and a 15-unit
+fold writes **3.4 KB** instead of the whole 0.84 MB table. Caveat: on a
+filesystem that preallocates on `ftruncate` (the VM used for these numbers),
+real file blocks show the full map size; the savings above are the bytes the
+code writes, and a sparse-capable filesystem shows them as holes.
 
 ### Vita: the agency core beside SeedNet
 
@@ -779,15 +802,16 @@ sm_fold_unit {
   signature; a near duplicate (≥ 0.75) joins the circuit that already exists
   and the `gated` counter records the refusal. In the hardening suite, 36
   paraphrases of a six-sentence corpus add one unit and zero circuits.
-* **The spine answers once.** The folded spine is the first source tried, but
-  a spine reply that repeats the previous one verbatim is held and the composer
-  answers instead (`sm_reply_holds()`), so a seed that knows one fact does not
-  become a machine that says one sentence.
+* **The fold thinks and speaks first.** `sm_fold_learn_text()` reads each
+  live passage into units keyed by a stable word hash, storing the word in the
+  unit itself, so the fold needs no second lexicon. `sm_fold_answer()` finds
+  the strongest learned relation about a concept in the question (evidence at
+  least 2) and unfolds it through `sm_fold_unfold()`; a repeated sentence is
+  held and the speaking core answers instead. The predictor remains the
+  fluency engine when the fold holds no confident claim.
 * **The spine is the thought before the words.** `sm_introspect_circuit()`
   assembles subject, relation, object, precondition and second relation out of
-  the weights; `sm_unfold_thought()` turns that into clauses. The reply path
-  tries the spine before the composer: a seed that can read its own structure
-  says what it knows instead of stitching surface habits.
+  the weights; `sm_unfold_thought()` turns that into clauses.
 * **Sleep tends it.** Units that keep earning their place harden (an EWC-style
   stiffness), units that never helped and have not been touched are set down.
 * **The table survives its own upgrades.** The header gained two counters

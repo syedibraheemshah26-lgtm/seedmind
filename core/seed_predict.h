@@ -146,6 +146,11 @@ uint64_t sm_predict_bytes_used(const sm_predict *px);
 void sm_predict_flush(sm_predict *px);
 int sm_predict_half(const sm_predict *px);
 uint64_t sm_predict_disk_bytes(const sm_predict *px);
+/* The float32 working set over the trained ranges (w, m, v, grad). */
+uint64_t sm_predict_ram_bytes(const sm_predict *px);
+/* Return the working set to disk while idle (flush, then drop resident
+ * pages). The next step faults them back in from the file. */
+void sm_predict_park(sm_predict *px);
 
 /* Net2Net expansion: widen and deepen in place, preserving the function. 1
  * when it grew, 0 when the shape was already that, negative on refusal. */
