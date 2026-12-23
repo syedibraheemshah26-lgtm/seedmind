@@ -47,7 +47,7 @@
 #define PX_MERGE_MAX 8192u    /* merges the vocabulary may grow to */
 #define PX_MERGE_ROUNDS 48    /* merge passes per passage (bounded work) */
 #define PX_TOKENS 256         /* tokens encoded per passage */
-#define PX_CTX 32             /* tokens of context the attention reads */
+#define PX_CTX SM_PX_CTX      /* tokens of context the attention reads */
 #define PX_REPLAY_BYTES (4096u * PX_REPLAY_SLOT) /* sleep replay ring */
 #define PX_REPLAY_SLOT 768u   /* bytes per replay entry */
 /* 2.5e-3 overshoots: on a 50 KB / 3-epoch bench it ended at 3.15 nats held-out
@@ -558,20 +558,38 @@ static void px_mm(float *restrict C, const float *restrict A, const float *restr
 #ifdef SM_OPENMP
 #pragma omp parallel for schedule(static) if (T * n * k > 200000)
 #endif
-    for (t = 0; t < T; t++) {
-        const float *a = A + (size_t)t * k;
-        float *c = C + (size_t)t * n;
-        for (o = 0; o < n; o++) {
-            const float *w = W + (size_t)o * k;
+    for (o = 0; o < n; o++) {
+        const float *w = W + (size_t)o * k;
+        t = 0;
+        /* Four tokens share each weight row: the row is read once and the
+         * inner dot product is a clean SIMD reduction. This is the same
+         * arithmetic as one token at a time, only several times faster. */
+        for (; t + 3 < T; t += 4) {
+            const float *a0 = A + (size_t)t * k;
+            const float *a1 = a0 + k, *a2 = a1 + k, *a3 = a2 + k;
             float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-            for (i = 0; i + 3 < k; i += 4) {
-                s0 += a[i] * w[i];
-                s1 += a[i + 1] * w[i + 1];
-                s2 += a[i + 2] * w[i + 2];
-                s3 += a[i + 3] * w[i + 3];
+#ifdef SM_OPENMP
+#pragma omp simd reduction(+:s0,s1,s2,s3)
+#endif
+            for (i = 0; i < k; i++) {
+                s0 += a0[i] * w[i];
+                s1 += a1[i] * w[i];
+                s2 += a2[i] * w[i];
+                s3 += a3[i] * w[i];
             }
-            for (; i < k; i++) s0 += a[i] * w[i];
-            c[o] = (s0 + s1) + (s2 + s3);
+            C[(size_t)t * n + o] = s0;
+            C[(size_t)(t + 1) * n + o] = s1;
+            C[(size_t)(t + 2) * n + o] = s2;
+            C[(size_t)(t + 3) * n + o] = s3;
+        }
+        for (; t < T; t++) {
+            const float *a = A + (size_t)t * k;
+            float s = 0.0f;
+#ifdef SM_OPENMP
+#pragma omp simd reduction(+:s)
+#endif
+            for (i = 0; i < k; i++) s += a[i] * w[i];
+            C[(size_t)t * n + o] = s;
         }
     }
 }
@@ -612,6 +630,9 @@ static void px_mm_bt(float *restrict dA, const float *restrict dC,
             float g = dc[o];
             const float *w = W + (size_t)o * k;
             if (g == 0.0f) continue;
+#ifdef SM_OPENMP
+#pragma omp simd
+#endif
             for (i = 0; i < k; i++) da[i] += g * w[i];
         }
     }
@@ -781,24 +802,29 @@ static double px_forward(sm_predict *px, px_ws *ws, const uint16_t *ids, int T) 
                 const float *e = px->w + (size_t)v * d;
                 float s = 0.0f;
                 int i;
+#ifdef SM_OPENMP
+#pragma omp simd reduction(+:s)
+#endif
                 for (i = 0; i < d; i++) s += xn[i] * e[i];
                 lg[v] = s;
             }
-            /* A symbol the lexicon has not coined is not a candidate: the
-             * softmax runs over the words the seed actually has. */
-            for (v = used; v < V; v++) lg[v] = -1e30f;
+            /* Only the symbols the lexicon has coined are candidates; the
+             * rest of the row is never read. */
         }
     }
-    for (t = 0; t + 1 < T; t++) {
-        const float *lg = ws->logits + (size_t)t * V;
-        float mx = -1e30f, sum = 0.0f, pr;
-        int target = ids[t + 1];
-        for (v = 0; v < V; v++)
+    {
+        const int used = (int)px_vocab_used(h);
+        for (t = 0; t + 1 < T; t++) {
+            const float *lg = ws->logits + (size_t)t * V;
+            float mx = -1e30f, sum = 0.0f, pr;
+            int target = ids[t + 1];
+            for (v = 0; v < used; v++)
             if (lg[v] > mx) mx = lg[v];
-        for (v = 0; v < V; v++) sum += expf(lg[v] - mx);
-        pr = expf(lg[target] - mx) / (sum > 0.0f ? sum : 1.0f);
-        if (pr < 1e-9f) pr = 1e-9f;
-        loss -= log((double)pr);
+            for (v = 0; v < used; v++) sum += expf(lg[v] - mx);
+            pr = expf(lg[target] - mx) / (sum > 0.0f ? sum : 1.0f);
+            if (pr < 1e-9f) pr = 1e-9f;
+            loss -= log((double)pr);
+        }
     }
     return (T > 1) ? loss / (double)(T - 1) : 0.0;
 }
@@ -860,6 +886,9 @@ static void px_mv(float *out, const float *a, const float *W, int n, int k) {
     for (o = 0; o < n; o++) {
         const float *w = W + (size_t)o * k;
         float s = 0.0f;
+#ifdef SM_OPENMP
+#pragma omp simd reduction(+:s)
+#endif
         for (i = 0; i < k; i++) s += a[i] * w[i];
         out[o] = s;
     }
@@ -938,10 +967,13 @@ static float *px_dec_step(sm_predict *px, px_dec *dc, uint16_t id) {
     for (v = 0; v < used; v++) {
         const float *e = w + (size_t)v * d;
         float s = 0.0f;
+#ifdef SM_OPENMP
+#pragma omp simd reduction(+:s)
+#endif
         for (i = 0; i < d; i++) s += xn[i] * e[i];
         dc->lg[v] = s;
     }
-    for (v = used; v < V; v++) dc->lg[v] = -1e30f;
+    (void)V;
     dc->pos = pos + 1;
     return dc->lg;
 }
@@ -1077,7 +1109,6 @@ static double px_backward(sm_predict *px, px_ws *ws, const uint16_t *ids, int T,
     double loss = px_forward(px, ws, ids, T);
 
     if (reset) memset(px->grad, 0, (size_t)h->wcap * sizeof(float));
-    memset(ws->dlogits, 0, (size_t)T * V * sizeof(float));
     {
         const int used = (int)(PX_BASE + h->merges);
         const int tt = T - 1;
@@ -1094,9 +1125,8 @@ static double px_backward(sm_predict *px, px_ws *ws, const uint16_t *ids, int T,
             for (v = 0; v < used; v++) sum += expf(lg[v] - mx);
             if (sum <= 0.0f) sum = 1.0f;
             for (v = 0; v < used; v++) dl[v] = expf(lg[v] - mx) / sum;
-            for (v = used; v < V; v++) dl[v] = 0.0f;
             dl[target] -= 1.0f;
-            for (v = 0; v < V; v++) dl[v] *= gscale / (float)(T - 1);
+            for (v = 0; v < used; v++) dl[v] *= gscale / (float)(T - 1);
         }
     }
     /* dE and the gradient of the final norm's input. The two halves are split
@@ -1190,6 +1220,9 @@ static void px_adam(sm_predict *px, float lr, float scale) {
 #endif
     for (i = 0; i < n; i++) norm += (double)px->grad[i] * (double)px->grad[i];
     norm = sqrt(norm);
+    if (getenv("SM_ADAM_DEBUG"))
+        fprintf(stderr, "[adam] step=%llu norm=%.4f lr=%.3e\n",
+                (unsigned long long)h->steps, norm, (double)lr);
     if (norm > PX_CLIP) clip = (float)(PX_CLIP / (norm + 1e-9));
     clip *= scale;
     h->steps++;
@@ -1811,6 +1844,7 @@ static int px_bpe_night(sm_predict *px, int want) {
     size_t cap;
     int weight;
     if (!px || !px->h) return 0;
+    if (getenv("SM_PX_NO_BPE")) return 0; /* the caller holds the alphabet still */
     if (px->h->flags & 4u) return 0; /* the lexicon has settled */
     if (px->h->merges >= PX_LEXICON_MAX) {
         px->h->flags |= 4u;
@@ -2368,37 +2402,37 @@ static void px_utf8_clean(char *s) {
     *w = '\0';
 }
 
-/* Discount what has just been said so a small model does not loop, but never
- * discount whitespace or punctuation: indentation is a repeated space, and a
- * full stop is allowed to close a sentence. */
+/* Mild repetition penalty over the tokens just said: divide the logit of a
+ * token once when it appeared in the last 24 generated tokens. Whitespace is
+ * never penalised (every sentence needs its spaces) and a token that occurs
+ * several times in the window is still penalised only once, so ordinary
+ * English with repeated "a", "the" and "is" stays intact. */
 static void px_deweight_recent(sm_predict *px, float *lg, const uint16_t *gen, int made,
                                int used) {
-    int back = made < 24 ? made : 24, j;
+    int back = made < 24 ? made : 24, j, k;
     for (j = 1; j <= back; j++) {
         uint16_t prev = gen[made - j];
         char ex[8] = {0};
         int got;
         if (prev >= used) continue;
+        for (k = 1; k < j; k++)
+            if (gen[made - k] == prev) break;
+        if (k < j) continue;
         got = px_expand(px, (uint32_t)prev, ex, sizeof(ex), 0);
-        if (got <= 0) continue;
-        if (!isalnum((unsigned char)ex[0]) && ex[0] != '_') continue;
-        lg[prev] -= 2.0f / (float)j;
+        if (got <= 0 || ex[0] == ' ' || ex[0] == '\n' || ex[0] == '\t') continue;
+        if (lg[prev] > 0.0f) lg[prev] /= 1.08f;
+        else lg[prev] *= 1.08f;
     }
 }
 
-/* No token may recreate a bigram the reply has already used. A small model
- * that runs out of thread falls into "X Y X Y ..." and never leaves; blocking
- * the token that would repeat an earlier pair keeps the sentence moving, and
- * every remaining choice is still the model's own distribution. */
+/* Break a literal loop (the same token three times in a row) without
+ * touching any other continuation: a sentence is free to use "a dog" twice,
+ * it only may not say "dog dog dog dog ..." forever. */
 static void px_block_repeats(const uint16_t *gen, int made, float *lg, int used) {
-    uint16_t last;
-    int j;
-    if (made < 2) return;
-    last = gen[made - 1];
-    for (j = 0; j + 2 < made; j++) {
-        if (gen[j] != last) continue;
-        if (gen[j + 1] < used) lg[gen[j + 1]] = -1e30f;
-    }
+    if (made < 3) return;
+    if (gen[made - 1] == gen[made - 2] && gen[made - 2] == gen[made - 3] &&
+        gen[made - 1] < used)
+        lg[gen[made - 1]] = -1e30f;
 }
 
 static size_t px_generate_once(sm_predict *px, const char *context, char *out, size_t cap,
@@ -2428,8 +2462,10 @@ static size_t px_generate_once(sm_predict *px, const char *context, char *out, s
         /* A small model that runs out of thread repeats its last word until
          * the sentence stops being one. What it has just said is discounted,
          * so a word has to be the best continuation to be said twice. */
-        if (made > 0) px_deweight_recent(px, lg, gen, made, used);
-        px_block_repeats(gen, made, lg, used);
+        if (!getenv("SM_GEN_PLAIN")) {
+            if (made > 0) px_deweight_recent(px, lg, gen, made, used);
+            px_block_repeats(gen, made, lg, used);
+        }
         pick = px_pick(px, lg, used, temp, 12);
         if (pick <= 0) break;
         gen[made++] = (uint16_t)pick;
@@ -2587,7 +2623,7 @@ size_t sm_predict_say(sm_predict *px, const char *prompt, const char *bias, char
                       size_t cap, int sentences, float temperature) {
     char ctx[1024];
     size_t got;
-    int max_tokens = sentences > 1 ? 64 : 32;
+    int max_tokens = sentences > 1 ? 128 : 96;
     if (!px) return 0;
     snprintf(ctx, sizeof(ctx), "%s%s%s", bias && *bias ? bias : "",
              (bias && *bias) ? ". " : "", prompt ? prompt : "");
@@ -2719,7 +2755,7 @@ size_t sm_predict_answer(sm_predict *px, const char *question, const char *facts
         int best = -1, best_score = -1000000, k;
         for (k = 0; k < 3; k++) {
             int score;
-            if (!px_generate_once(px, ctx, cand[k], sizeof(cand[k]), 64,
+            if (!px_generate_once(px, ctx, cand[k], sizeof(cand[k]), 128,
                                   temperature + 0.05f * (float)k))
                 continue;
             score = 12 * px_topical(cand[k], question) + px_reads(cand[k]);
@@ -2763,7 +2799,7 @@ size_t sm_predict_answer(sm_predict *px, const char *question, const char *facts
         char topic[48], seed[96], cont[900];
         if (px_topic_word(question, topic, sizeof(topic)) &&
             snprintf(seed, sizeof(seed), "the %s", topic) > 0 &&
-            px_generate_once(px, seed, cont, sizeof(cont), 48, temperature)) {
+            px_generate_once(px, seed, cont, sizeof(cont), 96, temperature)) {
             size_t k = strlen(cont);
             while (k && (cont[k - 1] == ' ' || cont[k - 1] == ',')) cont[--k] = '\0';
             snprintf(out, cap, "The %s %s", topic, cont);
@@ -2773,8 +2809,11 @@ size_t sm_predict_answer(sm_predict *px, const char *question, const char *facts
         return 0;
     }
     if (out[0] >= 'a' && out[0] <= 'z') out[0] = (char)(out[0] - 'a' + 'A');
+    /* Only the pronoun "i" is capitalised, never the start of "is" or "in". */
     for (i = 0; i < w; i++)
-        if (out[i] == 'i' && (i == 0 || out[i - 1] == ' ')) out[i] = 'I';
+        if (out[i] == 'i' && (i == 0 || !isalnum((unsigned char)out[i - 1])) &&
+            (i + 1 >= w || !isalnum((unsigned char)out[i + 1])))
+            out[i] = 'I';
     return w;
 }
 

@@ -24,7 +24,7 @@
 
 #define SM_PX_DIM_MIN 64    /* width of the residual stream at birth */
 #define SM_PX_LAYERS_MIN 2  /* transformer blocks at birth */
-#define SM_PX_CTX 32        /* tokens of context the attention window reads */
+#define SM_PX_CTX 128       /* tokens of context the attention window reads */
 #define SM_PX_ORDER 4       /* orders of context the merge lexicon spans */
 #define SM_PX_VOCAB 8448    /* 256 byte symbols + 8192 byte-pair merges */
 #define SM_PX_NEXT 8        /* vocabulary growth rounds per passage */

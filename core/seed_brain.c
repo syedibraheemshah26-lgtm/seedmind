@@ -1908,7 +1908,8 @@ static const char *sm_intent_name(int intent) {
 /* Read intent from the glyph sequence, not from a keyword template. */
 static int sm_detect_intent(char words[][32], int nw) {
     static const char *const greet[] = {"hi", "hello", "hey", "yo", "greetings",
-                                        "morning", "evening", "hola", "sup", "howdy"};
+                                        "morning", "afternoon", "evening", "hola", "sup",
+                                        "howdy"};
     static const char *const identity[] = {"name", "named", "identity", "called", "call", "who"};
     static const char *const moral[] = {"right", "wrong", "good", "bad", "should", "ought",
                                         "harm", "hurt", "lie", "honest", "fair", "cruel",
@@ -4667,12 +4668,20 @@ static int sm_predictive_reply(sm_brain *b, const char *said, int age, int inten
         /* A greeting is answered from the greeting itself, not from whatever
          * encyclopedic passage happens to contain the word "hey". A small
          * model's tail is noise, so the draw is cool. */
+        float atemp = 0.20f;
+        {
+            const char *tv = getenv("SM_ANSWER_TEMP");
+            if (tv && *tv) {
+                double v = atof(tv);
+                if (v >= 0.01 && v <= 1.2) atemp = (float)v;
+            }
+        }
         if (greetish)
             n1 = sm_cortex_predict_say(cx, said_lc, "", first, sizeof(first), 1, 0.04f);
         else
-            n1 = sm_cortex_predict_answer(cx, said_lc, facts, first, sizeof(first), 1, 0.35f);
+            n1 = sm_cortex_predict_answer(cx, said_lc, facts, first, sizeof(first), 1, atemp);
         if (!n1)
-            n1 = sm_cortex_predict_say(cx, said_lc, said_lc, first, sizeof(first), 1, 0.35f);
+            n1 = sm_cortex_predict_say(cx, said_lc, said_lc, first, sizeof(first), 1, atemp);
     }
     if (!n1) return 0;
     if (getenv("SM_REPLY_DEBUG"))
@@ -4727,7 +4736,10 @@ static int sm_predictive_reply(sm_brain *b, const char *said, int age, int inten
             return out[0] ? 1 : 0;
         }
     }
-    if (age >= SM_AGE_CHILD) {
+    /* A second sentence is optional. The model earns it only when the caller
+     * asks for it: a small mind that has just learned to say one true
+     * sentence should not spoil it with a second one it cannot yet hold. */
+    if (age >= SM_AGE_CHILD && getenv("SM_TWO_SENTENCE")) {
         /* A child says more than one thing: the second sentence continues the
          * first. From fluent on it is the model's own question - seeded with
          * a question word and asked to finish the thought, so the '?' is a
