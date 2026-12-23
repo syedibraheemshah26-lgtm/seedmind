@@ -723,9 +723,21 @@ the full compact extent size.
 
 `.github/workflows/train.yml` runs `scripts/train_seed.py` on a runner, prints
 the growth curve and the M3 gate from `scripts/train_report.py`, and uploads
-the per-epoch rows and log (`gh workflow run train -f epochs=8`). One **epoch**
-is one full pass over the dialogue and prose corpus; **params** is the number
-of learned speaking weights; **growth steps** count architecture expansions.
+the per-epoch rows, blind rows, outside rows, best checkpoint and log
+(`gh workflow run train -f epochs=8`). One **epoch** is one full pass over the
+dialogue and prose corpus; **params** is the number of learned speaking
+weights; **growth steps** count architecture expansions.
+
+Training is adaptive and needs no model endpoint. Every epoch scores the 34
+M3 probes, **89 blind prompts** (`blind.txt`, `independent.txt`,
+`transform_audit.txt`) and **15 outside-knowledge prompts** (`outside.txt`).
+`val` is the combined held-out loss on the M3 and blind prompts. The trainer
+saves the best held-out weights (`best.ckpt`) and restores them at the end,
+asks the engine for one Net2Net growth step when held-out loss stalls for
+`--grow-patience` epochs (default 2; the engine still requires one trained
+token per live weight), and stops early after `--patience` stalled epochs
+(default 3, minimum 2). The optional tutor endpoint is never used for
+training.
 
 The latest measured 8-epoch run on a GitHub runner (random birth,
 `--grow-lexicon`, core weight 6, weight 2) grew from **d64x2** (139,584
@@ -1496,15 +1508,19 @@ a `Pause tutor` switch, an editable **system prompt**, `Save prompt`,
 seed's `tutor.json`, so the prompt and both switches come back exactly as they
 were left.
 
-The tutor (`server/tutor.py`) is Socratic and technical: it asks one short
-question or sets one small coding task per turn, chosen from the seed's live
-telemetry — its weakest domain, the topic it just read, or the code it just
-wrote. What it is shown is capped at roughly **120-150 tokens** of numbers:
+The tutor (`server/tutor.py`) is Socratic and technical, and it also monitors
+training: it asks one short question or sets one small coding task per turn,
+chosen from the seed's live telemetry — held-out loss, blind useful answers,
+outside quiet rate, its weakest domain, the topic it just read, or the code it
+just wrote. The default system prompt tells it to target the weakest number
+and never invent a score. What it is shown is capped at roughly **120-150
+tokens** of numbers:
 
 ```text
 seed=Ripple stage=pathway params=52.0M +1.2M/9s mood=curious fe=0.42
 cortex: nodes=48213 sub=412 domains language=1204 facts=990 code=880 dialogue=64
 predict: loss=5.86 vocab=4836 seen=57231
+held-out: held_out=1.23 blind=20/30 outside_quiet=8/15
 weak=mathematics,code | reading=memory caches; erosion
 talk:
 q: What is a cache? a: A cache stores copies of data so later reads are fast.

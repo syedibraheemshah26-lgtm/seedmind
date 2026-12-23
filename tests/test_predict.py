@@ -284,13 +284,13 @@ def persistence_tests(corpus: Path, tmp: Path) -> None:
           text["text"][:70] or "(nothing)")
     ckpt = tmp / "best.ckpt"
     exp = session([{"cmd": "predict_export", "path": str(ckpt)}])
+    exp_ok = any(r.get("ok") is True and r.get("path") == str(ckpt) for r in exp)
     check("a training checkpoint can be saved",
-          bool(exp) and exp[-1].get("ok") is True and ckpt.is_file(),
+          exp_ok and ckpt.is_file(),
           f"{ckpt.stat().st_size if ckpt.is_file() else 0} bytes")
     grew = session([{"cmd": "predict_grow"}])
-    check("the trainer can ask for one growth step",
-          bool(grew) and grew[-1].get("ok") is True and "grew" in grew[-1],
-          str(grew[-1] if grew else {}))
+    grew_ok = any(r.get("ok") is True and "grew" in r for r in grew)
+    check("the trainer can ask for one growth step", grew_ok, str(grew))
     changed = session([{"cmd": "ingest", "text": ln, "speak": 1} for ln in lines[:12]]
                       + [{"cmd": "status"}])
     st_changed = [r for r in changed if "cortex" in r][-1]["cortex"]["predict"]

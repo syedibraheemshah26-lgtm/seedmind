@@ -838,6 +838,19 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   ep8 2.297, minimum ep9-10 ~2.292, then rising to 2.578 by ep24 with top-1
   stuck at .44-.45. Early stopping around 8-10 epochs on a 100 KB slice is the
   measured choice; more data, not more repeats, is what lowers the floor.
+* **Validation-driven training (`scripts/train_seed.py`).** Each epoch scores
+  the 34 M3 probes, the 89 blind prompts (`blind.txt`, `independent.txt`,
+  `transform_audit.txt`) and 15 outside-knowledge prompts (`outside.txt`).
+  `val_loss` is combined M3+blind held-out loss. The trainer saves the best
+  weights with `predict_export` and restores them with `predict_import`
+  (`sm_predict_checkpoint_save/load`), asks for one Net2Net step with
+  `predict_grow` (`sm_predict_grow_next`) when `val_loss` stalls for
+  `grow-patience` epochs, and stops early after `patience` stalled epochs.
+  `sm_predict_grow_next` still refuses until `tokens >= wactive`, so growth is
+  paid for by learning. No model endpoint is used; the blind/outside files must
+  stay absent from the corpus and `make_corpus.py` checks every
+  `data/probes/*.txt`. The optional tutor reads the same held-out numbers from
+  `meta["unseen"][-1]` and its default prompt tells it to monitor them.
 * **BPE grows from real reading.** `px_learn_text` folds text to lowercase,
   merges only inside a word (`px_chunk_len`; `PX_BOUNDARY` marks the edge), and
   calls `px_bpe_night` every 24 passages. The night encodes the replay ring
