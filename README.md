@@ -673,8 +673,10 @@ instead of random noise, then keeps learning in its own region.
 `.github/workflows/predict-bench.yml` sweeps a list of rates on a runner
 (`gh workflow run predict-bench -f 'lrs=["0.001","0.00125"]'`). The model's state (`tokens`, `vocab`, `merges`,
 `loss`, `ready`, `dim`, `layers`, `params`, `params_cap`, `steps`, `growth`,
-`migrated`) is part of `/api/seeds/<id>/state` under `cortex.predict`, and the
-dashboard's `params` is the trained weight count, never a wall-clock tick.
+`migrated`) is part of `/api/seeds/<id>/state` under `cortex.predict`. The
+dashboard now labels **speaking params** (the trained weight count), adds
+**full passes (epochs)** from the live reading stream, and keeps the top-bar
+stage clock separate, so neither number is mistaken for the other.
 
 Every reply says where it came from: `"source": "fold"` when the folded
 weights answered from a learned relation, `"predict"` when the speaking core
@@ -713,26 +715,38 @@ generated, then parks again), the predictor's stored weights fell from
 **6.95 MB to 5.22 MB**, and the fold table's written size fell from **3.15 MB
 to 128 bytes** (it has no units yet). On a fresh d64x2 seed the predictor
 writes **279 KB instead of 1.33 MB**, the bridge needs **2.24 MB instead of
-10.62 MB** (the full cap), and a 15-unit fold writes **3.4 KB instead of the
-whole 0.84 MB table**. The bridge file is sparse while parked: on a sparse-
+10.62 MB** (the full cap), and a 15-unit fold now carries its learned
+meanings in about **6 KB instead of the whole 1.67 MB table**. The bridge
+file is sparse while parked: on a sparse-
 capable filesystem its blocks are the pages touched, and `bridge_bytes` shows
 the full compact extent size.
 
 `.github/workflows/train.yml` runs `scripts/train_seed.py` on a runner, prints
 the growth curve and the M3 gate from `scripts/train_report.py`, and uploads
-the per-epoch rows and log (`gh workflow run train -f epochs=6`). A measured
-6-epoch run on a GitHub runner (random birth, `--grow-lexicon`, core weight 6,
-weight 2) grew from **d64x2** (139,584 weights) to **d128x4** (1,561,600
-weights, 5,023 merges, 1,541,732 tokens). Held-out loss fell from **2.087**
-nats after epoch 1 to **0.823** after epoch 6; on the 34 unseen probes the
-last epoch answered 34/34 with **clean 33**, **on-topic 33**, **good 32**,
-**babble 0**, **repeats 0** and top-1 **0.814**. `hey` came back as the
-generated word `"There."`. The replies show real limits: personal answers such
-as `"I live inside a small machine."` and `"My favorite color is blue."` are
-fluent, while some probes still get a short or imperfect answer (for example
-`"Star is a kind of burning."`, `"Rainbow is a kind of colors."` or
-`"The food . i am the wake and read to talk."`). The `good` number is the
-mechanical score; it is not an audited claim that every reply is useful.
+the per-epoch rows and log (`gh workflow run train -f epochs=8`). One **epoch**
+is one full pass over the dialogue and prose corpus; **params** is the number
+of learned speaking weights; **growth steps** count architecture expansions.
+
+The latest measured 8-epoch run on a GitHub runner (random birth,
+`--grow-lexicon`, core weight 6, weight 2) grew from **d64x2** (139,584
+weights) to **d160x4** (2,259,200 weights, 5,023 merges, 2,053,578 tokens,
+5 growth steps). Held-out loss fell from **2.087** nats after epoch 1 to
+**0.7996** after epoch 8. On the 34 unseen probes the last epoch answered
+34/34 with **clean 32**, **on-topic 34**, **useful 34/34** under the stricter
+check (a greeting must open with a greeting; a definition must name its
+subject and give at least three content words after `is/are`; other answers
+must be clean sentences using words the seed has read; a reply no longer
+counts just for containing a keyword), **babble 0**, **repeats 0**, top-1
+**0.809**. `hey` and `good afternoon` both came back as the generated greeting
+`"Hello."`. Fold examples: `"A star is a ball of burning gas that shines far
+away at night."`, `"The moon is a big round rock that circles the earth and
+shines at night."`, `"Food is what we eat to grow and stay strong."`. Predictor
+examples: `"My favorite color is blue."`, `"I live inside a small machine."`,
+`"I help by listening and answering clearly."`. The same code at 6 epochs
+scored only **30/34 useful** (two quiet greetings, two garbled lines), so more
+passes still help. The `useful` number is a mechanical shape-and-word check,
+not a human semantic audit; the answers remain those of a small local model,
+not frontier fluency.
 
 ### Vita: the agency core beside SeedNet
 
