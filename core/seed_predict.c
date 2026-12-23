@@ -3009,6 +3009,28 @@ static int px_topical(const char *text, const char *question) {
     return hits;
 }
 
+/* The question's subject: the longest word that is not grammar. It anchors a
+ * continuation when the question itself has never been seen in that shape. */
+static int px_topic_word(const char *question, char *out, size_t cap) {
+    char w[32][32];
+    int n = sm_tokenize_words(question, w, 32), i, best = -1;
+    static const char *const stop[] = {"what", "why", "how", "does", "do", "the", "about",
+                                       "tell", "me", "is", "are", "a", "an", "of", "to",
+                                       "you", "your", "and", "in", "it", "that", "this",
+                                       "work", "matter", "mean", "means"};
+    for (i = 0; i < n; i++) {
+        int j, skip = 0;
+        if (strlen(w[i]) < 3) continue;
+        for (j = 0; j < (int)(sizeof(stop) / sizeof(*stop)); j++)
+            if (!strcmp(w[i], stop[j])) skip = 1;
+        if (skip) continue;
+        if (best < 0 || strlen(w[i]) > strlen(w[best])) best = i;
+    }
+    if (best < 0 || strlen(w[best]) + 1 > cap) return 0;
+    snprintf(out, cap, "%s", w[best]);
+    return 1;
+}
+
 size_t sm_predict_answer(sm_predict *px, const char *question, const char *facts, char *out,
                          size_t cap, int sentences, float temperature) {
     char ctx[1200], raw[1200];
@@ -3109,12 +3131,38 @@ size_t sm_predict_answer(sm_predict *px, const char *question, const char *facts
             out[w] = '\0';
         }
     }
-    if (words < 2 || vowels < 2 || !px_topical(out, question) || !px_punct_ok(out)) {
-        /* The decode did not answer the question. There is no composer and
-         * no "The <topic> ..." glued fallback: the seed stays quiet rather
-         * than say a broken line. */
-        out[0] = '\0';
-        return 0;
+    /* When the direct decode fails or reads badly, anchor the decoder on the
+     * question's own subject (a phrase it has read in sentences) and keep the
+     * continuation only when it is a clean, on-topic sentence. The model's own
+     * loss on the two candidates picks the more believable one; a broken
+     * fragment is dropped, never patched up. */
+    {
+        char alt[1100] = "", topic[48], seed[96], cont[900];
+        int direct_ok = words >= 2 && vowels >= 2 && px_topical(out, question) &&
+                        px_punct_ok(out);
+        int alt_ok = 0;
+        if (px_topic_word(question, topic, sizeof(topic)) &&
+            snprintf(seed, sizeof(seed), "the %s", topic) > 0 &&
+            px_generate_once(px, seed, cont, sizeof(cont), px_gen_budget(px), temperature)) {
+            size_t k = strlen(cont);
+            const char *ct = cont;
+            while (k && (cont[k - 1] == ' ' || cont[k - 1] == ',')) cont[--k] = '\0';
+            while (*ct == ' ') ct++;
+            if (*ct) {
+                snprintf(alt, sizeof(alt), "The %s %s", topic, ct);
+                alt_ok = px_punct_ok(alt) && strlen(alt) >= 12 &&
+                         px_topical(alt, question);
+            }
+        }
+        if (!direct_ok && !alt_ok) {
+            out[0] = '\0';
+            return 0;
+        }
+        if (!direct_ok ||
+            (alt_ok && sm_predict_eval(px, alt) < sm_predict_eval(px, out))) {
+            snprintf(out, cap, "%s", alt);
+            w = strlen(out);
+        }
     }
     if (out[0] >= 'a' && out[0] <= 'z') out[0] = (char)(out[0] - 'a' + 'A');
     /* Only the pronoun "i" is capitalised, never the start of "is" or "in". */
