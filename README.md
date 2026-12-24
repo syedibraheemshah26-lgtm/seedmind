@@ -1142,7 +1142,11 @@ tick loop pauses while the report reads so the scores describe one state. The
 same core binary in sidecar mode gives the same held-out loss, web-question
 loss and speech samples as a direct measurement. A chat reply is bounded by
 `SEEDMIND_CHAT_REPLY_MS` (default 6000 ms) so a quiet mouth cannot hold the
-send button grey for minutes; `0` turns that bound off. The record holds
+send button grey for minutes; `0` turns that bound off. The dashboard state
+uses the last real snapshot while the seed lock is busy, chat replies arrive
+on the live event stream so the input stays usable, and an auto-harvest
+returns at once and applies to the engine on the next free core call. The
+record holds
 `beat`, `held_out_loss`,
 `held_out_bpc`, `model` (arch, params, tokens, growth, merges), `trained_tokens`
 by source, `web_qa` (answered, `word_f1`, `answer_loss`, two samples), and

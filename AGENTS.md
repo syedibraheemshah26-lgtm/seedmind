@@ -1536,11 +1536,18 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   held-out, web-question and speech scores as the main core. Report progress
   phases (`held_out`, `questions`, `speech`) publish on SSE kind `report`; the
   Training Log shows the live beat, next report and running phase.
-  `Seed._chat_busy` makes snapshots serve the last real state during a chat
-  turn. Chat passes `reply_ms` (`SEEDMIND_CHAT_REPLY_MS`, default 6000) into
-  `perceive`; `px_generate_seeded` honours that monotonic deadline, so a quiet
-  mouth returns quiet instead of blocking for minutes. Measurements never set
-  a deadline.
+  `Seed.snapshot()` acquires the seed lock non-blocking and returns a cached
+  snapshot plus live report/RAM fields when any long read or chat holds it;
+  `Seed._chat_busy` also uses that path. Chat passes `reply_ms`
+  (`SEEDMIND_CHAT_REPLY_MS`, default 6000) into `perceive`;
+  `px_generate_seeded` honours that monotonic deadline, so a quiet mouth
+  returns quiet instead of blocking for minutes. Measurements never set a
+  deadline. The dashboard sends a `rid` with `/chat`; the handler answers
+  `{pending: true}` at once, runs the turn on a daemon thread and emits the
+  result as SSE kind `chat` (a request without `rid` stays synchronous for
+  tests). `set_ram()` updates the metadata immediately and only calls the
+  engine if the lock is free; otherwise `_ram_pending` is applied by the next
+  `status()` or `step()`.
 * `training_log_view()` in `server/app.py` discovers
   `runtime/seeds/*/training/curve.jsonl` and `runtime/*/curve*.jsonl`, sorts by
   mtime, trims rows to the UI fields and caps at the last 160. A report log

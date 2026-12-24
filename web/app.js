@@ -284,6 +284,8 @@
       S.snap = { ...S.snap, ...data };
       renderGrowth();
       renderSidebarMeta();
+    } else if (kind === "chat" && data) {
+      applyChatReply(data.rid || "", data);
     } else if (kind === "report" && data) {
       if (S.snap) {
         const tr = { ...(S.snap.training_report || {}) };
@@ -2654,19 +2656,21 @@
   }
   function chatMessageNode(m) {
     const div = document.createElement("div");
+    const pending = !!(m.meta && m.meta.pending);
     const quiet = !!(m.meta && m.meta.quiet);
     div.className = "msg " + m.role + (m.meta && m.meta.accepted === 0 ? " declined" : "")
-      + (quiet ? " quiet" : "");
+      + (quiet ? " quiet" : "") + (pending ? " pending" : "");
     const who = m.role === "seed" ? (S.snap ? S.snap.name : "seed")
       : m.role === "tutor" ? "tutor" : "you";
     const tags = [];
+    if (pending) tags.push('<span class="msg-tag">thinking…</span>');
     if (m.meta && m.meta.proactive) tags.push('<span class="msg-tag">spoke first</span>');
     if (m.meta && m.meta.lesion && m.meta.lesion !== "none") {
       tags.push(`<span class="msg-tag lesion">speech: ${esc(m.meta.lesion)}</span>`);
     }
     if (quiet) tags.push('<span class="msg-tag quiet">quiet · no words from the speaking region</span>');
     if (m.meta && m.meta.babble) tags.push('<span class="msg-tag babble">babble · not learned back</span>');
-    const body = quiet ? "…" : m.text;
+    const body = (pending || quiet) ? "…" : m.text;
     div.innerHTML = `<div class="who">${esc(who)} ${tags.join(" ")}</div><div class="text">${esc(body)}</div>`;
     /* Code the seed wrote is shown as code, not as a sentence with fences. */
     if (m.meta && m.meta.code) {
@@ -2761,34 +2765,56 @@
       ${fused ? `<div class="glyphs">${fused}</div>` : ""}`;
   }
 
+  function applyChatReply(rid, data) {
+    const r = data || {};
+    const quiet = !!r.quiet || !String(r.reply || "").trim();
+    const meta = {
+      trace: r.trace, free_energy: r.free_energy, harmony: r.harmony,
+      ticks: r.ticks, spikes: r.spikes, accepted: r.accepted,
+      basin: r.basin, basin_resonance: r.basin_resonance,
+      stage: r.stage, stage_name: STAGE_NAME[r.stage] || "womb",
+      source: r.source, code: r.code || "", code_ok: r.code_ok,
+      code_error: r.code_error || "",
+      lesion: r.lesion, lesion_note: r.lesion_note,
+      mood: r.mood, goal: r.goal,
+      quiet, quiet_source: quiet ? (r.quiet_source || "") : "",
+      babble: !!r.babble,
+    };
+    const idx = S.chat.findIndex((m) => m && m.meta && m.meta.rid === rid);
+    const msg = { role: "seed", text: quiet ? "…" : String(r.reply || "…"), meta, t: Date.now() };
+    if (idx >= 0) S.chat[idx] = msg; else S.chat.push(msg);
+    chatKey = "";
+    renderChat();
+    if (quiet) toast("Quiet — its speaking region produced no words.");
+    if (r.error) toast("chat failed: " + r.error);
+    if (r.accepted === false) toast("The seed declined that input on its own judgment.");
+    refreshState();
+  }
+
   async function sendChat(text) {
     if (!text.trim() || !S.id || S.chatBusy) return;
     S.chatBusy = true;
+    const rid = "c" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
     pushUserMessage(text);
+    pushSeedMessage("", { pending: true, rid });
     $("#chat-input").value = "";
     const btn = $("#chat-form button");
     const label = btn ? btn.textContent : "Send";
-    if (btn) { btn.disabled = true; btn.textContent = "Thinking…"; }
+    if (btn) { btn.disabled = true; btn.textContent = "Sending…"; }
     try {
-      const r = await post(`/api/seeds/${S.id}/chat`, { text });
-      const ent = r.entity || {};
-      const quiet = !!r.quiet || !r.reply;
-      pushSeedMessage(quiet ? "…" : r.reply, {
-        trace: r.trace, free_energy: r.free_energy, harmony: r.harmony,
-        ticks: r.ticks, spikes: r.spikes, accepted: r.accepted,
-        basin: r.basin, basin_resonance: r.basin_resonance,
-        stage: r.stage, stage_name: STAGE_NAME[r.stage] || "womb",
-        source: r.source, code: r.code || "", code_ok: r.code_ok,
-        code_error: r.code_error || "",
-        lesion: ent.lesion, lesion_note: ent.lesion_note,
-        mood: ent.mood, goal: ent.goal,
-        quiet, quiet_source: quiet ? (r.withheld_source || "") : "",
-        babble: !!r.babble,
-      });
-      if (quiet) toast("Quiet — its speaking region produced no words.");
-      if (!r.accepted) toast("The seed declined that input on its own judgment.");
-      refreshState();
+      const r = await post(`/api/seeds/${S.id}/chat`, { text, rid });
+      if (!r.pending && (r.reply !== undefined || r.quiet !== undefined)) {
+        const ent = r.entity || {};
+        applyChatReply(rid, Object.assign({}, r, {
+          lesion: ent.lesion, lesion_note: ent.lesion_note,
+          mood: ent.mood, goal: ent.goal,
+        }));
+      }
     } catch (e) {
+      const idx = S.chat.findIndex((m) => m && m.meta && m.meta.rid === rid);
+      if (idx >= 0) S.chat.splice(idx, 1);
+      chatKey = "";
+      renderChat();
       toast("chat failed: " + e.message);
     } finally {
       S.chatBusy = false;
@@ -3338,8 +3364,11 @@
         ramAuto.disabled = true;
         try {
           const r = await post(`/api/seeds/${S.id}/rambudget`, { auto: true });
-          toast(`Harvested ${fmt(r.ram_mb)} MB of free RAM · ` +
-                `${r.workspace?.threads || 1} threads · ${r.workspace?.super_k || 8} hypotheses`);
+          const ws = r.workspace || {};
+          toast(r.pending
+            ? `Harvested ${fmt(r.ram_mb)} MB — applying at the next free beat`
+            : `Harvested ${fmt(r.ram_mb)} MB of free RAM · ` +
+              `${ws.threads || 1} threads · ${ws.super_k || 8} hypotheses`);
           await refreshState();
         } catch (e) { toast("Auto-harvest failed: " + e.message); }
         ramAuto.disabled = false;
@@ -3465,6 +3494,7 @@
     } else {
       el.textContent = `Living beat ${nowBeat >= 0 ? nowBeat : "—"} · report every ${every} beats`;
     }
+    if (S.snap && S.snap.busy) el.textContent += " · the seed is reading or training now";
   }
 
   async function loadTraining(force) {

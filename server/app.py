@@ -174,6 +174,13 @@ GRADUATE_TAPER_TICKS = 40
 DESK_AREAS = ("work", "play")
 CHOICE_LOG_CAP = 500  # rolling UI log, not a learning limit
 CORE_TIMEOUT = float(os.environ.get("SEEDMIND_CORE_TIMEOUT", "30"))
+# Training and reply commands can legitimately run longer than a status call.
+# Giving them room stops a big read batch from being killed at 30 s; the
+# dashboard stays live from cached snapshots during the call.
+HEAVY_TIMEOUT = max(CORE_TIMEOUT, float(os.environ.get("SEEDMIND_HEAVY_TIMEOUT", "180")))
+HEAVY_CMDS = frozenset(("sleep", "nurture", "perceive", "ingest", "batch",
+                        "predict_eval", "predict_raw", "contemplate", "mature",
+                        "greet"))
 # A lived exchange counts five times as much as a passage merely read, so a
 # handful of greetings and answers can outweigh a shelf of encyclopedic prose.
 DIALOGUE_WEIGHT = max(1, min(8, int(os.environ.get("SEEDMIND_DIALOGUE_WEIGHT", "5"))))
@@ -453,6 +460,8 @@ class Core:
         with self.lock:
             if not self.alive():
                 raise CoreError(f"core process is not running: {self._stderr_tail()}")
+            if timeout is None and str(payload.get("cmd") or "") in HEAVY_CMDS:
+                timeout = HEAVY_TIMEOUT
             assert self.proc.stdin and self.proc.stdout
             self.proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
             self.proc.stdin.flush()
@@ -1009,6 +1018,7 @@ class Seed:
         self._report_beat = -1
         self._report_started = 0.0
         self._chat_busy = False
+        self._ram_pending = 0
         self._last_status: dict | None = None
         self._last_snapshot: dict | None = None
         self._stream_busy = False
@@ -1990,15 +2000,40 @@ class Seed:
                   "auto": bool(auto), "pace": self.pace(),
                   "pace_ceiling": self.pace_ceiling(),
                   "pace_clamped": pace_clamped}
-        with self.lock:
-            self.start()
-            self._apply_config()
+        result["workspace"] = {}
+        result["pending"] = False
+        if self.lock.acquire(blocking=False):
             try:
-                st = self.core.call(cmd="rambudget", mb=budget)  # type: ignore[union-attr]
-                result["workspace"] = st.get("workspace", {})
-            except CoreError:
-                result["workspace"] = {}
+                self.start()
+                self._apply_config()
+                try:
+                    st = self.core.call(cmd="rambudget", mb=budget)  # type: ignore[union-attr]
+                    result["workspace"] = st.get("workspace", {})
+                except CoreError:
+                    result["workspace"] = {}
+            finally:
+                self.lock.release()
+        else:
+            # A read beat or chat is using the core. Keep the setting now and
+            # apply it to the engine as soon as the lock is free.
+            self._ram_pending = budget
+            result["pending"] = True
         return result
+
+    def _apply_pending_ram(self) -> None:
+        """Send a harvested RAM setting to the engine once it is free."""
+        mb = int(self._ram_pending or 0)
+        if mb <= 0 or not self.core or not self.core.alive():
+            return
+        self._ram_pending = 0
+        try:
+            self._apply_config()
+            st = self.core.call(cmd="rambudget", mb=mb)
+            BUS.emit(self.id, "workspace", {"ok": True, "ram_mb": mb,
+                                             "workspace": st.get("workspace", {}),
+                                             "applied": True})
+        except CoreError:
+            self._ram_pending = mb
 
     # -- adaptive workspace ----------------------------------------------
     def max_ram_mb(self) -> int:
@@ -2330,6 +2365,7 @@ class Seed:
         with self.lock:
             self.start()
             self._apply_config()
+            self._apply_pending_ram()
             st = self.core.call(cmd="status")  # type: ignore[union-attr]
             self.sync_from(st)
             self._last_status = st
@@ -4026,6 +4062,7 @@ class Seed:
                 return
             if not self.core or not self.core.alive():
                 return
+            self._apply_pending_ram()
             # A tick that reads nothing (asleep, or waiting out a night) has
             # read nothing: the counter must not keep an older batch's number.
             self._fed_last = 0
@@ -4119,19 +4156,41 @@ class Seed:
             view["free_bytes"] = 0
         return view
 
+    def _cached_snapshot(self) -> dict:
+        """The last real snapshot plus fields that can move while it is busy."""
+        out = dict(self._last_snapshot or {})
+        out["training_report"] = self.training_report_view()
+        out["ram_mb"] = int(self.meta.get("ram_mb", out.get("ram_mb", DEFAULT_RAM_MB))
+                           or DEFAULT_RAM_MB)
+        out["busy"] = True
+        return out
+
     def snapshot(self, st: dict | None = None) -> dict:
-        if st is None and self._chat_busy and self._last_snapshot is not None:
-            # A chat turn is holding the seed lock while it generates. Keep
-            # the dashboard live with the last real snapshot plus the live
-            # report status instead of waiting behind the turn.
-            out = dict(self._last_snapshot)
-            out["training_report"] = self.training_report_view()
-            return out
         if st is None:
-            if self._report_busy() and self._last_status is not None:
-                st = self._last_status
-            else:
-                st = self.status()
+            if self._last_snapshot is not None:
+                # A long read or a chat turn can hold the seed lock. Never
+                # make the dashboard wait behind it: serve the last real
+                # snapshot with the live report status and RAM setting.
+                if self._chat_busy or self._report_busy():
+                    return self._cached_snapshot()
+                if not self.lock.acquire(blocking=False):
+                    return self._cached_snapshot()
+                try:
+                    if self._report_busy() and self._last_status is not None:
+                        st = self._last_status
+                    else:
+                        st = self.status()
+                    out = self._build_snapshot(st)
+                finally:
+                    self.lock.release()
+                self._last_snapshot = out
+                return out
+            st = self.status()
+        out = self._build_snapshot(st)
+        self._last_snapshot = out
+        return out
+
+    def _build_snapshot(self, st: dict) -> dict:
         stage = int(self.meta.get("stage", 0))
         name, icon, blurb = STAGE_META.get(stage, STAGE_META[0])
         x = max(1, int(self.meta["x_params"]))
@@ -4367,8 +4426,8 @@ class Seed:
             "entity": self.entity_view(),
             "z_params": int(self.meta.get("z_params", DEFAULT_Z)),
             "pace": self.pace(),
+            "busy": False,
         }
-        self._last_snapshot = out
         return out
 
 
@@ -5113,6 +5172,47 @@ class Handler(BaseHTTPRequestHandler):
             text = str(body.get("text", "")).strip()
             if not text:
                 self._json(400, {"error": "text required"})
+                return
+            rid = str(body.get("rid") or "").strip()
+            if rid:
+                # The dashboard sends a request id and gets its answer on the
+                # chat SSE event. A long read beat never leaves the send
+                # button grey; the user can keep typing while it waits.
+                seed._chat_busy = True
+
+                def run_chat() -> None:
+                    try:
+                        r = seed.chat(text[:4000])
+                    except Exception as exc:
+                        r = {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                             "reply": "", "quiet": True, "accepted": True}
+                    finally:
+                        seed._chat_busy = False
+                    ent = r.get("entity") or {}
+                    quiet = bool(r.get("quiet") or not r.get("reply"))
+                    BUS.emit(sid, "chat", {
+                        "rid": rid,
+                        "reply": str(r.get("reply") or ""),
+                        "quiet": quiet,
+                        "accepted": bool(r.get("accepted", True)),
+                        "error": str(r.get("error") or ""),
+                        "trace": r.get("trace"), "free_energy": r.get("free_energy"),
+                        "harmony": r.get("harmony"), "ticks": r.get("ticks"),
+                        "spikes": r.get("spikes"), "basin": r.get("basin"),
+                        "basin_resonance": r.get("basin_resonance"),
+                        "stage": r.get("stage"), "source": r.get("source"),
+                        "code": r.get("code") or "", "code_ok": r.get("code_ok"),
+                        "code_error": r.get("code_error") or "",
+                        "lesion": ent.get("lesion"), "lesion_note": ent.get("lesion_note"),
+                        "mood": ent.get("mood"), "goal": ent.get("goal"),
+                        "quiet_source": r.get("withheld_source") if quiet else "",
+                        "babble": bool(r.get("babble")),
+                        "timing_ms": r.get("timing_ms"),
+                    })
+
+                threading.Thread(target=run_chat, daemon=True,
+                                 name=f"chat-{seed.id}").start()
+                self._json(200, {"ok": True, "pending": True, "rid": rid})
                 return
             seed._chat_busy = True
             try:
