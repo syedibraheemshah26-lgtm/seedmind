@@ -1005,6 +1005,24 @@ merges, 103 reading chunks of up to 2048 characters, 4 spread held-out chunks):
   answer-loss dip after growth 5, not fluent reasoning or speech. The curve
   log was written before the account correction; its `trained_tokens` totals
   are 5,005 higher than the model tokens.
+* Growth-6 continuation of `runtime/living-web-talk` (180 beats over 1190.7 s,
+  `runtime/living-web-talk/curve-grow6.jsonl`, `--web-after 0 --simple-web
+  --web-lessons 6 --web-batch 6 --qa-eval 8`). It offered 387 digested lessons
+  and 17 raw passages from 23 fetched pages with 0 errors, and trained 168,792
+  new tokens, all fresh web (124,999 digest, 43,793 raw web, 0 local). The
+  model grew d160x4 -> d160x5 between beats 100 and 120 (growth 6) and ended
+  at 1,932,000 params and 458,348 tokens. Held-out loss moved 3.1080 ->
+  2.9889 best at beat 140 -> 3.0183 at beat 180 (anchor best 2.9889, 15 saves,
+  0 restores). The fixed 8-question check answered 8/8 every report;
+  `answer_loss` moved 2.6145 -> 2.4248 at beat 60 -> 2.5408 at beat 100 ->
+  2.3649 best at beat 120 (growth 6) -> 2.4970 at beat 180, with `word_f1`
+  0.080-0.135. The earlier post-growth-5 dip recovered, and growth 6 did not
+  cause a deep drop; but `answer_loss` rose again after its growth-6 best. All
+  33 speak acts and all 30 sampled replies were quiet. Forced answers stayed
+  garbled; near the end they began using real lesson words (for example
+  `species`, `genetic`, `evolution`) without answering the question. Total
+  model tokens: 315,897 digest (68.9%), 105,952 raw web (23.1%), 36,499 local
+  (8.0%); fresh web is 92.0%. This is still not fluent reasoning or speech.
 * After reading batching and the grounding check, a second controlled check of
   120 beats (`runtime/living-controlled-final/curve.jsonl`) used up to four
   chunks (8192 characters) per read beat, 256 memories and the replay

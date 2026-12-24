@@ -978,7 +978,19 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   (0.087-0.133). Forced answers were still garbled, all 19 speak acts and
   sampled greetings were quiet. Total model tokens: 289,556 (190,898 digest,
   62,159 raw web, 36,499 local; fresh web 87.4%). This is a small dip after
-  growth 5, not fluent reasoning or speech. Checkpoint and prior readers no longer reject shapes above width
+  growth 5, not fluent reasoning or speech. A 180-beat growth-6 continuation
+  (`runtime/living-web-talk/curve-grow6.jsonl`, 1190.7 s) offered 387 digested
+  lessons and 17 raw passages from 23 pages (0 errors) and trained 168,792 new
+  fresh-web tokens (124,999 digest, 43,793 raw web, 0 local). It grew d160x4 ->
+  d160x5 (growth 6, 1,932,000 params, 458,348 tokens), held-out 3.1080 ->
+  2.9889 best at beat 140 -> 3.0183 at beat 180 (0 restores), and the fixed
+  8-question `answer_loss` 2.6145 -> 2.3649 best at beat 120 -> 2.4970 at beat
+  180 (`word_f1` 0.080-0.135). The post-growth-5 dip recovered and growth 6 did
+  not cause a deep drop, though answer loss rose again after its best. All 33
+  speak acts and 30 sampled replies were quiet; forced answers stayed garbled
+  and late samples used real lesson words without answering. Total model
+  tokens: 315,897 digest (68.9%), 105,952 raw web (23.1%), 36,499 local (8.0%);
+  fresh web 92.0%. This is still not fluent reasoning or speech. Checkpoint and prior readers no longer reject shapes above width
   1024 or depth 16 (`px_shape_sane` only stops integer overflow); region bytes
   are the limit. Speech grounding checks words, adjacent pairs and (for 4+ word
   lines) at least one adjacent triple in replay (`sm_predict_grounding`). Rough
