@@ -872,6 +872,26 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   d96x2 -> d96x3; speech started from the 15.6% checkpoint and reached
   useful 11/34, outside quiet 4/15. Report those limits honestly; this is
   not human reasoning yet.
+* **The always-on living loop (`server/living.py`, `scripts/live_loop.py`).**
+  One persistent loop per seed (`<seed>/living/living.json` + `living.jsonl`).
+  Events arrive through `offer()` (read passages from `train()`, chat exchanges
+  from `chat()`); each `tick(call, ...)` picks one of `read`, `recall`,
+  `speak`, `rest` from running act values (relative loss drop / free-energy
+  drop / believed-utterance value, optimistic prior 0.15, tau 0.08, 12%
+  exploration). `read` pops the oldest offered event, predicts with
+  `predict_raw`, measures loss with `predict_eval`, learns with
+  `nurture ... surface=1`, measures the after loss and stores a memory;
+  `recall` picks a memory and rehearses weight 2 on a miss, 1 on a hit;
+  `speak` calls `greet` and invents no words when it is quiet; `rest` calls
+  `contemplate` and scores the free-energy drop. Every beat appends a moment,
+  saves state, and keeps the RNG so a reload chooses the same next acts.
+  `Seed.step()` calls `_living_tick(st)` every `SEEDMIND_LIVING_EVERY`
+  seconds (default 30; `SEEDMIND_LIVING=0` disables). `GET
+  /api/seeds/<id>/living` returns the stream. `sm_predict_raw` greedy decode
+  starts at token 1, never the null slot. Tests: `tests/test_living.py`
+  (29 checks, includes a small real-engine read). Measured: 30-beat standalone
+  run held-out loss 5.5811 -> 2.9000, acts 7/7/5/11, speak quiet on a fresh
+  model; do not claim this loop is consciousness or has a self-model yet.
 * **The speaking model answers before the fold.** `sm_probe_say` and
   `sm_reply` try `sm_predictive_reply` first and use `sm_fold_answer` only
   when the model produced nothing. Putting the fold first reintroduces the

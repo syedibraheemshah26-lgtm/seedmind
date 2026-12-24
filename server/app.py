@@ -34,6 +34,7 @@ import digest as digest_mod  # noqa: E402
 import drip as drip_mod  # noqa: E402
 import fsutil  # noqa: E402
 import invention  # noqa: E402
+import living as living_mod  # noqa: E402
 import organogenesis  # noqa: E402
 import organs  # noqa: E402
 import acuity  # noqa: E402
@@ -85,6 +86,10 @@ AUTO_GROW = os.environ.get("SEEDMIND_AUTOGROW", "1") == "1"
 ENTITY_REACH_SILENCE = float(os.environ.get("SEEDMIND_ENTITY_REACH_S", "600"))
 ENTITY_REACH_COOLDOWN = float(os.environ.get("SEEDMIND_ENTITY_REACH_COOLDOWN", "1800"))
 ENTITY_CONSOLIDATE_GAP = float(os.environ.get("SEEDMIND_ENTITY_CONSOLIDATE_GAP", "180"))
+# The always-on living loop: one beat every so many real seconds while the
+# seed runs. It never needs a prompt. SEEDMIND_LIVING=0 turns it off.
+LIVING_ON = os.environ.get("SEEDMIND_LIVING", "1") == "1"
+LIVING_EVERY = float(os.environ.get("SEEDMIND_LIVING_EVERY", "30"))
 BATCH = int(os.environ.get("SEEDMIND_BATCH", "10"))
 # One heard human contour every this many seconds of living, off the tick path.
 CONTOUR_EVERY = float(os.environ.get("SEEDMIND_CONTOUR_EVERY", "10"))
@@ -962,6 +967,11 @@ class Seed:
         self._entity_last_consolidate = 0.0
         self._entity_last_study = 0.0
         self.meta.setdefault("entity_enabled", True)
+        # The living loop: one stream of attended moments around the same
+        # voice. It runs on real time, with no prompt and no task list.
+        self.living = living_mod.LivingLoop(
+            self.dir / "living", seed=int(self.meta.get("seed_value", 1) or 1))
+        self._living_last = 0.0
         self._stream_busy = False
         self._stream_thread: threading.Thread | None = None
         self._tutor_lock = threading.Lock()
@@ -2506,6 +2516,11 @@ class Seed:
                               "learn": round((time.monotonic() - _t2) * 1000)}
             if intact:
                 self.meta["last_exchange"] = {"q": text[:400], "a": intact[:600], "at": now_ts}
+            try:
+                lived = f"visitor said {text}. i said {intact}." if intact else f"visitor said {text}."
+                self.living.offer(lived, kind="talk", now=now_ts)
+            except Exception:
+                pass
             self.sync_from(r)
             self._bond_after_chat(bool(r["accepted"]))
             if pure and not babble:
@@ -2629,6 +2644,25 @@ class Seed:
             return {"code": code, "code_ok": False, "code_error": msg,
                     "reply": spoken + "\n" + text}
         return {"code": code, "code_ok": True, "code_error": ""}
+
+    def living_view(self) -> dict:
+        return self.living.status()
+
+    def _living_tick(self, st: dict | None = None) -> None:
+        """One beat of the always-on loop, on its own real-time cadence."""
+        if not LIVING_ON or not self.meta.get("living_enabled", True):
+            return None
+        if not self.core or not self.core.alive():
+            return None
+        t = now()
+        if self._living_last and (t - self._living_last) < LIVING_EVERY:
+            return None
+        self._living_last = t
+        try:
+            return self.living.tick(self.core.call, now=t, status=st)  # type: ignore[union-attr]
+        except Exception as exc:  # a bad beat must not stop the seed
+            log(f"seed {self.id}: living tick: {exc}")
+            return None
 
     def contemplate(self) -> dict:
         """One quiet tick of thought between passages."""
@@ -3403,6 +3437,12 @@ class Seed:
                 r = self.core.call(cmd="ingest", text=doc["text"], bias=bias,
                                    speak=1,
                                    salience=self._salience(doc, doc.get("source", "")))  # type: ignore[union-attr]
+                # What it just read is offered to the living loop: it may
+                # attend to it again, predict it, or leave it for later.
+                try:
+                    self.living.offer(doc["text"], kind="read", now=now())
+                except Exception:
+                    pass
                 fed += 1
                 self.sync_from(r, save=False)
                 self.talk_ready()
@@ -3735,6 +3775,9 @@ class Seed:
             # Score it on prompts it was never taught, now and then, so the
             # unseen number moves with the seed instead of only when asked.
             self._unseen_tick()
+            # One beat of the living loop: attend, predict, act, learn. It
+            # runs on its own cadence and needs no prompt or task list.
+            self._living_tick(st)
 
     def _cortex_view(self, st: dict) -> dict:
         view = dict(st.get("cortex", {"awake": False}) or {"awake": False})
@@ -4432,7 +4475,7 @@ class Handler(BaseHTTPRequestHandler):
                     "script-src 'unsafe-inline'; img-src data: blob:; font-src data:")
             self._send(200, path_file.read_bytes(), ctype, extra)
             return
-        m = re.fullmatch(r"/api/seeds/([0-9a-f]+)/(state|lexicon|events|export|creations|retina|entity)(?:/(.+))?", path)
+        m = re.fullmatch(r"/api/seeds/([0-9a-f]+)/(state|lexicon|events|export|creations|retina|entity|living)(?:/(.+))?", path)
         if not m:
             self._json(404, {"error": "not found"})
             return
@@ -4443,6 +4486,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if action == "entity":
             self._json(200, {"ok": True, "entity": seed.entity_view()})
+            return
+        if action == "living":
+            self._json(200, {"ok": True, "living": seed.living_view()})
             return
         if action == "retina":
             # The eye itself: the exact pixels the seed perceived, at their

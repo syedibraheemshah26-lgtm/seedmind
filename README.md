@@ -829,6 +829,60 @@ not learn the letter and number string rules from 25-30 examples per family
 at this size, so this is not human reasoning yet. More unique tasks, not
 more repeats, is the next test.
 
+### One always-on loop
+
+`server/living.py` is the base of a living mind: one loop that runs without
+a prompt and without a preset task list.
+
+1. **Senses keep arriving.** Passages the seed reads and chats it had are
+offered to its inbox. The loop chooses what to attend to.
+2. **One act per beat.** It picks from `read` (attend to one experience),
+`recall` (test itself on one of its own memories), `speak` (try its own voice
+with no prompt), and `rest` (one quiet thought). The pick uses the value each
+act has really earned: relative drop in its own loss, free-energy drop, or
+how much it believes its utterance, plus a little exploration. No mood, goal
+or reply is hard-coded.
+3. **Predict, then learn.** Before learning it predicts a continuation with
+`predict_raw` and measures its own loss on the event. Then it acts, sees the
+result, and records surprise, loss after, its guess, and whether the first
+word matched.
+4. **Memory and stream.** Each `read` becomes a memory it can meet again in
+`recall`. Each beat becomes a moment in `living.json` and `living.jsonl`;
+a reloaded loop resumes with the same RNG, values, inbox, memories and
+moments. `recall` rehearses a missed memory twice as hard as a hit one.
+5. **Honest speech.** `speak` calls the seed's own unprompted voice (`greet`).
+If the engine is quiet, the moment is quiet; no line is invented.
+
+In the live server the loop runs from `Seed.step()` every
+`SEEDMIND_LIVING_EVERY` seconds (default 30; `SEEDMIND_LIVING=0` turns it
+off). `GET /api/seeds/<id>/living` shows the tick, act values, inbox, memory
+count, last moment and the recent stream. `scripts/live_loop.py` runs the
+same loop alone against a text file.
+
+```bash
+python3 scripts/live_loop.py --dir runtime/living --fresh --beats 30 --no-bpe
+```
+
+Measured local runs (WSL, 2 cores):
+
+* `tests/test_living.py` — **29 checks passed**, including a real-engine read
+  that lowered the model's loss on that text from 5.562 to 5.290, a quiet
+  fresh mouth inventing nothing, and a reload continuing the same act.
+* Standalone `stories.txt` run, fixed letter alphabet, fresh seed, 30 beats
+  with 30 offered passages and 6 held out: acts read 7, recall 7, speak 5,
+  rest 11; 7 memories; held-out loss **5.5811 -> 2.9000**. Learned act values:
+  read 0.041, recall 0.055, rest 0.044, speak 0.000. The fresh model produced
+  no unprompted words, so all 5 speak beats stayed quiet.
+* Live server check: after one chat and two ticks the loop had 2 moments,
+  1 memory, an inbox of 20 offered passages and updated act values; the first
+  read was the visitor exchange (surprise 3.0523). The fresh mouth's reply was
+  quiet.
+
+This is a small functional base, not consciousness. It has no learned
+workspace or self-model yet; its acts are four fixed doors chosen by earned
+values, and one beat reads at most one 480-character experience. The next
+step is a shared workspace and a self-model on top of this loop.
+
 ### Vita: the agency core beside SeedNet
 
 A transformer is a prediction module. It has no body, no drives and no reason

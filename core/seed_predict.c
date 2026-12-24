@@ -3068,7 +3068,9 @@ size_t sm_predict_raw(sm_predict *px, const char *prompt, char *out, size_t cap,
         } else {
             int v;
             float best = -1e30f;
-            for (v = 0; v < used; v++)
+            /* Token 0 is the unused null slot: a greedy answer must name a
+             * real symbol, or it would stop before saying anything. */
+            for (v = 1; v < used; v++)
                 if (lg[v] > best) { best = lg[v]; pick = v; }
         }
         if (pick <= 0) break;
