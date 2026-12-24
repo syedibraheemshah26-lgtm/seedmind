@@ -1589,6 +1589,11 @@ size_t sm_cortex_predict_say(sm_cortex *cx, const char *prompt, const char *bias
     return sm_predict_say(cx->predict, prompt, bias, out, cap, sentences, temperature);
 }
 
+size_t sm_cortex_predict_start(sm_cortex *cx, char *out, size_t cap, float temperature) {
+    if (!cx || !cx->predict) return 0;
+    return sm_predict_start(cx->predict, out, cap, temperature);
+}
+
 size_t sm_cortex_predict_raw(sm_cortex *cx, const char *prompt, char *out, size_t cap,
                              int max_tokens, float temperature) {
     if (!cx || !cx->predict) return 0;

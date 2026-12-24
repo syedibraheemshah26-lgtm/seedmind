@@ -855,7 +855,11 @@ finite loss.
 a reloaded loop resumes with the same RNG, values, inbox, memories and
 moments. `recall` rehearses a missed memory twice as hard as a hit one.
 5. **Honest speech.** `speak` calls the seed's own unprompted voice (`greet`).
-If the engine is quiet, the moment is quiet; no line is invented.
+If the engine is quiet, the moment is quiet; no line is invented. The
+unprompted path starts from a learned start symbol (`PX_START`, token 1,
+trained after greeting openings the seed read), never from an empty prompt.
+The start symbol is masked from ordinary decoding and saved in the birth
+prior/checkpoint (`PX_PRIOR_VERSION` 2).
 
 In the live server the loop runs from `Seed.step()` every
 `SEEDMIND_LIVING_EVERY` seconds (default 30; `SEEDMIND_LIVING=0` turns it
@@ -879,20 +883,25 @@ Measured local runs (WSL, 2 cores):
   rest 11; 7 memories; held-out loss **5.5811 -> 2.9000**. Learned act values:
   read 0.041, recall 0.055, rest 0.044, speak 0.000. The fresh model produced
   no unprompted words, so all 5 speak beats stayed quiet.
-* Live server run, fresh seed, default 30 s cadence, **28 beats over ~17 min**:
-  acts read 4, recall 7, speak 6, rest 11; 0 failed measurements. The first
-  read at beat 4 measured a real surprise **2.6037 -> 2.5285** (guess
-  "simple is"); no beat stored a fake zero. The model grew from d64x2 to
-  d128x3, read 729 passages (661k tokens), and reached loss 2.417 (recent
-  2.172). All **6 speak beats stayed quiet**, and the learned speak value
-  stayed **0.0**. Longer training alone did not make greeting speech emerge:
-  the model still produced fragments like "a should is a shor" when prompted.
-  The unprompted greeting path has no learned start token: an empty prompt
-  generates nothing, and the `"."` / `"?"` fallback prompts did not produce a
-  greeting on this model.
-* Long standalone loop (720 beats, mixed corpus, fresh seed, no BPE): acts
-  read 177, recall 242, speak 137, rest 164; all **137 speak beats stayed
-  quiet**, speak value 0.0, and 0 beats failed to measure.
+* Mixed-corpus standalone run after the start-token fix (400 beats, fresh seed,
+  no BPE): acts read 27, recall 37, speak 25, rest 31; held-out loss
+  **5.5467 -> 2.1448**. One speak beat produced words: `Hey fou igoe a nor.`
+  (own loss 1.97), and the learned speak value rose from `0.0` to **0.004**;
+  the other 24 speak beats were quiet.
+* Live server run after the start-token fix, fresh seed,
+  `SEEDMIND_LIVING_EVERY=5`, 2 GB cortex cap, **135 beats over ~23 min**:
+  acts read 22, recall 35, speak 50, rest 28; **27 speak beats produced
+  words**, and the learned speak value rose from `0.0` to **0.2038** (50
+  samples). Replies included clean `Hello.` / `Hi you.` and rough fragments
+  such as `Hi, i am had you.`; most longer lines were not fluent. The model
+  reached d128x3, 851 passages, 754k tokens, loss 2.383 (recent 2.038). Five
+  beats failed only `predict_raw` with `empty prediction` (early fledgling
+  beats); no beat stored a fake-zero surprise.
+* Before the start-token fix, a default 30 s live run of 28 beats over ~17 min
+  had 6 speak beats, all quiet, speak value 0.0; a 720-beat standalone run had
+  137 speak beats, all quiet. Without a learned start symbol the unprompted
+  path had no prompt to encode. With the symbol trained on greeting openings,
+  it starts speech, though most lines are still rough.
 * Live server check: after one chat and two ticks the loop had 2 moments,
   1 memory, an inbox of 20 offered passages and updated act values; the first
   read was the visitor exchange (surprise 3.0523). The fresh mouth's reply was

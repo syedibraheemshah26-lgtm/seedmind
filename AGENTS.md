@@ -897,14 +897,30 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   beat without a predictor. `Seed.step()` calls `_living_tick(st)` every
   `SEEDMIND_LIVING_EVERY` seconds (default 30; `SEEDMIND_LIVING=0` disables).
   `GET /api/seeds/<id>/living` returns the stream. `sm_predict_raw` greedy
-  decode starts at token 1, never the null slot. Tests: `tests/test_living.py`
-  (66 checks, includes real-engine read and failed-evaluation cases). Measured:
-  30-beat standalone run held-out loss 5.5811 -> 2.9000, acts 7/7/5/11, speak
-  quiet on a fresh model; 28-beat live run over ~17 min grew the model to
-  d128x3 (729 passages, 661k tokens) with 0 failed measurements but all 6
-  speak beats quiet; a 720-beat standalone run had 137 speak beats, all quiet.
-  Longer training alone did not produce greeting speech yet; do not claim this
-  loop is consciousness or has a self-model yet.
+  decode starts at token 2; token 0 is the null slot and token 1 is the learned
+  start symbol. Tests: `tests/test_living.py` (66 checks, includes real-engine
+  read and failed-evaluation cases). Measured: 30-beat standalone run held-out
+  loss 5.5811 -> 2.9000, acts 7/7/5/11, speak quiet on a fresh model; before the
+  start symbol, a 28-beat live run over ~17 min grew the model to d128x3 (729
+  passages, 661k tokens) with all 6 speak beats quiet, and a 720-beat standalone
+  run had 137 speak beats all quiet. After adding the start symbol, a 400-beat
+  mixed standalone run had 25 speak beats, 1 spoken and speak value 0.004; a
+  135-beat live run (~23 min, 5 s cadence, 2 GB cap) had 50 speak beats, 27
+  spoken, speak value 0.2038, model d128x3 (851 passages, 754k tokens, loss
+  2.383, recent 2.038). Five early beats failed only `predict_raw` with empty
+  prediction. Replies are still mostly rough fragments; do not claim this loop
+  is conscious, fluent or has a self-model yet.
+* **The unprompted voice starts from a learned symbol.** `PX_START` (token 1,
+  byte SOH, never present in readable text) is trained only on greeting
+  openings: `px_learn_text` scans lines, labels a line that starts with a
+  greeting word (training label, not a reply), and trains `[PX_START] + line`.
+  This sets `PX_FLAG_START`. `sm_predict_start`/`sm_cortex_predict_start`
+  decode from that symbol, with token 0 and 1 masked from generation. The
+  unprompted `sm_greet` path tries several cool draws from the symbol and keeps
+  only a clean greeting; it never passes an empty prompt or `.`/`?` fallback.
+  The flag is saved in the birth prior/checkpoint (`PX_PRIOR_VERSION` 2). Do
+  not turn the label into a canned reply: the words still come from the
+  decoder's weights after whatever greeting opens the seed actually read.
 * **The speaking model answers before the fold.** `sm_probe_say` and
   `sm_reply` try `sm_predictive_reply` first and use `sm_fold_answer` only
   when the model produced nothing. Putting the fold first reintroduces the
@@ -919,8 +935,8 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   symbols instead of re-finding old ones. `PX_LEXICON_MAX` is 512; the cap is
   a few hundred symbols, not eight thousand.
 * **The birth prior ("the birth image").** `sm_predict_prior_save(px, path)`
-  writes the model's shape, BPE merges, float32 weights and experience
-  counters to a standalone file (magic `SPR1`); the bench does this when
+  writes the model's shape, BPE merges, float32 weights, start-symbol flag and
+  experience counters to a standalone file (magic `SPR1`, version 2); the bench does this when
   `SM_PX_PRIOR_OUT` is set, and the workflow uploads `runtime/bench/*.bin`.
   `sm_predict_attach` loads the file named by `SEEDMIND_PREDICT_PRIOR` only
   when the region holds no model yet (fresh or migrated), falling back to

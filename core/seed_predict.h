@@ -108,6 +108,9 @@ int sm_predict_eval_ex(sm_predict *px, const char *text, double *loss);
 size_t sm_predict_code(sm_predict *px, const char *prefix, char *out, size_t cap);
 size_t sm_predict_say(sm_predict *px, const char *prompt, const char *bias, char *out,
                       size_t cap, int sentences, float temperature);
+/* Begin an unprompted spoken turn from the learned start symbol. Returns 0
+ * until the model has read a greeting opening to learn what may follow it. */
+size_t sm_predict_start(sm_predict *px, char *out, size_t cap, float temperature);
 /* Raw continuation for a reasoning answer: generate straight after `prompt`
  * and stop at the first newline. No anchors, no topic filter, no rewritten
  * sentence: the model's own next tokens are the whole reply. Greedy when

@@ -43,6 +43,11 @@
 #define PX_FLAG_HALF 2u
 #define PX_FLAG_PRIORS 16u /* built-in dialogue and code priors were fed */
 #define PX_FLAG_PRIOR_FEED 32u /* a prior feed is in progress; do not re-enter */
+#define PX_FLAG_START 64u /* the learned start token was trained */
+/* A reserved symbol that means "begin a spoken turn". Byte 1 never appears in
+ * the readable text the model learns, so the slot cannot collide with a word.
+ * The model learns what follows it from greeting openings it has actually read. */
+#define PX_START 1u
 #define PX_ALIGN 64u
 
 #define PX_BASE 256u          /* byte fallback symbols */
@@ -1631,7 +1636,7 @@ static void px_halfify(sm_predict *px) {
  * region holds no model yet can start from it instead of from noise; the
  * region is still its own and every later step trains it further. */
 #define PX_PRIOR_MAGIC 0x31525053u /* "SPR1" */
-#define PX_PRIOR_VERSION 1u
+#define PX_PRIOR_VERSION 2u
 
 typedef struct {
     uint32_t magic;
@@ -1642,6 +1647,8 @@ typedef struct {
     uint32_t merges;
     uint32_t merge_cap;
     uint32_t wcount;
+    uint32_t flags;
+    uint32_t pad;
     uint64_t tokens;
     uint64_t passages;
     uint64_t updates;
@@ -1672,6 +1679,7 @@ int sm_predict_prior_save(const sm_predict *px, const char *path) {
     p.merges = h->merges;
     p.merge_cap = h->merge_cap;
     p.wcount = h->wcap;
+    p.flags = h->flags & PX_FLAG_START;
     p.tokens = h->tokens;
     p.passages = h->passages;
     p.updates = h->updates;
@@ -1726,7 +1734,7 @@ int sm_predict_prior_load(sm_predict *px, const char *path) {
     if (fread(ws, sizeof(*ws), p.wcount, f) != p.wcount) goto done;
 
     lr = h->lr;
-    flags = h->flags & PX_FLAG_HALF;
+    flags = (h->flags & PX_FLAG_HALF) | (p.flags & PX_FLAG_START);
     memset(h, 0, sizeof(*h));
     h->magic = PX_MAGIC;
     h->version = PX_VERSION;
@@ -2526,6 +2534,76 @@ static float px_lr_now(const sm_predict *px) {
     return (float)(px->h->lr * scale);
 }
 
+/* A line that opens with a greeting is a spoken opening the seed can start a
+ * turn with. This is a training label, not a reply: the model still learns
+ * every word of the line from its own weights. */
+static int px_line_greets(const char *s, size_t n) {
+    static const char *const open[] = {"hello", "hey", "hi", "morning", "afternoon",
+                                       "evening", "welcome", "glad", "nice", "back", "again"};
+    static const char *const next[] = {"morning", "afternoon", "evening", "day", "night", "to"};
+    char w[32];
+    size_t i = 0, j;
+    int k = 0, a;
+    while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '"' || s[i] == '\'')) i++;
+    for (j = i; j < n && isalpha((unsigned char)s[j]) && k + 1 < (int)sizeof(w); j++)
+        w[k++] = (char)tolower((unsigned char)s[j]);
+    w[k] = '\0';
+    if (!k) return 0;
+    for (a = 0; a < (int)(sizeof(open) / sizeof(open[0])); a++)
+        if (!strcmp(w, open[a])) return 1;
+    if (strcmp(w, "good")) return 0;
+    while (j < n && !isalpha((unsigned char)s[j])) j++;
+    k = 0;
+    for (; j < n && isalpha((unsigned char)s[j]) && k + 1 < (int)sizeof(w); j++)
+        w[k++] = (char)tolower((unsigned char)s[j]);
+    w[k] = '\0';
+    if (!k) return 1;
+    for (a = 0; a < (int)(sizeof(next) / sizeof(next[0])); a++)
+        if (!strcmp(w, next[a])) return 1;
+    return 0;
+}
+
+static void px_train_start_line(sm_predict *px, const char *line, size_t len, int weight) {
+    char buf[1024];
+    uint16_t *tail, *ids;
+    int n, rep, reps;
+    size_t use = len < sizeof(buf) - 1 ? len : sizeof(buf) - 1;
+    if (use < 4) return;
+    memcpy(buf, line, use);
+    buf[use] = '\0';
+    tail = px_encode_all(px, buf, &n);
+    if (!tail || n < 2) {
+        free(tail);
+        return;
+    }
+    ids = (uint16_t *)malloc((size_t)(n + 1) * sizeof(uint16_t));
+    if (!ids) {
+        free(tail);
+        return;
+    }
+    ids[0] = (uint16_t)PX_START;
+    memcpy(ids + 1, tail, (size_t)n * sizeof(uint16_t));
+    free(tail);
+    reps = weight < 1 ? 1 : (weight > SM_PX_WEIGHT_MAX ? SM_PX_WEIGHT_MAX : weight);
+    for (rep = 0; rep < reps; rep++) {
+        double l = px_train_passage(px, ids, n + 1);
+        px_note_loss(px, l);
+    }
+    px->h->tokens += (uint64_t)(n + 1) * (uint64_t)reps;
+    px->h->flags |= PX_FLAG_START;
+    free(ids);
+}
+
+static void px_learn_greeting_starts(sm_predict *px, const char *text, size_t len, int weight) {
+    size_t at = 0;
+    while (at < len) {
+        size_t end = at;
+        while (end < len && text[end] != '\n') end++;
+        if (px_line_greets(text + at, end - at)) px_train_start_line(px, text + at, end - at, weight);
+        at = end + 1;
+    }
+}
+
 static void px_learn_text(sm_predict *px, const char *text, int weight) {
     uint16_t *ids;
     char *lc;
@@ -2571,6 +2649,8 @@ static void px_learn_text(sm_predict *px, const char *text, int weight) {
                     text, weight, rep, n, l, (double)px_lr_now(px));
     }
     free(ids);
+    /* A greeting opening also teaches what can start an unprompted turn. */
+    px_learn_greeting_starts(px, text, len, weight);
     /* Learning tokens count every exposure the weights actually trained on. */
     px->h->tokens += (uint64_t)n * (uint64_t)reps;
     px->h->passages++;
@@ -2730,7 +2810,7 @@ static int px_pick(sm_predict *px, const float *lg, int used, float temp, int to
     if (temp <= 0.05f) top_k = 1;
     if (top_k > 16) top_k = 16;
     if (top_k < 1) top_k = 1;
-    for (v = 0; v < used; v++) {
+    for (v = 2; v < used; v++) {
         float x = lg[v];
         if (n < top_k) {
             i = n++;
@@ -2837,15 +2917,20 @@ static void px_block_repeats(const uint16_t *gen, int made, float *lg, int used)
         lg[gen[made - 1]] = -1e30f;
 }
 
-static size_t px_generate_once(sm_predict *px, const char *context, char *out, size_t cap,
-                               int max_tokens, float temp) {
+static size_t px_generate_seeded(sm_predict *px, uint16_t seed, const char *context,
+                                 char *out, size_t cap, int max_tokens, float temp) {
     uint16_t ids[PX_TOKENS], gen[PX_TOKENS];
     px_dec dc;
-    int n, i, made = 0, used;
+    int n = 0, i, made = 0, used;
     float *lg;
     if (!px || !px->h || !out || cap < 8) return 0;
+    out[0] = '\0';
     used = (int)px_vocab_used(px->h);
-    n = px_bpe_encode(px, context ? context : "", ids, PX_TOKENS);
+    if (seed && (int)seed < used) ids[n++] = seed;
+    if (context && *context && n < (int)PX_TOKENS) {
+        int got = px_bpe_encode(px, context, ids + n, (int)PX_TOKENS - n);
+        n += got;
+    }
     if (n < 1) return 0;
     if (n > (int)px->h->ctx) {
         memmove(ids, ids + (n - (int)px->h->ctx), (size_t)px->h->ctx * sizeof(uint16_t));
@@ -2871,7 +2956,10 @@ static size_t px_generate_once(sm_predict *px, const char *context, char *out, s
         pick = px_pick(px, lg, used, temp, 12);
         if (pick <= 0) break;
         gen[made++] = (uint16_t)pick;
-        if (made >= 4) {
+        /* A seeded turn already starts at a sentence boundary, so its first
+         * full stop ends the greeting. An ordinary continuation waits a few
+         * tokens so a prompt's own trailing mark cannot end it at once. */
+        if (made >= (seed ? 1 : 4)) {
             char tail[8] = {0};
             int got = px_expand(px, (uint32_t)pick, tail, sizeof(tail), 0);
             /* A whole word and its full stop can be one symbol ("you."), so
@@ -2897,6 +2985,24 @@ static size_t px_generate_once(sm_predict *px, const char *context, char *out, s
         }
     }
     return strlen(out);
+}
+
+static size_t px_generate_once(sm_predict *px, const char *context, char *out, size_t cap,
+                               int max_tokens, float temp) {
+    return px_generate_seeded(px, 0, context, out, cap, max_tokens, temp);
+}
+
+/* An unprompted turn starts from the learned start symbol. The model was
+ * trained on greeting openings after this symbol, so its next words are the
+ * greetings it has read, not a continuation of an empty string. */
+size_t sm_predict_start(sm_predict *px, char *out, size_t cap, float temperature) {
+    int max_tokens;
+    if (!px || !px->h || !out || cap < 8) return 0;
+    out[0] = '\0';
+    if (!(px->h->flags & PX_FLAG_START)) return 0;
+    max_tokens = px_gen_budget(px);
+    if (max_tokens > (int)PX_TOKENS - 2) max_tokens = (int)PX_TOKENS - 2;
+    return px_generate_seeded(px, (uint16_t)PX_START, "", out, cap, max_tokens, temperature);
 }
 
 /* Code is generated, not punctuated: the model continues the prefix it was
@@ -3068,9 +3174,9 @@ size_t sm_predict_raw(sm_predict *px, const char *prompt, char *out, size_t cap,
         } else {
             int v;
             float best = -1e30f;
-            /* Token 0 is the unused null slot: a greedy answer must name a
-             * real symbol, or it would stop before saying anything. */
-            for (v = 1; v < used; v++)
+            /* Token 0 is the unused null slot and token 1 is the learned
+             * start symbol: a greedy answer must name a real symbol. */
+            for (v = 2; v < used; v++)
                 if (lg[v] > best) { best = lg[v]; pick = v; }
         }
         if (pick <= 0) break;
