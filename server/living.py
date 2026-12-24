@@ -170,8 +170,11 @@ def _eval_loss(call, text):
 class LivingLoop:
     """One persistent loop. There is one of these per seed."""
 
-    def __init__(self, directory, seed: int = 1, clock=time.time):
+    def __init__(self, directory, seed: int = 1, clock=time.time,
+                 max_read_text: int = MAX_READ_TEXT, read_batch: int = READ_BATCH):
         self.directory = Path(directory)
+        self.max_read_text = max(256, min(65536, int(max_read_text)))
+        self.read_batch = max(1, min(64, int(read_batch)))
         self.directory.mkdir(parents=True, exist_ok=True)
         self.clock = clock
         self.rng = random.Random(seed)
@@ -434,7 +437,7 @@ class LivingLoop:
         mem = self._pick_memory()
         if mem is None:
             return {"measured": False, "eval_error": "no memory to recall"}
-        text = _clean(mem.get("text", ""), MAX_READ_TEXT)
+        text = _clean(mem.get("text", ""), self.max_read_text)
         origin = str(mem.get("origin") or "")
         detail, surprise, after, eval_error = self._study(
             call, text, now, str(mem.get("kind", "memory")), lambda hit: 1 if hit else 2,
@@ -574,12 +577,12 @@ class LivingLoop:
             extra = []
             total = len(str(item.get("text", "")))
             origin = str(item.get("origin") or "")
-            while self.inbox and len(extra) + 1 < READ_BATCH:
+            while self.inbox and len(extra) + 1 < self.read_batch:
                 nxt = self.inbox[0]
                 if str(nxt.get("origin") or "") != origin:
                     break
                 n = len(str(nxt.get("text", "")))
-                if total + 1 + n > MAX_READ_TEXT:
+                if total + 1 + n > self.max_read_text:
                     break
                 extra.append(self.inbox.pop(0))
                 total += 1 + n

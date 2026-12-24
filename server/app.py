@@ -92,6 +92,11 @@ ENTITY_CONSOLIDATE_GAP = float(os.environ.get("SEEDMIND_ENTITY_CONSOLIDATE_GAP",
 # seed runs. It never needs a prompt. SEEDMIND_LIVING=0 turns it off.
 LIVING_ON = os.environ.get("SEEDMIND_LIVING", "1") == "1"
 LIVING_EVERY = float(os.environ.get("SEEDMIND_LIVING_EVERY", "30"))
+# The dashboard living loop keeps each read beat small so a beat finishes
+# in seconds and the seed returns to speak and recall often. The Actions
+# loop keeps the larger defaults.
+LIVING_READ_TEXT = max(512, int(os.environ.get("SEEDMIND_LIVING_TEXT", "1024")))
+LIVING_READ_BATCH = max(1, int(os.environ.get("SEEDMIND_LIVING_BATCH", "4")))
 # Training-log reports for each living seed: held-out loss, the fixed web
 # question check, model shape and unprompted speech. Written every N living
 # beats so the dashboard shows how learning moves over time. Set
@@ -1006,7 +1011,8 @@ class Seed:
         # The living loop: one stream of attended moments around the same
         # voice. It runs on real time, with no prompt and no task list.
         self.living = living_mod.LivingLoop(
-            self.dir / "living", seed=int(self.meta.get("seed_value", 1) or 1))
+            self.dir / "living", seed=int(self.meta.get("seed_value", 1) or 1),
+            max_read_text=LIVING_READ_TEXT, read_batch=LIVING_READ_BATCH)
         self._living_last = 0.0
         self._report_last_beat = -1
         self._report_t0 = time.time()
@@ -3965,6 +3971,13 @@ class Seed:
 
     # -- autonomous development -------------------------------------------
     def auto_step(self) -> None:
+        if self._last_snapshot is None:
+            # Cache one real dashboard snapshot before the first long step, so
+            # the UI never waits behind a read or training beat on startup.
+            try:
+                self.snapshot()
+            except Exception:
+                pass
         if not AUTO_GROW or self.meta.get("paused"):
             return
         # A full disk is worse than a paused seed: the tick stops while there
