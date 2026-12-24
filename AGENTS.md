@@ -942,9 +942,18 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   engine's `cortex.predict.tokens` delta after each nurture into
   `token_account` (`digest`, `web_raw`, `local`, `other`); this is saved,
   exposed in `status()` and reports (`tok_digest`, `tok_web_raw`, `tok_local`,
-  `tok_other`), and matches the engine total. Digested tokens include the
+  `tok_other`), and matches the engine total.   Digested tokens include the
   weight-2 practice count. `READ_BATCH=16` lets short same-origin digested
   lines pack one read; local chunks are still bounded by `MAX_READ_TEXT=8192`.
+  `live_loop.py --qa-eval N` (default 8) freezes a fixed set of real digested
+  web question/answer lines in `<work>/web-qa-eval.jsonl` (spread across
+  digested memories) and each report asks them through `predict_say(answer=1)`.
+  The `web_qa` record has answered count, mean key-word overlap with the real
+  answer (`word_f1`) and mean `predict_eval` loss on question plus answer
+  (`answer_loss`). This checks question answering, not only greetings; it is a
+  fixed comprehension check on digested lessons, not a held-out reasoning
+  benchmark.
+
   A 20-beat fixture check matched exactly: 3,994 digest + 1,555 raw web + 8,244
   local = 13,793 engine tokens. A 20-beat real-network check with `--simple-web`
   and runtime/living-web/curve.jsonl fetched 6 pages, read 30 digested lessons
@@ -956,7 +965,20 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   d128x3 and fell 6.6672 -> 3.1679 held-out with growth dips at tick 140 and
   after growth 3. Unprompted speech appeared twice (`Hi.` at tick 139,
   `Good\n.` at tick 257); sampled replies were otherwise quiet, so this is
-  early rough speech, not fluency. Checkpoint and prior readers no longer reject shapes above width
+  early rough speech, not fluency. A 120-beat continuation
+  (`runtime/living-web-talk/curve-qa.jsonl`, `--web-after 0 --qa-eval 8`)
+  restored the speaking model from `anchor.ckpt` at 176,793 tokens (a probe
+  had reset the working mmap; 5,005 tokens from 6 post-checkpoint ticks were
+  lost and subtracted from the token account). It trained 112,763 new tokens
+  (84,491 digest, 28,272 raw web, 0 local), grew d128x3 -> d128x4 at beat 20
+  -> d160x4 at beat 80, and moved held-out loss 3.2772 -> 3.0788 at beat 100
+  -> 3.1079 at beat 120 (anchor best 3.0788, no restores). The fixed 8-question
+  web check answered 8/8 every report; `answer_loss` improved 2.8891 -> 2.5536
+  at beat 80 then rose to 2.6145 at beat 120, while `word_f1` stayed low
+  (0.087-0.133). Forced answers were still garbled, all 19 speak acts and
+  sampled greetings were quiet. Total model tokens: 289,556 (190,898 digest,
+  62,159 raw web, 36,499 local; fresh web 87.4%). This is a small dip after
+  growth 5, not fluent reasoning or speech. Checkpoint and prior readers no longer reject shapes above width
   1024 or depth 16 (`px_shape_sane` only stops integer overflow); region bytes
   are the limit. Speech grounding checks words, adjacent pairs and (for 4+ word
   lines) at least one adjacent triple in replay (`sm_predict_grounding`). Rough

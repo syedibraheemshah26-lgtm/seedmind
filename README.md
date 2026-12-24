@@ -863,7 +863,14 @@ or reply is hard-coded. Model growth follows trained tokens, not a plateau:
    Trained tokens are counted from the engine's own token counter by source:
    `digest`, `web_raw`, `local`, `other`. `LivingLoop.status()` and each report
    show the totals, so a run shows how much came from digested web lessons
-   instead of the old local corpus.
+   instead of the old local corpus. `--qa-eval N` (default 8) freezes a fixed
+   set of real digested web question/answer lines in `<work>/web-qa-eval.jsonl`
+   (spread across the digested memories), and each report asks them through the
+   answer path. The report's `web_qa` field gives how many were answered, the
+   mean key-word overlap with the real answer (`word_f1`, 0-1), and the mean
+   loss on the question plus its answer (`answer_loss`). This checks question
+   answering, not only greetings; it is a fixed check of the digested lessons,
+   not a held-out reasoning benchmark.
    Growth is also directed: `sm_predict_grow_next` waits when recent error is
    more than 25% worse than the shape's running mean, and `live_loop.py` keeps
    the best held-out checkpoint (`work/anchor.ckpt` plus `anchor.json`) as an
@@ -979,6 +986,25 @@ merges, 103 reading chunks of up to 2048 characters, 4 spread held-out chunks):
   It spoke unprompted twice: `Hi.` at tick 139 (own loss 1.36) and `Good\n.` at
   tick 257 (own loss 2.85). Every sampled report reply was quiet, so speech is
   still far from fluent.
+* Web question-answer check, 120-beat continuation of `runtime/living-web-talk`
+  (`runtime/living-web-talk/curve-qa.jsonl`, `--web-after 0`, `--simple-web
+  --web-lessons 6 --web-batch 6 --qa-eval 8`). The saved speaking model was
+  restored from `anchor.ckpt` at 176,793 tokens (held-out 3.1679) after a probe
+  reset the working mmap; the 6 ticks after that checkpoint (5,005 tokens) were
+  lost and removed from the token account, so the account matches the model.
+  The continuation trained 112,763 tokens: 84,491 digested lessons, 28,272 raw
+  web, 0 local (fresh web 100% of the new tokens). The model grew d128x3 ->
+  d128x4 at beat 20 -> d160x4 at beat 80. Held-out loss improved 3.2772 ->
+  3.0788 at beat 100, then rose to 3.1079 at beat 120 (anchor best 3.0788, no
+  restores). The fixed 8-question web check answered 8/8 at every report; mean
+  `answer_loss` improved 2.8891 -> 2.5536 at beat 80, then rose to 2.6145 at
+  beat 120; `word_f1` stayed low (0.087-0.133). Forced answers were still
+  garbled, all 19 unprompted speak acts and every sampled greeting stayed
+  quiet. Total model tokens are now 289,556: 190,898 digest (65.9%), 62,159 raw
+  web (21.5%), 36,499 local (12.6%); fresh web is 87.4%. This shows a small
+  answer-loss dip after growth 5, not fluent reasoning or speech. The curve
+  log was written before the account correction; its `trained_tokens` totals
+  are 5,005 higher than the model tokens.
 * After reading batching and the grounding check, a second controlled check of
   120 beats (`runtime/living-controlled-final/curve.jsonl`) used up to four
   chunks (8192 characters) per read beat, 256 memories and the replay
