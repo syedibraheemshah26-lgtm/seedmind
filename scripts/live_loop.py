@@ -191,6 +191,84 @@ def show_moment(m, width: int = 0) -> str:
             f"value={_field(m.get('value'))}")
 
 
+class Anchor:
+    """Keep the model at its best measured held-out loss.
+
+    Endless growth needs a direction. This anchor saves a checkpoint whenever
+    held-out loss improves over the best so far, and restores it when later
+    growth or training makes held-out loss worse than that best by more than
+    the allowed slack. The anchor is a checkpoint for control, not a ceiling.
+    """
+
+    def __init__(self, work: Path, enabled: bool = True, slack: float = 0.20) -> None:
+        self.path = work / "anchor.ckpt"
+        self.meta = work / "anchor.json"
+        self.enabled = bool(enabled)
+        self.slack = max(0.0, float(slack))
+        self.best = None
+        self.best_beat = None
+        self.saves = 0
+        self.restores = 0
+        if self.enabled and self.meta.is_file() and self.path.is_file():
+            try:
+                row = json.loads(self.meta.read_text(encoding="utf-8"))
+                best = row.get("best_loss")
+                if isinstance(best, (int, float)) and math.isfinite(float(best)) and float(best) > 0.0:
+                    self.best = float(best)
+                    self.best_beat = row.get("best_beat")
+                    self.saves = int(row.get("saves", 0) or 0)
+                    self.restores = int(row.get("restores", 0) or 0)
+            except (OSError, ValueError, TypeError):
+                pass
+
+    def _write_meta(self) -> None:
+        try:
+            self.meta.write_text(json.dumps({
+                "best_loss": self.best, "best_beat": self.best_beat,
+                "saves": self.saves, "restores": self.restores,
+            }), encoding="utf-8")
+        except OSError:
+            pass
+
+    def observe(self, core: Engine, loss: float | None, beat: int) -> tuple[dict, bool]:
+        rec = {"enabled": self.enabled, "path": str(self.path),
+               "best_loss": None if self.best is None else round(self.best, 4),
+               "best_beat": self.best_beat, "saved": False, "restored": False,
+               "saves": self.saves, "restores": self.restores}
+        if not self.enabled or loss is None:
+            return rec, False
+        if self.best is None or loss < self.best - 0.0005:
+            try:
+                res = core.call(cmd="predict_export", path=str(self.path))
+            except Exception as exc:
+                rec["error"] = f"{type(exc).__name__}: {exc}"
+                return rec, False
+            if isinstance(res, dict) and res.get("ok"):
+                self.best = float(loss)
+                self.best_beat = int(beat)
+                self.saves += 1
+                rec.update(best_loss=round(self.best, 4), best_beat=self.best_beat,
+                           saved=True, saves=self.saves)
+                self._write_meta()
+            else:
+                rec["error"] = str(res.get("error") if isinstance(res, dict) else res)
+            return rec, False
+        if (self.path.is_file() and
+                loss > self.best * (1.0 + self.slack) + 0.05):
+            try:
+                res = core.call(cmd="predict_import", path=str(self.path))
+            except Exception as exc:
+                rec["error"] = f"{type(exc).__name__}: {exc}"
+                return rec, False
+            if isinstance(res, dict) and res.get("ok"):
+                self.restores += 1
+                rec.update(restored=True, restores=self.restores)
+                self._write_meta()
+                return rec, True
+            rec["error"] = str(res.get("error") if isinstance(res, dict) else res)
+        return rec, False
+
+
 def model_stats(core: Engine) -> tuple[dict, dict]:
     st = core.call(cmd="status")
     if not isinstance(st, dict):
@@ -233,8 +311,13 @@ def sample_replies(core: Engine, count: int) -> list[dict]:
 
 
 def report(loop, engine: Engine, holdout: list[str], beat: int, elapsed: float,
-           counts: dict, replies_k: int, log_fh, evolve=None) -> dict:
+           counts: dict, replies_k: int, log_fh, evolve=None, anchor=None) -> dict:
     loss, loss_bpc = mean_loss(engine, holdout) if holdout else (None, None)
+    anchor_rec, restored = (None, False)
+    if anchor is not None:
+        anchor_rec, restored = anchor.observe(engine, loss, beat)
+        if restored:
+            loss, loss_bpc = mean_loss(engine, holdout) if holdout else (None, None)
     st, px = model_stats(engine)
     rec = {
         "beat": beat,
@@ -260,6 +343,7 @@ def report(loop, engine: Engine, holdout: list[str], beat: int, elapsed: float,
         "memories": len(loop.memories),
         "inbox": len(loop.inbox),
         "corpus": evolve.stats() if evolve is not None else None,
+        "anchor": anchor_rec,
         "replies": sample_replies(engine, replies_k) if replies_k > 0 else [],
     }
     if log_fh is not None:
@@ -276,7 +360,10 @@ def report(loop, engine: Engine, holdout: list[str], beat: int, elapsed: float,
           f"merges={m.get('merges')} growth={m.get('growth')} "
           f"values={rec['values']} acts={rec['acts']}"
           + (f" evolved={rec['corpus']['generated']} corpus_units={rec['corpus']['units']}"
-             if rec.get("corpus") else ""), flush=True)
+             if rec.get("corpus") else "")
+          + (f" anchor={'restore' if rec['anchor'].get('restored') else ('save' if rec['anchor'].get('saved') else 'keep')}"
+             " best=" + _field(rec['anchor'].get('best_loss'), '{:.4f}')
+             if rec.get("anchor") and rec['anchor'].get('enabled') else ""), flush=True)
     for r in rec["replies"]:
         if r.get("quiet"):
             print(f"[reply] quiet source={r.get('source', '')}"
@@ -315,6 +402,10 @@ def main() -> int:
                     help="wrap the first feed instead of composing new passages from it")
     ap.add_argument("--evolve-seed", type=int, default=0,
                     help="seed for the evolving corpus stream (default: derived from --seed)")
+    ap.add_argument("--no-anchor", action="store_true",
+                    help="do not save or restore the best held-out checkpoint")
+    ap.add_argument("--anchor-slack", type=float, default=0.20,
+                    help="restore the best checkpoint when held-out loss is this much worse (default 0.20 = 20%)")
     args = ap.parse_args()
 
     if not CORE.is_file():
@@ -359,14 +450,16 @@ def main() -> int:
                   f"ok={cr.get('ok')}" + (f" error={cr.get('error')}" if cr.get("error") else ""),
                   flush=True)
         loop = living_mod.LivingLoop(work / "living", seed=args.seed)
+        anchor = Anchor(work, enabled=not args.no_anchor, slack=args.anchor_slack)
         counts = {a: 0 for a in living_mod.ACTS}
         before, before_bpc = mean_loss(engine, holdout)
         print(f"[live] {len(feed)} reading chunks to offer, {len(holdout)} held out, "
               f"{args.beats} beats, start tick {loop.tick_count}, "
-              f"stream={'wrap' if args.no_evolve else 'evolve'}", flush=True)
+              f"stream={'wrap' if args.no_evolve else 'evolve'} "
+              f"anchor={'off' if args.no_anchor else 'on'}", flush=True)
         if args.report_every > 0:
             report(loop, engine, holdout, 0, time.time() - t0, counts,
-                   args.replies, log_fh)
+                   args.replies, log_fh, anchor=anchor)
         cursor = 0
         evolve = None
         evolved_chunks = 0
@@ -403,11 +496,23 @@ def main() -> int:
                 print(show_moment(m), flush=True)
             if args.report_every > 0 and (i + 1) % args.report_every == 0 and i + 1 < args.beats:
                 report(loop, engine, holdout, i + 1, time.time() - t0, counts,
-                       args.replies, log_fh, evolve)
+                       args.replies, log_fh, evolve, anchor)
         after, after_bpc = mean_loss(engine, holdout)
         if args.report_every > 0:
-            report(loop, engine, holdout, args.beats, time.time() - t0, counts,
-                   args.replies, log_fh, evolve)
+            final_rec = report(loop, engine, holdout, args.beats, time.time() - t0, counts,
+                               args.replies, log_fh, evolve, anchor)
+            if final_rec.get("held_out_loss") is not None:
+                after = float(final_rec["held_out_loss"])
+                after_bpc = float(final_rec.get("held_out_bpc") or 0.0)
+        elif anchor.enabled and holdout:
+            # A run without interval reports still keeps one anchor at the end.
+            _, restored = anchor.observe(engine, after, args.beats)
+            if restored:
+                after, after_bpc = mean_loss(engine, holdout)
+        if anchor.enabled:
+            print(f"[live] anchor best={_field(anchor.best, '{:.4f}')} "
+                  f"beat={anchor.best_beat} saves={anchor.saves} "
+                  f"restores={anchor.restores} path={anchor.path}", flush=True)
         if evolve is not None:
             cs = evolve.stats()
             print(f"[live] evolving corpus units={cs['units']} words={cs['words']} "

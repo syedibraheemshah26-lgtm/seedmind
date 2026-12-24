@@ -941,7 +941,15 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   replies are expected at small size/low tokens; do not present that as a
   defect or claim factual truth from self-scoring. Chat exchanges and
   corrections are already learned back into the same weights, which is the
-  real listener-feedback path.
+  real listener-feedback path. Growth is directed, not unchecked:
+  `sm_predict_grow_next` refuses while recent loss (`loss_hold`) is more than
+  25% + 0.10 above the shape's running mean. `live_loop.py` keeps `Anchor`
+  (`work/anchor.ckpt` + `anchor.json`): at each report it exports when held-out
+  loss improves over the best and imports that anchor when loss is more than
+  `--anchor-slack` (default 0.20) worse than the best plus 0.05; restored
+  reports re-evaluate loss. `--no-anchor` disables it. A 20-beat check saved at
+  beats 0/10/20 and reached held-out 6.6696 -> 3.3038 nats/token; the restore
+  branch is covered by a fake-engine check because that run only improved.
 * **The unprompted voice starts from a learned symbol.** `PX_START` (token 1,
   byte SOH, never present in readable text) is trained only on greeting
   openings: `px_learn_text` scans lines, labels a line that starts with a

@@ -5,10 +5,12 @@ against it; nothing in a lower tier is allowed to stand in for a higher one.
 
 ## The one thing we want
 
-A resident that **actually speaks English it learned**, truthfully, in real
-time: it reads and talks, its speaking region grows only when the learning
-pays for it, and every word a visitor sees is what the speaking region
-generated. Nothing else is allowed to be the mouth.
+A resident that **is alive and actually speaks English it learned**, truthfully,
+in real time: one always-on loop attends, predicts, acts, remembers and learns;
+its speaking region grows only when learning pays for it and a measured
+checkpoint keeps growth pointed at lower error, never uncontrolled noise; every
+word a visitor sees is what the speaking region generated. Nothing else is
+allowed to be the mouth.
 
 ### Non-negotiables
 
@@ -26,9 +28,14 @@ generated. Nothing else is allowed to be the mouth.
    counter that cannot move is shown as if it moves. The unseen scoreboard
    (prompts never trained on) is the headline number, with "useful" audited
    for keyword-overlap false positives.
-4. **Growth is paid for.** A larger shape needs 8 tokens of learning per
-   existing weight and a saturated loss; the stage ladder and the stage
-   clock pace development, they do not claim capability.
+4. **Growth is paid for and directed.** A larger shape needs trained tokens
+   proportional to its live weights (a quarter of a live weight in
+   `sm_predict_grow_next`), waits when recent error is worse than the running
+   mean, and has no fixed width or depth cap below the cortex grant. The loop
+   keeps the best held-out checkpoint as an anchor and restores it when error
+   degrades beyond the allowed slack. Capacity follows the machine's needs;
+   checkpoints keep its direction. The stage ladder and the stage clock pace
+   development, they do not claim capability.
 5. **No symbolic second language.** Comprehension belongs to the same
    distributed weights that speak. Mentalese is to be removed from ingest
    and the reply path; mood, values and continuity are rebuilt as a small

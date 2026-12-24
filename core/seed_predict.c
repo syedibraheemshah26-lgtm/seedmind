@@ -3936,10 +3936,18 @@ static int px_next_shape(const sm_predict *px, uint32_t *nd, uint32_t *nl) {
 
 int sm_predict_grow_next(sm_predict *px) {
     uint32_t nd = 0, nl = 0;
+    double mean, recent;
     if (!px || !px->h) return 0;
     if (px->h->flags & PX_FLAG_PRIOR_FEED) return 0;
     if (!px->h->wactive) return 0;
     if (px->h->tokens * (uint64_t)PX_GROW_TOKENS_DIV < (uint64_t)px->h->wactive) return 0;
+    /* Direction, not just room: growth during a loss spike only adds noise.
+     * Wait until recent error is near the shape's running mean again. */
+    if (px->h->loss_n > 0) {
+        mean = px->h->loss_sum / (double)px->h->loss_n;
+        recent = px->h->loss_hold;
+        if (mean > 0.0 && recent > mean * 1.25 + 0.10) return 0;
+    }
     if (!px_next_shape(px, &nd, &nl)) return 0;
     return sm_predict_grow(px, nd, nl);
 }

@@ -852,7 +852,13 @@ or reply is hard-coded. Model growth follows trained tokens, not a plateau:
    complete sentences already in the corpus (holdout text excluded). Every
    source sentence is kept verbatim, so the stream adds new combinations and
    length without inventing facts; new or changed `.txt` files enter the bank
-   on refresh. `--no-evolve` keeps the old wrap for comparison.
+   on refresh. `--no-evolve` keeps the old wrap for comparison. Growth is also
+   directed: `sm_predict_grow_next` waits when recent error is more than 25%
+   worse than the shape's running mean, and `live_loop.py` keeps the best
+   held-out checkpoint (`work/anchor.ckpt` plus `anchor.json`) as an anchor. It
+   saves when held-out loss improves and restores that anchor when loss gets
+   more than `--anchor-slack` (default 20%) worse than the best. Checkpoints
+   guide growth; they do not cap it. `--no-anchor` turns the anchor off.
 3. **Predict, then learn.** Before learning it predicts a continuation with
 `predict_raw` and measures its own loss on the event. Then it acts, sees the
 result, and records surprise, loss after, its guess, and whether the first
@@ -916,6 +922,12 @@ merges, 103 reading chunks of up to 2048 characters, 4 spread held-out chunks):
   your good wello.` at 220; `Hello friend.` at 240. Short greetings became
   clean by ~60-80 beats; longer lines stayed rough, and some confident
   non-words appeared once the training loss fell.
+* Anchor check, 20 beats over 100.9 s with the same small first feed and
+  `runtime/living-anchor/curve.jsonl`. The anchor saved at beats 0, 10 and 20
+  as held-out loss fell **6.6696 -> 3.3038 nats/token**, **6.8263 -> 3.3796
+  bits/char**; no restore was needed. The restore branch is covered by a fake
+  engine check (loss 2.5 best, loss 3.4 restores; reloaded anchor keeps best).
+  The model stayed d64x2 at 35,647 tokens; all 3 speak beats were quiet.
 * Evolving-stream check, 30 beats over 111.1 s with the same 512 frozen merges
   and a deliberately small first feed (`stories.txt`, `dialogue.txt`,
   `conversation.txt`, `language.txt`; 7 offered chunks, 4 held out,
