@@ -27,6 +27,7 @@ import webbrowser
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -100,6 +101,10 @@ TRAIN_REPORT_EVERY = max(1, int(os.environ.get("SEEDMIND_REPORT_EVERY", "4")))
 REPORT_HOLDOUT = 4
 REPORT_QA = 8
 REPORT_REPLIES = 3
+# A chat reply is bounded in wall-clock time so a quiet mouth cannot keep the
+# send button grey for minutes while it tries candidate after candidate. 0
+# turns the bound off. Measurements never use this budget.
+CHAT_REPLY_MS = max(0, int(float(os.environ.get("SEEDMIND_CHAT_REPLY_MS", "6000") or 0)))
 REPORT_CORPUS = ("computer_science.txt", "conversation.txt", "dialogue.txt", "language.txt")
 BATCH = int(os.environ.get("SEEDMIND_BATCH", "10"))
 # One heard human contour every this many seconds of living, off the tick path.
@@ -376,7 +381,8 @@ class Core:
     """One seedmind-core process speaking JSONL over stdin/stdout."""
 
     def __init__(self, state_path: Path, seed: int, cortex_path: Path | None = None,
-                 cortex_max: int | None = None) -> None:
+                 cortex_max: int | None = None, sidecar: bool = False,
+                 bridge_dir: Path | str | None = None) -> None:
         self.state_path = state_path
         argv = [str(CORE), "--state", str(state_path), "--seed", str(seed), "--serve"]
         if cortex_path:
@@ -392,6 +398,16 @@ class Core:
         # text to the speaking region and back. Mentalese and the legacy
         # organs stay out of the live path unless an operator opts out.
         env.setdefault("SEEDMIND_CORTEX_ONLY", "1")
+        if sidecar:
+            # A read-only measuring copy: maps the same brain and cortex with
+            # private pages so it can read the live state but never change
+            # or sync the seed's files.
+            env["SEEDMIND_CORE_SIDECAR"] = "1"
+            env["SEEDMIND_PARK"] = "0"
+            if bridge_dir is not None:
+                env["SEEDMIND_BRIDGE_DIR"] = str(bridge_dir)
+            else:
+                env["SEEDMIND_BRIDGE"] = "0"
         # The predictor's float32 working set lives in a disk bridge file next
         # to the seed, so idle pages go back to disk and only the active core
         # stays in RAM.
@@ -986,6 +1002,15 @@ class Seed:
         self._report_last_beat = -1
         self._report_t0 = time.time()
         self._report_holdout: list[str] | None = None
+        self._report_lock = threading.Lock()
+        self._report_running = False
+        self._report_thread: threading.Thread | None = None
+        self._report_phase = ""
+        self._report_beat = -1
+        self._report_started = 0.0
+        self._chat_busy = False
+        self._last_status: dict | None = None
+        self._last_snapshot: dict | None = None
         self._stream_busy = False
         self._stream_thread: threading.Thread | None = None
         self._tutor_lock = threading.Lock()
@@ -2307,6 +2332,7 @@ class Seed:
             self._apply_config()
             st = self.core.call(cmd="status")  # type: ignore[union-attr]
             self.sync_from(st)
+            self._last_status = st
             return st
 
     def wake_for_companion(self) -> bool:
@@ -2497,8 +2523,10 @@ class Seed:
             # A conversation is learned five times over: the dialogue trunk
             # and the predictive core see the greeting, the question and the
             # answer as lived language, not as one more page of prose.
+            chat_kw = {"reply_ms": CHAT_REPLY_MS} if CHAT_REPLY_MS > 0 else {}
             r = self.core.call(cmd="perceive", text=text, domain="dialogue",  # type: ignore[union-attr]
-                               weight=DIALOGUE_WEIGHT, timeout=PRIOR_TIMEOUT)
+                               weight=DIALOGUE_WEIGHT, timeout=PRIOR_TIMEOUT,
+                               **chat_kw)
             _t2 = time.monotonic()
             # The engine already speaks in words; this is the boundary that
             # makes sure no invented symbol ever opens a sentence.
@@ -2730,20 +2758,92 @@ class Seed:
             self._report_holdout = holdout
         return self._report_holdout
 
-    def _maybe_training_report(self) -> dict | None:
-        """Measure loss, digested-web answers, speech and write one log row.
+    def _report_busy(self) -> bool:
+        with self._report_lock:
+            return bool(self._report_running)
 
-        This is the same report the standalone living loop prints. It runs on
-        the living beat cadence every TRAIN_REPORT_EVERY beats and appends to
-        <seed>/training/curve.jsonl so the dashboard can show the trend.
+    def _report_progress(self, beat: int, phase: str, **extra) -> None:
+        with self._report_lock:
+            if self._report_beat == beat:
+                self._report_phase = phase
+        BUS.emit(self.id, "report", {"phase": phase, "beat": beat, **extra})
+
+    def training_report_view(self) -> dict:
+        with self._report_lock:
+            running = bool(self._report_running)
+            phase = self._report_phase
+            beat = int(self._report_beat)
+            started = float(self._report_started)
+        return {
+            "enabled": bool(TRAIN_REPORT_ON),
+            "every": int(TRAIN_REPORT_EVERY),
+            "running": running,
+            "phase": phase,
+            "beat": beat,
+            "last_beat": int(self._report_last_beat),
+            "living_beat": int(self.living.tick_count),
+            "elapsed_s": round(max(0.0, now() - started), 1) if running else 0.0,
+        }
+
+    def _maybe_training_report(self) -> dict | None:
+        """Start the periodic training report off the tick path.
+
+        The measurements are the same report the standalone living loop
+        prints: held-out loss, digested-web answers, model shape and sampled
+        speech. The work used to run inside the tick while the seed lock was
+        held, which froze every dashboard request for the whole report. The
+        worker now measures in the background; the tick loop waits while it
+        runs so the model stays still between readings, and the dashboard
+        keeps answering.
         """
         if not TRAIN_REPORT_ON or not self.core or not self.core.alive():
             return None
         beat = int(self.living.tick_count)
-        if self._report_last_beat >= 0 and beat - self._report_last_beat < TRAIN_REPORT_EVERY:
-            return None
-        self._report_last_beat = beat
-        call = self.core.call
+        with self._report_lock:
+            if self._report_running:
+                return None
+            if self._report_last_beat >= 0 and beat - self._report_last_beat < TRAIN_REPORT_EVERY:
+                return None
+            self._report_last_beat = beat
+            self._report_running = True
+            self._report_phase = "start"
+            self._report_beat = beat
+            self._report_started = time.time()
+            core = self.core
+            train_dir = self.dir / "training"
+            # Snapshot the living facts while the tick still holds the seed
+            # lock, so the report describes this exact beat even though the
+            # measuring itself runs without that lock.
+            snap = SimpleNamespace(
+                memories=list(self.living.memories),
+                inbox=list(self.living.inbox),
+            )
+            acts = {a: 0 for a in living_mod.ACTS}
+            for mm in list(self.living.moments)[-120:]:
+                a = mm.get("act")
+                if a in acts:
+                    acts[a] += 1
+            values = {a: round(float(self.living.values[a]["value"]), 4)
+                      for a in living_mod.ACTS}
+            trained = {k: int(self.living.token_account.get(k, 0))
+                       for k in living_mod.TOKEN_SOURCES}
+            memories = len(self.living.memories)
+            inbox = len(self.living.inbox)
+            t0 = self._report_t0
+        BUS.emit(self.id, "report", {"phase": "start", "beat": beat,
+                                     "every": int(TRAIN_REPORT_EVERY)})
+        thread = threading.Thread(
+            target=self._training_report_worker,
+            args=(beat, core, train_dir, snap, acts, values, trained,
+                  memories, inbox, t0),
+            daemon=True, name=f"report-{self.id}")
+        self._report_thread = thread
+        thread.start()
+        return None
+
+    def _measure_training_report(self, call, beat, train_dir, snap, acts, values,
+                                 trained, memories, inbox, t0) -> dict:
+        self._report_progress(beat, "held_out")
         holdout = self._report_holdout_texts()
         loss, loss_bpc = (None, None)
         if holdout:
@@ -2751,57 +2851,143 @@ class Seed:
                 loss, loss_bpc = measure_mod.mean_loss(call, holdout)
             except Exception:
                 loss, loss_bpc = (None, None)
-        train_dir = self.dir / "training"
+        self._report_progress(beat, "questions")
         train_dir.mkdir(parents=True, exist_ok=True)
         qa_rec = None
         try:
             pairs = measure_mod.load_or_build_qa_eval(
-                train_dir / "web-qa-eval.jsonl", self.living, REPORT_QA)
+                train_dir / "web-qa-eval.jsonl", snap, REPORT_QA)
             if pairs:
                 qa_rec = measure_mod.eval_web_qa(call, pairs, 2)
         except Exception:
             qa_rec = None
+        self._report_progress(beat, "speech")
         st = call(cmd="status")
         cx = st.get("cortex") if isinstance(st.get("cortex"), dict) else {}
         px = cx.get("predict") if isinstance(cx.get("predict"), dict) else {}
         model = {k: px.get(k) for k in
                  ("arch", "dim", "layers", "params", "tokens", "passages", "updates",
                   "loss", "loss_recent", "merges", "growth", "window")}
-        acts = {a: 0 for a in living_mod.ACTS}
-        for mm in list(self.living.moments)[-120:]:
-            a = mm.get("act")
-            if a in acts:
-                acts[a] += 1
         rec = {
             "beat": beat,
             "at": now(),
-            "elapsed_s": round(now() - self._report_t0, 2),
+            "elapsed_s": round(now() - t0, 2),
             "source": "app",
             "held_out_loss": None if loss is None else round(loss, 4),
             "held_out_bpc": None if loss_bpc is None else round(loss_bpc, 4),
             "model": model,
             "acts": acts,
-            "values": {a: round(float(self.living.values[a]["value"]), 4)
-                       for a in living_mod.ACTS},
-            "trained_tokens": {k: int(self.living.token_account.get(k, 0))
-                               for k in living_mod.TOKEN_SOURCES},
-            "memories": len(self.living.memories),
-            "inbox": len(self.living.inbox),
+            "values": values,
+            "trained_tokens": trained,
+            "memories": memories,
+            "inbox": inbox,
             "web_qa": qa_rec,
             "anchor": None,
             "replies": measure_mod.sample_replies(call, REPORT_REPLIES),
         }
-        try:
-            with open(train_dir / "curve.jsonl", "a", encoding="utf-8") as fh:
-                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            fsutil.atomic_write_json(train_dir / "latest.json", rec)
-        except OSError as exc:
-            log(f"seed {self.id}: could not write training report: {exc}")
-            return None
-        log(f"seed {self.id}: report beat={beat} held_out={rec['held_out_loss']} "
-            f"qa={None if not qa_rec else qa_rec.get('answer_loss')} "
-            f"params={model.get('params')} tokens={model.get('tokens')}")
         return rec
+
+    def _training_report_worker(self, beat, core, train_dir, snap, acts, values,
+                                trained, memories, inbox, t0) -> None:
+        ok = False
+        rec = None
+        side = None
+        tmp_dir = None
+        try:
+            train_dir.mkdir(parents=True, exist_ok=True)
+            # Keep the sidecar's working set in RAM when the host has room;
+            # a disk bridge here would add per-report I/O for no gain. On a
+            # small host use a temporary bridge that is deleted afterwards.
+            if available_ram_mb() < 768:
+                tmp_dir = tempfile.mkdtemp(prefix="report-", dir=str(train_dir))
+            side_call = None
+            try:
+                side = Core(
+                    self.brain_path,
+                    int(self.meta.get("seed_value", 1) or 1),
+                    self.cortex_file,
+                    int(self.meta.get("cortex_max", DEFAULT_CORTEX_MAX)
+                        or DEFAULT_CORTEX_MAX),
+                    sidecar=True, bridge_dir=tmp_dir)
+                if not side.alive():
+                    raise CoreError("report sidecar did not start: "
+                                    + side._stderr_tail())
+                side.call(cmd="status", timeout=CORE_TIMEOUT)
+                side.call(cmd="config",
+                          x_params=int(self.meta.get("x_params", DEFAULT_X)),
+                          y_params=int(self.meta.get("y_params", DEFAULT_Y)),
+                          xy_params=int(self.meta.get("xy_params", DEFAULT_XY)),
+                          timeout=CORE_TIMEOUT)
+                side.call(cmd="setparams",
+                          params=int(self.meta.get("params", 0) or 0),
+                          timeout=CORE_TIMEOUT)
+
+                def side_call(**kw):
+                    return side.call(timeout=max(CORE_TIMEOUT, 180.0), **kw)
+            except Exception as exc:
+                if side is not None:
+                    try:
+                        side.close()
+                    except Exception:
+                        pass
+                    side = None
+                log(f"seed {self.id}: report sidecar unavailable "
+                    f"({type(exc).__name__}: {exc}); measuring on the main core")
+            try:
+                rec = self._measure_training_report(
+                    side_call if side_call is not None else core.call,
+                    beat, train_dir, snap, acts, values, trained,
+                    memories, inbox, t0)
+            except Exception as exc:
+                if side is None:
+                    raise
+                # The sidecar failed mid-report; retry on the live core while
+                # the tick loop is still paused, so the scores stay exact.
+                log(f"seed {self.id}: report sidecar failed "
+                    f"({type(exc).__name__}: {exc}); retrying on the main core")
+                try:
+                    side.close()
+                except Exception:
+                    pass
+                side = None
+                rec = self._measure_training_report(
+                    core.call, beat, train_dir, snap, acts, values, trained,
+                    memories, inbox, t0)
+            try:
+                with open(train_dir / "curve.jsonl", "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                fsutil.atomic_write_json(train_dir / "latest.json", rec)
+            except OSError as exc:
+                log(f"seed {self.id}: could not write training report: {exc}")
+                rec = None
+            else:
+                ok = True
+                model = rec.get("model") or {}
+                qa_rec = rec.get("web_qa")
+                log(f"seed {self.id}: report beat={beat} held_out={rec['held_out_loss']} "
+                    f"qa={None if not qa_rec else qa_rec.get('answer_loss')} "
+                    f"params={model.get('params')} tokens={model.get('tokens')}")
+        except Exception as exc:
+            log(f"seed {self.id}: training report: {exc}")
+        finally:
+            if side is not None:
+                try:
+                    side.close()
+                except Exception:
+                    pass
+            if tmp_dir:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+            with self._report_lock:
+                self._report_running = False
+                self._report_thread = None
+                self._report_phase = ""
+            BUS.emit(self.id, "report", {
+                "phase": "done" if ok else "failed", "beat": beat,
+                "held_out_loss": None if not rec else rec.get("held_out_loss"),
+                "answer_loss": None if not rec or not rec.get("web_qa")
+                else rec["web_qa"].get("answer_loss"),
+                "params": None if not rec else (rec.get("model") or {}).get("params"),
+            })
 
     def contemplate(self) -> dict:
         """One quiet tick of thought between passages."""
@@ -3834,6 +4020,10 @@ class Seed:
     def step(self) -> None:
         """One developmental tick, whether or not the loop is running."""
         with self.lock:
+            # A report is measuring this beat off the lock: keep the model
+            # still until it finishes so its readings describe one state.
+            if self._report_busy():
+                return
             if not self.core or not self.core.alive():
                 return
             # A tick that reads nothing (asleep, or waiting out a night) has
@@ -3930,8 +4120,18 @@ class Seed:
         return view
 
     def snapshot(self, st: dict | None = None) -> dict:
+        if st is None and self._chat_busy and self._last_snapshot is not None:
+            # A chat turn is holding the seed lock while it generates. Keep
+            # the dashboard live with the last real snapshot plus the live
+            # report status instead of waiting behind the turn.
+            out = dict(self._last_snapshot)
+            out["training_report"] = self.training_report_view()
+            return out
         if st is None:
-            st = self.status()
+            if self._report_busy() and self._last_status is not None:
+                st = self._last_status
+            else:
+                st = self.status()
         stage = int(self.meta.get("stage", 0))
         name, icon, blurb = STAGE_META.get(stage, STAGE_META[0])
         x = max(1, int(self.meta["x_params"]))
@@ -3955,7 +4155,7 @@ class Seed:
         weights_speaking = _region_weights("predict")
         weights_study = _region_weights("study")
         weights_total = weights_speaking + weights_study
-        return {
+        out = {
             "id": self.id,
             "name": self.meta.get("name", "seed"),
             "stage": stage,
@@ -4146,6 +4346,7 @@ class Seed:
             "sensors": self.sensor_view(),
             "social": self.social_view(st.get("senses") or {}),
             "bond": self.bond_view(),
+            "training_report": self.training_report_view(),
             "digest": self.debt_view(st),
             "desk": self.desk_view(),
             "desk_ready": self.desk_ready(),
@@ -4167,6 +4368,8 @@ class Seed:
             "z_params": int(self.meta.get("z_params", DEFAULT_Z)),
             "pace": self.pace(),
         }
+        self._last_snapshot = out
+        return out
 
 
 def host_ram_mb() -> int:
@@ -4911,7 +5114,11 @@ class Handler(BaseHTTPRequestHandler):
             if not text:
                 self._json(400, {"error": "text required"})
                 return
-            r = seed.chat(text[:4000])
+            seed._chat_busy = True
+            try:
+                r = seed.chat(text[:4000])
+            finally:
+                seed._chat_busy = False
             self._json(200, r)
             return
         if action == "entity":

@@ -51,6 +51,19 @@ PowerShell (the seed runs in WSL; open `http://127.0.0.1:8430` in Windows):
 wsl.exe -e bash -c "cd /mnt/c/path/to/seedmind && git pull --ff-only origin main && make -j4 SIMD_NATIVE=0 && python3 server/app.py --port 8430"
 ```
 
+For a one-word shortcut, `scripts/seedmind.ps1` does the same steps: it
+pulls `main`, rebuilds, starts the server on port 8430 when it is not running
+(or restarts it when the pull changed HEAD), waits for `/api/health` and opens
+the browser. Add it to your PowerShell profile once, then type `seedmind`:
+
+```powershell
+Add-Content $PROFILE "`nfunction seedmind { & 'C:\path\to\seedmind\scripts\seedmind.ps1' @args }"
+```
+
+`seedmind -Restart` forces a restart, `seedmind -NoBrowser` skips opening the
+browser, and `seedmind -Port 8440` uses another port. The server log goes to
+`runtime/seedmind-server.log`.
+
 Load the grown seed with **Import .zip** and pick
 `seeds/living-web-talk-seed.zip`. On a machine where that zip was already
 unpacked to `runtime/seeds/11fe6b8a2c`, the seed **Living Web Talk** is on the
@@ -1122,13 +1135,22 @@ loss, the fixed digested-web question check and the unprompted greeting
 samples used by both `scripts/live_loop.py` and `server/app.py`. An app seed
 writes the same record every `SEEDMIND_REPORT_EVERY` living beats (default 4)
 to `<seed>/training/curve.jsonl` and `training/latest.json`; `SEEDMIND_TRAIN_REPORT=0`
-turns the periodic report off. The record holds `beat`, `held_out_loss`,
+turns the periodic report off. The app measures it on a read-only sidecar core
+that maps the same brain and cortex with private pages and never syncs them;
+the live core stays free for the dashboard, chat and RAM controls, and the
+tick loop pauses while the report reads so the scores describe one state. The
+same core binary in sidecar mode gives the same held-out loss, web-question
+loss and speech samples as a direct measurement. A chat reply is bounded by
+`SEEDMIND_CHAT_REPLY_MS` (default 6000 ms) so a quiet mouth cannot hold the
+send button grey for minutes; `0` turns that bound off. The record holds
+`beat`, `held_out_loss`,
 `held_out_bpc`, `model` (arch, params, tokens, growth, merges), `trained_tokens`
 by source, `web_qa` (answered, `word_f1`, `answer_loss`, two samples), and
 `replies` (three sampled unprompted greetings). `GET /api/training-log?i=N`
 returns the found logs and the last 160 rows of source `i`; the **Training
 Log** dashboard tab renders it with plain-language cards, a trend chart, a
-table and speech/question samples.
+table and speech/question samples. A live line above the cards shows the
+current beat, when the next report is due, and which measurement is running.
 
 `scripts/pack_living_seed.py` is read-only. It packs a living-loop work dir
 into two real-data files committed under `seeds/`:
@@ -1136,7 +1158,8 @@ into two real-data files committed under `seeds/`:
 * `seeds/living-web-talk-seed.zip` — dashboard import; carries `seed_meta.json`,
   the brain and cortex, `living/`, the fixed question check and the last curve.
 * `seeds/living-web-talk-runtime.tar.gz` — the work dir for a runner: brain,
-  cortex, living loop, web-stream seen state, anchor and question check.
+  cortex, living loop, web-stream seen state, anchor and question check (the
+  tick-847 snapshot is about 3.4 MB; the dashboard zip is about 2.0 MB).
 
 Refresh them after the seed advances with:
 
@@ -1156,8 +1179,10 @@ left; it is how the long runner runs stay inside the 6-hour job limit.
 
 `.github/workflows/live-train.yml` continues the same seed on a runner without
 a fixed stopping point: it restores the newest Actions cache of
-`runtime/living-web-talk` (or extracts `seeds/living-web-talk-runtime.tar.gz` on
-the first run), trains for up to 330 real minutes (`workflow_dispatch` inputs
+`runtime/living-web-talk` and compares its living beat and trained-token totals
+with `seeds/living-web-talk-runtime.tar.gz`; whichever is newer is used (the
+seed archive is extracted on the first run), so pushing a newer packed seed
+moves the runner forward. It trains for up to 330 real minutes (`workflow_dispatch` inputs
 `minutes` and `beats`), writes the report log and job summary with
 `scripts/live_summary.py`, uploads the log as an artifact, and saves the new
 state to the cache. A 6-hour `schedule` starts the next block, and a push that

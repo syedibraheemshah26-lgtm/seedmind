@@ -1272,6 +1272,10 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
 
 ## The dashboard
 
+* `scripts/seedmind.ps1` is the Windows shortcut: pull `main`, rebuild, start
+  or restart the server on port 8430 when needed, wait for `/api/health` and
+  open the browser. `-Restart`, `-NoBrowser` and `-Port` are available; the
+  server log is `runtime/seedmind-server.log`.
 * `web/style.css` is one system: matte surfaces (#0b0d10 canvas, #12151b panels,
   #181c24 controls), 1px #232833 hairlines, 3px on controls, 4px on cards, 2px
   on meters. No blur, no gradients as decoration, no pill shapes.
@@ -1524,18 +1528,32 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   the fixed 8-question web check from `<seed>/training/web-qa-eval.jsonl`,
   three greeting samples, model stats and the loop token account. It appends
   to `<seed>/training/curve.jsonl` and rewrites `training/latest.json`.
-  `SEEDMIND_TRAIN_REPORT=0` turns it off. A report can take seconds; keep the
-  report period low-frequency and never add a second expensive report per beat.
+  `SEEDMIND_TRAIN_REPORT=0` turns it off. The report runs on a worker thread
+  and a read-only sidecar core (`SEEDMIND_CORE_SIDECAR=1`, MAP_PRIVATE maps,
+  no sync/migration/ftruncate); the tick loop pauses while it runs so the
+  model is still, but the seed lock is never held during measurement, so
+  `/state`, chat and RAM controls stay live. Sidecar mode returns the same
+  held-out, web-question and speech scores as the main core. Report progress
+  phases (`held_out`, `questions`, `speech`) publish on SSE kind `report`; the
+  Training Log shows the live beat, next report and running phase.
+  `Seed._chat_busy` makes snapshots serve the last real state during a chat
+  turn. Chat passes `reply_ms` (`SEEDMIND_CHAT_REPLY_MS`, default 6000) into
+  `perceive`; `px_generate_seeded` honours that monotonic deadline, so a quiet
+  mouth returns quiet instead of blocking for minutes. Measurements never set
+  a deadline.
 * `training_log_view()` in `server/app.py` discovers
   `runtime/seeds/*/training/curve.jsonl` and `runtime/*/curve*.jsonl`, sorts by
   mtime, trims rows to the UI fields and caps at the last 160. A report log
   written while training runs is append-only JSONL; tolerate a partial line.
 * `scripts/pack_living_seed.py` only copies real files. `seeds/living-web-talk-*.tar.gz`
-  and `*.zip` are a snapshot of the seed grown so far (about 3 MB and 1.7 MB);
-  the tar goes to `runtime/living-web-talk` on a runner, the zip imports in
-  the dashboard. Refresh both after the seed advances.
+  and `*.zip` are a snapshot of the seed grown so far (tick 847: about 3.4 MB
+  and 2.0 MB); the tar goes to `runtime/living-web-talk` on a runner, the zip
+  imports in the dashboard. Refresh both after the seed advances.
 * `.github/workflows/live-train.yml` keeps state in the Actions cache with key
-  `living-web-talk-<run_id>` and `restore-keys: living-web-talk-`. The job is
+  `living-web-talk-<run_id>` and `restore-keys: living-web-talk-`. After
+  restoring, it compares `(living tick_count, sum(token_account))` of the
+  cache with `seeds/living-web-talk-runtime.tar.gz` and uses the larger one,
+  so a pushed newer seed snapshot is not hidden by an older cache. The job is
   serialised by `concurrency: live-train`; it trains for up to `minutes`
   (default 330) with `--beats 100000` and `live_loop.py --minutes`, writes a
   new `training/curve-<run_id>.jsonl`, appends `scripts/live_summary.py` to

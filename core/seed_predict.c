@@ -29,6 +29,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifdef SM_OPENMP
 #include <omp.h>
@@ -170,6 +171,23 @@ static float px_normal(sm_predict *px) {
 }
 
 static uint32_t px_align_up(uint64_t v) { return (uint32_t)((v + PX_ALIGN - 1) & ~(uint64_t)(PX_ALIGN - 1)); }
+
+/* Generation deadline: 0 means no limit (the default for measurements). */
+static double px_deadline = 0.0;
+
+static double px_now_s(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0.0;
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+void sm_predict_set_deadline(double seconds) {
+    px_deadline = seconds > 0.0 ? px_now_s() + seconds : 0.0;
+}
+
+static int px_past_deadline(void) {
+    return px_deadline > 0.0 && px_now_s() >= px_deadline;
+}
 
 static uint32_t px_hid_for(uint32_t dim) {
     /* SwiGLU's 8/3 width, widened by half a step: the key/value projections
@@ -526,7 +544,9 @@ uint64_t sm_predict_ram_bytes(const sm_predict *px) {
  * in the cortex file). The next step faults them back in from disk. */
 void sm_predict_park(sm_predict *px) {
     const char *v = getenv("SEEDMIND_PARK");
+    const char *side = getenv("SEEDMIND_CORE_SIDECAR");
     if (!px || !px->h) return;
+    if (side && *side && strcmp(side, "0") != 0) return;
     if (v && *v && !strcmp(v, "0")) return;
     sm_predict_flush(px);
     if (px->bridge) sm_bridge_park(px->bridge);
@@ -2947,16 +2967,19 @@ static size_t px_generate_seeded(sm_predict *px, uint16_t seed, const char *cont
         memmove(ids, ids + (n - (int)px->h->ctx), (size_t)px->h->ctx * sizeof(uint16_t));
         n = (int)px->h->ctx;
     }
+    if (px_past_deadline()) return 0;
     if (getenv("SM_GEN_DEBUG")) {
         fprintf(stderr, "[gen] ctx='%s' n=%d ids:", context ? context : "", n);
         for (i = 0; i < n && i < 12; i++) fprintf(stderr, " %u", (unsigned)ids[i]);
         fprintf(stderr, "\n");
     }
+    if (px_deadline > 0.0 && px_deadline - px_now_s() < 0.002) return 0;
     if (!px_dec_start(px, &dc, n + max_tokens + 2)) return 0;
     lg = dc.lg;
     for (i = 0; i < n; i++) lg = px_dec_step(px, &dc, ids[i]);
     for (i = 0; i < max_tokens && made < (int)PX_TOKENS - 1; i++) {
         int pick;
+        if ((i & 7) == 7 && px_past_deadline()) break;
         /* A small model that runs out of thread repeats its last word until
          * the sentence stops being one. What it has just said is discounted,
          * so a word has to be the best continuation to be said twice. */
@@ -3037,6 +3060,7 @@ static size_t px_generate_code(sm_predict *px, const char *prefix, char *out, si
         int pick;
         char tail[8] = {0};
         int got;
+        if ((i & 7) == 7 && px_past_deadline()) break;
         /* A code decoder that starts repeating one token never recovers: the
          * line stops being a line. Discount what it just wrote. */
         if (made > 0) px_deweight_recent(px, lg, gen, made, used);

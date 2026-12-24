@@ -32,6 +32,8 @@
     region: null,
     seen: new Map(),
     train: { i: 0, data: null },
+    refreshing: false,
+    chatBusy: false,
   };
 
   /* ---------------------------------------------------------------- utils */
@@ -282,6 +284,22 @@
       S.snap = { ...S.snap, ...data };
       renderGrowth();
       renderSidebarMeta();
+    } else if (kind === "report" && data) {
+      if (S.snap) {
+        const tr = { ...(S.snap.training_report || {}) };
+        tr.enabled = true;
+        tr.every = Number(data.every || tr.every || 4);
+        if (data.phase === "start") {
+          tr.running = true; tr.phase = "start"; tr.beat = Number(data.beat);
+        } else if (data.phase === "done" || data.phase === "failed") {
+          tr.running = false; tr.phase = ""; tr.last_beat = Number(data.beat);
+        } else {
+          tr.running = true; tr.phase = data.phase; tr.beat = Number(data.beat);
+        }
+        S.snap.training_report = tr;
+        renderTrainStatus();
+        if (data.phase === "done" && S.view === "train") loadTraining(true).catch(() => {});
+      }
     } else if (kind === "entity" && data) {
       // The self spoke first, or changed its mind. It belongs in the same
       // conversation as everything else: one life, not a separate feed.
@@ -358,13 +376,17 @@
   }
 
   async function refreshState() {
-    if (!S.id) return;
+    if (!S.id || S.refreshing) return;
+    const id = S.id;
+    S.refreshing = true;
     try {
-      const snap = await api(`/api/seeds/${S.id}/state`);
+      const snap = await api(`/api/seeds/${id}/state`);
+      if (S.id !== id) return;
       S.snap = snap;
       renderAll();
       await loadSeeds();
     } catch (e) { /* keep last good snapshot */ }
+    finally { S.refreshing = false; }
   }
 
   function renderSidebarMeta() {
@@ -406,6 +428,7 @@
   function renderAll() {
     renderSidebarMeta();
     renderGrowth();
+    renderTrainStatus();
     renderChat();
     const snap = S.snap || {};
     if (snap.tutor) {
@@ -2739,11 +2762,13 @@
   }
 
   async function sendChat(text) {
-    if (!text.trim() || !S.id) return;
+    if (!text.trim() || !S.id || S.chatBusy) return;
+    S.chatBusy = true;
     pushUserMessage(text);
     $("#chat-input").value = "";
     const btn = $("#chat-form button");
-    btn.disabled = true;
+    const label = btn ? btn.textContent : "Send";
+    if (btn) { btn.disabled = true; btn.textContent = "Thinking…"; }
     try {
       const r = await post(`/api/seeds/${S.id}/chat`, { text });
       const ent = r.entity || {};
@@ -2766,7 +2791,8 @@
     } catch (e) {
       toast("chat failed: " + e.message);
     } finally {
-      btn.disabled = false;
+      S.chatBusy = false;
+      if (btn) { btn.disabled = false; btn.textContent = label || "Send"; }
     }
   }
 
@@ -3405,6 +3431,42 @@
    * loss, the fixed web-question check, speech samples and token sources.
    * Values come from /api/training-log, which reads the real JSONL report
    * logs written by live_loop.py or by a living seed in this app. */
+  const REPORT_PHASE = {
+    start: "starting",
+    held_out: "held-out loss",
+    questions: "web questions",
+    speech: "speech samples",
+  };
+  function renderTrainStatus() {
+    const el = $("#tr-live");
+    if (!el) return;
+    const tr = (S.snap && S.snap.training_report) || null;
+    if (!tr) { el.textContent = ""; return; }
+    if (!tr.enabled) {
+      el.textContent = "Periodic reports are off (SEEDMIND_TRAIN_REPORT=0).";
+      return;
+    }
+    if (tr.running) {
+      const phase = REPORT_PHASE[tr.phase] || tr.phase || "starting";
+      const beat = Number(tr.beat) >= 0 ? `beat ${tr.beat}` : "the next beat";
+      el.textContent = `Measuring report at ${beat} — ${phase}… ` +
+        `${Number(tr.elapsed_s || 0).toFixed(0)}s elapsed. The seed keeps answering while this runs.`;
+      return;
+    }
+    const every = Math.max(1, Number(tr.every) || 4);
+    const last = Number(tr.last_beat);
+    const nowBeat = Number(tr.living_beat);
+    if (last >= 0 && nowBeat >= 0) {
+      const next = last + every;
+      const left = Math.max(0, next - nowBeat);
+      el.textContent = `Living beat ${nowBeat} · this seed reports every ${every} beats · ` +
+        (left > 0 ? `next report after beat ${next} (${left} beat${left === 1 ? "" : "s"} left)`
+                  : "next report due on the next living beat");
+    } else {
+      el.textContent = `Living beat ${nowBeat >= 0 ? nowBeat : "—"} · report every ${every} beats`;
+    }
+  }
+
   async function loadTraining(force) {
     if (S.view !== "train" && !force) return;
     try {

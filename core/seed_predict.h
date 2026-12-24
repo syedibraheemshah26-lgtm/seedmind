@@ -217,6 +217,10 @@ int sm_predict_lexicon_frozen(const sm_predict *px);
 int sm_predict_sleep(sm_predict *px, int steps);
 /* Teach the everyday words once, on the first conversation. */
 void sm_predict_prior(sm_predict *px, int reps);
+/* Optional wall-clock budget for generation. 0 turns it off; a positive value
+ * bounds one reply decision so a quiet mouth cannot hold a chat turn open for
+ * minutes. Measurements use the default (off). */
+void sm_predict_set_deadline(double seconds);
 
 /* Finite differences against the analytic gradient, as JSON. */
 int sm_predict_gradcheck(sm_predict *px, char *out, size_t cap);

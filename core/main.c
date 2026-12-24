@@ -2099,11 +2099,12 @@ static int serve(sm_brain *b) {
              * exchange arrives as a dialogue whatever its words look like.
              * `weight` is how much more it counts than an ordinary read. */
             char domain[32];
-            double wv = 1.0, surf = 0.0, spk = 0.0;
+            double wv = 1.0, surf = 0.0, spk = 0.0, reply_ms = 0.0;
             int weight;
             json_get_num(line, "weight", &wv);
             json_get_num(line, "surface", &surf);
             json_get_num(line, "speak", &spk);
+            json_get_num(line, "reply_ms", &reply_ms);
             weight = (int)wv;
             if (!json_get_str(line, "text", text, sizeof(text))) text[0] = '\0';
             if (!json_get_str(line, "domain", domain, sizeof(domain))) domain[0] = '\0';
@@ -2112,6 +2113,7 @@ static int serve(sm_brain *b) {
             /* A lesson marked `surface` skips the mentalese organs entirely
              * and trains the speaking region on the text directly. A reading
              * marked `speak` also trains the speaking region on the passage. */
+            if (reply_ms > 0.0) sm_predict_set_deadline(reply_ms / 1000.0);
             if (cmd[0] == 'n' && surf != 0.0) {
                 cmd_surface(&sb, b, text, domain, weight);
             } else {
@@ -2119,6 +2121,7 @@ static int serve(sm_brain *b) {
                 cmd_perceive(&sb, b, text, cmd[0] == 'p', domain, weight);
                 sm_cortex_speak_reading = 0;
             }
+            if (reply_ms > 0.0) sm_predict_set_deadline(0.0);
         } else if (!strcmp(cmd, "contemplate")) {
             cmd_contemplate(&sb, b);
         } else if (!strcmp(cmd, "mature")) {

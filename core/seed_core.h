@@ -1308,6 +1308,9 @@ int sm_hold_back(const sm_brain *b);
 void sm_reflect_senses(const sm_brain *b, char *out, size_t cap);
 
 /* ---- persistence -------------------------------------------------------- */
+/* A sidecar core measures a live seed without being able to change its files:
+ * it maps brain and cortex read-only (private copies) and never syncs. */
+int sm_sidecar_mode(void);
 int sm_brain_open(sm_brain **out, const char *path, uint64_t seed, int create);
 void sm_brain_sync(sm_brain *b);
 void sm_brain_close(sm_brain *b);

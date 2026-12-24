@@ -382,8 +382,9 @@ static int cx_map(sm_cortex *cx, uint64_t bytes) {
         sm_predict_detach(cx->study);
         cx->study = NULL;
     }
-    if (ftruncate(cx->fd, (off_t)bytes) != 0) return -1;
-    base = mmap(NULL, (size_t)bytes, PROT_READ | PROT_WRITE, MAP_SHARED, cx->fd, 0);
+    if (!sm_sidecar_mode() && ftruncate(cx->fd, (off_t)bytes) != 0) return -1;
+    base = mmap(NULL, (size_t)bytes, PROT_READ | PROT_WRITE,
+                sm_sidecar_mode() ? MAP_PRIVATE : MAP_SHARED, cx->fd, 0);
     if (base == MAP_FAILED) return -1;
     if (cx->base) munmap(cx->base, cx->map_len);
     cx->base = base;
@@ -539,12 +540,14 @@ sm_cortex *sm_cortex_open(const char *path, uint64_t seed, uint64_t max_bytes, i
     sm_cortex *cx;
     struct stat st;
     int fresh = 0;
+    int side = sm_sidecar_mode();
 
     if (!create && stat(path, &st) != 0) return NULL;
     if (max_bytes < SM_CX_MIN_BUDGET) max_bytes = SM_CX_MIN_BUDGET;
     cx = (sm_cortex *)calloc(1, sizeof(*cx));
     if (!cx) return NULL;
-    cx->fd = open(path, create ? (O_RDWR | O_CREAT) : O_RDWR, 0644);
+    if (side) cx->fd = open(path, O_RDONLY, 0644);
+    else cx->fd = open(path, create ? (O_RDWR | O_CREAT) : O_RDWR, 0644);
     if (cx->fd < 0) {
         free(cx);
         return NULL;
@@ -561,6 +564,11 @@ sm_cortex *sm_cortex_open(const char *path, uint64_t seed, uint64_t max_bytes, i
         ssize_t got = pread(cx->fd, &probe, sizeof(probe), 0);
         if (got == (ssize_t)sizeof(probe) && probe.magic == CX_MAGIC &&
             probe.version == CX4_VERSION) {
+            if (side) {
+                close(cx->fd);
+                free(cx);
+                return NULL;
+            }
             if (cx_migrate_v4(cx->fd, (uint64_t)st.st_size, path, seed, max_bytes) != 0) {
                 close(cx->fd);
                 free(cx);
@@ -585,6 +593,11 @@ sm_cortex *sm_cortex_open(const char *path, uint64_t seed, uint64_t max_bytes, i
                      probe.version == CX_VERSION;
         }
         if (!usable) {
+            if (side) {
+                close(cx->fd);
+                free(cx);
+                return NULL;
+            }
             /* A blank or foreign file: start a new organ. The whole grant is
              * mapped at once - sparse, so it costs nothing until written -
              * and the node modulus never changes again. */
@@ -606,6 +619,11 @@ sm_cortex *sm_cortex_open(const char *path, uint64_t seed, uint64_t max_bytes, i
                 return NULL;
             }
         }
+    }
+    if (side) {
+        /* Read-only sidecar: the existing header and model are used as they
+         * are. No migration, no trimming, no write to the shared files. */
+        return cx;
     }
     if (fresh) {
         cx_init(cx, seed);
@@ -714,7 +732,7 @@ void sm_cortex_close(sm_cortex *cx) {
         cx->study = NULL;
     }
     if (cx->base) {
-        msync(cx->base, cx->map_len, MS_SYNC);
+        if (!sm_sidecar_mode()) msync(cx->base, cx->map_len, MS_SYNC);
         munmap(cx->base, cx->map_len);
     }
     if (cx->fd >= 0) close(cx->fd);
@@ -723,7 +741,7 @@ void sm_cortex_close(sm_cortex *cx) {
 
 int sm_cortex_save(sm_cortex *cx) {
     if (!cx || !cx->base) return -1;
-    msync(cx->base, cx->map_len, MS_SYNC);
+    if (!sm_sidecar_mode()) msync(cx->base, cx->map_len, MS_SYNC);
     return 0;
 }
 
@@ -1663,6 +1681,7 @@ void sm_cortex_park(sm_cortex *cx) {
     const char *v = getenv("SEEDMIND_PARK");
     uint64_t head = 4096ull, end;
     if (!cx || !cx->base || !cx->h || !cx->map_len) return;
+    if (sm_sidecar_mode()) return;
     if (v && *v && !strcmp(v, "0")) return;
     if (cx->predict) sm_predict_park(cx->predict);
     if (cx->study) sm_predict_park(cx->study);

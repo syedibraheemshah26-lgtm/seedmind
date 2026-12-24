@@ -10,8 +10,9 @@ name: live-train
 #   gh workflow run live-train.yml -f minutes=120
 #   gh run list --workflow live-train.yml
 #
-# The state starts from seeds/living-web-talk-runtime.tar.gz on the first run
-# (a snapshot of the seed grown so far) and then from the newest cache.
+# The state starts from the newest of the committed seed archive
+# (seeds/living-web-talk-runtime.tar.gz) and the last cache, so pushing a newer
+# seed snapshot continues from it instead of falling back to an older cache.
 on:
   schedule:
     - cron: "0 */6 * * *"
@@ -63,14 +64,35 @@ jobs:
           restore-keys: |
             living-web-talk-
 
-      - name: Start from the saved seed when no cache exists
+      - name: Choose the newest saved state (cache or committed seed)
         run: |
           set -eu
           mkdir -p runtime
+          SEED_TAR="seeds/living-web-talk-runtime.tar.gz"
           if [ ! -f runtime/living-web-talk/brain.mmap ] || [ ! -f runtime/living-web-talk/cortex.mmap ]; then
-            echo "no cached state; extracting seeds/living-web-talk-runtime.tar.gz"
+            echo "no cached state; extracting $SEED_TAR"
             rm -rf runtime/living-web-talk
-            tar -xzf seeds/living-web-talk-runtime.tar.gz -C runtime
+            tar -xzf "$SEED_TAR" -C runtime
+          else
+            python3 - <<'PY' > /tmp/seed_choice
+          import json, tarfile
+          def rank(d):
+              return (int(d.get('tick_count') or 0),
+                      sum(int(v or 0) for v in (d.get('token_account') or {}).values()))
+          cache = rank(json.load(open('runtime/living-web-talk/living/living.json')))
+          with tarfile.open('seeds/living-web-talk-runtime.tar.gz') as tf:
+              f = tf.extractfile('living-web-talk/living/living.json')
+              seed = rank(json.loads(f.read().decode('utf-8')))
+          print('cache tick=%d tokens=%d' % cache)
+          print('seed  tick=%d tokens=%d' % seed)
+          print('use_seed' if seed > cache else 'use_cache')
+          PY
+            cat /tmp/seed_choice
+            if tail -n 1 /tmp/seed_choice | grep -qx use_seed; then
+              echo "the committed seed is newer; replacing the cached copy"
+              rm -rf runtime/living-web-talk
+              tar -xzf "$SEED_TAR" -C runtime
+            fi
           fi
           ls -la runtime/living-web-talk | head -20
 

@@ -64,22 +64,52 @@ static int sm_brain_lift_eye(sm_brain *b, size_t old_cells) {
     return 0;
 }
 
+int sm_sidecar_mode(void) {
+    const char *v = getenv("SEEDMIND_CORE_SIDECAR");
+    return v && *v && strcmp(v, "0") != 0;
+}
+
 int sm_brain_open(sm_brain **out, const char *path, uint64_t seed, int create) {
     int fd;
     struct stat st;
     void *base;
     sm_brain *b;
     int fresh = 0;
+    int side = sm_sidecar_mode();
     uint64_t was = 0;
 
     *out = NULL;
-    fd = open(path, create ? (O_RDWR | O_CREAT) : O_RDWR, 0644);
+    if (side) fd = open(path, O_RDONLY, 0644);
+    else fd = open(path, create ? (O_RDWR | O_CREAT) : O_RDWR, 0644);
     if (fd < 0) return -1;
     if (fstat(fd, &st) != 0) {
         close(fd);
         return -1;
     }
     was = (uint64_t)st.st_size;
+    if (side) {
+        /* A sidecar only reads a current seed: it must never migrate, extend
+         * or sync the files the live core is holding. */
+        if (was != (uint64_t)sizeof(sm_brain)) {
+            close(fd);
+            return -1;
+        }
+        base = mmap(NULL, sizeof(sm_brain), PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+        close(fd);
+        if (base == MAP_FAILED) return -1;
+        b = (sm_brain *)base;
+        memset(&b->retina, 0, sizeof(b->retina));
+        if (b->meta.magic != SM_MAGIC || b->meta.version != SM_VERSION) {
+            munmap(base, sizeof(sm_brain));
+            return -1;
+        }
+        b->mapped = 1;
+        b->map_base = base;
+        b->map_len = sizeof(sm_brain);
+        snprintf(b->path, sizeof(b->path), "%s", path);
+        *out = b;
+        return 0;
+    }
     if (was < (uint64_t)sizeof(sm_brain)) {
         /* A shorter arena is an older layout: extend it and let the loader
          * lift what it can read rather than throw the seed's mind away. */
@@ -167,13 +197,14 @@ int sm_brain_open(sm_brain **out, const char *path, uint64_t seed, int create) {
 void sm_brain_park(sm_brain *b) {
     const char *v = getenv("SEEDMIND_PARK");
     if (!b || !b->mapped || !b->map_base) return;
+    if (sm_sidecar_mode()) return;
     if (v && *v && !strcmp(v, "0")) return;
     msync(b->map_base, b->map_len, MS_SYNC);
     madvise(b->map_base, b->map_len, MADV_DONTNEED);
 }
 
 void sm_brain_sync(sm_brain *b) {
-    if (!b) return;
+    if (!b || sm_sidecar_mode()) return;
     b->meta.magic = SM_MAGIC;
     b->meta.version = SM_VERSION;
     if (b->mapped && b->map_base) msync(b->map_base, b->map_len, MS_SYNC);
