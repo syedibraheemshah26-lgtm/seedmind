@@ -1035,6 +1035,26 @@ merges, 103 reading chunks of up to 2048 characters, 4 spread held-out chunks):
   `species`, `genetic`, `evolution`) without answering the question. Total
   model tokens: 315,897 digest (68.9%), 105,952 raw web (23.1%), 36,499 local
   (8.0%); fresh web is 92.0%. This is still not fluent reasoning or speech.
+* Longer continuation of `runtime/living-web-talk` without stopping at growth
+  (240 beats over 2510.7 s, `runtime/living-web-talk/curve-more.jsonl`, same
+  flags with `--web-after 0` and `--holdout 4`; start tick 607, end tick 847).
+  The model grew d160x5 -> d192x5 (growth 7) between beats 20 and 40 and ended
+  at 2,631,744 params and 651,944 tokens. Held-out loss moved 3.0181 -> 2.9763
+  at beat 80 -> 3.0682 at beat 60 -> 2.9583 best at beat 240 (anchor best
+  2.9583, 17 saves, 0 restores). It rose at beats 20, 60, 100, 140 and 200 and
+  fell again: the net gain is small (about 0.06 nats, 2.0%) and uneven. The
+  fixed 8-question check answered 8/8 except beat 180 (7/8); mean answer loss
+  moved 2.4972 -> 2.6684 at beat 20 -> 2.3240 at beat 100 -> 2.2504 at beat
+  220 -> 2.1923 best at beat 240 (about 12.2% better overall), with `word_f1`
+  0.070-0.161. The answer loss recovered after growth 7 and ended lower than
+  before, but forced answers still do not answer the question; they now use
+  more real topic words from fetched pages (for example `matrix`, `switch`,
+  `number`, `sum`, `light`). All 42 speak acts after tick 607 and all 39
+  sampled replies were quiet. The run trained 193,596 new tokens, all fresh
+  web: digest +148,513, web_raw +45,083, local 0. The web stream ended at 39
+  pages, 34 docs, 451 lessons, 21 raw passages, 25 topics, 0 errors (12 pages
+  and 11 docs added). Total tokens: 464,410 digest (71.2%), 151,035 raw web
+  (23.2%), 36,499 local (5.6%). This is still not fluent reasoning or speech.
 * After reading batching and the grounding check, a second controlled check of
   120 beats (`runtime/living-controlled-final/curve.jsonl`) used up to four
   chunks (8192 characters) per read beat, 256 memories and the replay
