@@ -114,7 +114,7 @@ def load_probe_list(names: str) -> list[str]:
 
 class Engine:
     def __init__(self, work: Path, cortex_max: int, no_prior: bool = False,
-                 grow_lexicon: bool = False) -> None:
+                 grow_lexicon: bool = False, prior: str = "") -> None:
         work.mkdir(parents=True, exist_ok=True)
         env = {**os.environ, "OMP_NUM_THREADS": os.environ.get("OMP_NUM_THREADS", "2")}
         # A seed that starts from a prior already has its alphabet. Hold it
@@ -126,11 +126,15 @@ class Engine:
         # (scripts/build_prior.sh -> runtime/priors/birth.prior), exactly as the
         # server passes it to the engine for a new seed. --no-prior starts from
         # random weights instead, so a fresh mind can be trained end to end.
-        prior = ROOT / "runtime" / "priors" / "birth.prior"
+        prior_path = Path(prior).resolve() if prior else ROOT / "runtime" / "priors" / "birth.prior"
         if no_prior:
             env["SEEDMIND_PREDICT_PRIOR"] = str(work / "no-such-prior")
-        elif prior.is_file() and not env.get("SEEDMIND_PREDICT_PRIOR", "").strip():
-            env["SEEDMIND_PREDICT_PRIOR"] = str(prior)
+        elif prior:
+            if not prior_path.is_file():
+                raise FileNotFoundError(f"prior not found: {prior_path}")
+            env["SEEDMIND_PREDICT_PRIOR"] = str(prior_path)
+        elif prior_path.is_file() and not env.get("SEEDMIND_PREDICT_PRIOR", "").strip():
+            env["SEEDMIND_PREDICT_PRIOR"] = str(prior_path)
         self.err = open(work / "err.log", "w")
         self.proc = subprocess.Popen(
             [str(CORE), "--state", str(work / "brain.mmap"), "--seed", "1",
@@ -223,6 +227,8 @@ def main() -> int:
     ap.add_argument("--fresh", action="store_true", help="delete the seed dir and start over")
     ap.add_argument("--no-prose", action="store_true")
     ap.add_argument("--no-prior", action="store_true", help="start from random weights")
+    ap.add_argument("--prior", default="",
+                    help="start from a saved checkpoint (for example a reasoning model's best.ckpt)")
     ap.add_argument("--grow-lexicon", action="store_true",
                     help="let the byte-pair alphabet grow during training")
     ap.add_argument("--dialogue", default="", help="comma list of dialogue files (default: all)")
@@ -257,7 +263,7 @@ def main() -> int:
     curve_path.parent.mkdir(parents=True, exist_ok=True)
     ckpt_path = work / "best.ckpt"
     core = Engine(work, args.cortex_max, no_prior=args.no_prior,
-                  grow_lexicon=args.grow_lexicon)
+                  grow_lexicon=args.grow_lexicon, prior=args.prior)
     vocab = corpus_vocab()
     prompts = probes_mod.load_probes()
     blind_prompts = load_probe_list(args.blind)

@@ -765,6 +765,70 @@ The run took about 87 minutes on a GitHub runner. The `useful` number is not a
 human semantic audit; these are small local model results, not frontier
 fluency.
 
+### Reasoning first, then speech
+
+The trainer above learns mostly question/answer pairs and prose, and a small
+model can fit that by matching a stored answer. A separate two-stage path
+starts with rule learning instead.
+
+1. `scripts/reason_tasks.py` builds eight task families: mirror a string,
+   shift letters by one, swap the two ends, apply a letter map, follow a
+   two-step word chain, continue a number sequence, draw a syllogistic
+   conclusion, and decide an underdetermined case. Every task shows two worked
+   examples and a new case in the form
+   `<examples> ; <query> ? answer: <result>`. The `unknown` family shows
+   missing, clashing or unsettled evidence; its answer is `i do not know`,
+   so abstaining is learned from examples and scored, not written into the
+   reply path. Held-out tasks come from different random draws and are checked
+   for leaks.
+2. `scripts/train_reason.py` starts a new model with no prior. It sends each
+   task to the speaking region (`surface=1`), scores held-out exact match
+   with `predict_raw` (the model's own greedy continuation, with no fold,
+   anchor or rewrite), records a copy rate for replies that only echo a
+   prompt word, saves the best checkpoint, and asks for growth on a stall
+   (the engine still refuses until learning has paid for the room).
+   `--no-bpe` holds one letter per token; `--prior PATH` on `train_seed.py`
+   lets the speaking stage start from the reasoning checkpoint. An optional
+   OpenAI-compatible endpoint (`SEEDMIND_AI_BASE`, `SEEDMIND_AI_KEY`,
+   `SEEDMIND_AI_MODEL`) receives only the epoch metrics and may choose the
+   next focus, exposure and growth request; the reply is validated and
+   clamped, and a missing endpoint or bad reply falls back to a local rule.
+   No endpoint is needed to train.
+
+```bash
+python3 scripts/train_reason.py --dir runtime/reason --fresh --epochs 40 \
+    --tasks 30 --evals 4 --weight 4 --no-bpe
+python3 scripts/train_seed.py --dir runtime/speak --fresh \
+    --prior runtime/reason/best.ckpt --epochs 10
+```
+
+The speaking model now answers first; `sm_fold_answer` is only a fallback
+when the model returns nothing, so a word lookup cannot overwrite a reasoned
+answer.
+
+Measured local runs (WSL, 2 cores):
+
+* With `--no-bpe`, 25 tasks and 8 held-out tasks per family, weight 2, 10
+  epochs, best epoch 9: held-out exact match **15.6% (10/64)**, loss 1.1352,
+  copy rate 0.09. Per family: syllogism 0.62, unknown 0.62, the six letter
+  and number families 0.00.
+* A longer run (30 training and 4 held-out tasks per family, weight 4,
+  patience 8) best epoch 7: **18.75% (6/32)**, loss 1.0679, copy rate 0.09,
+  syllogism 0.75, unknown 0.75, other families 0.00. The engine grew the
+  model at epoch 9 to **d96x2** (264,672 weights) and at epoch 16 to
+  **d96x3** (384,672 weights); the best checkpoint stayed at epoch 7.
+* Speech stage started from the 15.6% checkpoint (`core.txt` dialogue only,
+  no prose, 1 epoch, weight 1, core weight 2): started at 139,584 weights
+  and 123,600 tokens, ended at **d96x2** 264,672 weights and 185,235 tokens;
+  M3 probes useful **11/34**, held-out loss 1.0201, top-1 0.7038; blind
+  useful **1/89**; outside quiet **4/15 (26.7%)**.
+
+These numbers are the honest limit. The tiny model learned the yes/no/unknown
+logic family and the learned `i do not know` reply on unseen cases. It did
+not learn the letter and number string rules from 25-30 examples per family
+at this size, so this is not human reasoning yet. More unique tasks, not
+more repeats, is the next test.
+
 ### Vita: the agency core beside SeedNet
 
 A transformer is a prediction module. It has no body, no drives and no reason

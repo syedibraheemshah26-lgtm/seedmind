@@ -5002,20 +5002,25 @@ size_t sm_probe_say(sm_brain *b, const char *said, char *out, size_t cap) {
     nw = sm_tokenize(said, words, 16);
     intent = sm_detect_intent(words, nw);
     was = sm_in_conversation;
-    sm_in_conversation = 1;
+    /* A probe is read-only: it must not fire the first-conversation prior
+     * feed, which trains the model and can take minutes on a small seed. Its
+     * reply comes from the weights as they already are. */
+    sm_in_conversation = 0;
     tmp[0] = '\0';
     sm_reply_source = 0;
-    /* The folded weights speak first when they hold a learned relation. */
-    if (sm_cortex_fold_answer((sm_cortex *)b->cortex, said, tmp, sizeof(tmp))) {
-        sm_utf8_trim(tmp);
-        snprintf(out, cap, "%s", tmp);
-        sm_reply_source = 4;
-    } else if (sm_predictive_reply(b, said, sm_speech_age(b), intent, tmp, sizeof(tmp))) {
+    /* The speaking model answers first: it learned the whole answer, not a
+     * word lookup. The folded table is a fallback for a definition the model
+     * cannot yet say, never a shortcut that pastes a meaning over reasoning. */
+    if (sm_predictive_reply(b, said, sm_speech_age(b), intent, tmp, sizeof(tmp))) {
         sm_utf8_trim(tmp);
         sm_dedupe_words(tmp);
         sm_trim_tail(tmp);
         snprintf(out, cap, "%s", tmp);
         sm_reply_source = 1;
+    } else if (sm_cortex_fold_answer((sm_cortex *)b->cortex, said, tmp, sizeof(tmp))) {
+        sm_utf8_trim(tmp);
+        snprintf(out, cap, "%s", tmp);
+        sm_reply_source = 4;
     }
     sm_in_conversation = was;
     return strlen(out);
@@ -5041,35 +5046,38 @@ static void sm_reply(sm_brain *b, const int *ids, int n, int accepted, float fe,
         }
         tmp[0] = '\0';
     }
-    /* The folded weights think and speak first: a relation the seed learned
-     * about the question is unfolded from the units themselves. When the fold
-     * holds no confident thought, the speaking core answers. */
-    if (b->cortex && sm_cortex_fold_answer((sm_cortex *)b->cortex, said, tmp, sizeof(tmp))) {
-        sm_utf8_trim(tmp);
-        if (tmp[0] && !sm_said_recently(b, tmp, 3) && !sm_echoes(tmp, said)) {
-            snprintf(out, cap, "%s", tmp);
-            sm_remember(b, out);
-            sm_reply_source = 4;
-            return;
-        }
-        tmp[0] = '\0';
-    }
     /* The speaking region is the only mouth. If it has nothing to say the
-     * seed is quiet: the composer, the folded spine and the stock greeting
-     * lines are the boundary talking, not the seed, so they never stand in
-     * for it and are never taught back. */
-    if (sm_predictive_reply(b, said, sm_speech_age(b), intent, tmp, sizeof(tmp))) {
-        sm_utf8_trim(tmp);
-        sm_dedupe_words(tmp);
-        sm_trim_tail(tmp);
-        sm_speak_surface(b, tmp);
-        if (tmp[0] && !sm_said_recently(b, tmp, 3) && !sm_echoes(tmp, said)) {
-            snprintf(out, cap, "%s", tmp);
-            sm_remember(b, out);
-            sm_reply_source = 1;
-            return;
+     * seed stays quiet; the composer and the stock greeting lines are the
+     * boundary talking, not the seed, so they never stand in for it. */
+    {
+        int had = sm_predictive_reply(b, said, sm_speech_age(b), intent, tmp, sizeof(tmp));
+        if (had) {
+            sm_utf8_trim(tmp);
+            sm_dedupe_words(tmp);
+            sm_trim_tail(tmp);
+            sm_speak_surface(b, tmp);
+            if (tmp[0] && !sm_said_recently(b, tmp, 3) && !sm_echoes(tmp, said)) {
+                snprintf(out, cap, "%s", tmp);
+                sm_remember(b, out);
+                sm_reply_source = 1;
+                return;
+            }
+            sm_reply_held = 1;
+            tmp[0] = '\0';
         }
-        sm_reply_held = 1;
+        /* The folded table is a fallback for a definition the model cannot
+         * say yet. It never speaks before the model, so a word lookup cannot
+         * overwrite an answer the weights learned to reason out. */
+        if (!had && b->cortex &&
+            sm_cortex_fold_answer((sm_cortex *)b->cortex, said, tmp, sizeof(tmp))) {
+            sm_utf8_trim(tmp);
+            if (tmp[0] && !sm_said_recently(b, tmp, 3) && !sm_echoes(tmp, said)) {
+                snprintf(out, cap, "%s", tmp);
+                sm_remember(b, out);
+                sm_reply_source = 4;
+                return;
+            }
+        }
     }
     sm_reply_source = 0;
     if (intent == SM_INTENT_GREET || intent == SM_INTENT_SELF) sm_proprio_consume(b);

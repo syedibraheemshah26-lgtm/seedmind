@@ -105,6 +105,12 @@ double sm_predict_eval_acc(sm_predict *px, const char *text);
 size_t sm_predict_code(sm_predict *px, const char *prefix, char *out, size_t cap);
 size_t sm_predict_say(sm_predict *px, const char *prompt, const char *bias, char *out,
                       size_t cap, int sentences, float temperature);
+/* Raw continuation for a reasoning answer: generate straight after `prompt`
+ * and stop at the first newline. No anchors, no topic filter, no rewritten
+ * sentence: the model's own next tokens are the whole reply. Greedy when
+ * `temperature` is 0 or less. Returns the characters written (0 when none). */
+size_t sm_predict_raw(sm_predict *px, const char *prompt, char *out, size_t cap,
+                      int max_tokens, float temperature);
 
 /* Answer `question`, conditioned on the words it was asked with and on the
  * `facts` the cortex retrieved (which may be empty). The answer is anchored

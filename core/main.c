@@ -1193,6 +1193,27 @@ static void cmd_probe(sm_buf *sb, sm_brain *b, const char *line) {
     }
 }
 
+/* The reasoning mouth: the model's own next tokens after `prompt`, stopped
+ * at the line end. No fold lookup, no topic anchor, no reply rewriting, so a
+ * measured answer is exactly what the weights produced. */
+static void cmd_predict_raw(sm_buf *sb, sm_brain *b, const char *line) {
+    char prompt[2048] = "", text[512] = "";
+    double tokens = 12, temp = 0.0;
+    size_t n;
+    json_get_str(line, "prompt", prompt, sizeof(prompt));
+    json_get_num(line, "max_tokens", &tokens);
+    json_get_num(line, "temperature", &temp);
+    if (!b->cortex || !prompt[0]) {
+        sm_buf_puts(sb, "{\"ok\":false,\"text\":\"\"}");
+        return;
+    }
+    n = sm_cortex_predict_raw((sm_cortex *)b->cortex, prompt, text, sizeof(text),
+                              (int)tokens, (float)temp);
+    sm_buf_printf(sb, "{\"ok\":%s,\"text\":", n ? "true" : "false");
+    json_escape(sb, text);
+    sm_buf_puts(sb, "}");
+}
+
 static void cmd_predict_eval(sm_buf *sb, sm_brain *b, const char *line) {
     char text[2048] = "";
     double loss = 0.0, acc = 0.0;
@@ -2135,6 +2156,8 @@ static int serve(sm_brain *b) {
             cmd_predict_say(&sb, b, line);
         } else if (!strcmp(cmd, "probe")) {
             cmd_probe(&sb, b, line);
+        } else if (!strcmp(cmd, "predict_raw")) {
+            cmd_predict_raw(&sb, b, line);
         } else if (!strcmp(cmd, "predict_eval")) {
             cmd_predict_eval(&sb, b, line);
         } else if (!strcmp(cmd, "predict_grow")) {

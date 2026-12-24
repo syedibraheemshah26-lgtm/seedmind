@@ -100,6 +100,8 @@ int sm_cortex_predict_checkpoint_load(sm_cortex *cx, const char *path);
 size_t sm_cortex_predict_code(sm_cortex *cx, const char *prefix, char *out, size_t cap);
 size_t sm_cortex_predict_say(sm_cortex *cx, const char *prompt, const char *bias, char *out,
                              size_t cap, int sentences, float temperature);
+size_t sm_cortex_predict_raw(sm_cortex *cx, const char *prompt, char *out, size_t cap,
+                             int max_tokens, float temperature);
 size_t sm_cortex_predict_answer(sm_cortex *cx, const char *question, const char *facts,
                                 char *out, size_t cap, int sentences, float temperature);
 float sm_cortex_predict_confidence(sm_cortex *cx, const char *prompt);

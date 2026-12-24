@@ -3039,6 +3039,62 @@ size_t sm_predict_code(sm_predict *px, const char *prefix, char *out, size_t cap
     return px_generate_code(px, prefix, out, cap, px_gen_budget(px), 0.12f);
 }
 
+size_t sm_predict_raw(sm_predict *px, const char *prompt, char *out, size_t cap,
+                      int max_tokens, float temperature) {
+    uint16_t ids[PX_TOKENS], gen[PX_TOKENS];
+    px_dec dc;
+    int n, i, made = 0, used;
+    float *lg;
+    size_t w;
+    char *cut;
+    if (!px || !px->h || !prompt || !out || cap < 2) return 0;
+    out[0] = '\0';
+    used = (int)px_vocab_used(px->h);
+    n = px_bpe_encode(px, prompt, ids, PX_TOKENS);
+    if (n < 1) return 0;
+    if (n > (int)px->h->ctx) {
+        memmove(ids, ids + (n - (int)px->h->ctx), (size_t)px->h->ctx * sizeof(uint16_t));
+        n = (int)px->h->ctx;
+    }
+    if (max_tokens < 1) max_tokens = 1;
+    if (max_tokens > (int)PX_TOKENS - 4) max_tokens = (int)PX_TOKENS - 4;
+    if (!px_dec_start(px, &dc, n + max_tokens + 2)) return 0;
+    lg = dc.lg;
+    for (i = 0; i < n; i++) lg = px_dec_step(px, &dc, ids[i]);
+    for (i = 0; i < max_tokens && made < (int)PX_TOKENS - 1; i++) {
+        int pick = 0;
+        if (temperature > 0.0f) {
+            pick = px_pick(px, lg, used, temperature, 12);
+        } else {
+            int v;
+            float best = -1e30f;
+            for (v = 0; v < used; v++)
+                if (lg[v] > best) { best = lg[v]; pick = v; }
+        }
+        if (pick <= 0) break;
+        {
+            char piece[16] = {0};
+            int got = px_expand(px, (uint32_t)pick, piece, sizeof(piece), 0);
+            gen[made++] = (uint16_t)pick;
+            /* One line is one answer: stop before the next task begins. */
+            if (got > 0 && strchr(piece, '\n')) break;
+        }
+        if (i + 1 < max_tokens) lg = px_dec_step(px, &dc, (uint16_t)pick);
+    }
+    px_dec_free(&dc);
+    px_bpe_decode(px, gen, made, out, cap);
+    px_utf8_clean(out);
+    /* Only the answer line is kept; surrounding space is not part of it. */
+    cut = strchr(out, '\n');
+    if (cut) *cut = '\0';
+    w = 0;
+    while (out[w] == ' ' || out[w] == '\t' || out[w] == '\r') w++;
+    if (w) memmove(out, out + w, strlen(out + w) + 1);
+    w = strlen(out);
+    while (w && (out[w - 1] == ' ' || out[w - 1] == '\t' || out[w - 1] == '\r')) out[--w] = '\0';
+    return w;
+}
+
 size_t sm_predict_say(sm_predict *px, const char *prompt, const char *bias, char *out,
                       size_t cap, int sentences, float temperature) {
     char ctx[1024];

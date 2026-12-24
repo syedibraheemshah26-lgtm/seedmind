@@ -851,6 +851,34 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   stay absent from the corpus and `make_corpus.py` checks every
   `data/probes/*.txt`. The optional tutor reads the same held-out numbers from
   `meta["unseen"][-1]` and its default prompt tells it to monitor them.
+* **Reasoning first, then speech (`scripts/reason_tasks.py`,
+  `scripts/train_reason.py`, `train_seed.py --prior`).** `reason_tasks.py`
+  makes eight families in the form `<examples> ; <query> ? answer: <result>`:
+  mirror, shift, ends, sub, chain, sequence, syllogism, and `unknown`
+  (underdetermined evidence; answer `i do not know`). Train and held-out draws
+  are disjoint. `train_reason.py` starts with no prior, sends full task text
+  through `nurture ... surface=1` (plain passage loss; an answer-only loss
+  experiment made held-out accuracy worse and was removed), evaluates with
+  `predict_raw` (`sm_predict_raw`: raw greedy continuation, no fold/anchor/
+  rewrite), records a copy rate, saves the best checkpoint and asks for
+  growth on a stall. `--no-bpe` holds one letter per token, which learned
+  faster than a moving lexicon. `train_seed.py --prior PATH` starts the
+  speaking stage from a saved checkpoint. The optional coach in
+  `train_reason.py` uses `SEEDMIND_AI_BASE`/`SEEDMIND_AI_KEY`/
+  `SEEDMIND_AI_MODEL`, sends only epoch metrics, validates and clamps its
+  JSON plan, and falls back to a local rule; no endpoint is needed. Measured
+  locally: 18.75% (6/32) best held-out exact match on the long run (syllogism
+  0.75, unknown 0.75, six letter/number families 0.00), growth d64x2 ->
+  d96x2 -> d96x3; speech started from the 15.6% checkpoint and reached
+  useful 11/34, outside quiet 4/15. Report those limits honestly; this is
+  not human reasoning yet.
+* **The speaking model answers before the fold.** `sm_probe_say` and
+  `sm_reply` try `sm_predictive_reply` first and use `sm_fold_answer` only
+  when the model produced nothing. Putting the fold first reintroduces the
+  keyword-paste path: a word lookup beats the model's own answer.
+  `sm_probe_say` keeps `sm_in_conversation = 0`: a probe is read-only and must
+  not fire the first-conversation prior feed, which trains the model and took
+  minutes per probe once the model was asked before the fold.
 * **BPE grows from real reading.** `px_learn_text` folds text to lowercase,
   merges only inside a word (`px_chunk_len`; `PX_BOUNDARY` marks the edge), and
   calls `px_bpe_night` every 24 passages. The night encodes the replay ring
