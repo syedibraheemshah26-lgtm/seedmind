@@ -4364,9 +4364,11 @@ static void sm_speak_surface(sm_brain *b, char *s) {
  * cage. Returns 1 when it produced a reply of its own. */
 static int sm_reply_source = 0; /* 1 when the last reply came from the core */
 static int sm_reply_held = 0;   /* 1 when a decoded reply was judged not worth saying */
+static float sm_reply_loss = 0.0f; /* the judge's loss on the accepted reply */
 
 int sm_last_reply_source(void) { return sm_reply_source; }
 int sm_last_reply_held(void) { return sm_reply_held; }
+float sm_last_reply_loss(void) { return sm_reply_loss; }
 
 /* A decoded sentence is worth speaking when it reads as a sentence: enough
  * words to carry a subject and a predicate, at least one word the user did
@@ -4410,6 +4412,24 @@ static int sm_greeting_ok(const char *reply) {
             if (!strcmp(w[1], good_next[i])) return 1;
     }
     return 0;
+}
+
+/* A spoken line should not ramble, stutter or carry a word longer than any
+ * word the corpus gave it. These are shape checks, not a judge of truth: the
+ * decoding loss below is what ranks candidates, this rejects clear damage. */
+static int sm_reply_fluent(const char *s) {
+    char w[48][32];
+    int n = sm_tokenize(s ? s : "", w, 48), i, j;
+    if (n < 1 || n > 32) return 0;
+    if (sm_consecutive_repeats(s)) return 0;
+    for (i = 0; i < n; i++) {
+        int same = 0;
+        if (strlen(w[i]) > 24) return 0;
+        for (j = 0; j < n; j++)
+            if (i != j && !strcmp(w[i], w[j])) same++;
+        if (!sm_stopword(w[i]) && same >= 2) return 0;
+    }
+    return 1;
 }
 
 static int sm_reply_holds(const char *reply, const char *said, int min_words) {
@@ -4701,18 +4721,58 @@ static int sm_predictive_reply(sm_brain *b, const char *said, int age, int inten
         first[0] = '\0';
         if (intent == SM_INTENT_GREET && (!said || !*said)) {
             /* An unprompted greeting has no prompt. Start from the learned
-             * start symbol instead of encoding an empty string. Several cool
-             * draws are made and only a real greeting is kept. */
-            static const float temps[] = {0.25f, 0.12f, 0.38f, 0.52f, 0.65f, 0.04f};
-            int ti;
-            for (ti = 0; ti < (int)(sizeof(temps) / sizeof(temps[0])) && !n1; ti++) {
-                size_t al = sm_cortex_predict_start(cx, first, sizeof(first), temps[ti]);
-                if (getenv("SM_REPLY_DEBUG"))
-                    fprintf(stderr, "[start] t=%.2f out='%s'\n", (double)temps[ti], first);
-                if (al && sm_greeting_ok(first) && sm_reply_clean(first)) n1 = al;
-                else first[0] = '\0';
+             * start symbol instead of encoding an empty string. Draw several
+             * candidates (greedy and warm), check both the mean loss and the
+             * worst single-token loss of each, and keep the best one instead
+             * of the first one that merely passes a shape test. */
+            static const float temps[] = {0.04f, 0.04f, 0.12f, 0.12f, 0.25f, 0.25f,
+                                          0.38f, 0.38f, 0.52f, 0.65f};
+            char cand[SM_REPLY_CAP / 2];
+            double best_score = 1e30;
+            int ti, found = 0;
+            for (ti = 0; ti < (int)(sizeof(temps) / sizeof(temps[0])); ti++) {
+                double mean = 0.0, worst = 0.0, score;
+                size_t al = sm_cortex_predict_start(cx, cand, sizeof(cand), temps[ti]);
+                if (!al || !sm_greeting_ok(cand) || !sm_reply_clean(cand) ||
+                    !sm_reply_fluent(cand)) {
+                    if (getenv("SM_REPLY_DEBUG"))
+                        fprintf(stderr, "[start] t=%.2f rejected shape out='%s'\n",
+                                (double)temps[ti], cand);
+                    continue;
+                }
+                {
+                    /* Fluency and grounding: every word must have been read,
+                     * and a longer line needs most of its word pairs to have
+                     * been read together. A confident non-word or stitched
+                     * word salad fails here even when its mean loss is low. */
+                    char rw[48][32];
+                    int nw = sm_tokenize(cand, rw, 48);
+                    double known = 0.0, pairs = 0.0;
+                    if (!sm_cortex_predict_support(cx, cand, &known, &pairs) ||
+                        known < 0.999 || (nw >= 3 && pairs < 0.5)) {
+                        if (getenv("SM_REPLY_DEBUG"))
+                            fprintf(stderr, "[start] t=%.2f rejected support known=%.2f pairs=%.2f out='%s'\n",
+                                    (double)temps[ti], known, pairs, cand);
+                        continue;
+                    }
+                    if (!sm_cortex_predict_eval_start(cx, cand, &mean, &worst)) continue;
+                    /* A low mean with one very unlikely token is still a stumble;
+                     * prefer candidates whose words were read together. */
+                    score = mean + 0.10 * (worst > 4.0 ? worst - 4.0 : 0.0) - 0.05 * pairs;
+                    if (getenv("SM_REPLY_DEBUG"))
+                        fprintf(stderr, "[start] t=%.2f mean=%.3f worst=%.3f support=%.2f/%.2f score=%.3f out='%s'\n",
+                                (double)temps[ti], mean, worst, known, pairs, score, cand);
+                }
+                if (score < best_score) {
+                    best_score = score;
+                    snprintf(first, sizeof(first), "%s", cand);
+                    n1 = al;
+                    found = 1;
+                }
             }
-            if (!n1) return 0;
+            if (!found) return 0;
+            if (getenv("SM_REPLY_DEBUG"))
+                fprintf(stderr, "[pick] score=%.3f out='%s'\n", best_score, first);
         } else {
             if (greetish)
                 n1 = sm_cortex_predict_say(cx, said_lc, "", first, sizeof(first), 1, 0.04f);
@@ -4776,19 +4836,34 @@ static int sm_predictive_reply(sm_brain *b, const char *said, int age, int inten
          * A sentence on its own begins with a token nothing could predict, and
          * that first token would fail an otherwise fluent answer. */
         char judged[1200];
-        double ev;
-        if (intent == SM_INTENT_GREET) {
+        double ev, worst = 0.0;
+        if (intent == SM_INTENT_GREET && (!said || !*said)) {
+            /* Unprompted speech was generated after the learned start symbol,
+             * so judge it in that same context; scoring it alone would punish
+             * its first word for having no prompt. */
+            if (!sm_cortex_predict_eval_start(cx, first, &ev, &worst)) return 0;
+        } else if (intent == SM_INTENT_GREET) {
             /* "hey" is answered by a greeting that stands on its own; the
              * question mark that a greeting normally carries would be the
              * only thing the joint loss measured. */
-            ev = sm_cortex_predict_eval(cx, first);
+            if (!sm_cortex_predict_eval_full(cx, first, &ev, &worst)) return 0;
         } else {
             snprintf(judged, sizeof(judged), "%.500s %.600s", said ? said : "", first);
             ev = sm_cortex_predict_eval(cx, judged);
         }
-        if (getenv("SM_REPLY_DEBUG"))
-            fprintf(stderr, "[judge] eval=%.3f gate=%.2f\n", ev, (double)SM_PX_REPLY_LOSS);
-        if (ev > (double)SM_PX_REPLY_LOSS) return 0;
+        sm_reply_loss = (float)ev;
+        {
+            /* The gate follows the model's own recent loss instead of a fixed
+             * 3.4: once the mind is sharper, a line it finds rough is held
+             * back. The old constant stays as the upper bound. */
+            double recent = sm_cortex_predict_recent_loss(cx);
+            double gate = recent > 0.1 ? recent + 0.45 : (double)SM_PX_REPLY_LOSS;
+            if (gate > (double)SM_PX_REPLY_LOSS) gate = (double)SM_PX_REPLY_LOSS;
+            if (gate < 1.2) gate = 1.2;
+            if (getenv("SM_REPLY_DEBUG"))
+                fprintf(stderr, "[judge] eval=%.3f worst=%.3f gate=%.2f\n", ev, worst, gate);
+            if (ev > gate) return 0;
+        }
     }
     for (p = said ? said : ""; *p; p++) h = h * 31u + (unsigned char)*p;
     /* A reply is capped at two sentences, so a first sentence that already
@@ -5025,6 +5100,7 @@ size_t sm_probe_say(sm_brain *b, const char *said, char *out, size_t cap) {
     sm_in_conversation = 0;
     tmp[0] = '\0';
     sm_reply_source = 0;
+    sm_reply_loss = 0.0f;
     /* The speaking model answers first: it learned the whole answer, not a
      * word lookup. The folded table is a fallback for a definition the model
      * cannot yet say, never a shortcut that pastes a meaning over reasoning. */
@@ -5052,6 +5128,7 @@ static void sm_reply(sm_brain *b, const int *ids, int n, int accepted, float fe,
     if (cap) out[0] = '\0';
     tmp[0] = '\0';
     sm_reply_held = 0;
+    sm_reply_loss = 0.0f;
     /* A request for code is answered with code before anything else speaks:
      * a definition is not an implementation. */
     if (sm_code_request(said) && sm_code_reply(b, said, ids, n, tmp, sizeof(tmp))) {

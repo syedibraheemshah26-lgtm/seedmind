@@ -100,6 +100,20 @@ double sm_predict_eval_acc(sm_predict *px, const char *text);
 /* The same measurement, with an explicit ok flag. A failed or empty
  * evaluation returns 0 and never a fake 0.0 loss. */
 int sm_predict_eval_ex(sm_predict *px, const char *text, double *loss);
+/* Mean loss plus the worst single-token loss. A line with a low mean but one
+ * very unlikely token is still a stumble, so speech can rank on both. */
+int sm_predict_eval_full(sm_predict *px, const char *text, double *loss, double *worst);
+/* The same in the learned start context: what the model believed when it
+ * generated an unprompted greeting. Mean, worst token, and bits per input
+ * character (comparable across tokenizers). */
+int sm_predict_eval_start(sm_predict *px, const char *text, double *loss, double *worst);
+int sm_predict_eval_stats(sm_predict *px, const char *text, double *loss,
+                          double *worst, double *bpc);
+/* The running recent loss of the current shape (0 before it has trained). */
+double sm_predict_recent_loss(const sm_predict *px);
+/* Grounding of a reply in the replay text: fraction of words and adjacent
+ * word pairs that were actually read. Returns 0 when there is no replay yet. */
+int sm_predict_support(sm_predict *px, const char *text, double *known, double *pairs);
 
 /* Compose up to `sentences` sentences continuing `prompt`, biased towards the
  * words in `bias` (the cortex's own retrieval). Returns the characters
@@ -167,7 +181,8 @@ void sm_predict_park(sm_predict *px);
 /* Net2Net expansion: widen and deepen in place, preserving the function. 1
  * when it grew, 0 when the shape was already that, negative on refusal. */
 int sm_predict_grow(sm_predict *px, uint32_t dim, uint32_t layers);
-/* Grow when the corpus has outgrown the model. 1 when it grew. */
+/* Grow when the training stream has outgrown the model. It no longer waits
+ * for the loss to flatten. 1 when it grew. */
 int sm_predict_autogrow(sm_predict *px);
 /* Grow one step because the held-out score stalled. It still refuses until
  * the model has trained on at least one token for every live weight, so

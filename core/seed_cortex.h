@@ -94,10 +94,22 @@ double sm_cortex_predict_eval(sm_cortex *cx, const char *text);
 /* The same measurement, with an explicit ok flag: no predictor or no scored
  * tokens returns 0, never a fake 0.0 loss. */
 int sm_cortex_predict_eval_ex(sm_cortex *cx, const char *text, double *loss);
+/* Mean and worst single-token loss on a text; 0 on failure. */
+int sm_cortex_predict_eval_full(sm_cortex *cx, const char *text, double *loss, double *worst);
+int sm_cortex_predict_eval_start(sm_cortex *cx, const char *text, double *loss, double *worst);
+int sm_cortex_predict_eval_stats(sm_cortex *cx, const char *text, double *loss,
+                                 double *worst, double *bpc);
+int sm_cortex_predict_support(sm_cortex *cx, const char *text, double *known, double *pairs);
+/* The recent training loss of the current shape (0 before training). */
+double sm_cortex_predict_recent_loss(const sm_cortex *cx);
 /* Top-1 token accuracy on a text, read-only (no learning). */
 double sm_cortex_predict_eval_acc(sm_cortex *cx, const char *text);
 void sm_cortex_predict_prior(sm_cortex *cx, int reps);
 int sm_cortex_predict_grow_next(sm_cortex *cx);
+/* Learn word-piece merges directly from a corpus the caller supplies. */
+int sm_cortex_predict_codec_learn(sm_cortex *cx, const char *text, int want);
+/* Hold the tokenizer still so every later loss uses the same alphabet. */
+void sm_cortex_predict_freeze_lexicon(sm_cortex *cx);
 int sm_cortex_predict_checkpoint_save(sm_cortex *cx, const char *path);
 int sm_cortex_predict_checkpoint_load(sm_cortex *cx, const char *path);
 size_t sm_cortex_predict_code(sm_cortex *cx, const char *prefix, char *out, size_t cap);

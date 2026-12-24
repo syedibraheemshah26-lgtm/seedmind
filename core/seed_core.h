@@ -1223,6 +1223,8 @@ size_t sm_probe_say(sm_brain *b, const char *said, char *out, size_t cap);
 /* 1 when a decoded reply was produced and then judged not worth saying, so the
  * composer spoke instead. */
 int sm_last_reply_held(void);
+/* The judge's loss on the last accepted reply (0 when none was judged). */
+float sm_last_reply_loss(void);
 const char *sm_speech_age_name(int age);
 
 /* ---- senses -------------------------------------------------------------- */

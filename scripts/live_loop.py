@@ -10,6 +10,10 @@ The environment offers passages from a text file. The loop itself chooses
 whether to read one, recall a memory, try its own voice, or rest. It predicts
 before it learns, records the surprise and the error drop, and measures its
 loss on held-out passages that were never offered.
+
+For a controlled run, ``--report-every N --replies K --log <path>`` records the
+held-out loss, model shape, token count, act values and K sampled greetings at
+fixed beat intervals. That is the curve that shows when replies stop improving.
 """
 from __future__ import annotations
 
@@ -34,7 +38,7 @@ class Engine:
     def __init__(self, work: Path, cortex_max: int, prior: str = "",
                  no_bpe: bool = False) -> None:
         work.mkdir(parents=True, exist_ok=True)
-        env = {**os.environ, "OMP_NUM_THREADS": os.environ.get("OMP_NUM_THREADS", "2")}
+        env = {**os.environ, "OMP_NUM_THREADS": os.environ.get("OMP_NUM_THREADS", "4")}
         if no_bpe:
             env["SM_PX_NO_BPE"] = "1"
         else:
@@ -69,30 +73,60 @@ class Engine:
             self.proc.kill()
 
 
-def load_passages(paths: list[str]) -> list[str]:
-    out: list[str] = []
-    seen: set[str] = set()
+def load_passages(paths: list[str], chunk_limit: int | None = None) -> list[str]:
+    """Group corpus lines into reading chunks up to the living text limit.
+
+    A line-by-line feed gave one short sentence per read beat, so the model
+    saw very little text for each act. Chunks keep several lines together
+    (with their newlines, so greeting openings are still seen at line starts).
+    """
+    limit = int(chunk_limit or living_mod.MAX_TEXT)
+    chunks: list[str] = []
+    cur: list[str] = []
+    cur_len = 0
+    files: list[Path] = []
     for name in paths:
         p = Path(name)
-        if not p.is_file():
-            continue
+        if p.is_dir():
+            files.extend(sorted(p.glob("*.txt")))
+        elif p.is_file():
+            files.append(p)
+    for p in files:
         for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
             s = " ".join(line.split())
-            if len(s) < 24:
+            if not s:
                 continue
-            if len(s) > living_mod.MAX_TEXT:
-                s = living_mod._clean(s)
-            if s in seen:
-                continue
-            seen.add(s)
-            out.append(s)
+            if len(s) > limit:
+                s = living_mod._clean(s, limit)
+            if cur and cur_len + 1 + len(s) > limit:
+                chunks.append("\n".join(cur))
+                cur = []
+                cur_len = 0
+            cur.append(s)
+            cur_len += len(s) + (1 if cur_len else 0)
+            if cur_len >= limit:
+                chunks.append("\n".join(cur))
+                cur = []
+                cur_len = 0
+    if cur:
+        chunks.append("\n".join(cur))
+    out: list[str] = []
+    seen: set[str] = set()
+    for chunk in chunks:
+        s = living_mod._clean(chunk)
+        if len(s) < 24 or s in seen:
+            continue
+        seen.add(s)
+        out.append(s)
     return out
 
 
-def mean_loss(core: Engine, texts: list[str]) -> float:
+def mean_loss(core: Engine, texts: list[str]) -> tuple[float, float]:
+    """Mean held-out loss (nats/token) and bits per input character."""
     if not texts:
-        return 0.0
+        return 0.0, 0.0
     vals = []
+    bpcs = []
     for text in texts:
         ev = core.call(cmd="predict_eval", text=text)
         if not isinstance(ev, dict) or ev.get("ok") is False or ev.get("loss") is None:
@@ -101,7 +135,9 @@ def mean_loss(core: Engine, texts: list[str]) -> float:
         if not math.isfinite(v) or v <= 0.0:
             raise RuntimeError(f"held-out evaluation gave non-real loss: {ev!r}")
         vals.append(v)
-    return sum(vals) / len(vals)
+        bpcs.append(float(ev.get("bpc") or 0.0))
+    mean_bpc = sum(bpcs) / len(bpcs) if any(bpcs) else 0.0
+    return sum(vals) / len(vals), mean_bpc
 
 
 def _field(value, fmt: str = "{:.3f}") -> str:
@@ -127,10 +163,11 @@ def show_moment(m, width: int = 0) -> str:
             extra = f" predict_error={m.get('predict_error')}"
         if m.get("eval_error") or m.get("train_error"):
             extra += f" error={_errors(m)}"
+        preview = " ".join(str(m.get("memory", "")).split())[:46]
         return (f"{head} surprise={_field(m.get('surprise'))} -> "
                 f"{_field(m.get('after'))} gain={float(m.get('gain') or 0):+.3f} "
                 f"hit={'yes' if m.get('hit') else 'no'} guess={m.get('guess', '')!r} "
-                f"value={_field(m.get('value'))}{extra} | {str(m.get('memory', ''))[:46]}")
+                f"value={_field(m.get('value'))}{extra} | {preview}")
     if act == "speak":
         if m.get("quiet"):
             extra = f" error={_errors(m)}" if m.get("speak_error") else ""
@@ -153,20 +190,123 @@ def show_moment(m, width: int = 0) -> str:
             f"value={_field(m.get('value'))}")
 
 
+def model_stats(core: Engine) -> tuple[dict, dict]:
+    st = core.call(cmd="status")
+    if not isinstance(st, dict):
+        return {}, {}
+    cx = st.get("cortex") if isinstance(st.get("cortex"), dict) else {}
+    px = cx.get("predict") if isinstance(cx.get("predict"), dict) else {}
+    return st, px
+
+
+def sample_replies(core: Engine, count: int) -> list[dict]:
+    out: list[dict] = []
+    for _ in range(max(0, int(count))):
+        rec: dict = {}
+        try:
+            g = core.call(cmd="greet", force=1)
+        except Exception as exc:
+            out.append({"error": f"{type(exc).__name__}: {exc}"})
+            continue
+        if not isinstance(g, dict):
+            out.append({"error": "greet returned no object"})
+            continue
+        reply = str(g.get("reply") or "").strip()
+        rec = {"reply": reply, "source": str(g.get("source") or "none"),
+               "held": bool(g.get("held")), "quiet": bool(g.get("quiet")) or not reply}
+        if reply:
+            gl = g.get("own_loss")
+            if isinstance(gl, (int, float)) and math.isfinite(float(gl)) and float(gl) > 0.0:
+                rec["own_loss"] = round(float(gl), 4)
+            else:
+                try:
+                    ev = core.call(cmd="predict_eval", text=reply)
+                    if isinstance(ev, dict) and ev.get("ok") is not False and ev.get("loss") is not None:
+                        rec["own_loss"] = round(float(ev["loss"]), 4)
+                    else:
+                        rec["eval_error"] = str(ev.get("error") if isinstance(ev, dict) else ev)
+                except Exception as exc:
+                    rec["eval_error"] = f"{type(exc).__name__}: {exc}"
+        out.append(rec)
+    return out
+
+
+def report(loop, engine: Engine, holdout: list[str], beat: int, elapsed: float,
+           counts: dict, replies_k: int, log_fh) -> dict:
+    loss, loss_bpc = mean_loss(engine, holdout) if holdout else (None, None)
+    st, px = model_stats(engine)
+    rec = {
+        "beat": beat,
+        "elapsed_s": round(elapsed, 2),
+        "held_out_loss": None if loss is None else round(loss, 4),
+        "held_out_bpc": None if loss_bpc is None else round(loss_bpc, 4),
+        "model": {
+            "arch": px.get("arch"),
+            "dim": px.get("dim"),
+            "layers": px.get("layers"),
+            "params": px.get("params"),
+            "tokens": px.get("tokens"),
+            "passages": px.get("passages"),
+            "updates": px.get("updates"),
+            "loss": px.get("loss"),
+            "loss_recent": px.get("loss_recent"),
+            "merges": px.get("merges"),
+            "growth": px.get("growth"),
+            "window": px.get("window"),
+        },
+        "acts": dict(counts),
+        "values": {a: round(float(loop.values[a]["value"]), 4) for a in living_mod.ACTS},
+        "memories": len(loop.memories),
+        "inbox": len(loop.inbox),
+        "replies": sample_replies(engine, replies_k) if replies_k > 0 else [],
+    }
+    if log_fh is not None:
+        log_fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        log_fh.flush()
+    m = rec["model"]
+    print(f"[report] beat={beat} t={rec['elapsed_s']:.1f}s "
+          f"held_out={_field(rec['held_out_loss'], '{:.4f}')} "
+          f"bpc={_field(rec['held_out_bpc'], '{:.4f}')} "
+          f"arch={m.get('arch')} params={m.get('params')} "
+          f"tokens={m.get('tokens')} passages={m.get('passages')} "
+          f"loss={_field(m.get('loss'), '{:.4f}')} "
+          f"recent={_field(m.get('loss_recent'), '{:.4f}')} "
+          f"merges={m.get('merges')} growth={m.get('growth')} "
+          f"values={rec['values']} acts={rec['acts']}", flush=True)
+    for r in rec["replies"]:
+        if r.get("quiet"):
+            print(f"[reply] quiet source={r.get('source', '')}"
+                  + (f" error={r['error']}" if r.get("error") else ""), flush=True)
+        else:
+            own = r.get("own_loss")
+            print(f"[reply] {r.get('reply', '')!r} source={r.get('source', '')} "
+                  f"own_loss={_field(own, '{:.3f}')}", flush=True)
+    return rec
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", default=str(ROOT / "runtime" / "living"))
     ap.add_argument("--text", action="append", default=[],
                     help="text file(s) to offer as experience (default: data/corpus/stories.txt)")
     ap.add_argument("--beats", type=int, default=30)
-    ap.add_argument("--holdout", type=int, default=6,
-                    help="last passages kept back to measure learning (0=off)")
+    ap.add_argument("--holdout", type=int, default=2,
+                    help="reading chunks spread across the corpus kept back to measure learning (0=off)")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--fresh", action="store_true")
     ap.add_argument("--prior", default="")
     ap.add_argument("--no-bpe", action="store_true")
     ap.add_argument("--cortex-max", type=int, default=1 << 28)
     ap.add_argument("--list", type=int, default=12, help="moments to print at the end")
+    ap.add_argument("--report-every", type=int, default=0,
+                    help="report held-out loss, model shape and replies every N beats")
+    ap.add_argument("--replies", type=int, default=3,
+                    help="unprompted replies sampled at each report")
+    ap.add_argument("--log", default="", help="write report records to this JSONL file")
+    ap.add_argument("--pre-codec", type=int, default=0,
+                    help="pre-coin N word-piece merges from the reading feed and freeze them")
+    ap.add_argument("--quiet-moments", action="store_true",
+                    help="do not print every beat line; reports still print")
     args = ap.parse_args()
 
     if not CORE.is_file():
@@ -181,43 +321,84 @@ def main() -> int:
     if not passages:
         print("no usable passages", file=sys.stderr)
         return 1
-    holdout = passages[-args.holdout:] if args.holdout > 0 else []
-    feed = passages[:len(passages) - len(holdout)] if holdout else list(passages)
+    if args.holdout > 0 and passages:
+        n = min(int(args.holdout), len(passages))
+        if n == 1:
+            idx = {len(passages) // 2}
+        else:
+            idx = {min(len(passages) - 1, (len(passages) - 1) * k // (n - 1)) for k in range(n)}
+        holdout = [passages[i] for i in sorted(idx)]
+        feed = [p for i, p in enumerate(passages) if i not in idx]
+    else:
+        holdout = []
+        feed = list(passages)
 
+    log_fh = None
+    if args.log:
+        lp = Path(args.log)
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        log_fh = open(lp, "w", encoding="utf-8")
     engine = Engine(work, args.cortex_max, args.prior, args.no_bpe)
+    t0 = time.time()
     try:
         engine.call(cmd="setparams", params=3e12)
+        if args.pre_codec > 0 and feed:
+            codec_path = work / "codec-corpus.txt"
+            codec_path.write_text("\n".join(feed), encoding="utf-8")
+            cr = engine.call(cmd="predict_codec", path=str(codec_path),
+                             want=args.pre_codec, freeze=1)
+            print(f"[live] pre-codec added={cr.get('added')} "
+                  f"ok={cr.get('ok')}" + (f" error={cr.get('error')}" if cr.get("error") else ""),
+                  flush=True)
         loop = living_mod.LivingLoop(work / "living", seed=args.seed)
-        before = mean_loss(engine, holdout)
-        print(f"[live] {len(feed)} passages to offer, {len(holdout)} held out, "
+        counts = {a: 0 for a in living_mod.ACTS}
+        before, before_bpc = mean_loss(engine, holdout)
+        print(f"[live] {len(feed)} reading chunks to offer, {len(holdout)} held out, "
               f"{args.beats} beats, start tick {loop.tick_count}", flush=True)
+        if args.report_every > 0:
+            report(loop, engine, holdout, 0, time.time() - t0, counts,
+                   args.replies, log_fh)
         cursor = 0
-        for _ in range(args.beats):
+        for i in range(args.beats):
             # The world keeps presenting what happens; the loop chooses what
-            # to attend to.
-            if cursor < len(feed) and len(loop.inbox) < 2:
+            # to attend to. The stream wraps so a long run never starves after
+            # the first pass through a fixed corpus.
+            if feed and cursor >= len(feed):
+                cursor = 0
+            if feed and len(loop.inbox) < 8:
                 loop.offer(feed[cursor], kind="world")
                 cursor += 1
             m = loop.tick(engine.call)
-            print(show_moment(m), flush=True)
-        after = mean_loss(engine, holdout)
+            counts[m.get("act", "")] = counts.get(m.get("act", ""), 0) + 1
+            if not args.quiet_moments:
+                print(show_moment(m), flush=True)
+            if args.report_every > 0 and (i + 1) % args.report_every == 0 and i + 1 < args.beats:
+                report(loop, engine, holdout, i + 1, time.time() - t0, counts,
+                       args.replies, log_fh)
+        after, after_bpc = mean_loss(engine, holdout)
+        if args.report_every > 0:
+            report(loop, engine, holdout, args.beats, time.time() - t0, counts,
+                   args.replies, log_fh)
         vals = " ".join(f"{a}={loop.values[a]['value']:.3f}({loop.values[a]['n']})"
                         for a in living_mod.ACTS)
-        counts = {a: 0 for a in living_mod.ACTS}
-        for m in loop.moments:
-            counts[m.get("act", "")] = counts.get(m.get("act", ""), 0) + 1
         spoke = sum(1 for m in loop.moments if m.get("act") == "speak" and not m.get("quiet"))
         print(f"[live] acts read={counts.get('read', 0)} recall={counts.get('recall', 0)} "
               f"speak={counts.get('speak', 0)} rest={counts.get('rest', 0)} "
-              f"spoke={spoke} memories={len(loop.memories)}", flush=True)
+              f"spoke_recent={spoke} memories={len(loop.memories)}", flush=True)
         print(f"[live] values {vals}", flush=True)
         if holdout:
-            print(f"[live] held-out loss {before:.4f} -> {after:.4f} "
+            print(f"[live] held-out loss {before:.4f} -> {after:.4f} nats/token, "
+                  f"{before_bpc:.4f} -> {after_bpc:.4f} bits/char "
                   f"({'better' if after < before else 'not better'})", flush=True)
         else:
             print("[live] no held-out passages", flush=True)
+        if args.list > 0:
+            for m in loop.moments[-args.list:]:
+                print(show_moment(m), flush=True)
     finally:
         engine.close()
+        if log_fh is not None:
+            log_fh.close()
     return 0
 
 

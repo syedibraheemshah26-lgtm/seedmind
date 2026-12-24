@@ -836,12 +836,15 @@ a prompt and without a preset task list.
 
 1. **Senses keep arriving.** Passages the seed reads and chats it had are
 offered to its inbox. The loop chooses what to attend to.
-2. **One act per beat.** It picks from `read` (attend to one experience),
-`recall` (test itself on one of its own memories), `speak` (try its own voice
+2. **One act per beat.** It picks from `read` (attend to pending readings;
+one read beat can take up to four chunks or 8192 characters), `recall` (test
+and rehearse the least-rehearsed memory it holds), `speak` (try its own voice
 with no prompt), and `rest` (one quiet thought). The pick uses the value each
 act has really earned: relative drop in its own loss, free-energy drop, or
 how much it believes its utterance, plus a little exploration. No mood, goal
-or reply is hard-coded.
+or reply is hard-coded. Model growth follows trained tokens, not a plateau:
+every quarter of a live weight in trained tokens buys the next Net2Net shape
+step, checked after each passage, and the cortex grant is the only room limit.
 3. **Predict, then learn.** Before learning it predicts a continuation with
 `predict_raw` and measures its own loss on the event. Then it acts, sees the
 result, and records surprise, loss after, its guess, and whether the first
@@ -851,15 +854,24 @@ word matched. If a prediction or evaluation fails, the moment keeps
 value. A zero surprise is stored only when the engine measured a positive,
 finite loss.
 4. **Memory and stream.** Each `read` becomes a memory it can meet again in
-`recall`. Each beat becomes a moment in `living.json` and `living.jsonl`;
-a reloaded loop resumes with the same RNG, values, inbox, memories and
-moments. `recall` rehearses a missed memory twice as hard as a hit one.
+`recall`; the store holds 256 memories. `recall` samples the store and prefers
+the least rehearsed memory, then the one left alone longest, then the one it
+last found hardest, so it does not repeat one small set forever. Each beat
+becomes a moment in `living.json` and `living.jsonl`; a reloaded loop resumes
+with the same RNG, values, inbox, memories and moments. `recall` rehearses a
+missed memory twice as hard as a hit one.
 5. **Honest speech.** `speak` calls the seed's own unprompted voice (`greet`).
 If the engine is quiet, the moment is quiet; no line is invented. The
 unprompted path starts from a learned start symbol (`PX_START`, token 1,
 trained after greeting openings the seed read), never from an empty prompt.
 The start symbol is masked from ordinary decoding and saved in the birth
-prior/checkpoint (`PX_PRIOR_VERSION` 2).
+prior/checkpoint (`PX_PRIOR_VERSION` 2). Ten draws at several temperatures are
+scored in the start context by mean loss plus worst-token loss; a shape check
+rejects rambles and stutters, and a grounding check requires every word and
+at least half the word pairs of a 3+ word line to appear in text the seed read. The gate
+follows the model's recent loss as well as the old fixed ceiling. This is a
+fluency/grounding score, not a check of factual truth: an unprompted greeting
+makes no factual claim.
 
 In the live server the loop runs from `Seed.step()` every
 `SEEDMIND_LIVING_EVERY` seconds (default 30; `SEEDMIND_LIVING=0` turns it
@@ -871,13 +883,44 @@ same loop alone against a text file.
 python3 scripts/live_loop.py --dir runtime/living --fresh --beats 30 --no-bpe
 ```
 
-Measured local runs (WSL, 2 cores):
+Measured local runs (WSL, 4 cores, 2 GB cortex grant, 512 frozen word-piece
+merges, 103 reading chunks of up to 2048 characters, 4 spread held-out chunks):
 
+* Longer controlled loop, 300 beats over 964.7 s (~16 min), fresh seed
+  (`scripts/live_loop.py --pre-codec 512 --text data/corpus --holdout 4
+  --report-every 20 --replies 3 --log runtime/living-controlled/curve.jsonl`):
+  held-out loss **6.6755 -> 2.4603 nats/token**, **6.8731 -> 2.5373 bits/char**.
+  The model grew d64x2 -> d96x2 -> d96x3 -> d128x3 -> d128x4 -> d160x4 (5
+  growths, 361049 tokens; acts read 59, recall 91, speak 111, rest 39). Curve
+  in nats/token: 0:6.676, 20:3.142, 40:3.313, 60:3.006, 80:2.860, 100:2.891,
+  120:2.878, 140:2.804, 160:2.788, 180:2.860, 200:2.645, 220:2.553,
+  240:2.635, 260:2.659, 280:2.625, 300:2.460. It was still falling slowly at
+  300; most of the easy gain was gone by ~80 beats, and the loss moved in
+  small waves around the growth steps. Samples: quiet at 20; `Hello frienl,
+  hello.` / `Hello you gy.` / `Hello there.` at 40; `Hi, there.` at 60; `Good.`
+  at 100; `Hello, ther.` / `Hi, friend.` at 140; `Hi, the friend.` at 160;
+  `Hey.` at 180; `Hello there, wello.` / `Hey is your and hello.` / `Hello is
+  your good wello.` at 220; `Hello friend.` at 240. Short greetings became
+  clean by ~60-80 beats; longer lines stayed rough, and some confident
+  non-words appeared once the training loss fell.
+* After reading batching and the grounding check, a second controlled check of
+  120 beats (`runtime/living-controlled-final/curve.jsonl`) used up to four
+  chunks (8192 characters) per read beat, 256 memories and the replay
+  word/pair support check. Held-out **6.6755 -> 2.8393 nats/token**, **6.8731
+  -> 2.9321 bits/char**; model d64x2 -> d160x5 (6 growths, 405841 tokens);
+  acts read 31, recall 36, speak 37, rest 16; values read 0.128, recall 0.148,
+  speak 0.110, rest 0.031. The curve flattened near 2.82-2.93 after ~60-90
+  beats. Every sampled reply was made of read phrases: `Hi.` (beat 10),
+  `Hello.` (50), `Hello friend.` (80), `Hi is a good.` and `Hey there?` (90);
+  the rest were quiet. The non-words above were rejected or became quiet. It
+  still does not check factual truth, and it did not produce fluent long
+  lines. This is a small functional base, not near-perfect language.
 * `tests/test_living.py` — **66 checks passed**, including a real-engine read
   that lowered the model's loss on that text from 5.562 to 5.290, a quiet
   fresh mouth inventing nothing, a reload continuing the same act, and failed
   evaluations (zero, NaN, not-ok, exception) staying `null` with visible error
   text and no act-value update.
+* Earlier runs (before the controlled loop changes):
 * Standalone `stories.txt` run, fixed letter alphabet, fresh seed, 30 beats
   with 30 offered passages and 6 held out: acts read 7, recall 7, speak 5,
   rest 11; 7 memories; held-out loss **5.5811 -> 2.9000**. Learned act values:
@@ -909,8 +952,11 @@ Measured local runs (WSL, 2 cores):
 
 This is a small functional base, not consciousness. It has no learned
 workspace or self-model yet; its acts are four fixed doors chosen by earned
-values, and one beat reads at most one 480-character experience. The next
-step is a shared workspace and a self-model on top of this loop.
+values. One read beat now takes up to four pending chunks (8192 characters),
+recall chooses the least-rehearsed memory in a 256-slot store, growth follows
+trained tokens, and speech is ranked and grounded in read text. It still does
+not check factual truth or produce fluent long replies. The next step is a
+shared workspace and a self-model on top of this loop.
 
 ### Vita: the agency core beside SeedNet
 

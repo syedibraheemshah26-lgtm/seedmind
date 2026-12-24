@@ -1557,6 +1557,15 @@ int sm_cortex_predict_grow_next(sm_cortex *cx) {
     return cx && cx->predict ? sm_predict_grow_next(cx->predict) : 0;
 }
 
+int sm_cortex_predict_codec_learn(sm_cortex *cx, const char *text, int want) {
+    if (!cx || !cx->predict) return 0;
+    return sm_predict_codec_learn(cx->predict, text, want);
+}
+
+void sm_cortex_predict_freeze_lexicon(sm_cortex *cx) {
+    if (cx && cx->predict) sm_predict_freeze_lexicon(cx->predict);
+}
+
 int sm_cortex_predict_checkpoint_save(sm_cortex *cx, const char *path) {
     return cx && cx->predict ? sm_predict_checkpoint_save(cx->predict, path) : -1;
 }
@@ -1572,6 +1581,31 @@ double sm_cortex_predict_eval(sm_cortex *cx, const char *text) {
 int sm_cortex_predict_eval_ex(sm_cortex *cx, const char *text, double *loss) {
     if (!cx || !cx->predict) return 0;
     return sm_predict_eval_ex(cx->predict, text, loss);
+}
+
+int sm_cortex_predict_eval_full(sm_cortex *cx, const char *text, double *loss, double *worst) {
+    if (!cx || !cx->predict) return 0;
+    return sm_predict_eval_full(cx->predict, text, loss, worst);
+}
+
+int sm_cortex_predict_eval_start(sm_cortex *cx, const char *text, double *loss, double *worst) {
+    if (!cx || !cx->predict) return 0;
+    return sm_predict_eval_start(cx->predict, text, loss, worst);
+}
+
+int sm_cortex_predict_eval_stats(sm_cortex *cx, const char *text, double *loss,
+                                 double *worst, double *bpc) {
+    if (!cx || !cx->predict) return 0;
+    return sm_predict_eval_stats(cx->predict, text, loss, worst, bpc);
+}
+
+int sm_cortex_predict_support(sm_cortex *cx, const char *text, double *known, double *pairs) {
+    if (!cx || !cx->predict) return 0;
+    return sm_predict_support(cx->predict, text, known, pairs);
+}
+
+double sm_cortex_predict_recent_loss(const sm_cortex *cx) {
+    return (cx && cx->predict) ? sm_predict_recent_loss(cx->predict) : 0.0;
 }
 
 double sm_cortex_predict_eval_acc(sm_cortex *cx, const char *text) {

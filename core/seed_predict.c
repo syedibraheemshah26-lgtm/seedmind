@@ -2596,10 +2596,12 @@ static void px_train_start_line(sm_predict *px, const char *line, size_t len, in
 
 static void px_learn_greeting_starts(sm_predict *px, const char *text, size_t len, int weight) {
     size_t at = 0;
+    int gw = weight * 4;
+    if (gw > SM_PX_WEIGHT_MAX) gw = SM_PX_WEIGHT_MAX;
     while (at < len) {
         size_t end = at;
         while (end < len && text[end] != '\n') end++;
-        if (px_line_greets(text + at, end - at)) px_train_start_line(px, text + at, end - at, weight);
+        if (px_line_greets(text + at, end - at)) px_train_start_line(px, text + at, end - at, gw);
         at = end + 1;
     }
 }
@@ -2655,10 +2657,9 @@ static void px_learn_text(sm_predict *px, const char *text, int weight) {
     px->h->tokens += (uint64_t)n * (uint64_t)reps;
     px->h->passages++;
     /* A model that keeps reading past the width it was born with is widened
-     * and deepened in place, but only once its current shape is saturated.
-     * Growth is checked on a coarse cadence because the check reads the loss
-     * and the token count, not the passage. */
-    if ((px->h->passages & 7u) == 0u) sm_predict_autogrow(px);
+     * and deepened in place as the training stream feeds it. It no longer
+     * waits for the loss to flatten before it is allowed more room. */
+    sm_predict_autogrow(px);
     /* The half-width copy in the region trails the live weights by at most a
      * few passages, which is what a crash can cost. */
     if ((px->h->passages & 7u) == 0u) sm_predict_flush(px);
@@ -2792,8 +2793,9 @@ int sm_predict_batch_learn(sm_predict *px, const char *const *texts,
     free(lens);
     free(ws);
     if (done) {
-        if (prev_passages / 8u != h->passages / 8u) sm_predict_autogrow(px);
-        if (prev_passages / 8u != h->passages / 8u) sm_predict_flush(px);
+        (void)prev_passages;
+        sm_predict_autogrow(px);
+        if ((h->passages & 7u) == 0u) sm_predict_flush(px);
     }
     return done;
 }
@@ -3519,14 +3521,17 @@ size_t sm_predict_recall(sm_predict *px, const char *query, char *out, size_t ca
  * step by ctx-1, so every token of the text is a target exactly once - the
  * old fixed 2048-byte buffer scored only the first line or two of a held-out
  * set and quietly reported that as the model's error. */
-static double px_eval_text(sm_predict *px, const char *text, int *top1, int *ok) {
+static double px_eval_text(sm_predict *px, const char *text, int *top1, int *ok,
+                           double *worst, uint16_t seed, double *bpc) {
     uint16_t *ids;
     char *lc;
     int n, pos, chunks = 0, ctx = 2;
-    double total = 0.0;
+    double total = 0.0, worst_l = 0.0;
     int hits = 0, preds = 0;
     size_t k, len;
     if (ok) *ok = 0;
+    if (worst) *worst = 0.0;
+    if (bpc) *bpc = 0.0;
     if (!px || !px->h || !text) return 0.0;
     ctx = (int)px->h->ctx;
     /* The model learned lowercase text; a capital is a different byte and
@@ -3539,6 +3544,18 @@ static double px_eval_text(sm_predict *px, const char *text, int *top1, int *ok)
     ids = px_encode_all(px, lc, &n);
     free(lc);
     if (!ids) return 0.0;
+    if (seed) {
+        uint16_t *with = (uint16_t *)malloc(((size_t)n + 1) * sizeof(uint16_t));
+        if (!with) {
+            free(ids);
+            return 0.0;
+        }
+        with[0] = seed;
+        if (n > 0) memcpy(with + 1, ids, (size_t)n * sizeof(uint16_t));
+        free(ids);
+        ids = with;
+        n++;
+    }
     if (n < 2) {
         free(ids);
         return 0.0;
@@ -3551,44 +3568,148 @@ static double px_eval_text(sm_predict *px, const char *text, int *top1, int *ok)
         if (T < 2) break;
         total += px_forward(px, &px->ws, ids + pos, T) * (double)(T - 1);
         chunks += T - 1;
-        if (top1) {
-            for (t = 0; t + 1 < T; t++) {
-                const float *lg = px->ws.logits + (size_t)t * px->h->vocab_alloc;
-                int best = 0;
-                for (v = 1; v < used; v++)
-                    if (lg[v] > lg[best]) best = v;
+        for (t = 0; t + 1 < T; t++) {
+            const float *lg = px->ws.logits + (size_t)t * px->h->vocab_alloc;
+            float mx = -1e30f, sum = 0.0f, pr;
+            int best = 1, target = ids[pos + t + 1];
+            double nll;
+            for (v = 0; v < used; v++) {
+                if (lg[v] > mx) mx = lg[v];
+                if (v >= 1 && lg[v] > lg[best]) best = v;
+            }
+            for (v = 0; v < used; v++) sum += expf(lg[v] - mx);
+            pr = expf(lg[target] - mx) / (sum > 0.0f ? sum : 1.0f);
+            if (pr < 1e-9f) pr = 1e-9f;
+            nll = -log((double)pr);
+            if (nll > worst_l) worst_l = nll;
+            if (top1) {
                 preds++;
-                if (best == (int)ids[pos + t + 1]) hits++;
+                if (best == (int)target) hits++;
             }
         }
     }
     free(ids);
     if (top1) *top1 = preds ? (int)(100.0 * hits / preds) : 0;
+    if (worst) *worst = worst_l;
     /* A real next-token loss is finite and positive. Zero means the
      * evaluation did not happen, and a non-finite sum is a broken run. */
     if (!chunks || !isfinite(total) || total <= 0.0) {
         if (ok) *ok = 0;
         return 0.0;
     }
+    if (bpc && len) *bpc = total / (log(2.0) * (double)len);
     if (ok) *ok = 1;
     return total / chunks;
 }
 
 double sm_predict_eval(sm_predict *px, const char *text) {
-    return px_eval_text(px, text, NULL, NULL);
+    return px_eval_text(px, text, NULL, NULL, NULL, 0, NULL);
 }
 
 double sm_predict_eval_acc(sm_predict *px, const char *text) {
     int pct = 0;
-    px_eval_text(px, text, &pct, NULL);
+    px_eval_text(px, text, &pct, NULL, NULL, 0, NULL);
     return (double)pct / 100.0;
 }
 
 int sm_predict_eval_ex(sm_predict *px, const char *text, double *loss) {
     int ok = 0;
-    double got = px_eval_text(px, text, NULL, &ok);
+    double got = px_eval_text(px, text, NULL, &ok, NULL, 0, NULL);
     if (ok && loss) *loss = got;
     return ok;
+}
+
+int sm_predict_eval_full(sm_predict *px, const char *text, double *loss, double *worst) {
+    int ok = 0;
+    double got = px_eval_text(px, text, NULL, &ok, worst, 0, NULL);
+    if (ok && loss) *loss = got;
+    return ok;
+}
+
+int sm_predict_eval_start(sm_predict *px, const char *text, double *loss, double *worst) {
+    int ok = 0;
+    double got = px_eval_text(px, text, NULL, &ok, worst, (uint16_t)PX_START, NULL);
+    if (ok && loss) *loss = got;
+    return ok;
+}
+
+int sm_predict_eval_stats(sm_predict *px, const char *text, double *loss,
+                          double *worst, double *bpc) {
+    int ok = 0;
+    double got = px_eval_text(px, text, NULL, &ok, worst, 0, bpc);
+    if (ok && loss) *loss = got;
+    return ok;
+}
+
+double sm_predict_recent_loss(const sm_predict *px) {
+    if (!px || !px->h) return 0.0;
+    return px->h->loss_hold;
+}
+
+/* Split lowercase words on non-alphanumeric characters for the speech-support
+ * check. Returns the number of words that fit. */
+static int px_split_words(const char *s, char w[][24], int cap) {
+    int n = 0;
+    size_t i = 0;
+    while (s && s[i] && n < cap) {
+        int k = 0;
+        while (s[i] && !isalnum((unsigned char)s[i])) i++;
+        if (!s[i]) break;
+        while (s[i] && isalnum((unsigned char)s[i])) {
+            if (k < 23) w[n][k++] = (char)tolower((unsigned char)s[i]);
+            i++;
+        }
+        if (k > 0) {
+            w[n][k] = '\0';
+            n++;
+        }
+    }
+    return n;
+}
+
+/* How much of a reply is grounded in what the model actually read: the
+ * fraction of its words seen in the replay buffer, and the fraction of its
+ * adjacent word pairs seen there. This is learned from training text, not a
+ * hardcoded word list, and it catches confident non-words and stitched word
+ * salad that the next-token mean loss alone accepts. */
+int sm_predict_support(sm_predict *px, const char *text, double *known, double *pairs) {
+    char cw[48][24];
+    uint8_t wseen[48], pseen[48];
+    int nc, npair, seen = 0, seens = 0, i, j, r, nr;
+    uint32_t slots;
+    int had = 0;
+    if (known) *known = 0.0;
+    if (pairs) *pairs = 0.0;
+    if (!px || !px->h || !text || !px->h->replay_cap) return 0;
+    nc = px_split_words(text, cw, 48);
+    if (nc < 1) return 0;
+    npair = nc > 1 ? nc - 1 : 0;
+    memset(wseen, 0, sizeof(wseen));
+    memset(pseen, 0, sizeof(pseen));
+    slots = px->h->replay_cap / (uint32_t)PX_REPLAY_SLOT;
+    for (i = 0; i < (int)slots; i++) {
+        char buf[PX_REPLAY_SLOT];
+        char rw[160][24];
+        int weight = 0;
+        if (!px_replay_get(px, (uint32_t)i, buf, sizeof(buf), &weight)) continue;
+        had = 1;
+        nr = px_split_words(buf, rw, 160);
+        for (r = 0; r < nr; r++) {
+            for (j = 0; j < nc; j++)
+                if (!wseen[j] && !strcmp(rw[r], cw[j])) wseen[j] = 1;
+            if (r > 0 && npair > 0) {
+                for (j = 0; j < npair; j++)
+                    if (!pseen[j] && !strcmp(rw[r - 1], cw[j]) && !strcmp(rw[r], cw[j + 1]))
+                        pseen[j] = 1;
+            }
+        }
+    }
+    if (!had) return 0;
+    for (j = 0; j < nc; j++) if (wseen[j]) seen++;
+    for (j = 0; j < npair; j++) if (pseen[j]) seens++;
+    if (known) *known = (double)seen / (double)nc;
+    if (pairs) *pairs = npair ? (double)seens / (double)npair : 1.0;
+    return 1;
 }
 
 /* ------------------------------------------------------------------ growth */
@@ -3780,39 +3901,26 @@ static int px_next_shape(const sm_predict *px, uint32_t *nd, uint32_t *nl) {
     return 1;
 }
 
-/* Saturation, not a ladder: the shape it has stops paying once recent loss
- * has caught up with the average for this shape (improvement has flattened),
- * or once the error has reached the floor a model this size reaches on real
- * text. There is no token target to wait for. */
-static int px_bucket_full(const sm_predict *px) {
-    const px_header *h = px->h;
-    double mean = h->loss_n ? h->loss_sum / (double)h->loss_n : 0.0;
-    double recent = h->loss_hold;
-    if (recent <= 0.0 || h->steps < 64) return 0;
-    if (mean <= 0.0) return 0;
-    /* Only a real plateau: recent error has caught up with the mean for this
-     * shape. A low loss that is still falling is learning, not fullness. */
-    return recent >= mean * 0.99;
-}
+/* Growth follows the learning stream, not a plateau. The old gate waited for
+ * the recent loss to catch up with the mean before it allowed a wider shape,
+ * so a mind whose error was still falling stayed small. Now every quarter of
+ * a live weight in trained tokens buys the next shape step; the region the
+ * machine granted is the only limit, and widening and deepening still take
+ * turns so Net2Net keeps everything already learned. */
+#define PX_GROW_TOKENS_DIV 4u
 
 int sm_predict_grow_next(sm_predict *px) {
     uint32_t nd = 0, nl = 0;
     if (!px || !px->h) return 0;
     if (px->h->flags & PX_FLAG_PRIOR_FEED) return 0;
-    /* Growth is still paid for by learning: the model must have trained on
-     * at least one token for every live weight before it gets more room. */
-    if (px->h->tokens < (uint64_t)px->h->wactive) return 0;
+    if (!px->h->wactive) return 0;
+    if (px->h->tokens * (uint64_t)PX_GROW_TOKENS_DIV < (uint64_t)px->h->wactive) return 0;
     if (!px_next_shape(px, &nd, &nl)) return 0;
     return sm_predict_grow(px, nd, nl);
 }
 
 int sm_predict_autogrow(sm_predict *px) {
     if (!px || !px->h) return 0;
-    /* The shape it has stops paying once recent loss has caught up with the
-     * average for this shape. There is no token target to wait for and no
-     * parameter ceiling; sm_predict_grow_next checks that learning paid for
-     * the new room. */
-    if (!px_bucket_full(px)) return 0;
     return sm_predict_grow_next(px);
 }
 

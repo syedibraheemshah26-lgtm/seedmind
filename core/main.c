@@ -830,9 +830,11 @@ static void cmd_sleep(sm_buf *sb, sm_brain *b) {
     sm_buf_puts(sb, "}");
 }
 
-static void cmd_greet(sm_buf *sb, sm_brain *b) {
+static void cmd_greet(sm_buf *sb, sm_brain *b, const char *line) {
     sm_result r;
-    if (sm_hold_back(b) || sm_wait_quiet(b)) {
+    double force = 0;
+    json_get_num(line, "force", &force);
+    if (force == 0.0 && (sm_hold_back(b) || sm_wait_quiet(b))) {
         /* Its own judgement: high restraint means it chooses not to initiate. */
         sm_buf_printf(sb, "{\"ok\":true,\"held\":1,\"quiet\":%d,\"restraint\":%.3f,"
                           "\"reply\":\"\",",
@@ -852,6 +854,8 @@ static void cmd_greet(sm_buf *sb, sm_brain *b) {
         int src = sm_last_reply_source();
         sm_buf_printf(sb, ",\"source\":\"%s\"",
                       src == 4 ? "fold" : src == 3 ? "code" : src == 1 ? "predict" : "none");
+        if (src != 0 && r.reply[0] && sm_last_reply_loss() > 0.0f)
+            sm_buf_printf(sb, ",\"own_loss\":%.6f", (double)sm_last_reply_loss());
     }
     sm_buf_puts(sb, "}");
 }
@@ -1223,7 +1227,7 @@ static void cmd_predict_raw(sm_buf *sb, sm_brain *b, const char *line) {
 }
 
 static void cmd_predict_eval(sm_buf *sb, sm_brain *b, const char *line) {
-    char text[2048] = "";
+    char text[16384] = "";
     double loss = 0.0, acc = 0.0;
     int ok = 0;
     json_get_str(line, "text", text, sizeof(text));
@@ -1235,13 +1239,64 @@ static void cmd_predict_eval(sm_buf *sb, sm_brain *b, const char *line) {
         sm_buf_puts(sb, "{\"ok\":false,\"error\":\"empty text\",\"loss\":null,\"acc\":null}");
         return;
     }
-    ok = sm_cortex_predict_eval_ex((sm_cortex *)b->cortex, text, &loss);
-    if (!ok) {
-        sm_buf_puts(sb, "{\"ok\":false,\"error\":\"prediction could not be evaluated\",\"loss\":null,\"acc\":null}");
+    {
+        double worst = 0.0, bpc = 0.0;
+        ok = sm_cortex_predict_eval_stats((sm_cortex *)b->cortex, text, &loss, &worst, &bpc);
+        if (!ok) {
+            sm_buf_puts(sb, "{\"ok\":false,\"error\":\"prediction could not be evaluated\",\"loss\":null,\"acc\":null}");
+            return;
+        }
+        acc = sm_cortex_predict_eval_acc((sm_cortex *)b->cortex, text);
+        sm_buf_printf(sb, "{\"ok\":true,\"loss\":%.6f,\"acc\":%.4f,\"worst\":%.4f,\"bpc\":%.6f}",
+                      loss, acc, worst, bpc);
+    }
+}
+
+/* Learn word-piece merges from a corpus file and optionally freeze them.
+ * The controlled loop uses this to hold the tokenizer still so every held-out
+ * loss in the curve is measured on the same alphabet. */
+static void cmd_predict_codec(sm_buf *sb, sm_brain *b, const char *line) {
+    char path[512] = "";
+    double want = 0, freeze = 0;
+    int added = 0;
+    json_get_str(line, "path", path, sizeof(path));
+    json_get_num(line, "want", &want);
+    json_get_num(line, "freeze", &freeze);
+    if (!b->cortex || !path[0]) {
+        sm_buf_puts(sb, "{\"ok\":false,\"error\":\"no cortex or path\",\"added\":0}");
         return;
     }
-    acc = sm_cortex_predict_eval_acc((sm_cortex *)b->cortex, text);
-    sm_buf_printf(sb, "{\"ok\":true,\"loss\":%.6f,\"acc\":%.4f}", loss, acc);
+    {
+        FILE *f = fopen(path, "rb");
+        long sz;
+        char *buf;
+        if (!f) {
+            sm_buf_puts(sb, "{\"ok\":false,\"error\":\"cannot open corpus\",\"added\":0}");
+            return;
+        }
+        if (fseek(f, 0, SEEK_END) != 0) { fclose(f); sm_buf_puts(sb, "{\"ok\":false,\"error\":\"seek\",\"added\":0}"); return; }
+        sz = ftell(f);
+        if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); sm_buf_puts(sb, "{\"ok\":false,\"error\":\"seek\",\"added\":0}"); return; }
+        if (sz <= 0 || sz > (16l << 20)) {
+            fclose(f);
+            sm_buf_puts(sb, "{\"ok\":false,\"error\":\"bad corpus size\",\"added\":0}");
+            return;
+        }
+        buf = (char *)malloc((size_t)sz + 1);
+        if (!buf) { fclose(f); sm_buf_puts(sb, "{\"ok\":false,\"error\":\"out of memory\",\"added\":0}"); return; }
+        if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+            free(buf);
+            fclose(f);
+            sm_buf_puts(sb, "{\"ok\":false,\"error\":\"read failed\",\"added\":0}");
+            return;
+        }
+        fclose(f);
+        buf[sz] = '\0';
+        added = sm_cortex_predict_codec_learn((sm_cortex *)b->cortex, buf, (int)want);
+        free(buf);
+        if (freeze != 0.0) sm_cortex_predict_freeze_lexicon((sm_cortex *)b->cortex);
+    }
+    sm_buf_printf(sb, "{\"ok\":true,\"added\":%d}", added);
 }
 
 /* Grow one shape because the held-out score stalled. The engine still checks
@@ -2079,7 +2134,7 @@ static int serve(sm_brain *b) {
         } else if (!strcmp(cmd, "sleep")) {
             cmd_sleep(&sb, b);
         } else if (!strcmp(cmd, "greet")) {
-            cmd_greet(&sb, b);
+            cmd_greet(&sb, b, line);
         } else if (!strcmp(cmd, "config")) {
             cmd_config(&sb, b, line);
         } else if (!strcmp(cmd, "outcome")) {
@@ -2179,6 +2234,8 @@ static int serve(sm_brain *b) {
             cmd_predict_raw(&sb, b, line);
         } else if (!strcmp(cmd, "predict_eval")) {
             cmd_predict_eval(&sb, b, line);
+        } else if (!strcmp(cmd, "predict_codec")) {
+            cmd_predict_codec(&sb, b, line);
         } else if (!strcmp(cmd, "predict_grow")) {
             cmd_predict_grow(&sb, b, line);
         } else if (!strcmp(cmd, "predict_export")) {

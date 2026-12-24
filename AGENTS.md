@@ -878,10 +878,13 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   from `chat()`); each `tick(call, ...)` picks one of `read`, `recall`,
   `speak`, `rest` from running act values (relative loss drop / free-energy
   drop / believed-utterance value, optimistic prior 0.15, tau 0.08, 12%
-  exploration). `read` pops the oldest offered event, predicts with
+  exploration). `read` pops up to four oldest offered events (`READ_BATCH`,
+  `MAX_READ_TEXT` 8192 chars, joined with newlines), predicts with
   `predict_raw`, measures loss with `predict_eval`, learns with
   `nurture ... surface=1`, measures the after loss and stores a memory;
-  `recall` picks a memory and rehearses weight 2 on a miss, 1 on a hit;
+  `recall` picks the least-rehearsed, then oldest, then hardest memory from a
+  sample (`_pick_memory`, 256-slot store) and rehearses weight 2 on a miss,
+  1 on a hit;
   `speak` calls `greet` and invents no words when it is quiet; `rest` calls
   `contemplate` and scores the free-energy drop. Every beat appends a moment,
   saves state, and keeps the RNG so a reload chooses the same next acts.
@@ -909,7 +912,19 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   spoken, speak value 0.2038, model d128x3 (851 passages, 754k tokens, loss
   2.383, recent 2.038). Five early beats failed only `predict_raw` with empty
   prediction. Replies are still mostly rough fragments; do not claim this loop
-  is conscious, fluent or has a self-model yet.
+  is conscious, fluent or has a self-model yet. After the controlled-loop
+  changes, a 300-beat run (~16 min, frozen 512 merges, 2 GB grant, spread
+  holdout) took held-out loss 6.6755 -> 2.4603 nats/token (6.8731 -> 2.5373
+  bits/char), model d64x2 -> d160x4, with clean short greetings by ~60-80 beats
+  and rough/non-word longer lines. A 120-beat check with batched reads and the
+  replay word/pair support check reached 2.8393 nats/token (2.9321 bits/char),
+  model d160x5, and kept every spoken sample to read phrases. Growth no longer
+  waits for a loss plateau: `sm_predict_grow_next` needs a quarter of a live
+  weight in trained tokens. `live_loop.py --report-every N --replies K --log`
+  records held-out loss (nats/token and bits/char), shape, tokens, acts and
+  sampled replies; `--pre-codec N` coins and freezes a word-piece alphabet; the
+  feed wraps so a fixed corpus does not starve. The curve is logged in
+  `runtime/living-controlled*/curve.jsonl` (runtime is gitignored).
 * **The unprompted voice starts from a learned symbol.** `PX_START` (token 1,
   byte SOH, never present in readable text) is trained only on greeting
   openings: `px_learn_text` scans lines, labels a line that starts with a

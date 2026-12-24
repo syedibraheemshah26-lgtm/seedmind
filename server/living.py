@@ -34,10 +34,12 @@ from pathlib import Path
 __version__ = "0.1.0"
 
 ACTS = ("read", "recall", "speak", "rest")
-MAX_MEMORIES = 160
+MAX_MEMORIES = 256
 MAX_MOMENTS = 120
 MAX_INBOX = 48
-MAX_TEXT = 480
+MAX_TEXT = 2048
+MAX_READ_TEXT = 8192
+READ_BATCH = 4
 VALUE_PRIOR = 0.15
 TAU = 0.08
 EXPLORE = 0.12
@@ -74,12 +76,16 @@ def _round_tree(v):
 
 
 def _clean(text, limit=MAX_TEXT):
-    s = " ".join(str(text or "").split())
+    # Keep line breaks: the model learns greeting openings line by line, and a
+    # reading may now hold several lines instead of one short sentence.
+    lines = [" ".join(line.split()) for line in str(text or "").splitlines()]
+    s = "\n".join(x for x in lines if x)
     if len(s) > limit:
         cut = s[:limit]
-        if " " in cut:
-            cut = cut[:cut.rfind(" ")]
-        s = cut.rstrip(" ,;:-")
+        pos = max(cut.rfind("\n"), cut.rfind(" "))
+        if pos > 0:
+            cut = cut[:pos]
+        s = cut.rstrip(" ,;:-\n")
     return s
 
 
@@ -291,12 +297,33 @@ class LivingLoop:
         mem = {"t": _finite(now), "text": text, "kind": kind,
                "surprise": None if surprise is None else _finite(float(surprise)),
                "after": None if after is None else _finite(float(after)),
-               "measured": surprise is not None and after is not None}
+               "measured": surprise is not None and after is not None,
+               "recalls": 0, "last_tick": 0}
         if error:
             mem["eval_error"] = error[:240]
         self.memories.append(mem)
         if len(self.memories) > MAX_MEMORIES:
             self.memories = self.memories[-MAX_MEMORIES:]
+
+    def _pick_memory(self):
+        """Pick a memory that still needs rehearsal, not a random repeat.
+
+        A random pick kept meeting the same small set forever. The loop now
+        looks at a sample and prefers the least rehearsed one, then the one
+        left alone longest, then the one it last found hardest.
+        """
+        if not self.memories:
+            return None
+        pool = self.rng.sample(self.memories, min(16, len(self.memories)))
+
+        def need(m):
+            rec = int(m.get("recalls", 0) or 0)
+            last = int(m.get("last_tick", 0) or 0)
+            after = m.get("after")
+            hard = float(after) if isinstance(after, (int, float)) else 0.0
+            return (rec, last, -hard)
+
+        return min(pool, key=need)
 
     # ---------------------------------------------------------------- actions
     def _study(self, call, text, now, kind, weight_fn):
@@ -336,22 +363,30 @@ class LivingLoop:
             "reward": _outcome(gain) if measured else None,
         }, surprise, after, eval_error
 
-    def _do_read(self, call, item, now):
-        text = _clean(item.get("text", ""))
+    def _do_read(self, call, item, now, extra=()):
+        parts = [_clean(item.get("text", ""))]
+        for other in extra:
+            parts.append(_clean(other.get("text", "")))
+        text = _clean("\n".join(p for p in parts if p), MAX_READ_TEXT)
         kind = str(item.get("kind", "world"))
         detail, surprise, after, eval_error = self._study(
             call, text, now, kind, lambda hit: 1)
+        detail["batch"] = len(parts)
         self._remember(text, kind, now, surprise, after, eval_error)
         return detail
 
     def _do_recall(self, call, now):
-        mem = self.rng.choice(self.memories)
-        text = _clean(mem.get("text", ""))
+        mem = self._pick_memory()
+        if mem is None:
+            return {"measured": False, "eval_error": "no memory to recall"}
+        text = _clean(mem.get("text", ""), MAX_READ_TEXT)
         detail, surprise, after, eval_error = self._study(
             call, text, now, str(mem.get("kind", "memory")), lambda hit: 1 if hit else 2)
         mem["surprise"] = detail["surprise"]
         mem["after"] = detail["after"]
         mem["measured"] = detail["measured"]
+        mem["recalls"] = int(mem.get("recalls", 0) or 0) + 1
+        mem["last_tick"] = self.tick_count
         if eval_error:
             mem["eval_error"] = eval_error[:240]
         else:
@@ -378,7 +413,16 @@ class LivingLoop:
         own_loss = None
         eval_err = ""
         if reply:
-            own_loss, eval_err = _eval_loss(call, reply[:480])
+            # The engine judged the line in the learned start context. Use that
+            # value; only an engine that does not report it falls back here.
+            rl = res.get("own_loss")
+            try:
+                if rl is not None and math.isfinite(float(rl)) and float(rl) > 0.0:
+                    own_loss = float(rl)
+            except (TypeError, ValueError):
+                own_loss = None
+            if own_loss is None:
+                own_loss, eval_err = _eval_loss(call, reply[:480])
         if speak_err:
             measured = False
             reward = None
@@ -462,7 +506,16 @@ class LivingLoop:
             action = self._pick(options)
         if action == "read":
             item = self.inbox.pop(0)
-            detail = self._do_read(call, item, now)
+            extra = []
+            total = len(str(item.get("text", "")))
+            while self.inbox and len(extra) + 1 < READ_BATCH:
+                nxt = self.inbox[0]
+                n = len(str(nxt.get("text", "")))
+                if total + 1 + n > MAX_READ_TEXT:
+                    break
+                extra.append(self.inbox.pop(0))
+                total += 1 + n
+            detail = self._do_read(call, item, now, extra)
         elif action == "recall":
             detail = self._do_recall(call, now)
         elif action == "speak":
