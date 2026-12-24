@@ -468,6 +468,7 @@ class Core:
             if timeout is None and str(payload.get("cmd") or "") in HEAVY_CMDS:
                 timeout = HEAVY_TIMEOUT
             assert self.proc.stdin and self.proc.stdout
+            _t_call = time.monotonic()
             self.proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
             self.proc.stdin.flush()
             # A wedged core must surface as an error, never as a frozen UI:
@@ -480,6 +481,9 @@ class Core:
                 line = self.proc.stdout.readline()
             finally:
                 watchdog.cancel()
+            _dt_call = time.monotonic() - _t_call
+            if _dt_call >= 15.0:
+                log(f"slow core command {payload.get('cmd', '?')}: {_dt_call:.1f}s")
             if not line:
                 raise CoreError("core closed the pipe")
             out = json.loads(line)
@@ -1015,6 +1019,13 @@ class Seed:
             max_read_text=LIVING_READ_TEXT, read_batch=LIVING_READ_BATCH)
         self._living_last = 0.0
         self._report_last_beat = -1
+        try:
+            latest = self.dir / "training" / "latest.json"
+            if latest.is_file():
+                self._report_last_beat = int(json.loads(
+                    latest.read_text(encoding="utf-8")).get("beat", -1))
+        except Exception:
+            pass
         self._report_t0 = time.time()
         self._report_holdout: list[str] | None = None
         self._report_lock = threading.Lock()
@@ -4173,6 +4184,9 @@ class Seed:
         """The last real snapshot plus fields that can move while it is busy."""
         out = dict(self._last_snapshot or {})
         out["training_report"] = self.training_report_view()
+        out["ticks"] = max(int(out.get("ticks", 0) or 0), int(self._tick))
+        out["fed_last_tick"] = int(self._fed_last)
+        out["last_thought"] = str(self.meta.get("last_thought", out.get("last_thought", "")))
         out["ram_mb"] = int(self.meta.get("ram_mb", out.get("ram_mb", DEFAULT_RAM_MB))
                            or DEFAULT_RAM_MB)
         out["busy"] = True
