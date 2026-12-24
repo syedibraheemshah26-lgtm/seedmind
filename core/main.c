@@ -1241,12 +1241,12 @@ static void cmd_predict_eval(sm_buf *sb, sm_brain *b, const char *line) {
     }
     {
         double worst = 0.0, bpc = 0.0;
-        ok = sm_cortex_predict_eval_stats((sm_cortex *)b->cortex, text, &loss, &worst, &bpc);
+        ok = sm_cortex_predict_eval_report((sm_cortex *)b->cortex, text, &loss,
+                                           &worst, &bpc, &acc);
         if (!ok) {
             sm_buf_puts(sb, "{\"ok\":false,\"error\":\"prediction could not be evaluated\",\"loss\":null,\"acc\":null}");
             return;
         }
-        acc = sm_cortex_predict_eval_acc((sm_cortex *)b->cortex, text);
         sm_buf_printf(sb, "{\"ok\":true,\"loss\":%.6f,\"acc\":%.4f,\"worst\":%.4f,\"bpc\":%.6f}",
                       loss, acc, worst, bpc);
     }

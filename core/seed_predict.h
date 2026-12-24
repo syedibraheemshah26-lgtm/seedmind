@@ -109,6 +109,9 @@ int sm_predict_eval_full(sm_predict *px, const char *text, double *loss, double 
 int sm_predict_eval_start(sm_predict *px, const char *text, double *loss, double *worst);
 int sm_predict_eval_stats(sm_predict *px, const char *text, double *loss,
                           double *worst, double *bpc);
+/* Loss, worst token, bits per character and top-1 accuracy in one pass. */
+int sm_predict_eval_report(sm_predict *px, const char *text, double *loss,
+                           double *worst, double *bpc, double *acc);
 /* The running recent loss of the current shape (0 before it has trained). */
 double sm_predict_recent_loss(const sm_predict *px);
 /* Grounding of a reply in the replay text: fraction of words and adjacent

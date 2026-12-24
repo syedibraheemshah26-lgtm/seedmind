@@ -99,6 +99,8 @@ int sm_cortex_predict_eval_full(sm_cortex *cx, const char *text, double *loss, d
 int sm_cortex_predict_eval_start(sm_cortex *cx, const char *text, double *loss, double *worst);
 int sm_cortex_predict_eval_stats(sm_cortex *cx, const char *text, double *loss,
                                  double *worst, double *bpc);
+int sm_cortex_predict_eval_report(sm_cortex *cx, const char *text, double *loss,
+                                  double *worst, double *bpc, double *acc);
 int sm_cortex_predict_support(sm_cortex *cx, const char *text, double *known, double *pairs);
 int sm_cortex_predict_grounding(sm_cortex *cx, const char *text, double *known,
                                 double *pairs, double *phrases);

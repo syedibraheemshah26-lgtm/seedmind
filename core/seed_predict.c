@@ -974,9 +974,12 @@ static void px_block_forward(sm_predict *px, px_ws *ws, const float *xin, uint32
 }
 
 /* Forward over a whole sequence, leaving the residual stream of every layer in
- * `ws->x`. Returns the mean next-token loss in nats when `ids` has a target
- * for each position. */
-static double px_forward(sm_predict *px, px_ws *ws, const uint16_t *ids, int T) {
+ * `ws->x` and the logits in `ws->logits`. `want_loss` adds the mean
+ * next-token loss in nats; evaluation has to read the same logits for its
+ * own loss, worst token and top-1, so it skips this first pass instead of
+ * paying for two softmax passes over every token. */
+static double px_forward_mode(sm_predict *px, px_ws *ws, const uint16_t *ids, int T,
+                              int want_loss) {
     px_header *h = px->h;
     const int d = (int)h->dim, V = (int)h->vocab_alloc;
     float *gf = px->w + px_gf_off(h);
@@ -1017,6 +1020,7 @@ static double px_forward(sm_predict *px, px_ws *ws, const uint16_t *ids, int T) 
              * rest of the row is never read. */
         }
     }
+    if (!want_loss) return 0.0;
     {
         const int used = (int)px_vocab_used(h);
         for (t = 0; t + 1 < T; t++) {
@@ -1032,6 +1036,10 @@ static double px_forward(sm_predict *px, px_ws *ws, const uint16_t *ids, int T) 
         }
     }
     return (T > 1) ? loss / (double)(T - 1) : 0.0;
+}
+
+static double px_forward(sm_predict *px, px_ws *ws, const uint16_t *ids, int T) {
+    return px_forward_mode(px, ws, ids, T, 1);
 }
 
 /* ------------------------------------------------- incremental decoding */
@@ -3599,7 +3607,7 @@ static double px_eval_text(sm_predict *px, const char *text, int *top1, int *ok,
         int t, v, used = (int)px_vocab_used(px->h);
         if (T > ctx) T = ctx;
         if (T < 2) break;
-        total += px_forward(px, &px->ws, ids + pos, T) * (double)(T - 1);
+        px_forward_mode(px, &px->ws, ids + pos, T, 0);
         chunks += T - 1;
         for (t = 0; t + 1 < T; t++) {
             const float *lg = px->ws.logits + (size_t)t * px->h->vocab_alloc;
@@ -3614,6 +3622,7 @@ static double px_eval_text(sm_predict *px, const char *text, int *top1, int *ok,
             pr = expf(lg[target] - mx) / (sum > 0.0f ? sum : 1.0f);
             if (pr < 1e-9f) pr = 1e-9f;
             nll = -log((double)pr);
+            total += nll;
             if (nll > worst_l) worst_l = nll;
             if (top1) {
                 preds++;
@@ -3671,6 +3680,18 @@ int sm_predict_eval_stats(sm_predict *px, const char *text, double *loss,
     int ok = 0;
     double got = px_eval_text(px, text, NULL, &ok, worst, 0, bpc);
     if (ok && loss) *loss = got;
+    return ok;
+}
+
+/* Loss, worst token, bits per character and top-1 accuracy from ONE pass of
+ * the model. The command used to call eval_stats and then eval_acc, which ran
+ * the whole held-out text through the network twice for the same numbers. */
+int sm_predict_eval_report(sm_predict *px, const char *text, double *loss,
+                           double *worst, double *bpc, double *acc) {
+    int ok = 0, top1 = 0;
+    double got = px_eval_text(px, text, &top1, &ok, worst, 0, bpc);
+    if (ok && loss) *loss = got;
+    if (ok && acc) *acc = (double)top1 / 100.0;
     return ok;
 }
 

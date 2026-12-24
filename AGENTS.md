@@ -1389,9 +1389,13 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   mechanically: useful = sentence + on_topic + not babble + no stutter;
   also answered, clean, babble, held_out_loss, top1_acc. `Seed.evaluate_unseen`
   stores the last 32 summaries in `meta["unseen"]`, auto-runs from `step()` via
-  `_unseen_tick()` every `PROBE_EVERY` (600 s) once `talk_ready()`, and is
-  callable from the stream endpoint (`{"do":"probe"}`) and the dashboard
-  "Unseen scoreboard" box with a "Probe now" button. `bench_chat.py` reports
+  `_unseen_tick()` every `PROBE_EVERY` (env `SEEDMIND_PROBE_EVERY`, default
+  1800 s) once `talk_ready()`, and is callable from the stream endpoint
+  (`{"do":"probe"}`) and the dashboard "Unseen scoreboard" box with a "Probe
+  now" button. The automatic run uses its own read-only sidecar core on a
+  worker thread (`_unseen_worker`, one thread) so the 138 decodes never hold
+  the seed lock or stop the dashboard; the manual endpoint stays synchronous.
+  `bench_chat.py` reports
   the UNSEEN line (probes run before the taught prompts). Headline is "useful",
   not "clean": a tiny model can emit one memorised clean sentence for every
   question and score high on clean alone.
@@ -1522,6 +1526,16 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   web question check and greeting samples. `scripts/live_loop.py` keeps thin
   wrappers with its old names; `server/app.py` calls the same functions. Change
   a measurement there once, never copy it into a second file.
+* Core processes default `OMP_NUM_THREADS` to the real core count
+  (`physical_cores()`, capped at 4, `OMP_WAIT_POLICY=PASSIVE`); measurement
+  sidecars use fewer threads (report leaves one core for training, unseen uses
+  one) so a 2-core laptop is not oversubscribed. `Seed.start()` removes stale
+  `seedmind-bridge-*` files and `training/report-*` dirs left by killed cores
+  (each can hold tens of MB). Step/Train/Living run core calls outside the
+  seed lock; only short state sections take `Seed.lock`, and `snapshot()`
+  serves the cached copy while `_train_busy`/`_living_busy`/`_chat_busy` is
+  set. `entity_view()` is non-blocking and falls back to its cache; the
+  dashboard's first load no longer waits for a greeting decode.
 * An app seed writes a report every `TRAIN_REPORT_EVERY` living beats (env
   `SEEDMIND_REPORT_EVERY`, default 4) from `Seed._maybe_training_report()`:
   held-out loss on 4 fixed chunks from the same 4 corpus files as `live_loop.py`,
@@ -1530,12 +1544,22 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   to `<seed>/training/curve.jsonl` and rewrites `training/latest.json`.
   `SEEDMIND_TRAIN_REPORT=0` turns it off. The report runs on a worker thread
   and a read-only sidecar core (`SEEDMIND_CORE_SIDECAR=1`, MAP_PRIVATE maps,
-  no sync/migration/ftruncate); the tick loop pauses while it runs so the
-  model is still, but the seed lock is never held during measurement, so
-  `/state`, chat and RAM controls stay live. Sidecar mode returns the same
-  held-out, web-question and speech scores as the main core. Report progress
-  phases (`held_out`, `questions`, `speech`) publish on SSE kind `report`; the
-  Training Log shows the live beat, next report and running phase.
+  no sync/migration/ftruncate). The sidecar loads its own float copy at
+  attach, so it measures a still snapshot; the live tick loop does NOT pause
+  during the report, and the seed lock is never held during measurement, so
+  `/state`, chat and RAM controls stay live. The report rests
+  `TRAIN_REPORT_EVERY` living beats after it finishes (`_report_next_beat`),
+  so on a slow machine reports never run back-to-back and starve training.
+  Report records also carry `held_out_bpb` and a `growth` block
+  (`tokens_per_param`, estimated `compute_flops`, `compression_vs_bytes`);
+  bits per byte is the tokenizer-independent score to compare with another
+  model at the same parameter count. Sidecar mode returns the same held-out,
+  web-question and speech scores as the main core. `predict_eval` measures
+  loss, worst token, bpc and top-1 in one forward pass
+  (`sm_predict_eval_report`); it used to run the whole text twice. Report
+  progress phases (`held_out`, `questions`, `speech`) publish on SSE kind
+  `report`; the Training Log shows the live beat, next report and running
+  phase.
   `Seed.snapshot()` acquires the seed lock non-blocking and returns a cached
   snapshot plus live report/RAM fields when any long read or chat holds it;
   `Seed._chat_busy` also uses that path. Chat passes `reply_ms`

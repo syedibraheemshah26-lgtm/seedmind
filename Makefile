@@ -38,7 +38,7 @@ ifeq ($(SIMD_NATIVE),1)
   CFLAGS += -march=native -ftree-vectorize -fno-math-errno
 endif
 
-CFLAGS += $(CSTD) $(OPT) $(WARN) -D_DEFAULT_SOURCE -Icore
+CFLAGS += $(CSTD) $(OPT) $(WARN) -ftree-vectorize -fno-math-errno -D_DEFAULT_SOURCE -Icore
 PYTHON ?= python3
 
 .PHONY: all run test clean install bench selftest

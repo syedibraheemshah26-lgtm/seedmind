@@ -247,7 +247,10 @@ def core_replay_pairs() -> list[str]:
     return _CORE_REPLAY_CACHE
 # The unseen scoreboard is re-run at most this often (seconds) the first time
 # after the talk stage opens, and then while it keeps learning.
-PROBE_EVERY = 600.0
+# The unseen scoreboard is expensive (138 probes, each a real decode). It
+# runs on its own read-only sidecar so it never holds the seed lock; on a
+# slower machine it is spaced out a little more.
+PROBE_EVERY = max(30.0, float(os.environ.get("SEEDMIND_PROBE_EVERY", "1800")))
 # A person saying "no, ..." or "actually, ..." is contradicting the last answer:
 # that is a thick drip in the belief layer, not an ordinary turn.
 CORRECTION_RE = re.compile(
@@ -384,6 +387,24 @@ class Bus:
 BUS = Bus()
 
 
+def physical_cores() -> int:
+    """Count real cores, not hyper-threads; old laptops list 4 CPUs for 2."""
+    try:
+        ids = set()
+        for topo in Path("/sys/devices/system/cpu").glob("cpu[0-9]*/topology"):
+            pkg = (topo / "physical_package_id").read_text().strip()
+            core = (topo / "core_id").read_text().strip()
+            ids.add((pkg, core))
+        if ids:
+            return max(1, len(ids))
+    except OSError:
+        pass
+    try:
+        return max(1, int(os.cpu_count() or 1))
+    except Exception:
+        return 1
+
+
 # ------------------------------------------------------------- core client
 class CoreError(RuntimeError):
     pass
@@ -394,7 +415,7 @@ class Core:
 
     def __init__(self, state_path: Path, seed: int, cortex_path: Path | None = None,
                  cortex_max: int | None = None, sidecar: bool = False,
-                 bridge_dir: Path | str | None = None) -> None:
+                 bridge_dir: Path | str | None = None, threads: int | None = None) -> None:
         self.state_path = state_path
         argv = [str(CORE), "--state", str(state_path), "--seed", str(seed), "--serve"]
         if cortex_path:
@@ -406,6 +427,14 @@ class Core:
         # SEEDMIND_PREDICT_PRIOR). The engine only reads it when its region
         # holds no model yet, so seeds that already lived are never reset.
         env = dict(os.environ)
+        # On small machines OpenMP's default (every logical CPU) oversubscribes
+        # two cores with four threads and slows both the model and the UI.
+        # Real cores are the useful width; sidecars can ask for fewer still.
+        if threads is not None:
+            env["OMP_NUM_THREADS"] = str(max(1, int(threads)))
+        else:
+            env.setdefault("OMP_NUM_THREADS", str(max(1, min(4, physical_cores()))))
+        env.setdefault("OMP_WAIT_POLICY", "PASSIVE")
         # The living seed has one mind: the cortex. Turns go straight from
         # text to the speaking region and back. Mentalese and the legacy
         # organs stay out of the live path unless an operator opts out.
@@ -1019,11 +1048,15 @@ class Seed:
             max_read_text=LIVING_READ_TEXT, read_batch=LIVING_READ_BATCH)
         self._living_last = 0.0
         self._report_last_beat = -1
+        self._report_next_beat = -1
+        self._report_last: dict = {}
         try:
             latest = self.dir / "training" / "latest.json"
             if latest.is_file():
-                self._report_last_beat = int(json.loads(
-                    latest.read_text(encoding="utf-8")).get("beat", -1))
+                rec = json.loads(latest.read_text(encoding="utf-8"))
+                if isinstance(rec, dict):
+                    self._report_last = rec
+                self._report_last_beat = int(self._report_last.get("beat", -1))
         except Exception:
             pass
         self._report_t0 = time.time()
@@ -1038,6 +1071,12 @@ class Seed:
         self._ram_pending = 0
         self._last_status: dict | None = None
         self._last_snapshot: dict | None = None
+        self._last_entity: dict | None = None
+        self._train_lock = threading.RLock()
+        self._train_busy = False
+        self._living_busy = False
+        self._unseen_running = False
+        self._unseen_thread: threading.Thread | None = None
         self._stream_busy = False
         self._stream_thread: threading.Thread | None = None
         self._tutor_lock = threading.Lock()
@@ -1163,6 +1202,9 @@ class Seed:
                         self.meta["cortex_max"] = fit
                         self._last_config = None
                         self.save()
+            # Bridge files are per core process. One left behind by a killed
+            # core is dead weight (tens of MB each) on a small device.
+            self._cleanup_bridge_files()
             self.core = Core(
                 self.brain_path,
                 int(self.meta.get("seed_value", 1)),
@@ -1194,6 +1236,30 @@ class Seed:
                 log(f"seed {self.id}: restored {want} parameters to a rebuilt brain")
         except CoreError as exc:  # pragma: no cover
             log(f"seed {self.id}: could not restore its mass ({exc})")
+
+    def _cleanup_bridge_files(self) -> None:
+        """Remove disk-bridge and report leftovers from dead processes."""
+        try:
+            for p in self.dir.glob("seedmind-bridge-*"):
+                try:
+                    if p.is_file():
+                        p.unlink()
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        tdir = self.dir / "training"
+        try:
+            for p in tdir.glob("report-*"):
+                try:
+                    if p.is_dir():
+                        shutil.rmtree(p, ignore_errors=True)
+                    elif p.is_file():
+                        p.unlink()
+                except OSError:
+                    pass
+        except OSError:
+            pass
 
     def stop(self) -> None:
         with self.lock:
@@ -2411,14 +2477,27 @@ class Seed:
 
     # -- the self: moods, choices, private/shared memory, the speech gate --
     def entity_view(self, **kw) -> dict:
-        with self.lock:
+        # Never wait behind a training beat for a read-only view: use the last
+        # cached self if the seed lock is busy.
+        if not self.lock.acquire(blocking=False):
+            if isinstance(self._last_entity, dict):
+                out = dict(self._last_entity)
+                out["busy"] = True
+                return out
+            return {"enabled": bool(self.meta.get("entity_enabled", True)),
+                    "lesion": "none", "lesion_note": "",
+                    "lesions": list(LESION_MODES), "busy": True}
+        try:
             data = self.entity.status(**kw)
             data["enabled"] = bool(self.meta.get("entity_enabled", True))
             data["lesion_note"] = describe_lesion(self.entity.lesion)
             data["lesions"] = list(LESION_MODES)
             data["reach_silence_s"] = ENTITY_REACH_SILENCE
             data["reach_cooldown_s"] = ENTITY_REACH_COOLDOWN
+            self._last_entity = dict(data)
             return data
+        finally:
+            self.lock.release()
 
     def entity_action(self, payload: dict) -> dict:
         """Operator controls for the self: lesion switch, pause, speak now."""
@@ -2775,11 +2854,14 @@ class Seed:
         if self._living_last and (t - self._living_last) < LIVING_EVERY:
             return None
         self._living_last = t
+        self._living_busy = True
         try:
             m = self.living.tick(self.core.call, now=t, status=st)  # type: ignore[union-attr]
         except Exception as exc:  # a bad beat must not stop the seed
             log(f"seed {self.id}: living tick: {exc}")
             return None
+        finally:
+            self._living_busy = False
         if isinstance(m, dict):
             errs = [f"{k}={m[k]}" for k in
                     ("eval_error", "predict_error", "train_error", "speak_error",
@@ -2789,7 +2871,8 @@ class Seed:
                 log(f"seed {self.id}: living beat {m.get('id')} {m.get('act')} "
                     f"has a failed measurement: " + "; ".join(errs))
             try:
-                self._maybe_training_report()
+                with self.lock:
+                    self._maybe_training_report()
             except Exception as exc:
                 log(f"seed {self.id}: training report: {exc}")
         return m
@@ -2827,6 +2910,9 @@ class Seed:
             phase = self._report_phase
             beat = int(self._report_beat)
             started = float(self._report_started)
+        last = self._report_last if isinstance(self._report_last, dict) else {}
+        last_model = last.get("model") if isinstance(last.get("model"), dict) else {}
+        last_qa = last.get("web_qa") if isinstance(last.get("web_qa"), dict) else {}
         return {
             "enabled": bool(TRAIN_REPORT_ON),
             "every": int(TRAIN_REPORT_EVERY),
@@ -2834,6 +2920,12 @@ class Seed:
             "phase": phase,
             "beat": beat,
             "last_beat": int(self._report_last_beat),
+            "last_held_out_loss": last.get("held_out_loss"),
+            "last_held_out_bpc": last.get("held_out_bpc"),
+            "last_answer_loss": last_qa.get("answer_loss"),
+            "last_params": last_model.get("params"),
+            "last_tokens": last_model.get("tokens"),
+            "next_beat": int(self._report_next_beat),
             "living_beat": int(self.living.tick_count),
             "elapsed_s": round(max(0.0, now() - started), 1) if running else 0.0,
         }
@@ -2855,7 +2947,13 @@ class Seed:
         with self._report_lock:
             if self._report_running:
                 return None
-            if self._report_last_beat >= 0 and beat - self._report_last_beat < TRAIN_REPORT_EVERY:
+            # Keep one measurement sidecar at a time on a small machine.
+            if self._unseen_running:
+                return None
+            if self._report_next_beat >= 0:
+                if beat < self._report_next_beat:
+                    return None
+            elif self._report_last_beat >= 0 and beat - self._report_last_beat < TRAIN_REPORT_EVERY:
                 return None
             self._report_last_beat = beat
             self._report_running = True
@@ -2921,6 +3019,8 @@ class Seed:
         model = {k: px.get(k) for k in
                  ("arch", "dim", "layers", "params", "tokens", "passages", "updates",
                   "loss", "loss_recent", "merges", "growth", "window")}
+        m_params = int(model.get("params") or 0)
+        m_tokens = int(model.get("tokens") or 0)
         rec = {
             "beat": beat,
             "at": now(),
@@ -2928,6 +3028,16 @@ class Seed:
             "source": "app",
             "held_out_loss": None if loss is None else round(loss, 4),
             "held_out_bpc": None if loss_bpc is None else round(loss_bpc, 4),
+            # Same number as bpc for ASCII text; named as the standard
+            # tokenizer-independent unit so models can be compared by it.
+            "held_out_bpb": None if loss_bpc is None else round(loss_bpc, 4),
+            "growth": {
+                "tokens_per_param": round(m_tokens / m_params, 4) if m_params else None,
+                "compute_flops": int(6 * m_params * m_tokens) if m_params and m_tokens else None,
+                "bits_per_byte": None if loss_bpc is None else round(loss_bpc, 4),
+                "compression_vs_bytes": None if not loss_bpc or loss_bpc <= 0
+                else round(8.0 / loss_bpc, 3),
+            },
             "model": model,
             "acts": acts,
             "values": values,
@@ -2961,7 +3071,8 @@ class Seed:
                     self.cortex_file,
                     int(self.meta.get("cortex_max", DEFAULT_CORTEX_MAX)
                         or DEFAULT_CORTEX_MAX),
-                    sidecar=True, bridge_dir=tmp_dir)
+                    sidecar=True, bridge_dir=tmp_dir,
+                    threads=max(1, physical_cores() - 1))
                 if not side.alive():
                     raise CoreError("report sidecar did not start: "
                                     + side._stderr_tail())
@@ -3015,6 +3126,7 @@ class Seed:
                 rec = None
             else:
                 ok = True
+                self._report_last = rec
                 model = rec.get("model") or {}
                 qa_rec = rec.get("web_qa")
                 log(f"seed {self.id}: report beat={beat} held_out={rec['held_out_loss']} "
@@ -3034,6 +3146,10 @@ class Seed:
                 self._report_running = False
                 self._report_thread = None
                 self._report_phase = ""
+                # Rest after the measurement before the next one starts. On a
+                # small machine a report that takes longer than its beat gap
+                # would otherwise run back-to-back and steal CPU forever.
+                self._report_next_beat = int(self.living.tick_count) + TRAIN_REPORT_EVERY
             BUS.emit(self.id, "report", {
                 "phase": "done" if ok else "failed", "beat": beat,
                 "held_out_loss": None if not rec else rec.get("held_out_loss"),
@@ -3632,16 +3748,116 @@ class Seed:
         return ptok < SIMPLE_FEED_TOKENS
 
     def _unseen_tick(self) -> None:
-        """Re-score the unseen probes now and then while the seed learns."""
+        """Re-score the unseen probes on a read-only sidecar, off the lock.
+
+        The probes are 138 real decodes. Running them on the live core held
+        the seed lock for minutes every ten minutes, so chat, greetings and
+        the dashboard froze and training stopped. The sidecar maps the same
+        files read-only; the live core keeps learning while it scores.
+        """
         if not self.talk_ready():
             return
         last = float(self.meta.get("unseen_at", 0) or 0)
         if now() - last < PROBE_EVERY:
             return
+        if self._unseen_running or self._report_busy():
+            return
+        if not self.core or not self.core.alive():
+            return
+        self._unseen_running = True
+        self.meta["unseen_started"] = now()
+        vocab = set(self._vocab)
+        cx = ((self.meta.get("cortex") or {}).get("predict") or {})
+        meta_snap = {
+            "params": int(self.meta.get("params", 0) or 0),
+            "x_params": int(self.meta.get("x_params", DEFAULT_X)),
+            "y_params": int(self.meta.get("y_params", DEFAULT_Y)),
+            "xy_params": int(self.meta.get("xy_params", DEFAULT_XY)),
+            "speak_params": int(cx.get("params", 0) or 0),
+            "speak_tokens": int(cx.get("tokens", 0) or 0),
+            "speak_arch": str(cx.get("arch", "") or ""),
+            "talk_pairs": int(self.meta.get("talk_pairs", 0) or 0),
+        }
+        thread = threading.Thread(target=self._unseen_worker, args=(vocab, meta_snap),
+                                  daemon=True, name=f"unseen-{self.id}")
+        self._unseen_thread = thread
+        thread.start()
+
+    def _unseen_worker(self, vocab: set[str], meta_snap: dict) -> None:
+        """Measure the unseen scoreboard on a sidecar, then file the result."""
+        side = None
+        tmp_dir = None
+        ok = False
+        summary = None
         try:
-            self.evaluate_unseen(save=True)
+            if available_ram_mb() < 768:
+                tmp_dir = tempfile.mkdtemp(prefix="unseen-", dir=str(self.dir))
+            side = Core(
+                self.brain_path,
+                int(self.meta.get("seed_value", 1) or 1),
+                self.cortex_file,
+                int(self.meta.get("cortex_max", DEFAULT_CORTEX_MAX)
+                    or DEFAULT_CORTEX_MAX),
+                sidecar=True, bridge_dir=tmp_dir, threads=1)
+            if not side.alive():
+                raise CoreError("unseen sidecar did not start: " + side._stderr_tail())
+            side.call(cmd="status", timeout=CORE_TIMEOUT)
+            side.call(cmd="config", x_params=meta_snap["x_params"],
+                      y_params=meta_snap["y_params"],
+                      xy_params=meta_snap["xy_params"], timeout=CORE_TIMEOUT)
+            side.call(cmd="setparams", params=meta_snap["params"], timeout=CORE_TIMEOUT)
+            res = probes_mod.evaluate(side, vocab=vocab)
+            blind = probes_mod.evaluate(side, prompts=probes_mod.blind_prompts(),
+                                        vocab=vocab)
+            outside = probes_mod.evaluate_outside(side)
+            res["params"] = int(meta_snap.get("speak_params", 0) or 0)
+            res["tokens"] = int(meta_snap.get("speak_tokens", 0) or 0)
+            res["arch"] = str(meta_snap.get("speak_arch", "") or "")
+            res["talk_pairs"] = int(meta_snap.get("talk_pairs", 0) or 0)
+            pn = int(res.get("count") or 0)
+            bn = int(blind.get("count") or 0)
+            p_loss = float(res.get("held_out_loss") or 0.0)
+            b_loss = float(blind.get("held_out_loss") or 0.0)
+            res["blind_count"] = bn
+            res["blind_useful"] = int(blind.get("good") or 0)
+            res["blind_ratio"] = round(res["blind_useful"] / bn, 4) if bn else None
+            res["blind_held_out_loss"] = blind.get("held_out_loss")
+            res["outside_count"] = int(outside.get("count") or 0)
+            res["outside_quiet"] = int(outside.get("quiet") or 0)
+            res["outside_ratio"] = outside.get("quiet_ratio")
+            res["val_loss"] = round(((p_loss * pn + b_loss * bn) / (pn + bn))
+                                    if (pn + bn) else 0.0, 4)
+            res["blind"] = {k: v for k, v in blind.items() if k != "rows"}
+            res["outside"] = {k: v for k, v in outside.items() if k != "rows"}
+            summary = {k: v for k, v in res.items()
+                       if k not in ("rows", "blind", "outside")}
+            with self.lock:
+                hist = self.meta.setdefault("unseen", [])
+                hist.append(summary)
+                del hist[:-32]
+                self.meta["unseen_at"] = float(summary.get("at", 0) or 0)
+                self.meta.pop("unseen_error", None)
+                self.meta.pop("unseen_started", None)
+                self.save()
+            BUS.emit(self.id, "unseen", summary)
+            ok = True
         except Exception as exc:
-            self.meta["unseen_error"] = f"{type(exc).__name__}: {exc}"[:160]
+            with self.lock:
+                self.meta["unseen_error"] = f"{type(exc).__name__}: {exc}"[:160]
+                self.meta["unseen_at"] = now()
+                self.meta.pop("unseen_started", None)
+        finally:
+            if side is not None:
+                try:
+                    side.close()
+                except Exception:
+                    pass
+            if tmp_dir:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+            self._unseen_running = False
+            self._unseen_thread = None
+        if not ok:
+            log(f"seed {self.id}: unseen scoreboard failed: {self.meta.get('unseen_error')}")
 
     def talk_ready(self) -> bool:
         """Has the speaking region been taught to talk yet?
@@ -3751,6 +3967,15 @@ class Seed:
         return len(items) if r is not None else 0
 
     def train(self, count: int) -> dict:
+        """One training caller at a time, so two readers never race."""
+        with self._train_lock:
+            self._train_busy = True
+            try:
+                return self._train_impl(count)
+            finally:
+                self._train_busy = False
+
+    def _train_impl(self, count: int) -> dict:
         """Read `count` passages from the stream into the engine.
 
         This is the pre-training loop. The stream decides *what* to read - it
@@ -3808,13 +4033,18 @@ class Seed:
                              {"active": True, "free_energy": round(state["free_energy"], 3),
                               "after": fed, "predicted": True})
                     break
-                # One model, one mouth. Every passage the seed takes in is
-                # digested by the same weights that speak: no study mirror, no
-                # extracted lessons, no replay crutch. What it reads is what
-                # it becomes.
-                r = self.core.call(cmd="ingest", text=doc["text"], bias=bias,
-                                   speak=1,
-                                   salience=self._salience(doc, doc.get("source", "")))  # type: ignore[union-attr]
+                core = self.core
+            # One model, one mouth. Every passage the seed takes in is
+            # digested by the same weights that speak: no study mirror, no
+            # extracted lessons, no replay crutch. What it reads is what
+            # it becomes. The core call runs outside the seed lock so a chat
+            # or greeting can step in between documents.
+            if core is None:
+                break
+            r = core.call(cmd="ingest", text=doc["text"], bias=bias,
+                          speak=1,
+                          salience=self._salience(doc, doc.get("source", "")))
+            with self.lock:
                 # What it just read is offered to the living loop: it may
                 # attend to it again, predict it, or leave it for later.
                 try:
@@ -4078,12 +4308,15 @@ class Seed:
             log(f"seed {self.id}: paused growth (offline and idle)")
 
     def step(self) -> None:
-        """One developmental tick, whether or not the loop is running."""
+        """One developmental tick, whether or not the loop is running.
+
+        Only the short state sections hold the seed lock. Training and the
+        living beat run outside it, so a visitor's chat, greeting or state
+        request waits for one core command at most instead of a whole
+        multi-command beat. Core.call still serializes the engine pipe, so
+        the model itself is never changed by two commands at once.
+        """
         with self.lock:
-            # A report is measuring this beat off the lock: keep the model
-            # still until it finishes so its readings describe one state.
-            if self._report_busy():
-                return
             if not self.core or not self.core.alive():
                 return
             self._apply_pending_ram()
@@ -4138,10 +4371,18 @@ class Seed:
                 if self._tick % 3 == 0:
                     BUS.emit(self.id, "growth", self.snapshot(st))
                 return
+        try:
             fed = self.train_auto(docs)
-            self._fed_last = int(fed.get("fed", 0) or 0)
-            if self._fe_guard:
+        except Exception as exc:
+            log(f"auto_step {self.id}: {type(exc).__name__}: {exc}")
+            return
+        self._fed_last = int(fed.get("fed", 0) or 0)
+        if self._fe_guard:
+            with self.lock:
                 self.settle()
+        with self.lock:
+            if not self.core or not self.core.alive():
+                return
             st = self.core.call(cmd="status")
             self.sync_from(st)
             # The governor reads free energy on every tick, awake or asleep,
@@ -4164,10 +4405,12 @@ class Seed:
             self.adapt_workspace(st)
             # Score it on prompts it was never taught, now and then, so the
             # unseen number moves with the seed instead of only when asked.
+            # It runs on a read-only sidecar, so this only starts it.
             self._unseen_tick()
-            # One beat of the living loop: attend, predict, act, learn. It
-            # runs on its own cadence and needs no prompt or task list.
-            self._living_tick(st)
+        # One beat of the living loop: attend, predict, act, learn. It runs on
+        # its own cadence and needs no prompt or task list. Its core commands
+        # still serialize with chat through the engine lock, never the seed lock.
+        self._living_tick(st)
 
     def _cortex_view(self, st: dict) -> dict:
         view = dict(st.get("cortex", {"awake": False}) or {"awake": False})
@@ -4195,18 +4438,16 @@ class Seed:
     def snapshot(self, st: dict | None = None) -> dict:
         if st is None:
             if self._last_snapshot is not None:
-                # A long read or a chat turn can hold the seed lock. Never
-                # make the dashboard wait behind it: serve the last real
-                # snapshot with the live report status and RAM setting.
-                if self._chat_busy or self._report_busy():
+                # A long read, training step or chat can hold the engine.
+                # Never make the dashboard wait behind it: serve the last
+                # real snapshot with the live status and RAM setting. The
+                # report runs on its own sidecar and does not block the tick.
+                if (self._chat_busy or self._train_busy or self._living_busy):
                     return self._cached_snapshot()
                 if not self.lock.acquire(blocking=False):
                     return self._cached_snapshot()
                 try:
-                    if self._report_busy() and self._last_status is not None:
-                        st = self._last_status
-                    else:
-                        st = self.status()
+                    st = self.status()
                     out = self._build_snapshot(st)
                 finally:
                     self.lock.release()
@@ -4693,8 +4934,8 @@ def _report_rel(path: Path) -> str:
 
 def _trim_report_row(row: dict) -> dict:
     out = {k: row.get(k) for k in
-           ("beat", "at", "elapsed_s", "held_out_loss", "held_out_bpc", "memories", "inbox",
-            "source")}
+           ("beat", "at", "elapsed_s", "held_out_loss", "held_out_bpc", "held_out_bpb",
+            "growth", "memories", "inbox", "source")}
     m = row.get("model") if isinstance(row.get("model"), dict) else {}
     out["model"] = {k: m.get(k) for k in
                     ("arch", "dim", "layers", "params", "tokens", "passages", "updates",

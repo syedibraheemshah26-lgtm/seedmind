@@ -641,7 +641,7 @@
           <div class="tc-label">Held-out loss</div>
           <div class="tc-value" id="tr-loss">—</div>
           <div class="tc-sub" id="tr-loss-sub">waiting for a report…</div>
-          <p class="muted small">How surprised it is by 4 passages it was never trained on. Lower is better. Units: nats per token.</p>
+          <p class="muted small">How surprised it is by 4 passages it was never trained on. Lower is better. Nats per token is shown with bits per byte — the tokenizer-free unit you can compare with another model at the same parameter count on the same text.</p>
         </div>
         <div class="train-card">
           <div class="tc-label">Web-question score</div>
@@ -659,7 +659,7 @@
           <div class="tc-label">Model size and growth</div>
           <div class="tc-value" id="tr-model">—</div>
           <div class="tc-sub" id="tr-model-sub">waiting for a report…</div>
-          <p class="muted small">Shape, learned weights (params), tokens it has seen, and growth steps. Loss is its recent training error.</p>
+          <p class="muted small">Shape, learned weights (params), tokens it has seen, and growth steps. Tokens per param is the data behind each weight (a normal LLM uses about 20); TFLOPs is the estimated training compute.</p>
         </div>
       </div>
 

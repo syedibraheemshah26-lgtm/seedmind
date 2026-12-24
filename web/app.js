@@ -238,15 +238,16 @@
     closeSSE();
     openSSE();
     renderSidebar();
-    const q = greet && !S.greeted[id] ? "?greet=1" : "";
-    S.snap = await api(`/api/seeds/${id}/state${q}`);
+    const wantsGreet = !!greet && !S.greeted[id];
+    S.snap = await api(`/api/seeds/${id}/state`);
     S.greeted[id] = true;
     renderAll();
-    if (S.snap.greeting && !S.chat.length) {
-      pushSeedMessage(
-        S.snap.greeting,
-        S.snap.greeting_invention ? { invention: S.snap.greeting_invention } : null,
-      );
+    if (wantsGreet) {
+      /* Greeting is a real decode; never hold the first paint behind it. */
+      post(`/api/seeds/${id}/greet`).then((r) => {
+        if (S.id !== id || !r || !r.reply || S.chat.length) return;
+        pushSeedMessage(r.reply, r.invention ? { invention: r.invention } : null);
+      }).catch(() => {});
     }
     // Moments it started on its own belong in the log when you come back.
     const pastEnt = S.snap.entity || {};
@@ -3485,8 +3486,9 @@
     const every = Math.max(1, Number(tr.every) || 4);
     const last = Number(tr.last_beat);
     const nowBeat = Number(tr.living_beat);
+    const scheduled = Number(tr.next_beat);
     if (last >= 0 && nowBeat >= 0) {
-      const next = last + every;
+      const next = scheduled > 0 ? scheduled : last + every;
       const left = Math.max(0, next - nowBeat);
       el.textContent = `Living beat ${nowBeat} · this seed reports every ${every} beats · ` +
         (left > 0 ? `next report after beat ${next} (${left} beat${left === 1 ? "" : "s"} left)`
@@ -3643,7 +3645,9 @@
     if (hl !== null) {
       const d = hlPrev === null ? 0 : hl - hlPrev;
       const arrow = d < -1e-4 ? "↓ falling" : (d > 1e-4 ? "↑ rising" : "→ steady");
-      setTxt("#tr-loss-sub", `${arrow} since last report · best ${hlBest.toFixed(4)}${hlAtBest ? " (now)" : ""} · beat ${last.beat}`);
+      const bpc = num(last.held_out_bpc);
+      const unit = bpc && bpc > 0 ? ` · ${bpc.toFixed(3)} bits/byte (${(8 / bpc).toFixed(2)}× smaller than raw bytes)` : "";
+      setTxt("#tr-loss-sub", `${arrow} since last report · best ${hlBest.toFixed(4)}${hlAtBest ? " (now)" : ""} · beat ${last.beat}${unit}`);
     } else {
       setTxt("#tr-loss-sub", "Not measured in this log.");
     }
@@ -3688,11 +3692,18 @@
       ? `${lastSpoken.length} of ${lastReplies.length} sampled replies spoken at beat ${last.beat} · this log: ${spokenCount} spoken, ${quietCount} quiet`
       : `0 of ${lastReplies.length} sampled replies spoken at beat ${last.beat} · this log: ${spokenCount} spoken, ${quietCount} quiet`);
 
-    // Model size
+    // Model size and the amount of experience behind it
     const m = last.model || {};
+    const mp = Number(m.params) || 0;
+    const mt = Number(m.tokens) || 0;
+    const gm = last.growth || {};
+    const tpp = Number(gm.tokens_per_param || (mp && mt ? mt / mp : 0));
+    const flops = Number(gm.compute_flops || (mp && mt ? 6 * mp * mt : 0));
     setTxt("#tr-model", String(m.arch || "—"), "");
     setTxt("#tr-model-sub",
-      `${fmt(Number(m.params) || 0)} params · ${fmt(Number(m.tokens) || 0)} tokens · growth ${m.growth ?? "—"} · merges ${m.merges ?? "—"}`
+      `${fmt(mp)} params · ${fmt(mt)} tokens · growth ${m.growth ?? "—"} · merges ${m.merges ?? "—"}`
+      + (tpp ? ` · ${tpp.toFixed(2)} tokens/param` : "")
+      + (flops ? ` · ≈${(flops / 1e12).toFixed(1)} TFLOPs` : "")
       + (m.loss != null ? ` · recent loss ${Number(m.loss).toFixed(3)}` : ""));
 
     // Tokens by source
@@ -3723,16 +3734,18 @@
     // Table
     const tbl = $("#tr-table");
     const shown = rows.slice(-12).reverse();
-    const tableKey = JSON.stringify(shown.map((r) => [r.beat, r.held_out_loss, r.web_qa && r.web_qa.answer_loss, r.model && r.model.params, r.model && r.model.tokens, r.model && r.model.growth, (r.replies || []).filter((x) => x && !x.quiet && String(x.reply || "").trim()).length]));
+    const tableKey = JSON.stringify(shown.map((r) => [r.beat, r.held_out_loss, r.held_out_bpc, r.web_qa && r.web_qa.answer_loss, r.model && r.model.params, r.model && r.model.tokens, r.model && r.model.growth, (r.replies || []).filter((x) => x && !x.quiet && String(x.reply || "").trim()).length]));
     if (tbl && changed("train-table", tableKey)) {
-      const head = `<thead><tr><th>Beat</th><th>Held-out loss</th><th>Answer loss</th><th>Word F1</th><th>Params</th><th>Tokens</th><th>Growth</th><th>Spoken</th></tr></thead>`;
+      const head = `<thead><tr><th>Beat</th><th>Held-out nats</th><th>Bits/byte</th><th>Answer loss</th><th>Word F1</th><th>Params</th><th>Tokens</th><th>Growth</th><th>Spoken</th></tr></thead>`;
       const body = shown.map((r) => {
         const reps = (r.replies || []).filter((x) => x && typeof x === "object");
         const spoke = reps.filter((x) => !x.quiet && String(x.reply || "").trim()).length;
         const q = r.web_qa || {};
         const mm = r.model || {};
+        const bpc = num(r.held_out_bpc);
         return `<tr><td>${esc(r.beat)}</td>`
           + `<td>${lossOf(r) === null ? "—" : lossOf(r).toFixed(4)}</td>`
+          + `<td>${bpc === null ? "—" : bpc.toFixed(3)}</td>`
           + `<td>${qaOf(r) === null ? "—" : qaOf(r).toFixed(4)}</td>`
           + `<td>${num(q.word_f1) === null ? "—" : num(q.word_f1).toFixed(3)}</td>`
           + `<td>${fmt(Number(mm.params) || 0)}</td>`

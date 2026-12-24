@@ -1617,6 +1617,12 @@ int sm_cortex_predict_eval_stats(sm_cortex *cx, const char *text, double *loss,
     return sm_predict_eval_stats(cx->predict, text, loss, worst, bpc);
 }
 
+int sm_cortex_predict_eval_report(sm_cortex *cx, const char *text, double *loss,
+                                  double *worst, double *bpc, double *acc) {
+    if (!cx || !cx->predict) return 0;
+    return sm_predict_eval_report(cx->predict, text, loss, worst, bpc, acc);
+}
+
 int sm_cortex_predict_support(sm_cortex *cx, const char *text, double *known, double *pairs) {
     if (!cx || !cx->predict) return 0;
     return sm_predict_support(cx->predict, text, known, pairs);
