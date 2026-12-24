@@ -66,6 +66,7 @@ jobs:
       - name: Start from the saved seed when no cache exists
         run: |
           set -eu
+          mkdir -p runtime
           if [ ! -f runtime/living-web-talk/brain.mmap ] || [ ! -f runtime/living-web-talk/cortex.mmap ]; then
             echo "no cached state; extracting seeds/living-web-talk-runtime.tar.gz"
             rm -rf runtime/living-web-talk
