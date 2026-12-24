@@ -90,9 +90,10 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
 * A seed archive is the seed. `Seed.export_archive()` stops the engine for the
   copy (both arenas are mmapped; a live read races a write), packs
   `brain.mmap`, `cortex.mmap`, `mentalese.lex`, `bond_state.json`,
-  `seed_meta.json`, `creations/`, `library/` and `organs/` under one root
-  folder, then starts the seed again. The cortex is always written as
-  `cortex.mmap` whatever its on-disk name, so the archive is device-neutral.
+  `seed_meta.json`, `creations/`, `library/`, `organs/`, `desk/`, `living/`
+  and `training/` under one root folder, then starts the seed again. The
+  cortex is always written as `cortex.mmap` whatever its on-disk name, so the
+  archive is device-neutral.
 * `import_archive()` is the only writer of a seed it did not create: validate
   every member (`..`, absolute, backslash) *before* extracting, require
   `brain.mmap` and `seed_meta.json`, and never trust a member path to resolve
@@ -1276,10 +1277,15 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   on meters. No blur, no gradients as decoration, no pill shapes.
 * Telemetry (params, free energy, Mentalese glyphs) is `--font-mono` with
   `font-variant-numeric: tabular-nums` so numbers do not shift between ticks.
-* Below 768px the sidebar is a slide-down drawer (`#controls-btn`), the three
+* Below 768px the sidebar is a slide-down drawer (`#controls-btn`), the four
   views live in a fixed bottom bar (`#tabs`), and the chat composer is the last
   flex item of `.chat-wrap`. Every element id in `web/index.html` is a hook for
   `web/app.js`; add markup, never rename.
+* The **Training Log** view (`#view-train`) reads `GET /api/training-log?i=N`,
+  which lists discovered report logs and returns the last 160 rows of one.
+  Cards show held-out loss, web-question answer loss/word F1, speech samples,
+  model shape/growth and tokens by source; the chart, table and sample lists
+  use those same rows. Do not invent a value or a placeholder in this view.
 * Anything that can hold a long string needs `min-width: 0` (or
   `overflow-wrap: anywhere`) so a 360px phone never scrolls sideways.
 
@@ -1505,3 +1511,35 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   fresh reading is a large share of the speaking region's practice.
 * px_grounded (sentence retrieval inside sm_predict_answer) is still in the
   reply path; GOALS M1 removes it and re-baselines the unseen scoreboard.
+
+## Training reports, the app and long runner runs
+
+* `server/measure.py` is the one source for held-out loss, the fixed digested
+  web question check and greeting samples. `scripts/live_loop.py` keeps thin
+  wrappers with its old names; `server/app.py` calls the same functions. Change
+  a measurement there once, never copy it into a second file.
+* An app seed writes a report every `TRAIN_REPORT_EVERY` living beats (env
+  `SEEDMIND_REPORT_EVERY`, default 4) from `Seed._maybe_training_report()`:
+  held-out loss on 4 fixed chunks from the same 4 corpus files as `live_loop.py`,
+  the fixed 8-question web check from `<seed>/training/web-qa-eval.jsonl`,
+  three greeting samples, model stats and the loop token account. It appends
+  to `<seed>/training/curve.jsonl` and rewrites `training/latest.json`.
+  `SEEDMIND_TRAIN_REPORT=0` turns it off. A report can take seconds; keep the
+  report period low-frequency and never add a second expensive report per beat.
+* `training_log_view()` in `server/app.py` discovers
+  `runtime/seeds/*/training/curve.jsonl` and `runtime/*/curve*.jsonl`, sorts by
+  mtime, trims rows to the UI fields and caps at the last 160. A report log
+  written while training runs is append-only JSONL; tolerate a partial line.
+* `scripts/pack_living_seed.py` only copies real files. `seeds/living-web-talk-*.tar.gz`
+  and `*.zip` are a snapshot of the seed grown so far (about 3 MB and 1.7 MB);
+  the tar goes to `runtime/living-web-talk` on a runner, the zip imports in
+  the dashboard. Refresh both after the seed advances.
+* `.github/workflows/live-train.yml` keeps state in the Actions cache with key
+  `living-web-talk-<run_id>` and `restore-keys: living-web-talk-`. The job is
+  serialised by `concurrency: live-train`; it trains for up to `minutes`
+  (default 330) with `--beats 100000` and `live_loop.py --minutes`, writes a
+  new `training/curve-<run_id>.jsonl`, appends `scripts/live_summary.py` to
+  `GITHUB_STEP_SUMMARY`, uploads the log and saves the cache. Schedule every
+  6 hours plus a push trigger on the workflow or seed archive keeps it going
+  without a fixed end. Never commit runner runtime files; only the two packed
+  seed files in `seeds/` are tracked.

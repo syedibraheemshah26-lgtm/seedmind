@@ -44,6 +44,18 @@ Manual run without installing:
 make && make run
 ```
 
+Update from `main`, rebuild, and serve the dashboard on port 8430 from
+PowerShell (the seed runs in WSL; open `http://127.0.0.1:8430` in Windows):
+
+```powershell
+wsl.exe -e bash -c "cd /mnt/c/path/to/seedmind && git pull --ff-only origin main && make -j4 SIMD_NATIVE=0 && python3 server/app.py --port 8430"
+```
+
+Load the grown seed with **Import .zip** and pick
+`seeds/living-web-talk-seed.zip`. On a machine where that zip was already
+unpacked to `runtime/seeds/11fe6b8a2c`, the seed **Living Web Talk** is on the
+shelf when the server opens. The **Training Log** tab shows its scores.
+
 ![Growth & Pathway](docs/growth.png)
 
 <p align="center">
@@ -1083,6 +1095,61 @@ RAM/CPU and the cortex grant, the BPE lexicon still tops out at 8192 merges,
 and factual truth needs a real listener's feedback rather than self-scoring.
 The next step is a shared workspace and a self-model on top of this loop.
 
+### Training log, the app and unlimited GitHub training
+
+The report fields are now shared: `server/measure.py` holds the held-out mean
+loss, the fixed digested-web question check and the unprompted greeting
+samples used by both `scripts/live_loop.py` and `server/app.py`. An app seed
+writes the same record every `SEEDMIND_REPORT_EVERY` living beats (default 4)
+to `<seed>/training/curve.jsonl` and `training/latest.json`; `SEEDMIND_TRAIN_REPORT=0`
+turns the periodic report off. The record holds `beat`, `held_out_loss`,
+`held_out_bpc`, `model` (arch, params, tokens, growth, merges), `trained_tokens`
+by source, `web_qa` (answered, `word_f1`, `answer_loss`, two samples), and
+`replies` (three sampled unprompted greetings). `GET /api/training-log?i=N`
+returns the found logs and the last 160 rows of source `i`; the **Training
+Log** dashboard tab renders it with plain-language cards, a trend chart, a
+table and speech/question samples.
+
+`scripts/pack_living_seed.py` is read-only. It packs a living-loop work dir
+into two real-data files committed under `seeds/`:
+
+* `seeds/living-web-talk-seed.zip` — dashboard import; carries `seed_meta.json`,
+  the brain and cortex, `living/`, the fixed question check and the last curve.
+* `seeds/living-web-talk-runtime.tar.gz` — the work dir for a runner: brain,
+  cortex, living loop, web-stream seen state, anchor and question check.
+
+Refresh them after the seed advances with:
+
+```bash
+python3 scripts/pack_living_seed.py --dir runtime/living-web-talk
+```
+
+Resume local training from PowerShell (WSL):
+
+```powershell
+wsl.exe -e bash -c "cd /mnt/c/path/to/seedmind && python3 -u scripts/live_loop.py --dir runtime/living-web-talk --text data/corpus/computer_science.txt --text data/corpus/conversation.txt --text data/corpus/dialogue.txt --text data/corpus/language.txt --holdout 4 --beats 240 --report-every 20 --replies 3 --simple-web --web-after 0 --web-lessons 6 --web-batch 6 --qa-eval 8 --quiet-moments --log runtime/living-web-talk/curve-next.jsonl"
+```
+
+`--log` opens a new file each run; use a new name so old curves are kept.
+`--minutes N` stops a run gracefully after N real minutes even with beats
+left; it is how the long runner runs stay inside the 6-hour job limit.
+
+`.github/workflows/live-train.yml` continues the same seed on a runner without
+a fixed stopping point: it restores the newest Actions cache of
+`runtime/living-web-talk` (or extracts `seeds/living-web-talk-runtime.tar.gz` on
+the first run), trains for up to 330 real minutes (`workflow_dispatch` inputs
+`minutes` and `beats`), writes the report log and job summary with
+`scripts/live_summary.py`, uploads the log as an artifact, and saves the new
+state to the cache. A 6-hour `schedule` starts the next block, and a push that
+changes the workflow or the seed archive starts one immediately. Run one by
+hand or watch the runs:
+
+```bash
+gh workflow run live-train.yml
+gh workflow run live-train.yml -f minutes=120
+gh run list --workflow=live-train.yml
+```
+
 ### Vita: the agency core beside SeedNet
 
 A transformer is a prediction module. It has no body, no drives and no reason
@@ -2015,7 +2082,7 @@ seedmind/
 
 ## Dashboard
 
-Three views, all fed by one SSE stream:
+Four views, all fed by one SSE stream:
 
 1. **Growth & Pathway** — four-stop timeline with `X`/`Y`/`XY` sliders, the
    upbringing wave, the RAM workspace meter, the nurture library, wake/sleep
@@ -2023,7 +2090,14 @@ Three views, all fed by one SSE stream:
    list, value-basin mind radar, free energy / harmony / curiosity / energy
    meters, and a live log of autonomous choices (topics chosen vs. inputs
    rejected on its own).
-2. **Living Conversation** — the seed initiates greetings, expresses frank
+2. **Training Log** — every training report on one screen: held-out loss,
+   the web-question score (answer loss, word overlap and answered count),
+   speech samples, model shape and growth, tokens by source, a loss trend chart,
+   a report table and the latest question check samples. Each card says which
+   direction is better in plain words. Pick any log from the **Log source**
+   menu: the selected app seed's own `training/curve.jsonl`, or any standalone
+   `runtime/<run>/curve*.jsonl` found on disk. The view refreshes every 6 s.
+3. **Living Conversation** — the seed initiates greetings, expresses frank
    preferences, and can decline. Replies are synthesised from its Mentalese, not
    from templates: it reads the intent in glyph space (greeting, identity,
    moral, curiosity, creative, personal), then composes an answer from the
@@ -2034,7 +2108,7 @@ Three views, all fed by one SSE stream:
    earned one yet. Toggle **Show Mentalese Thought Stream** on any reply to see
    the raw glyphs, their English glosses, the nearest basin, free energy,
    harmony, liquid ticks and spikes.
-3. **Seed Body & Creations** — the seed writes its own SVG avatar (mood-driven
+4. **Seed Body & Creations** — the seed writes its own SVG avatar (mood-driven
    palette, curiosity-driven eyes, invented glyph runes) and a small interactive
    mini-app. Both render inside `<iframe sandbox="allow-scripts">`; they cannot
    touch OS files, the parent page, or the network. Past creations are kept in a
@@ -2048,6 +2122,7 @@ Three views, all fed by one SSE stream:
 | Method | Path | Purpose |
 |--------|------|---------|
 | GET | `/api/health` | server + core status |
+| GET | `/api/training-log?i=N` | training report logs: known sources and the last rows of source `i` (default newest) |
 | GET | `/api/seeds` | list seeds |
 | POST | `/api/seeds` | create `{name}` |
 | GET | `/api/seeds/<id>/state` | full snapshot, including `sleep_pressure`, `sleeping`, `sleep_left`, `sleep_depth`, `digest`, `desk`, `device_mode`, `synthetic_taper` (`?greet=1` for a spontaneous greeting) |

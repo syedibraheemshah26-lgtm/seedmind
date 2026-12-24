@@ -31,6 +31,7 @@
     lexLimit: 20,
     region: null,
     seen: new Map(),
+    train: { i: 0, data: null },
   };
 
   /* ---------------------------------------------------------------- utils */
@@ -397,6 +398,7 @@
     $$(".tabs button").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
     $$(".view").forEach((v) => v.classList.toggle("active", v.id === "view-" + view));
     if (view === "growth") { renderGrowth(); drawRadar(); }
+    if (view === "train") loadTraining(true);
     if (view === "chat") { renderChat(); $("#chat-input").focus(); }
     if (view === "body") ensureBody();
   }
@@ -3398,6 +3400,283 @@
     };
   }
 
+  /* ------------------------------------------------------- training log
+   * The measurements that used to live only in a console report: held-out
+   * loss, the fixed web-question check, speech samples and token sources.
+   * Values come from /api/training-log, which reads the real JSONL report
+   * logs written by live_loop.py or by a living seed in this app. */
+  async function loadTraining(force) {
+    if (S.view !== "train" && !force) return;
+    try {
+      const data = await api(`/api/training-log?i=${S.train.i || 0}`);
+      S.train.data = data;
+      const sources = data.sources || [];
+      const idx = Number(data.index) || 0;
+      if (sources.length && idx >= sources.length) { S.train.i = 0; return loadTraining(true); }
+      renderTraining(data);
+    } catch (e) { /* keep the last good report */ }
+  }
+
+  function setTxt(sel, text, cls) {
+    const el = $(sel);
+    if (!el) return;
+    el.textContent = text;
+    if (cls !== undefined) {
+      el.classList.toggle("good", cls === "good");
+      el.classList.toggle("bad", cls === "bad");
+    }
+  }
+
+  function drawTrainChart(canvas, rows) {
+    if (!canvas) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const rect = canvas.getBoundingClientRect();
+    const cssW = Math.max(240, rect.width || canvas.clientWidth || 640);
+    const cssH = 210;
+    if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+      canvas.width = Math.round(cssW * dpr);
+      canvas.height = Math.round(cssH * dpr);
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, cssH);
+    const padL = 46, padR = 14, padT = 16, padB = 26;
+    const w = cssW - padL - padR, h = cssH - padT - padB;
+    const pts = Array.isArray(rows) ? rows : [];
+    const hl = pts.map((r) => Number(r.held_out_loss)).filter((v) => v > 0);
+    const qa = pts.map((r) => (r.web_qa ? Number(r.web_qa.answer_loss) : NaN)).filter((v) => v > 0);
+    const all = hl.concat(qa);
+    if (pts.length < 2 || !all.length) {
+      ctx.fillStyle = "rgba(139,152,168,.85)";
+      ctx.font = "12px sans-serif";
+      ctx.fillText("The trend line appears after two reports.", padL, padT + h / 2);
+      return;
+    }
+    const minV = Math.max(0, Math.min(...all) - 0.15);
+    const maxV = Math.max(...all) + 0.15;
+    const xAt = (i) => padL + (pts.length <= 1 ? 0 : (i / (pts.length - 1)) * w);
+    const yAt = (v) => padT + (1 - (v - minV) / Math.max(1e-6, maxV - minV)) * h;
+    ctx.lineWidth = 1;
+    ctx.font = "10px ui-monospace, monospace";
+    for (let i = 0; i <= 4; i++) {
+      const v = minV + (maxV - minV) * i / 4;
+      const y = yAt(v);
+      ctx.strokeStyle = "rgba(139,152,168,.18)";
+      ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + w, y); ctx.stroke();
+      ctx.fillStyle = "rgba(139,152,168,.9)";
+      ctx.fillText(v.toFixed(2), 4, y + 3);
+    }
+    const first = pts[0] || {}, last = pts[pts.length - 1] || {};
+    ctx.fillStyle = "rgba(139,152,168,.9)";
+    ctx.fillText(`beat ${first.beat ?? ""}`, padL, cssH - 8);
+    const endLabel = `beat ${last.beat ?? ""}`;
+    ctx.fillText(endLabel, Math.max(padL, padL + w - ctx.measureText(endLabel).width), cssH - 8);
+    const draw = (pick, color) => {
+      let started = false;
+      ctx.beginPath();
+      pts.forEach((r, i) => {
+        const v = Number(pick(r));
+        if (!(v > 0)) { started = false; return; }
+        const x = xAt(i), y = yAt(v);
+        if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+      });
+      ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.lineJoin = "round"; ctx.stroke();
+      pts.forEach((r, i) => {
+        const v = Number(pick(r));
+        if (!(v > 0)) return;
+        ctx.beginPath(); ctx.arc(xAt(i), yAt(v), 2.4, 0, Math.PI * 2);
+        ctx.fillStyle = color; ctx.fill();
+      });
+    };
+    draw((r) => r.held_out_loss, "#58a6ff");
+    draw((r) => (r.web_qa ? r.web_qa.answer_loss : NaN), "#39d0a8");
+  }
+
+  function renderTraining(data) {
+    const rows = (data && Array.isArray(data.rows)) ? data.rows : [];
+    const sources = (data && Array.isArray(data.sources)) ? data.sources : [];
+    const sel = $("#train-source");
+    if (sel) {
+      const key = JSON.stringify(sources.map((s) => `${s.path}:${s.mtime}`));
+      if (changed("train-sources", key)) {
+        sel.innerHTML = sources.length
+          ? sources.map((s, i) => `<option value="${i}">${esc(s.label)} — ${esc(s.path)}</option>`).join("")
+          : `<option value="0">No training log found yet</option>`;
+      }
+      sel.value = String(Math.min(Number(data && data.index) || 0, Math.max(0, sources.length - 1)));
+      sel.onchange = () => {
+        S.train.i = Number(sel.value) || 0;
+        loadTraining(true).catch(() => {});
+      };
+    }
+    const chart = $("#tr-chart");
+    if (!rows.length) {
+      setTxt("#tr-loss", "—", "");
+      setTxt("#tr-loss-sub", "No report yet. Start live_loop.py with --log, or run a seed here for a few living beats.", "");
+      setTxt("#tr-qa", "—", "");
+      setTxt("#tr-qa-sub", "No report yet.", "");
+      setTxt("#tr-speak", "—", "");
+      setTxt("#tr-speak-sub", "No report yet.", "");
+      setTxt("#tr-model", "—", "");
+      setTxt("#tr-model-sub", "No report yet.", "");
+      setTxt("#tr-tok-total", "—");
+      const tokEl = $("#tr-tokens"); if (tokEl) tokEl.innerHTML = "";
+      const tbl = $("#tr-table"); if (tbl) tbl.innerHTML = "";
+      const sl = $("#tr-speech");
+      if (sl) sl.innerHTML = `<li class="muted small">No report yet.</li>`;
+      const ql = $("#tr-qa-samples");
+      if (ql) ql.innerHTML = `<li class="muted small">No report yet.</li>`;
+      setTxt("#tr-qa-note", "—");
+      setTxt("#tr-table-note", "—");
+      drawTrainChart(chart, []);
+      return;
+    }
+    const last = rows[rows.length - 1];
+    const prev = rows.length > 1 ? rows[rows.length - 2] : null;
+    const first = rows[0];
+    const num = (v) => (v === null || v === undefined || !isFinite(Number(v)) ? null : Number(v));
+    const lossOf = (r) => { const v = num(r && r.held_out_loss); return v && v > 0 ? v : null; };
+    const qaOf = (r) => { const q = r && r.web_qa; const v = q ? num(q.answer_loss) : null; return v && v > 0 ? v : null; };
+
+    // Held-out loss
+    const hlVals = rows.map(lossOf).filter((v) => v !== null);
+    const hl = lossOf(last);
+    const hlPrev = lossOf(prev);
+    const hlBest = hlVals.length ? Math.min(...hlVals) : null;
+    const hlAtBest = hl !== null && hlBest !== null && hl <= hlBest + 1e-9;
+    let hlCls = "";
+    if (hl !== null && hlPrev !== null) hlCls = hl < hlPrev - 1e-4 ? "good" : (hl > hlPrev + 1e-4 ? "bad" : "");
+    setTxt("#tr-loss", hl === null ? "—" : hl.toFixed(4), hlCls);
+    if (hl !== null) {
+      const d = hlPrev === null ? 0 : hl - hlPrev;
+      const arrow = d < -1e-4 ? "↓ falling" : (d > 1e-4 ? "↑ rising" : "→ steady");
+      setTxt("#tr-loss-sub", `${arrow} since last report · best ${hlBest.toFixed(4)}${hlAtBest ? " (now)" : ""} · beat ${last.beat}`);
+    } else {
+      setTxt("#tr-loss-sub", "Not measured in this log.");
+    }
+
+    // Web-question check
+    const qaRow = [...rows].reverse().find((r) => r.web_qa && qaOf(r) !== null) || null;
+    const qa = qaRow ? qaOf(qaRow) : null;
+    const qaPrevRow = qaRow ? rows.slice(0, rows.indexOf(qaRow)).reverse().find((r) => qaOf(r) !== null) : null;
+    const qaPrev = qaPrevRow ? qaOf(qaPrevRow) : null;
+    const qaVals = rows.map(qaOf).filter((v) => v !== null);
+    const qaBest = qaVals.length ? Math.min(...qaVals) : null;
+    let qaCls = "";
+    if (qa !== null && qaPrev !== null) qaCls = qa < qaPrev - 1e-4 ? "good" : (qa > qaPrev + 1e-4 ? "bad" : "");
+    setTxt("#tr-qa", qa === null ? "—" : qa.toFixed(4), qaCls);
+    if (qa !== null && qaRow) {
+      const q = qaRow.web_qa;
+      const d = qaPrev === null ? 0 : qa - qaPrev;
+      const arrow = d < -1e-4 ? "↓ falling" : (d > 1e-4 ? "↑ rising" : "→ steady");
+      const f1 = num(q.word_f1);
+      setTxt("#tr-qa-sub", `${arrow} · best ${qaBest.toFixed(4)} · word overlap ${f1 === null ? "—" : f1.toFixed(3)} · ${q.answered}/${q.n} answered`);
+      setTxt("#tr-qa-note", `${q.answered}/${q.n} answered · word overlap ${f1 === null ? "—" : f1.toFixed(3)}`);
+    } else {
+      setTxt("#tr-qa-sub", "No digested web questions to check yet.");
+      setTxt("#tr-qa-note", "—");
+    }
+
+    // Speech samples across this log
+    let spokenCount = 0, quietCount = 0;
+    const speechItems = [];
+    rows.forEach((r) => {
+      (r.replies || []).forEach((rep) => {
+        if (!rep || typeof rep !== "object") return;
+        const txt = String(rep.reply || "").trim();
+        if (rep.quiet || !txt) { quietCount++; speechItems.push({ beat: r.beat, quiet: true }); }
+        else { spokenCount++; speechItems.push({ beat: r.beat, quiet: false, text: txt, own: rep.own_loss, source: rep.source }); }
+      });
+    });
+    const lastReplies = Array.isArray(last.replies) ? last.replies : [];
+    const lastSpoken = lastReplies.filter((rep) => rep && !rep.quiet && String(rep.reply || "").trim());
+    setTxt("#tr-speak", lastSpoken.length ? `“${String(lastSpoken[lastSpoken.length - 1].reply).slice(0, 60)}”` : "quiet", lastSpoken.length ? "good" : "");
+    setTxt("#tr-speak-sub", lastSpoken.length
+      ? `${lastSpoken.length} of ${lastReplies.length} sampled replies spoken at beat ${last.beat} · this log: ${spokenCount} spoken, ${quietCount} quiet`
+      : `0 of ${lastReplies.length} sampled replies spoken at beat ${last.beat} · this log: ${spokenCount} spoken, ${quietCount} quiet`);
+
+    // Model size
+    const m = last.model || {};
+    setTxt("#tr-model", String(m.arch || "—"), "");
+    setTxt("#tr-model-sub",
+      `${fmt(Number(m.params) || 0)} params · ${fmt(Number(m.tokens) || 0)} tokens · growth ${m.growth ?? "—"} · merges ${m.merges ?? "—"}`
+      + (m.loss != null ? ` · recent loss ${Number(m.loss).toFixed(3)}` : ""));
+
+    // Tokens by source
+    const tt = last.trained_tokens || {};
+    const total = Object.values(tt).reduce((a, b) => a + (Number(b) || 0), 0);
+    const names = { digest: "Digested web lessons", web_raw: "Raw web pages", local: "Local corpus", other: "Other" };
+    const tokEl = $("#tr-tokens");
+    const tokKey = JSON.stringify(tt);
+    if (tokEl && changed("train-tokens", tokKey)) {
+      tokEl.innerHTML = Object.keys(names).map((k) => {
+        const n = Number(tt[k]) || 0;
+        const pct = total ? (100 * n / total) : 0;
+        return `<div class="tr-tok-row ${k}">`
+          + `<div class="tr-tok-head"><span>${names[k]}</span><b>${fmt(n)} · ${pct.toFixed(1)}%</b></div>`
+          + `<div class="tr-tok-bar"><i style="width:${pct.toFixed(1)}%"></i></div></div>`;
+      }).join("");
+    }
+    const dg = total ? (100 * (Number(tt.digest) || 0) / total) : 0;
+    setTxt("#tr-tok-total", total ? `${fmt(total)} tokens · ${dg.toFixed(1)}% digested` : "—");
+
+    // Trend chart
+    drawTrainChart(chart, rows);
+    const hlNow = lossOf(last), qaNow = qaOf(last);
+    setTxt("#tr-trend-note", `${rows.length} report${rows.length === 1 ? "" : "s"} · beats ${first.beat}–${last.beat}`);
+    setTxt("#tr-trend-sub",
+      `Latest held-out ${hlNow === null ? "—" : hlNow.toFixed(4)} · latest answer loss ${qaNow === null ? "—" : qaNow.toFixed(4)}. Lower is better for both.`);
+
+    // Table
+    const tbl = $("#tr-table");
+    const shown = rows.slice(-12).reverse();
+    const tableKey = JSON.stringify(shown.map((r) => [r.beat, r.held_out_loss, r.web_qa && r.web_qa.answer_loss, r.model && r.model.params, r.model && r.model.tokens, r.model && r.model.growth, (r.replies || []).filter((x) => x && !x.quiet && String(x.reply || "").trim()).length]));
+    if (tbl && changed("train-table", tableKey)) {
+      const head = `<thead><tr><th>Beat</th><th>Held-out loss</th><th>Answer loss</th><th>Word F1</th><th>Params</th><th>Tokens</th><th>Growth</th><th>Spoken</th></tr></thead>`;
+      const body = shown.map((r) => {
+        const reps = (r.replies || []).filter((x) => x && typeof x === "object");
+        const spoke = reps.filter((x) => !x.quiet && String(x.reply || "").trim()).length;
+        const q = r.web_qa || {};
+        const mm = r.model || {};
+        return `<tr><td>${esc(r.beat)}</td>`
+          + `<td>${lossOf(r) === null ? "—" : lossOf(r).toFixed(4)}</td>`
+          + `<td>${qaOf(r) === null ? "—" : qaOf(r).toFixed(4)}</td>`
+          + `<td>${num(q.word_f1) === null ? "—" : num(q.word_f1).toFixed(3)}</td>`
+          + `<td>${fmt(Number(mm.params) || 0)}</td>`
+          + `<td>${fmt(Number(mm.tokens) || 0)}</td>`
+          + `<td>${esc(mm.growth ?? "—")}</td>`
+          + `<td>${spoke}/${reps.length}</td></tr>`;
+      }).join("");
+      tbl.innerHTML = head + `<tbody>${body}</tbody>`;
+    }
+    setTxt("#tr-table-note", `latest ${Math.min(12, rows.length)} of ${Number(data.total) || rows.length} reports`);
+
+    // Speech samples (newest first, up to 8)
+    const sl = $("#tr-speech");
+    const speechKey = JSON.stringify(speechItems.slice(-8).reverse());
+    if (sl && changed("train-speech", speechKey)) {
+      const recent = speechItems.slice(-8).reverse();
+      sl.innerHTML = recent.length ? recent.map((it) => {
+        if (it.quiet) return `<li><span class="meta">beat ${esc(it.beat)} · quiet</span><span class="q">It did not speak unprompted.</span></li>`;
+        return `<li><span class="meta">beat ${esc(it.beat)} · spoken${it.own != null ? ` · own loss ${Number(it.own).toFixed(2)}` : ""}</span>`
+          + `<span class="a">“${esc(it.text)}”</span></li>`;
+      }).join("") : `<li class="muted small">This log has no sampled replies.</li>`;
+    }
+
+    // Question check samples (latest report with samples)
+    const ql = $("#tr-qa-samples");
+    const qaSampleRow = [...rows].reverse().find((r) => r.web_qa && Array.isArray(r.web_qa.samples) && r.web_qa.samples.length) || null;
+    const samples = qaSampleRow ? qaSampleRow.web_qa.samples : [];
+    const qaKey = JSON.stringify(samples);
+    if (ql && changed("train-qa-samples", qaKey)) {
+      ql.innerHTML = samples.length ? samples.map((s) => `<li><span class="q">Q: ${esc(s.q)}</span>`
+        + `<span class="a">It said: “${esc(s.answer || "")}”</span>`
+        + `<span class="ref">Real answer: ${esc(s.ref || "")}</span></li>`).join("")
+        : `<li class="muted small">The latest report has no question samples yet.</li>`;
+    }
+  }
+
   /* ----------------------------------------------------------------- boot */
   async function boot() {
     wire();
@@ -3414,6 +3693,7 @@
     S.poll = setInterval(() => {
       if (document.hidden) return;
       refreshState().catch(() => {});
+      if (S.view === "train") loadTraining().catch(() => {});
     }, 6000);
     setInterval(() => {
       if (document.hidden) return;

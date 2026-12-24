@@ -60,6 +60,9 @@
         <button data-view="growth" class="active" aria-label="Growth and Pathway">
           <span class="tab-ico" aria-hidden="true">◱</span><span class="tab-full">Growth &amp; Pathway</span><span class="tab-short">Growth</span>
         </button>
+        <button data-view="train" aria-label="Training Log">
+          <span class="tab-ico" aria-hidden="true">▤</span><span class="tab-full">Training Log</span><span class="tab-short">Log</span>
+        </button>
         <button data-view="chat" aria-label="Living Conversation">
           <span class="tab-ico" aria-hidden="true">◌</span><span class="tab-full">Living Conversation</span><span class="tab-short">Talk</span>
         </button>
@@ -617,6 +620,74 @@
             </div>
             <p id="tutor-last" class="muted small"></p>
           </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-train" class="view">
+      <div class="train-top">
+        <div>
+          <h3 class="train-title">Training log — how the seed is learning</h3>
+          <p class="muted small">Every row below is a real measurement written by the running seed. Loss shows how surprised it is: lower is better. “Quiet” speech means it did not speak unprompted at that check. Nothing here is a guess or a placeholder.</p>
+        </div>
+        <label class="train-source">Log source
+          <select id="train-source" aria-label="Training log source"></select>
+        </label>
+      </div>
+
+      <div class="train-cards">
+        <div class="train-card">
+          <div class="tc-label">Held-out loss</div>
+          <div class="tc-value" id="tr-loss">—</div>
+          <div class="tc-sub" id="tr-loss-sub">waiting for a report…</div>
+          <p class="muted small">How surprised it is by 4 passages it was never trained on. Lower is better. Units: nats per token.</p>
+        </div>
+        <div class="train-card">
+          <div class="tc-label">Web-question score</div>
+          <div class="tc-value" id="tr-qa">—</div>
+          <div class="tc-sub" id="tr-qa-sub">waiting for a report…</div>
+          <p class="muted small">Loss on 8 real questions and their real answers, from web lessons it digested. Lower answer loss is better. Word overlap (F1) runs 0 to 1; higher is better.</p>
+        </div>
+        <div class="train-card">
+          <div class="tc-label">Speech</div>
+          <div class="tc-value" id="tr-speak">—</div>
+          <div class="tc-sub" id="tr-speak-sub">waiting for a report…</div>
+          <p class="muted small">Unprompted greetings sampled at each report. “Quiet” means it chose not to speak then. Any spoken words are listed below.</p>
+        </div>
+        <div class="train-card">
+          <div class="tc-label">Model size and growth</div>
+          <div class="tc-value" id="tr-model">—</div>
+          <div class="tc-sub" id="tr-model-sub">waiting for a report…</div>
+          <p class="muted small">Shape, learned weights (params), tokens it has seen, and growth steps. Loss is its recent training error.</p>
+        </div>
+      </div>
+
+      <div class="grid train-grid">
+        <div class="panel span2">
+          <div class="panel-head"><h3>Trend</h3><span class="muted small" id="tr-trend-note">held-out loss and web-question answer loss</span></div>
+          <canvas id="tr-chart" width="900" height="210" aria-label="loss trend"></canvas>
+          <div class="tr-legend">
+            <span><i class="swatch hl"></i>Held-out loss (lower is better)</span>
+            <span><i class="swatch qa"></i>Web-question answer loss (lower is better)</span>
+          </div>
+          <p class="muted small" id="tr-trend-sub">The lines move with real training. A dip after growth is normal.</p>
+        </div>
+        <div class="panel span2">
+          <div class="panel-head"><h3>Tokens trained by source</h3><span class="muted small" id="tr-tok-total">—</span></div>
+          <div id="tr-tokens" class="tr-tokens"></div>
+          <p class="muted small">Digest = short practice lines made from real web pages. Web raw = full fetched pages. Local = the starting corpus. These are the running totals from the living loop; “model tokens” may also include other study it did.</p>
+        </div>
+        <div class="panel span2">
+          <div class="panel-head"><h3>Reports over time</h3><span class="muted small" id="tr-table-note">—</span></div>
+          <div class="tr-table-wrap"><table id="tr-table" class="tr-table"></table></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h3>Speech samples</h3><span class="muted small">unprompted</span></div>
+          <ul id="tr-speech" class="tr-list"><li class="muted small">No report yet.</li></ul>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h3>Question check</h3><span class="muted small" id="tr-qa-note">—</span></div>
+          <ul id="tr-qa-samples" class="tr-list"><li class="muted small">No report yet.</li></ul>
         </div>
       </div>
     </section>

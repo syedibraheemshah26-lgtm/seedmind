@@ -1,0 +1,123 @@
+name: live-train
+
+# Keep growing the same seed without a limit: each run resumes the last saved
+# state of runtime/living-web-talk, trains for a long block, writes the report
+# log and summary, and saves the state back to the Actions cache for the next
+# run. The schedule starts it again every 6 hours, so training continues run
+# after run. Run it by hand any time:
+#
+#   gh workflow run live-train.yml
+#   gh workflow run live-train.yml -f minutes=120
+#   gh run list --workflow live-train.yml
+#
+# The state starts from seeds/living-web-talk-runtime.tar.gz on the first run
+# (a snapshot of the seed grown so far) and then from the newest cache.
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  push:
+    paths:
+      - ".github/workflows/live-train.yml"
+      - "seeds/living-web-talk-runtime.tar.gz"
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: Real minutes to train in this run (job stops before the 6 h limit)
+        required: true
+        default: "330"
+      beats:
+        description: Maximum living beats (the time limit usually stops first)
+        required: true
+        default: "100000"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-train
+  cancel-in-progress: false
+
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      INPUT_MINUTES: ${{ github.event.inputs.minutes || '330' }}
+      INPUT_BEATS: ${{ github.event.inputs.beats || '100000' }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build
+        run: |
+          make -j"$(nproc)" SIMD_NATIVE=0 2>&1 | tee build.log
+          if grep -n warning: build.log; then
+            echo "build is not warning-free" >&2
+            exit 1
+          fi
+
+      - name: Restore training state from cache
+        uses: actions/cache/restore@v4
+        with:
+          path: runtime/living-web-talk
+          key: living-web-talk-${{ github.run_id }}
+          restore-keys: |
+            living-web-talk-
+
+      - name: Start from the saved seed when no cache exists
+        run: |
+          set -eu
+          if [ ! -f runtime/living-web-talk/brain.mmap ] || [ ! -f runtime/living-web-talk/cortex.mmap ]; then
+            echo "no cached state; extracting seeds/living-web-talk-runtime.tar.gz"
+            rm -rf runtime/living-web-talk
+            tar -xzf seeds/living-web-talk-runtime.tar.gz -C runtime
+          fi
+          ls -la runtime/living-web-talk | head -20
+
+      - name: Train the living seed (real web, no fixed stop on growth)
+        env:
+          OMP_NUM_THREADS: "2"
+        run: |
+          set -eu
+          MINUTES="${INPUT_MINUTES:-330}"
+          BEATS="${INPUT_BEATS:-100000}"
+          LOG="runtime/living-web-talk/training/curve-${GITHUB_RUN_ID}.jsonl"
+          mkdir -p "$(dirname "$LOG")"
+          echo "training beats=$BEATS minutes=$MINUTES log=$LOG"
+          python3 -u scripts/live_loop.py \
+            --dir runtime/living-web-talk \
+            --text data/corpus/computer_science.txt \
+            --text data/corpus/conversation.txt \
+            --text data/corpus/dialogue.txt \
+            --text data/corpus/language.txt \
+            --holdout 4 --beats "$BEATS" --minutes "$MINUTES" \
+            --report-every 20 --replies 3 \
+            --simple-web --web-after 0 --web-lessons 6 --web-batch 6 \
+            --qa-eval 8 --quiet-moments \
+            --log "$LOG" 2>&1 | tee live.log
+
+      - name: Write the run summary
+        if: always()
+        run: |
+          LOG="runtime/living-web-talk/training/curve-${GITHUB_RUN_ID}.jsonl"
+          if [ -f "$LOG" ]; then
+            python3 -u scripts/live_summary.py --log "$LOG" --out "$GITHUB_STEP_SUMMARY" || true
+          fi
+
+      - name: Upload report log and output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-train-${{ github.run_id }}
+          path: |
+            live.log
+            build.log
+            runtime/living-web-talk/training/curve-${{ github.run_id }}.jsonl
+            runtime/living-web-talk/curve*.jsonl
+          if-no-files-found: warn
+
+      - name: Save training state for the next run
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: runtime/living-web-talk
+          key: living-web-talk-${{ github.run_id }}

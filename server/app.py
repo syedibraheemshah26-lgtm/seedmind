@@ -35,6 +35,7 @@ import drip as drip_mod  # noqa: E402
 import fsutil  # noqa: E402
 import invention  # noqa: E402
 import living as living_mod  # noqa: E402
+import measure as measure_mod  # noqa: E402
 import organogenesis  # noqa: E402
 import organs  # noqa: E402
 import acuity  # noqa: E402
@@ -90,6 +91,16 @@ ENTITY_CONSOLIDATE_GAP = float(os.environ.get("SEEDMIND_ENTITY_CONSOLIDATE_GAP",
 # seed runs. It never needs a prompt. SEEDMIND_LIVING=0 turns it off.
 LIVING_ON = os.environ.get("SEEDMIND_LIVING", "1") == "1"
 LIVING_EVERY = float(os.environ.get("SEEDMIND_LIVING_EVERY", "30"))
+# Training-log reports for each living seed: held-out loss, the fixed web
+# question check, model shape and unprompted speech. Written every N living
+# beats so the dashboard shows how learning moves over time. Set
+# SEEDMIND_TRAIN_REPORT=0 to turn the periodic report off.
+TRAIN_REPORT_ON = os.environ.get("SEEDMIND_TRAIN_REPORT", "1") == "1"
+TRAIN_REPORT_EVERY = max(1, int(os.environ.get("SEEDMIND_REPORT_EVERY", "4")))
+REPORT_HOLDOUT = 4
+REPORT_QA = 8
+REPORT_REPLIES = 3
+REPORT_CORPUS = ("computer_science.txt", "conversation.txt", "dialogue.txt", "language.txt")
 BATCH = int(os.environ.get("SEEDMIND_BATCH", "10"))
 # One heard human contour every this many seconds of living, off the tick path.
 CONTOUR_EVERY = float(os.environ.get("SEEDMIND_CONTOUR_EVERY", "10"))
@@ -828,7 +839,7 @@ ARCHIVE_ROOT_FILES = ("brain.mmap", "mentalese.lex", "bond_state.json", "seed_me
 # 128x96 on a phone-sized one. Anything coarser is upsampled by the engine, so
 # an older client keeps working.
 VISION_CELLS_MAX = 256 * 192
-ARCHIVE_DIRS = ("creations", "library", "organs", "desk")
+ARCHIVE_DIRS = ("creations", "library", "organs", "desk", "living", "training")
 # An import is streamed to disk, so this bounds the archive, not the RAM.
 IMPORT_MAX_BYTES = int(os.environ.get("SEEDMIND_IMPORT_MAX", str(4 * 1024**3)))
 # A path written on another device: POSIX absolute, a Windows drive, or ~.
@@ -972,6 +983,9 @@ class Seed:
         self.living = living_mod.LivingLoop(
             self.dir / "living", seed=int(self.meta.get("seed_value", 1) or 1))
         self._living_last = 0.0
+        self._report_last_beat = -1
+        self._report_t0 = time.time()
+        self._report_holdout: list[str] | None = None
         self._stream_busy = False
         self._stream_thread: threading.Thread | None = None
         self._tutor_lock = threading.Lock()
@@ -2693,7 +2707,101 @@ class Seed:
             if errs:
                 log(f"seed {self.id}: living beat {m.get('id')} {m.get('act')} "
                     f"has a failed measurement: " + "; ".join(errs))
+            try:
+                self._maybe_training_report()
+            except Exception as exc:
+                log(f"seed {self.id}: training report: {exc}")
         return m
+
+    def _report_holdout_texts(self) -> list[str]:
+        """The fixed held-out passages this report measures against.
+
+        Same corpus list and split as scripts/live_loop.py so an app seed and
+        a standalone living run can be compared directly after the same state.
+        """
+        if self._report_holdout is None:
+            paths = [ROOT / "data" / "corpus" / n for n in REPORT_CORPUS
+                     if (ROOT / "data" / "corpus" / n).is_file()]
+            try:
+                passages = measure_mod.load_passages([str(p) for p in paths])
+                holdout, _ = measure_mod.holdout_split(passages, REPORT_HOLDOUT)
+            except Exception:
+                holdout = []
+            self._report_holdout = holdout
+        return self._report_holdout
+
+    def _maybe_training_report(self) -> dict | None:
+        """Measure loss, digested-web answers, speech and write one log row.
+
+        This is the same report the standalone living loop prints. It runs on
+        the living beat cadence every TRAIN_REPORT_EVERY beats and appends to
+        <seed>/training/curve.jsonl so the dashboard can show the trend.
+        """
+        if not TRAIN_REPORT_ON or not self.core or not self.core.alive():
+            return None
+        beat = int(self.living.tick_count)
+        if self._report_last_beat >= 0 and beat - self._report_last_beat < TRAIN_REPORT_EVERY:
+            return None
+        self._report_last_beat = beat
+        call = self.core.call
+        holdout = self._report_holdout_texts()
+        loss, loss_bpc = (None, None)
+        if holdout:
+            try:
+                loss, loss_bpc = measure_mod.mean_loss(call, holdout)
+            except Exception:
+                loss, loss_bpc = (None, None)
+        train_dir = self.dir / "training"
+        train_dir.mkdir(parents=True, exist_ok=True)
+        qa_rec = None
+        try:
+            pairs = measure_mod.load_or_build_qa_eval(
+                train_dir / "web-qa-eval.jsonl", self.living, REPORT_QA)
+            if pairs:
+                qa_rec = measure_mod.eval_web_qa(call, pairs, 2)
+        except Exception:
+            qa_rec = None
+        st = call(cmd="status")
+        cx = st.get("cortex") if isinstance(st.get("cortex"), dict) else {}
+        px = cx.get("predict") if isinstance(cx.get("predict"), dict) else {}
+        model = {k: px.get(k) for k in
+                 ("arch", "dim", "layers", "params", "tokens", "passages", "updates",
+                  "loss", "loss_recent", "merges", "growth", "window")}
+        acts = {a: 0 for a in living_mod.ACTS}
+        for mm in list(self.living.moments)[-120:]:
+            a = mm.get("act")
+            if a in acts:
+                acts[a] += 1
+        rec = {
+            "beat": beat,
+            "at": now(),
+            "elapsed_s": round(now() - self._report_t0, 2),
+            "source": "app",
+            "held_out_loss": None if loss is None else round(loss, 4),
+            "held_out_bpc": None if loss_bpc is None else round(loss_bpc, 4),
+            "model": model,
+            "acts": acts,
+            "values": {a: round(float(self.living.values[a]["value"]), 4)
+                       for a in living_mod.ACTS},
+            "trained_tokens": {k: int(self.living.token_account.get(k, 0))
+                               for k in living_mod.TOKEN_SOURCES},
+            "memories": len(self.living.memories),
+            "inbox": len(self.living.inbox),
+            "web_qa": qa_rec,
+            "anchor": None,
+            "replies": measure_mod.sample_replies(call, REPORT_REPLIES),
+        }
+        try:
+            with open(train_dir / "curve.jsonl", "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            fsutil.atomic_write_json(train_dir / "latest.json", rec)
+        except OSError as exc:
+            log(f"seed {self.id}: could not write training report: {exc}")
+            return None
+        log(f"seed {self.id}: report beat={beat} held_out={rec['held_out_loss']} "
+            f"qa={None if not qa_rec else qa_rec.get('answer_loss')} "
+            f"params={model.get('params')} tokens={model.get('tokens')}")
+        return rec
 
     def contemplate(self) -> dict:
         """One quiet tick of thought between passages."""
@@ -4286,6 +4394,109 @@ class Manager:
 MANAGER = Manager()
 
 
+# ------------------------------------------------------- training log view
+def _report_rel(path: Path) -> str:
+    try:
+        return path.resolve().relative_to(ROOT.resolve()).as_posix()
+    except (OSError, ValueError):
+        return str(path)
+
+
+def _trim_report_row(row: dict) -> dict:
+    out = {k: row.get(k) for k in
+           ("beat", "at", "elapsed_s", "held_out_loss", "held_out_bpc", "memories", "inbox",
+            "source")}
+    m = row.get("model") if isinstance(row.get("model"), dict) else {}
+    out["model"] = {k: m.get(k) for k in
+                    ("arch", "dim", "layers", "params", "tokens", "passages", "updates",
+                     "loss", "loss_recent", "merges", "growth", "window")}
+    out["acts"] = row.get("acts") if isinstance(row.get("acts"), dict) else {}
+    out["values"] = row.get("values") if isinstance(row.get("values"), dict) else {}
+    tt = row.get("trained_tokens") if isinstance(row.get("trained_tokens"), dict) else {}
+    out["trained_tokens"] = {k: int(tt.get(k, 0) or 0) for k in living_mod.TOKEN_SOURCES}
+    qa = row.get("web_qa")
+    if isinstance(qa, dict):
+        out["web_qa"] = {
+            "n": qa.get("n"), "answered": qa.get("answered"),
+            "word_f1": qa.get("word_f1"), "answer_loss": qa.get("answer_loss"),
+            "samples": list(qa.get("samples") or [])[:2],
+        }
+    else:
+        out["web_qa"] = None
+    rep = row.get("replies")
+    out["replies"] = list(rep)[:3] if isinstance(rep, list) else []
+    anc = row.get("anchor")
+    if isinstance(anc, dict):
+        out["anchor"] = {k: anc.get(k) for k in
+                         ("best_loss", "best_beat", "saved", "restored", "saves", "restores")}
+    else:
+        out["anchor"] = None
+    return out
+
+
+def training_log_sources() -> list[dict]:
+    """Found report logs: this app's seeds first, then standalone live runs."""
+    found: list[dict] = []
+    seen: set[str] = set()
+
+    def add(path: Path, label: str) -> None:
+        try:
+            key = str(path.resolve())
+        except OSError:
+            return
+        if key in seen or not path.is_file():
+            return
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            return
+        seen.add(key)
+        found.append({"label": label, "path": _report_rel(path), "mtime": mtime,
+                      "_path": path})
+
+    for p in sorted(SEEDS_DIR.glob("*/training/curve.jsonl")):
+        name = p.parent.parent.name
+        try:
+            meta = json.loads((p.parent.parent / "seed_meta.json").read_text(encoding="utf-8"))
+            if isinstance(meta, dict):
+                name = str(meta.get("name") or name)
+        except Exception:
+            pass
+        add(p, f"{name} — this seed")
+    for p in sorted(RUNTIME.glob("*/curve*.jsonl")):
+        add(p, f"{p.parent.name} — {p.name}")
+    for p in sorted(RUNTIME.glob("*/training/curve*.jsonl")):
+        add(p, f"{p.parent.parent.name} — {p.name}")
+    found.sort(key=lambda s: s["mtime"], reverse=True)
+    return found
+
+
+def training_log_view(index: int = 0) -> dict:
+    sources = training_log_sources()
+    public = [{k: v for k, v in s.items() if k != "_path"} for s in sources]
+    if not sources:
+        return {"ok": True, "sources": [], "index": 0, "total": 0, "rows": []}
+    i = max(0, min(len(sources) - 1, int(index)))
+    path: Path = sources[i]["_path"]
+    rows: list[dict] = []
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict) and "beat" in row:
+                    rows.append(row)
+    except OSError:
+        rows = []
+    return {"ok": True, "sources": public, "index": i, "total": len(rows),
+            "rows": [_trim_report_row(r) for r in rows[-160:]]}
+
+
 # ------------------------------------------------------------ dev loop
 def developer_loop() -> None:
     while True:
@@ -4404,6 +4615,14 @@ class Handler(BaseHTTPRequestHandler):
                              "test_mode": TEST_MODE,
                              "stream": {"domains": list(stream_mod.DOMAINS),
                                         "target_mix": dict(stream_mod.TARGET_MIX)}})
+            return
+        if path == "/api/training-log":
+            raw_i = (query.get("i") or ["0"])[0]
+            try:
+                idx = int(raw_i)
+            except (TypeError, ValueError):
+                idx = 0
+            self._json(200, training_log_view(idx))
             return
         if path == "/api/host":
             self._json(200, {"ok": True, "ram_ceiling_mb": available_ram_mb(),
