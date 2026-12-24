@@ -846,19 +846,24 @@ or reply is hard-coded. Model growth follows trained tokens, not a plateau:
    every quarter of a live weight in trained tokens buys the next Net2Net shape
    step, checked after each passage, and the cortex grant is the only room limit.
    The old 1024-wide / 16-layer checkpoint caps are gone; a checkpoint is limited
-   by the region the machine grants, not by a fixed shape. After the first pass
-   through the offered text, `live_loop.py` no longer wraps a fixed corpus: it
-   asks `server/evolving_corpus.py` for a fresh passage composed from related,
-   complete sentences already in the corpus (holdout text excluded). Every
-   source sentence is kept verbatim, so the stream adds new combinations and
-   length without inventing facts; new or changed `.txt` files enter the bank
-   on refresh. `--no-evolve` keeps the old wrap for comparison. Growth is also
-   directed: `sm_predict_grow_next` waits when recent error is more than 25%
-   worse than the shape's running mean, and `live_loop.py` keeps the best
-   held-out checkpoint (`work/anchor.ckpt` plus `anchor.json`) as an anchor. It
-   saves when held-out loss improves and restores that anchor when loss gets
-   more than `--anchor-slack` (default 20%) worse than the best. Checkpoints
-   guide growth; they do not cap it. `--no-anchor` turns the anchor off.
+   by the region the machine grants, not by a fixed shape. After the local feed,
+   `live_loop.py` learns from real pages through `server/stream.py` (Wikipedia,
+   Wikibooks, Wikiversity, Wikivoyage, arXiv and other open hosts; more can be
+   added with `SEEDMIND_WEB_EXTRA_HOSTS`). Pages are deduplicated, mixed by
+   domain and remembered in `work/stream` across restarts. `server/digest.py`
+   turns each page into question/answer and dialogue practice from sentences the
+   page actually contained (`--web-lessons`, default 3; `--web-raw`, default
+   0.25, also offers the raw passage; `--web-topic` and `--web-url` add seeds;
+   page titles become new topics as it reads). No sentence is shuffled or
+   invented. `--offline` disables the web and wraps the local feed instead. In
+   `living.py`, digested lessons use the question as the prediction cue, are
+   filed as dialogue practice and get weight 2; raw reading gets weight 1.
+   Growth is also directed: `sm_predict_grow_next` waits when recent error is
+   more than 25% worse than the shape's running mean, and `live_loop.py` keeps
+   the best held-out checkpoint (`work/anchor.ckpt` plus `anchor.json`) as an
+   anchor. It saves when held-out loss improves and restores that anchor when
+   loss gets more than `--anchor-slack` (default 20%) worse than the best.
+   Checkpoints guide growth; they do not cap it. `--no-anchor` turns it off.
 3. **Predict, then learn.** Before learning it predicts a continuation with
 `predict_raw` and measures its own loss on the event. Then it acts, sees the
 result, and records surprise, loss after, its guess, and whether the first
@@ -900,6 +905,8 @@ same loop alone against a text file.
 
 ```bash
 python3 scripts/live_loop.py --dir runtime/living --fresh --beats 30 --no-bpe
+# after the local feed: fetch real pages and digest them into practice
+python3 scripts/live_loop.py --dir runtime/living --fresh --beats 60 --simple-web
 ```
 
 Measured local runs (WSL, 4 cores, 2 GB cortex grant, 512 frozen word-piece
@@ -922,22 +929,18 @@ merges, 103 reading chunks of up to 2048 characters, 4 spread held-out chunks):
   your good wello.` at 220; `Hello friend.` at 240. Short greetings became
   clean by ~60-80 beats; longer lines stayed rough, and some confident
   non-words appeared once the training loss fell.
-* Anchor check, 20 beats over 100.9 s with the same small first feed and
-  `runtime/living-anchor/curve.jsonl`. The anchor saved at beats 0, 10 and 20
-  as held-out loss fell **6.6696 -> 3.3038 nats/token**, **6.8263 -> 3.3796
-  bits/char**; no restore was needed. The restore branch is covered by a fake
-  engine check (loss 2.5 best, loss 3.4 restores; reloaded anchor keeps best).
-  The model stayed d64x2 at 35,647 tokens; all 3 speak beats were quiet.
-* Evolving-stream check, 30 beats over 111.1 s with the same 512 frozen merges
-  and a deliberately small first feed (`stories.txt`, `dialogue.txt`,
-  `conversation.txt`, `language.txt`; 7 offered chunks, 4 held out,
-  `runtime/living-evolve/curve.jsonl`). The first 7 chunks were read, then the
-  composer supplied **23 new passages** (207 source units, 518 words, 5,278
-  new bytes) and the run never wrapped. Held-out loss **6.6696 -> 3.2638
-  nats/token**, **6.8263 -> 3.3388 bits/char**; acts read 11, recall 7, speak 4,
-  rest 8; model still d64x2 at 38,149 tokens. All four early speak beats were
-  quiet: expected for a fresh 172k-parameter model with only 38k trained
-  tokens, not a fault.
+* Web + digest check, 20 beats over 118.5 s with a small local first feed
+  (`stories.txt`, `dialogue.txt`, `conversation.txt`, `language.txt`; 7 chunks,
+  4 held out), `--simple-web`, real network and `runtime/living-web/curve.jsonl`.
+  After the local chunks, it fetched **6 real Simple Wikipedia pages** with
+  **0 errors**, saw 26 URLs, digested **30 question/answer lines** and offered
+  2 raw passages; one page title became a new topic. Held-out loss fell
+  **6.6696 -> 3.2863 nats/token**, **6.8263 -> 3.3617 bits/char**. Acts: read 7,
+  recall 7, speak 2, rest 4; model stayed d64x2 at 39,948 tokens. The anchor
+  saved at beats 0, 10 and 20; no restore was needed (the restore branch is
+  covered by a fake-engine check). Both speak beats were quiet. Sample lessons
+  it read: `What are data structures? Data structures are ...` and `What is an
+  array? An array is ...`.
 * After reading batching and the grounding check, a second controlled check of
   120 beats (`runtime/living-controlled-final/curve.jsonl`) used up to four
   chunks (8192 characters) per read beat, 256 memories and the replay
@@ -1903,7 +1906,8 @@ seedmind/
 │   ├── world_room.py       living world: regions, passage pool, attention, heard prosody
 │   ├── world_sim.py        the room: physics, day/night, weather, the seed's own eye
 │   ├── world_prose.py      per-region sentence banks that compose fresh passages
-│   └── evolving_corpus.py  endless stream of new passages from true source sentences
+│   ├── stream.py           real web crawler, dedup and domain-mixed library
+│   └── digest.py           turns read pages into concept and question/answer practice
 ├── web/
 │   ├── index.html          growth timeline, chat + Mentalese x-ray, sandboxed body canvas
 │   ├── style.css           dark, high-contrast, low-end-device friendly

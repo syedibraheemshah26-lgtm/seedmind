@@ -93,12 +93,22 @@ def split_cue(text):
     """Split an experience into what comes before and what happens next.
 
     No task and no answer key: the first part is the cue the mind sees, the
-    rest is the world's continuation it tries to predict.
+    rest is the world's continuation it tries to predict. When the text is a
+    question followed by its answer (the digest lessons), the question is the
+    cue, so the model predicts the answer instead of guessing where a line will
+    break.
     """
-    words = str(text or "").split()
+    raw = str(text or "")
+    mark = raw.find("? ")
+    if 0 <= mark < len(raw) - 4:
+        cue = raw[:mark + 1].strip()
+        actual = raw[mark + 2:].strip()
+        if len(cue.split()) >= 2 and len(actual.split()) >= 2:
+            return cue, actual
+    words = raw.split()
     if len(words) < 4:
-        k = max(1, len(text) // 2)
-        return text[:k].strip(), text[k:].strip()
+        k = max(1, len(raw) // 2)
+        return raw[:k].strip(), raw[k:].strip()
     cut = max(1, min(len(words) - 1, int(round(len(words) * 0.65))))
     return " ".join(words[:cut]), " ".join(words[cut:])
 
@@ -335,8 +345,12 @@ class LivingLoop:
         weight = int(weight_fn(hit))
         res = {}
         train_err = ""
+        # Digested lessons (question/answer, dialogue, concept) are filed as
+        # dialogue practice, not as raw reading, so the mind learns answering
+        # rather than only continuing whatever page it last saw.
+        domain = "dialogue" if kind in ("dialogue", "reason", "concept") else "living"
         try:
-            res = call(cmd="nurture", text=text, domain="living", weight=weight, surface=1)
+            res = call(cmd="nurture", text=text, domain=domain, weight=weight, surface=1)
             if not isinstance(res, dict):
                 res = {}
                 train_err = "nurture returned no object"
@@ -369,8 +383,9 @@ class LivingLoop:
             parts.append(_clean(other.get("text", "")))
         text = _clean("\n".join(p for p in parts if p), MAX_READ_TEXT)
         kind = str(item.get("kind", "world"))
+        practice = kind in ("dialogue", "reason", "concept")
         detail, surprise, after, eval_error = self._study(
-            call, text, now, kind, lambda hit: 1)
+            call, text, now, kind, lambda hit: 2 if practice else 1)
         detail["batch"] = len(parts)
         self._remember(text, kind, now, surprise, after, eval_error)
         return detail

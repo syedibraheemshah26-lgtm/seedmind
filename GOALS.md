@@ -45,8 +45,12 @@ allowed to be the mouth.
    730k weights (lock waits and generation both included); a reply never
    makes the visitor wait on a background reading tick.
 7. **Real learning stream.** Reading is mostly talk and plain language for
-   a young speaker, and grows from fresh material; memorised single lines
-   are a failure even when they look fluent.
+   a young speaker, and grows from fresh material fetched from the open web,
+   digested into question/answer and dialogue practice from sentences the
+   source really contained. Reshuffling the same sentences or inventing text
+   is not training data; memorised single lines are a failure even when they
+   look fluent. More open sources can be added without limiting the crawl to
+   a few fixed places.
 
 ## Milestones (measurable)
 
@@ -60,8 +64,10 @@ allowed to be the mouth.
 
 ## What we do not accept
 
-- A polished dashboard over a stuck model.
+-   A polished dashboard over a stuck model.
 - Calling keyword overlap "useful" without auditing it.
 - Calling retrieval, templates or a composer "speaking".
+- Feeding the mind the same few sentences rearranged, or synthetic text made
+  to keep the stream busy.
 - Any claim of sentience, consciousness or frontier-level fluency. The
   resident is a small online-trained model with a life story around it.

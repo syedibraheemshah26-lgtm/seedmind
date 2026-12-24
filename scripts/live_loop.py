@@ -6,10 +6,12 @@ shows it without a chat client or a task list:
 
     python3 scripts/live_loop.py --dir runtime/living --fresh --beats 30
 
-The environment offers passages from a text file. The loop itself chooses
-whether to read one, recall a memory, try its own voice, or rest. It predicts
-before it learns, records the surprise and the error drop, and measures its
-loss on held-out passages that were never offered.
+The environment offers passages from local text first. After that first feed,
+with the network on, the loop reads real pages through ``server/stream.py``
+(deduplicated, mixed, and remembered across restarts) and digests them with
+``server/digest.py`` into question/answer and dialogue practice. It never
+invents a passage or shuffles one sentence into another. If the network is off
+or empty, it rests or wraps the local feed instead of making up data.
 
 For a controlled run, ``--report-every N --replies K --log <path>`` records the
 held-out loss, model shape, token count, act values and K sampled greetings at
@@ -32,7 +34,8 @@ CORE = ROOT / "bin" / "seedmind-core"
 sys.path.insert(0, str(ROOT / "server"))
 
 import living as living_mod  # noqa: E402
-import evolving_corpus  # noqa: E402
+import digest as digest_mod  # noqa: E402
+import stream as web_stream_mod  # noqa: E402
 
 
 class Engine:
@@ -191,6 +194,140 @@ def show_moment(m, width: int = 0) -> str:
             f"value={_field(m.get('value'))}")
 
 
+def digest_lessons(text: str, limit: int = 3) -> list[tuple[str, str]]:
+    """Turn one real passage into short question/answer practice lines.
+
+    The answers are always sentences the page actually contained. Definitions
+    become self-questions, dialogue-shaped pages become turn pairs, and other
+    concept lines are reshaped only when their grammar holds. Nothing here
+    invents a fact or rewrites one sentence into another.
+    """
+    if limit <= 0:
+        return []
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def add(line: str, kind: str) -> None:
+        s = living_mod._clean(line, 480)
+        if len(s) < 24:
+            return
+        key = s.lower()
+        if key in seen:
+            return
+        seen.add(key)
+        out.append((s, kind))
+
+    try:
+        for line in digest_mod.self_questions(text, limit=limit):
+            add(line, "reason")
+        if len(out) < limit + 1:
+            for line in digest_mod.extract_dialogue(text)[:limit]:
+                add(line, "dialogue")
+        if len(out) < limit:
+            for line in digest_mod.extract_concepts(text, limit=limit):
+                add(digest_mod.digest_line(line), "concept")
+    except Exception:
+        return out[:limit + 1]
+    return out[:limit + 1]
+
+
+class WebFeed:
+    """Real web reading that feeds digested practice into the living loop."""
+
+    def __init__(self, directory: Path, offline: bool = False, simple: bool = False,
+                 topics: list[str] | None = None, urls: list[str] | None = None,
+                 raw_share: float = 0.25, lessons: int = 3, batch: int = 4) -> None:
+        self.offline = bool(offline)
+        self.raw_share = max(0.0, min(1.0, float(raw_share)))
+        self.lessons_per_doc = max(0, int(lessons))
+        self.batch = max(1, int(batch))
+        self.every = max(1, int(round(1.0 / self.raw_share))) if self.raw_share > 0 else 0
+        self.stream = None
+        self.last_error = ""
+        self.errors = 0
+        self.docs = 0
+        self.lessons = 0
+        self.raw_offered = 0
+        self.topics_added = 0
+        if self.offline:
+            return
+        try:
+            self.stream = web_stream_mod.Stream(directory, online=True)
+            self.stream.online = True
+            if simple:
+                self.stream.simple = True
+            for topic in topics or []:
+                self.stream.add_topic(topic)
+            for url in urls or []:
+                res = self.stream.add_url(url)
+                if not isinstance(res, dict) or not res.get("ok"):
+                    self.errors += 1
+                    self.last_error = str((res or {}).get("reason") if isinstance(res, dict)
+                                          else res)
+        except Exception as exc:
+            self.errors += 1
+            self.last_error = f"{type(exc).__name__}: {exc}"[:160]
+            self.stream = None
+
+    def offer(self, loop) -> int:
+        if self.stream is None:
+            return 0
+        try:
+            self.stream.poll_web(rounds=1)
+            docs = self.stream.take(self.batch, weak=set(self.stream.weak_domains()))
+        except Exception as exc:
+            self.errors += 1
+            self.last_error = f"{type(exc).__name__}: {exc}"[:160]
+            return 0
+        offered = 0
+        for doc in docs:
+            text = str(doc.get("text") or "")
+            if len(text) < 40:
+                continue
+            self.docs += 1
+            for line, kind in digest_lessons(text, self.lessons_per_doc):
+                if loop.offer(line, kind=kind) is not None:
+                    self.lessons += 1
+                    offered += 1
+            if self.every and (self.docs - 1) % self.every == 0:
+                if loop.offer(text, kind="world") is not None:
+                    self.raw_offered += 1
+                    offered += 1
+            title = str(doc.get("title") or "").strip()
+            if title and 4 <= len(title) <= 70 and self.docs % 3 == 0:
+                try:
+                    res = self.stream.add_topic(title)
+                    if isinstance(res, dict) and res.get("ok"):
+                        self.topics_added += 1
+                except Exception:
+                    pass
+        return offered
+
+    def stats(self) -> dict:
+        out = {"enabled": self.stream is not None, "offline": self.offline,
+               "lessons": self.lessons, "raw": self.raw_offered,
+               "docs": self.docs, "topics_added": self.topics_added,
+               "errors": self.errors, "last_error": self.last_error}
+        if self.stream is None:
+            return out
+        try:
+            st = self.stream.stats()
+        except Exception:
+            return out
+        out.update({
+            "online": bool(st.get("online")),
+            "pages": int(st.get("pages") or 0),
+            "docs_in": int(st.get("docs_in") or 0),
+            "docs_deduped": int(st.get("docs_deduped") or 0),
+            "queue_total": int(st.get("queue_total") or 0),
+            "seen": int(st.get("seen") or 0),
+            "urls_seen": int(st.get("urls_seen") or 0),
+            "topics": len(st.get("topics") or []),
+            "last_error": str(st.get("last_error") or self.last_error)[:160],
+        })
+        return out
+
+
 class Anchor:
     """Keep the model at its best measured held-out loss.
 
@@ -311,7 +448,7 @@ def sample_replies(core: Engine, count: int) -> list[dict]:
 
 
 def report(loop, engine: Engine, holdout: list[str], beat: int, elapsed: float,
-           counts: dict, replies_k: int, log_fh, evolve=None, anchor=None) -> dict:
+           counts: dict, replies_k: int, log_fh, web=None, anchor=None) -> dict:
     loss, loss_bpc = mean_loss(engine, holdout) if holdout else (None, None)
     anchor_rec, restored = (None, False)
     if anchor is not None:
@@ -342,7 +479,7 @@ def report(loop, engine: Engine, holdout: list[str], beat: int, elapsed: float,
         "values": {a: round(float(loop.values[a]["value"]), 4) for a in living_mod.ACTS},
         "memories": len(loop.memories),
         "inbox": len(loop.inbox),
-        "corpus": evolve.stats() if evolve is not None else None,
+        "web": web.stats() if web is not None else None,
         "anchor": anchor_rec,
         "replies": sample_replies(engine, replies_k) if replies_k > 0 else [],
     }
@@ -359,8 +496,9 @@ def report(loop, engine: Engine, holdout: list[str], beat: int, elapsed: float,
           f"recent={_field(m.get('loss_recent'), '{:.4f}')} "
           f"merges={m.get('merges')} growth={m.get('growth')} "
           f"values={rec['values']} acts={rec['acts']}"
-          + (f" evolved={rec['corpus']['generated']} corpus_units={rec['corpus']['units']}"
-             if rec.get("corpus") else "")
+          + (f" web_pages={rec['web'].get('pages', 0)} web_docs={rec['web'].get('docs_in', 0)}"
+             f" web_lessons={rec['web'].get('lessons', 0)} web_seen={rec['web'].get('seen', 0)}"
+             if rec.get("web") and rec['web'].get('enabled') else "")
           + (f" anchor={'restore' if rec['anchor'].get('restored') else ('save' if rec['anchor'].get('saved') else 'keep')}"
              " best=" + _field(rec['anchor'].get('best_loss'), '{:.4f}')
              if rec.get("anchor") and rec['anchor'].get('enabled') else ""), flush=True)
@@ -398,10 +536,20 @@ def main() -> int:
                     help="pre-coin N word-piece merges from the reading feed and freeze them")
     ap.add_argument("--quiet-moments", action="store_true",
                     help="do not print every beat line; reports still print")
-    ap.add_argument("--no-evolve", action="store_true",
-                    help="wrap the first feed instead of composing new passages from it")
-    ap.add_argument("--evolve-seed", type=int, default=0,
-                    help="seed for the evolving corpus stream (default: derived from --seed)")
+    ap.add_argument("--offline", action="store_true",
+                    help="do not fetch from the web; wrap the local feed after it ends")
+    ap.add_argument("--web-topic", action="append", default=[],
+                    help="an extra topic for the web crawler to study (repeatable)")
+    ap.add_argument("--web-url", action="append", default=[],
+                    help="an extra allowlisted page for the web crawler (repeatable)")
+    ap.add_argument("--web-raw", type=float, default=0.25,
+                    help="share of fetched pages also offered raw, not only digested (default 0.25)")
+    ap.add_argument("--web-lessons", type=int, default=3,
+                    help="digested question/answer lines per fetched passage (default 3, 0=off)")
+    ap.add_argument("--web-batch", type=int, default=4,
+                    help="passages taken from the web queue per refill (default 4)")
+    ap.add_argument("--simple-web", action="store_true",
+                    help="prefer Simple English Wikipedia pages while the seed is young")
     ap.add_argument("--no-anchor", action="store_true",
                     help="do not save or restore the best held-out checkpoint")
     ap.add_argument("--anchor-slack", type=float, default=0.20,
@@ -451,56 +599,45 @@ def main() -> int:
                   flush=True)
         loop = living_mod.LivingLoop(work / "living", seed=args.seed)
         anchor = Anchor(work, enabled=not args.no_anchor, slack=args.anchor_slack)
+        web = WebFeed(work / "stream", offline=args.offline, simple=args.simple_web,
+                      topics=args.web_topic, urls=args.web_url,
+                      raw_share=args.web_raw, lessons=args.web_lessons,
+                      batch=args.web_batch)
         counts = {a: 0 for a in living_mod.ACTS}
         before, before_bpc = mean_loss(engine, holdout)
         print(f"[live] {len(feed)} reading chunks to offer, {len(holdout)} held out, "
               f"{args.beats} beats, start tick {loop.tick_count}, "
-              f"stream={'wrap' if args.no_evolve else 'evolve'} "
+              f"stream={'offline-wrap' if args.offline else 'web+digest'} "
               f"anchor={'off' if args.no_anchor else 'on'}", flush=True)
         if args.report_every > 0:
             report(loop, engine, holdout, 0, time.time() - t0, counts,
-                   args.replies, log_fh, anchor=anchor)
+                   args.replies, log_fh, web=web, anchor=anchor)
         cursor = 0
-        evolve = None
-        evolved_chunks = 0
-        evolve_seed = args.evolve_seed or (args.seed * 7919 + 17)
         for i in range(args.beats):
             # The world keeps presenting what happens; the loop chooses what
-            # to attend to. After the first pass the stream composes fresh
-            # passages from the same true source sentences (holdout excluded),
-            # so a long run never starves and never repeats the same order.
+            # to attend to. After the local feed, real web pages are fetched
+            # and digested into practice. No synthetic passage is made up.
             if len(loop.inbox) < 8:
-                chunk = None
                 if feed and cursor < len(feed):
-                    chunk = feed[cursor]
+                    loop.offer(feed[cursor], kind="world")
                     cursor += 1
-                elif not args.no_evolve:
-                    if evolve is None:
-                        evolve = evolving_corpus.EvolvingCorpus(
-                            paths, seed=evolve_seed, exclude_texts=holdout,
-                            store_path=work / "evolved-corpus.jsonl")
-                    elif evolved_chunks and evolved_chunks % 64 == 0:
-                        evolve.refresh()
-                    chunk = evolve.compose()
-                    if chunk:
-                        evolved_chunks += 1
+                elif not args.offline:
+                    web.offer(loop)
                 elif feed:
                     cursor = 0
-                    chunk = feed[cursor]
+                    loop.offer(feed[cursor], kind="world")
                     cursor += 1
-                if chunk:
-                    loop.offer(chunk, kind="world")
             m = loop.tick(engine.call)
             counts[m.get("act", "")] = counts.get(m.get("act", ""), 0) + 1
             if not args.quiet_moments:
                 print(show_moment(m), flush=True)
             if args.report_every > 0 and (i + 1) % args.report_every == 0 and i + 1 < args.beats:
                 report(loop, engine, holdout, i + 1, time.time() - t0, counts,
-                       args.replies, log_fh, evolve, anchor)
+                       args.replies, log_fh, web, anchor)
         after, after_bpc = mean_loss(engine, holdout)
         if args.report_every > 0:
             final_rec = report(loop, engine, holdout, args.beats, time.time() - t0, counts,
-                               args.replies, log_fh, evolve, anchor)
+                               args.replies, log_fh, web, anchor)
             if final_rec.get("held_out_loss") is not None:
                 after = float(final_rec["held_out_loss"])
                 after_bpc = float(final_rec.get("held_out_bpc") or 0.0)
@@ -513,10 +650,13 @@ def main() -> int:
             print(f"[live] anchor best={_field(anchor.best, '{:.4f}')} "
                   f"beat={anchor.best_beat} saves={anchor.saves} "
                   f"restores={anchor.restores} path={anchor.path}", flush=True)
-        if evolve is not None:
-            cs = evolve.stats()
-            print(f"[live] evolving corpus units={cs['units']} words={cs['words']} "
-                  f"generated={cs['generated']} bytes={cs['bytes']}", flush=True)
+        if web.stream is not None:
+            ws = web.stats()
+            print(f"[live] web pages={ws.get('pages', 0)} docs={ws.get('docs_in', 0)} "
+                  f"deduped={ws.get('docs_deduped', 0)} seen={ws.get('seen', 0)} "
+                  f"lessons={ws.get('lessons', 0)} raw={ws.get('raw', 0)} "
+                  f"topics_added={ws.get('topics_added', 0)} "
+                  f"error={ws.get('last_error') or 'none'}", flush=True)
         vals = " ".join(f"{a}={loop.values[a]['value']:.3f}({loop.values[a]['n']})"
                         for a in living_mod.ACTS)
         spoke = sum(1 for m in loop.moments if m.get("act") == "speak" and not m.get("quiet"))

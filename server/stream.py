@@ -79,6 +79,10 @@ WEB_HOSTS = (
     "en.wikipedia.org",
     "simple.wikipedia.org",
     "en.wikibooks.org",
+    "en.wikiversity.org",
+    "en.wikiquote.org",
+    "en.wikinews.org",
+    "en.wikivoyage.org",
     "en.wikisource.org",
     "en.wiktionary.org",
     "export.arxiv.org",
@@ -90,7 +94,25 @@ WEB_HOSTS = (
     "doc.rust-lang.org",
     "go.dev",
     "man7.org",
+    "www.gutenberg.org",
+    "www.gnu.org",
+    "docs.kernel.org",
+    "www.w3.org",
+    "plato.stanford.edu",
+    "openstax.org",
+    "ocw.mit.edu",
 )
+# A companion can add more open hosts without editing code. The default list
+# stays curated; the extra list is read once when the stream module loads.
+EXTRA_WEB_HOSTS = tuple(
+    h.strip().lower() for h in os.environ.get("SEEDMIND_WEB_EXTRA_HOSTS", "").split(",")
+    if h.strip()
+)
+
+
+def host_allowed(host: str) -> bool:
+    host = str(host or "").strip().lower()
+    return bool(host) and (host in WEB_HOSTS or host in EXTRA_WEB_HOSTS)
 
 TEXT_SUFFIXES = {
     ".txt", ".md", ".markdown", ".rst", ".c", ".h", ".cc", ".cpp", ".hpp", ".py",
@@ -482,7 +504,7 @@ class Crawler:
             return False
         if not url.startswith("https://"):
             url = "https://" + url
-        if urllib.parse.urlsplit(url).netloc not in WEB_HOSTS:
+        if not host_allowed(urllib.parse.urlsplit(url).netloc):
             return False
         with self._lock:
             if url in self._seen or url in self.urls:
@@ -580,9 +602,9 @@ class Crawler:
         return " ".join(kept) or str(topic)
 
     def _search_url(self, topic: str, rotor: int) -> str:
-        """One search URL for a topic, varied so the same topic keeps paying."""
-        kind = rotor % 3
-        offset = (rotor // 3) % 12
+        """One search URL for a topic, varied across open knowledge hosts."""
+        kind = rotor % 4
+        offset = (rotor // 4) % 12
         q = urllib.parse.quote(self._query(topic))
         if self.simple:
             # The talk-stage diet: Simple English Wikipedia, where a page is a
@@ -592,8 +614,10 @@ class Crawler:
                     "&generator=search&gsrlimit=3&prop=extracts|info&inprop=url"
                     "&explaintext=1&exlimit=3&redirects=1&gsroffset="
                     + str(offset % 24) + "&gsrsearch=" + q)
-        if kind == 2 and not any(t in str(topic).lower() for t in TECHNICAL_TOPICS):
-            kind, offset = 0, (offset + 6) % 24
+        technical = any(t in str(topic).lower() for t in TECHNICAL_TOPICS)
+        if kind == 2 and technical:
+            return ("https://export.arxiv.org/api/query?search_query=all:"
+                    + q + "&start=" + str(offset) + "&max_results=2")
         if kind == 0:
             return ("https://en.wikipedia.org/w/api.php?action=query&format=json"
                     "&generator=search&gsrlimit=3&prop=extracts|info&inprop=url"
@@ -604,14 +628,21 @@ class Crawler:
                     "&generator=search&gsrlimit=2&prop=extracts|info&inprop=url"
                     "&explaintext=1&exlimit=2&redirects=1&gsroffset="
                     + str(offset) + "&gsrsearch=" + q)
-        return ("https://export.arxiv.org/api/query?search_query=all:"
-                + q + "&start=" + str(offset) + "&max_results=2")
+        if kind == 2:
+            return ("https://en.wikivoyage.org/w/api.php?action=query&format=json"
+                    "&generator=search&gsrlimit=2&prop=extracts|info&inprop=url"
+                    "&explaintext=1&exlimit=2&redirects=1&gsroffset="
+                    + str(offset) + "&gsrsearch=" + q)
+        return ("https://en.wikiversity.org/w/api.php?action=query&format=json"
+                "&generator=search&gsrlimit=2&prop=extracts|info&inprop=url"
+                "&explaintext=1&exlimit=2&redirects=1&gsroffset="
+                + str(offset) + "&gsrsearch=" + q)
 
     # -- fetching --------------------------------------------------------
     @staticmethod
     def _allowed(url: str) -> bool:
         parts = urllib.parse.urlsplit(url)
-        return parts.scheme == "https" and parts.netloc in WEB_HOSTS
+        return parts.scheme == "https" and host_allowed(parts.netloc)
 
     def _get(self, url: str) -> str:
         if self.fixtures:

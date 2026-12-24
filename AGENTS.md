@@ -922,34 +922,38 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   waits for a loss plateau: `sm_predict_grow_next` needs a quarter of a live
   weight in trained tokens. `live_loop.py --report-every N --replies K --log`
   records held-out loss (nats/token and bits/char), shape, tokens, acts,
-  corpus stats and sampled replies; `--pre-codec N` coins and freezes a
-  word-piece alphabet. After the first feed pass, `live_loop.py` composes a
-  fresh passage on every offer through `server/evolving_corpus.py`: complete
-  source sentences (or dialogue turns) are joined only with related units, kept
-  verbatim, holdout text excluded, recent duplicates avoided, and new/changed
-  `.txt` files reload on refresh. Every passage is as true as its source; the
-  composer never writes a new claim. Passages lengthen as the stream matures
-  (`4..16` units). `--no-evolve` restores the old fixed-corpus wrap for
-  comparison. The stream is logged in `work/evolved-corpus.jsonl` (one JSON
-  record per new passage), and the curve in `runtime/living-*/curve.jsonl`
-  (runtime is gitignored). A 30-beat run with a 7-chunk first feed generated 23
-  new passages and reached held-out 6.6696 -> 3.2638 nats/token. Checkpoint and
-  prior readers no longer reject shapes above width 1024 or depth 16
-  (`px_shape_sane` only stops integer overflow); the region bytes are the limit.
-  Speech grounding now checks words, adjacent pairs and (for 4+ word lines) at
-  least one adjacent triple in replay (`sm_predict_grounding`). Rough early
-  replies are expected at small size/low tokens; do not present that as a
-  defect or claim factual truth from self-scoring. Chat exchanges and
-  corrections are already learned back into the same weights, which is the
-  real listener-feedback path. Growth is directed, not unchecked:
-  `sm_predict_grow_next` refuses while recent loss (`loss_hold`) is more than
-  25% + 0.10 above the shape's running mean. `live_loop.py` keeps `Anchor`
-  (`work/anchor.ckpt` + `anchor.json`): at each report it exports when held-out
-  loss improves over the best and imports that anchor when loss is more than
-  `--anchor-slack` (default 0.20) worse than the best plus 0.05; restored
-  reports re-evaluate loss. `--no-anchor` disables it. A 20-beat check saved at
-  beats 0/10/20 and reached held-out 6.6696 -> 3.3038 nats/token; the restore
-  branch is covered by a fake-engine check because that run only improved.
+  web stats and sampled replies; `--pre-codec N` coins and freezes a
+  word-piece alphabet. After the local feed, `live_loop.py` uses real web
+  reading (`WebFeed` around `server/stream.py`): `poll_web(1)` fetches real
+  pages from the expanded open-host crawler (Wikipedia, Wikibooks, Wikiversity,
+  Wikivoyage, arXiv and more; `SEEDMIND_WEB_EXTRA_HOSTS` adds hosts), the
+  persistent seen-set stops repeats, and `Stream.take` mixes domains. Each
+  fetched passage is digested with `server/digest.py` (`digest_lessons`:
+  `self_questions`, dialogue pairs, `digest_line`) into question/answer and
+  dialogue practice, with `--web-raw` (default 0.25) also offering raw text;
+  page titles are added as future topics. No synthetic passage is generated:
+  the removed `evolving_corpus.py` shuffled the same sentences and is gone.
+  `--offline` wraps the local feed instead. In `living.py`, `split_cue` splits
+  question/answer lines at `? `, digested kinds train as `domain="dialogue"`
+  with weight 2, and raw reading uses weight 1. A 20-beat real-network check
+  with `--simple-web` and runtime/living-web/curve.jsonl fetched 6 pages, read
+  30 digested lessons plus 2 raw passages, added 1 topic, had 0 fetch errors,
+  and reached held-out 6.6696 -> 3.2863 nats/token (6.8263 -> 3.3617
+  bits/char). Checkpoint and prior readers no longer reject shapes above width
+  1024 or depth 16 (`px_shape_sane` only stops integer overflow); region bytes
+  are the limit. Speech grounding checks words, adjacent pairs and (for 4+ word
+  lines) at least one adjacent triple in replay (`sm_predict_grounding`). Rough
+  early replies are expected at small size/low tokens; do not present that as
+  a defect or claim factual truth from self-scoring. Chat exchanges and
+  corrections are learned back into the same weights, the real listener path.
+  Growth is directed, not unchecked: `sm_predict_grow_next` refuses while
+  recent loss (`loss_hold`) is more than 25% + 0.10 above the shape's running
+  mean. `live_loop.py` keeps `Anchor` (`work/anchor.ckpt` + `anchor.json`): at
+  each report it exports when held-out loss improves over the best and imports
+  that anchor when loss is more than `--anchor-slack` (default 0.20) worse
+  than the best plus 0.05; restored reports re-evaluate loss. `--no-anchor`
+  disables it. That web run saved the anchor at beats 0/10/20; the restore
+  branch is covered by a fake-engine check because the run only improved.
 * **The unprompted voice starts from a learned symbol.** `PX_START` (token 1,
   byte SOH, never present in readable text) is trained only on greeting
   openings: `px_learn_text` scans lines, labels a line that starts with a
