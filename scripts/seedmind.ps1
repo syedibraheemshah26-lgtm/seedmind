@@ -47,7 +47,18 @@ function Test-SeedMind([int]$p) {
 $running = Test-SeedMind $Port
 if ($running -and ($Restart -or $updated)) {
     Write-Host "Restarting SeedMind on port $Port to load the update..."
-    & wsl.exe -e bash -lc "pkill -f 'server/app.py --port $Port' >/dev/null 2>&1 || true; sleep 2"
+    # The bracket in [.] keeps pkill from matching this shell command itself.
+    & wsl.exe -e bash -lc "pkill -TERM -f 'server/app[.]py --port $Port' >/dev/null 2>&1 || true"
+    $gone = $false
+    for ($i = 0; $i -lt 40; $i++) {
+        Start-Sleep -Milliseconds 500
+        $alive = (& wsl.exe -e bash -lc "pgrep -f 'server/app[.]py --port $Port' >/dev/null 2>&1 && echo yes || echo no" | Out-String).Trim()
+        if ($alive -ne "yes") { $gone = $true; break }
+    }
+    if (-not $gone) {
+        Write-Warning "Old server did not stop in 20 s; ending it."
+        & wsl.exe -e bash -lc "pkill -KILL -f 'server/app[.]py --port $Port' >/dev/null 2>&1 || true; sleep 1"
+    }
     $running = $false
 }
 
