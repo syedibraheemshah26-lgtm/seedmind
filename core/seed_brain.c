@@ -4747,21 +4747,26 @@ static int sm_predictive_reply(sm_brain *b, const char *said, int age, int inten
                      * word salad fails here even when its mean loss is low. */
                     char rw[48][32];
                     int nw = sm_tokenize(cand, rw, 48);
-                    double known = 0.0, pairs = 0.0;
-                    if (!sm_cortex_predict_support(cx, cand, &known, &pairs) ||
-                        known < 0.999 || (nw >= 3 && pairs < 0.5)) {
+                    double known = 0.0, pairs = 0.0, phrases = 0.0;
+                    if (!sm_cortex_predict_grounding(cx, cand, &known, &pairs, &phrases) ||
+                        known < 0.999 || (nw >= 3 && pairs < 0.5) ||
+                        (nw >= 4 && phrases <= 0.0)) {
                         if (getenv("SM_REPLY_DEBUG"))
-                            fprintf(stderr, "[start] t=%.2f rejected support known=%.2f pairs=%.2f out='%s'\n",
-                                    (double)temps[ti], known, pairs, cand);
+                            fprintf(stderr,
+                                    "[start] t=%.2f rejected support known=%.2f pairs=%.2f phrases=%.2f out='%s'\n",
+                                    (double)temps[ti], known, pairs, phrases, cand);
                         continue;
                     }
                     if (!sm_cortex_predict_eval_start(cx, cand, &mean, &worst)) continue;
                     /* A low mean with one very unlikely token is still a stumble;
                      * prefer candidates whose words were read together. */
-                    score = mean + 0.10 * (worst > 4.0 ? worst - 4.0 : 0.0) - 0.05 * pairs;
+                    score = mean + 0.10 * (worst > 4.0 ? worst - 4.0 : 0.0)
+                            - 0.05 * pairs - 0.03 * phrases;
                     if (getenv("SM_REPLY_DEBUG"))
-                        fprintf(stderr, "[start] t=%.2f mean=%.3f worst=%.3f support=%.2f/%.2f score=%.3f out='%s'\n",
-                                (double)temps[ti], mean, worst, known, pairs, score, cand);
+                        fprintf(stderr,
+                                "[start] t=%.2f mean=%.3f worst=%.3f support=%.2f/%.2f/%.2f score=%.3f out='%s'\n",
+                                (double)temps[ti], mean, worst, known, pairs, phrases,
+                                score, cand);
                 }
                 if (score < best_score) {
                     best_score = score;

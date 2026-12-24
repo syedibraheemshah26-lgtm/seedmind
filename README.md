@@ -843,8 +843,16 @@ with no prompt), and `rest` (one quiet thought). The pick uses the value each
 act has really earned: relative drop in its own loss, free-energy drop, or
 how much it believes its utterance, plus a little exploration. No mood, goal
 or reply is hard-coded. Model growth follows trained tokens, not a plateau:
-every quarter of a live weight in trained tokens buys the next Net2Net shape
-step, checked after each passage, and the cortex grant is the only room limit.
+   every quarter of a live weight in trained tokens buys the next Net2Net shape
+   step, checked after each passage, and the cortex grant is the only room limit.
+   The old 1024-wide / 16-layer checkpoint caps are gone; a checkpoint is limited
+   by the region the machine grants, not by a fixed shape. After the first pass
+   through the offered text, `live_loop.py` no longer wraps a fixed corpus: it
+   asks `server/evolving_corpus.py` for a fresh passage composed from related,
+   complete sentences already in the corpus (holdout text excluded). Every
+   source sentence is kept verbatim, so the stream adds new combinations and
+   length without inventing facts; new or changed `.txt` files enter the bank
+   on refresh. `--no-evolve` keeps the old wrap for comparison.
 3. **Predict, then learn.** Before learning it predicts a continuation with
 `predict_raw` and measures its own loss on the event. Then it acts, sees the
 result, and records surprise, loss after, its guess, and whether the first
@@ -867,11 +875,16 @@ trained after greeting openings the seed read), never from an empty prompt.
 The start symbol is masked from ordinary decoding and saved in the birth
 prior/checkpoint (`PX_PRIOR_VERSION` 2). Ten draws at several temperatures are
 scored in the start context by mean loss plus worst-token loss; a shape check
-rejects rambles and stutters, and a grounding check requires every word and
-at least half the word pairs of a 3+ word line to appear in text the seed read. The gate
-follows the model's recent loss as well as the old fixed ceiling. This is a
-fluency/grounding score, not a check of factual truth: an unprompted greeting
-makes no factual claim.
+rejects rambles and stutters, and a grounding check requires every word, at
+least half the word pairs of a 3+ word line, and at least one word triple of a
+4+ word line to appear in text the seed read. The gate follows the model's
+recent loss as well as the old fixed ceiling. This is a grounding score, not a
+check of factual truth: an unprompted greeting makes no factual claim. Early
+replies are expected to be rough while the model is small and has few tokens;
+they are recorded as attempts, not treated as a bug. Real listener feedback
+lives in the chat path: each exchange and each correction is filed back into
+the same weights. The standalone loop has no listener, so it cannot label a
+reply true or false.
 
 In the live server the loop runs from `Seed.step()` every
 `SEEDMIND_LIVING_EVERY` seconds (default 30; `SEEDMIND_LIVING=0` turns it
@@ -903,6 +916,16 @@ merges, 103 reading chunks of up to 2048 characters, 4 spread held-out chunks):
   your good wello.` at 220; `Hello friend.` at 240. Short greetings became
   clean by ~60-80 beats; longer lines stayed rough, and some confident
   non-words appeared once the training loss fell.
+* Evolving-stream check, 30 beats over 111.1 s with the same 512 frozen merges
+  and a deliberately small first feed (`stories.txt`, `dialogue.txt`,
+  `conversation.txt`, `language.txt`; 7 offered chunks, 4 held out,
+  `runtime/living-evolve/curve.jsonl`). The first 7 chunks were read, then the
+  composer supplied **23 new passages** (207 source units, 518 words, 5,278
+  new bytes) and the run never wrapped. Held-out loss **6.6696 -> 3.2638
+  nats/token**, **6.8263 -> 3.3388 bits/char**; acts read 11, recall 7, speak 4,
+  rest 8; model still d64x2 at 38,149 tokens. All four early speak beats were
+  quiet: expected for a fresh 172k-parameter model with only 38k trained
+  tokens, not a fault.
 * After reading batching and the grounding check, a second controlled check of
   120 beats (`runtime/living-controlled-final/curve.jsonl`) used up to four
   chunks (8192 characters) per read beat, 256 memories and the replay
@@ -954,9 +977,14 @@ This is a small functional base, not consciousness. It has no learned
 workspace or self-model yet; its acts are four fixed doors chosen by earned
 values. One read beat now takes up to four pending chunks (8192 characters),
 recall chooses the least-rehearsed memory in a 256-slot store, growth follows
-trained tokens, and speech is ranked and grounded in read text. It still does
-not check factual truth or produce fluent long replies. The next step is a
-shared workspace and a self-model on top of this loop.
+trained tokens with no fixed 1024/16 shape cap, the corpus stream composes new
+passages indefinitely from true source sentences, and speech is ranked and
+grounded in read text by words, pairs and triples. Rough early replies are
+expected at this size and token count, not a defect. What remains is physical
+and epistemic, not a hidden bucket: speed and maximum size are set by the host
+RAM/CPU and the cortex grant, the BPE lexicon still tops out at 8192 merges,
+and factual truth needs a real listener's feedback rather than self-scoring.
+The next step is a shared workspace and a self-model on top of this loop.
 
 ### Vita: the agency core beside SeedNet
 
@@ -1862,7 +1890,8 @@ seedmind/
 │   ├── pathway.py          corpora, four-stage curriculum, readiness, library
 │   ├── world_room.py       living world: regions, passage pool, attention, heard prosody
 │   ├── world_sim.py        the room: physics, day/night, weather, the seed's own eye
-│   └── world_prose.py      per-region sentence banks that compose fresh passages
+│   ├── world_prose.py      per-region sentence banks that compose fresh passages
+│   └── evolving_corpus.py  endless stream of new passages from true source sentences
 ├── web/
 │   ├── index.html          growth timeline, chat + Mentalese x-ray, sandboxed body canvas
 │   ├── style.css           dark, high-contrast, low-end-device friendly

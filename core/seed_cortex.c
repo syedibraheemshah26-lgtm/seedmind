@@ -1604,6 +1604,12 @@ int sm_cortex_predict_support(sm_cortex *cx, const char *text, double *known, do
     return sm_predict_support(cx->predict, text, known, pairs);
 }
 
+int sm_cortex_predict_grounding(sm_cortex *cx, const char *text, double *known,
+                                double *pairs, double *phrases) {
+    if (!cx || !cx->predict) return 0;
+    return sm_predict_grounding(cx->predict, text, known, pairs, phrases);
+}
+
 double sm_cortex_predict_recent_loss(const sm_cortex *cx) {
     return (cx && cx->predict) ? sm_predict_recent_loss(cx->predict) : 0.0;
 }

@@ -114,6 +114,11 @@ double sm_predict_recent_loss(const sm_predict *px);
 /* Grounding of a reply in the replay text: fraction of words and adjacent
  * word pairs that were actually read. Returns 0 when there is no replay yet. */
 int sm_predict_support(sm_predict *px, const char *text, double *known, double *pairs);
+/* The same, plus the fraction of adjacent word triples seen in the replay
+ * text. Every word, half the pairs and at least one triple for a 4+ word line
+ * is real grounding in what was read; it still does not prove a new claim. */
+int sm_predict_grounding(sm_predict *px, const char *text, double *known,
+                         double *pairs, double *phrases);
 
 /* Compose up to `sentences` sentences continuing `prompt`, biased towards the
  * words in `bias` (the cortex's own retrieval). Returns the characters

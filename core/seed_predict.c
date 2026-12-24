@@ -206,6 +206,15 @@ static uint32_t px_kv_heads_for(uint32_t heads) {
 static uint32_t px_vocab_used(const px_header *h) { return PX_BASE + h->merges; }
 
 /* Weights of a configuration: V*d + L*(4d^2 + 3*d*hid) + (2L+1)*d. */
+/* A shape guard, not a parameter ceiling. The old prior/checkpoint reader
+ * refused anything over width 1024 or depth 16, so a model that grew past the
+ * old envelope could not be saved or moved. A checkpoint is now limited only
+ * by the region its machine grants; this guard rejects values that would
+ * overflow the byte arithmetic. */
+static int px_shape_sane(uint32_t dim, uint32_t layers) {
+    return dim >= 8u && dim <= 65536u && layers >= 1u && layers <= 4096u;
+}
+
 static uint64_t px_params_for(uint32_t dim, uint32_t layers, uint32_t vocab) {
     uint32_t hid = px_hid_for(dim);
     uint32_t heads = px_heads_for(dim);
@@ -1720,7 +1729,7 @@ int sm_predict_prior_load(sm_predict *px, const char *path) {
     if (fread(&p, sizeof(p), 1, f) != 1 || p.magic != PX_PRIOR_MAGIC ||
         p.version != PX_PRIOR_VERSION)
         goto done;
-    if (p.dim < 16 || p.dim > 1024 || p.layers < 1 || p.layers > 16) goto done;
+    if (!px_shape_sane(p.dim, p.layers) || p.dim < 16) goto done;
     if (p.ctx < 4 || p.ctx > PX_TOKENS) goto done;
     if (p.merge_cap < PX_MERGE_MIN || p.merge_cap > PX_MERGE_MAX) goto done;
     if (p.merges > p.merge_cap) goto done;
@@ -1805,7 +1814,7 @@ int sm_predict_checkpoint_load(sm_predict *px, const char *path) {
     if (fread(&p, sizeof(p), 1, f) != 1 || p.magic != PX_PRIOR_MAGIC ||
         p.version != PX_PRIOR_VERSION)
         goto done;
-    if (p.dim < 8 || p.dim > 1024 || p.layers < 1 || p.layers > 16) goto done;
+    if (!px_shape_sane(p.dim, p.layers)) goto done;
     if (p.ctx < 4 || p.ctx > PX_TOKENS) goto done;
     if (p.merge_cap < PX_MERGE_MIN || p.merge_cap > PX_MERGE_MAX) goto done;
     if (p.merges > p.merge_cap) goto done;
@@ -3672,20 +3681,24 @@ static int px_split_words(const char *s, char w[][24], int cap) {
  * adjacent word pairs seen there. This is learned from training text, not a
  * hardcoded word list, and it catches confident non-words and stitched word
  * salad that the next-token mean loss alone accepts. */
-int sm_predict_support(sm_predict *px, const char *text, double *known, double *pairs) {
+int sm_predict_grounding(sm_predict *px, const char *text, double *known,
+                         double *pairs, double *phrases) {
     char cw[48][24];
-    uint8_t wseen[48], pseen[48];
-    int nc, npair, seen = 0, seens = 0, i, j, r, nr;
+    uint8_t wseen[48], pseen[48], gseen[48];
+    int nc, npair, ntriple, seen = 0, seens = 0, triples = 0, i, j, r, nr;
     uint32_t slots;
     int had = 0;
     if (known) *known = 0.0;
     if (pairs) *pairs = 0.0;
+    if (phrases) *phrases = 0.0;
     if (!px || !px->h || !text || !px->h->replay_cap) return 0;
     nc = px_split_words(text, cw, 48);
     if (nc < 1) return 0;
     npair = nc > 1 ? nc - 1 : 0;
+    ntriple = nc > 2 ? nc - 2 : 0;
     memset(wseen, 0, sizeof(wseen));
     memset(pseen, 0, sizeof(pseen));
+    memset(gseen, 0, sizeof(gseen));
     slots = px->h->replay_cap / (uint32_t)PX_REPLAY_SLOT;
     for (i = 0; i < (int)slots; i++) {
         char buf[PX_REPLAY_SLOT];
@@ -3702,14 +3715,26 @@ int sm_predict_support(sm_predict *px, const char *text, double *known, double *
                     if (!pseen[j] && !strcmp(rw[r - 1], cw[j]) && !strcmp(rw[r], cw[j + 1]))
                         pseen[j] = 1;
             }
+            if (r > 1 && ntriple > 0) {
+                for (j = 0; j < ntriple; j++)
+                    if (!gseen[j] && !strcmp(rw[r - 2], cw[j]) &&
+                        !strcmp(rw[r - 1], cw[j + 1]) && !strcmp(rw[r], cw[j + 2]))
+                        gseen[j] = 1;
+            }
         }
     }
     if (!had) return 0;
     for (j = 0; j < nc; j++) if (wseen[j]) seen++;
     for (j = 0; j < npair; j++) if (pseen[j]) seens++;
+    for (j = 0; j < ntriple; j++) if (gseen[j]) triples++;
     if (known) *known = (double)seen / (double)nc;
     if (pairs) *pairs = npair ? (double)seens / (double)npair : 1.0;
+    if (phrases) *phrases = ntriple ? (double)triples / (double)ntriple : 1.0;
     return 1;
+}
+
+int sm_predict_support(sm_predict *px, const char *text, double *known, double *pairs) {
+    return sm_predict_grounding(px, text, known, pairs, NULL);
 }
 
 /* ------------------------------------------------------------------ growth */

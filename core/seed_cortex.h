@@ -100,6 +100,8 @@ int sm_cortex_predict_eval_start(sm_cortex *cx, const char *text, double *loss, 
 int sm_cortex_predict_eval_stats(sm_cortex *cx, const char *text, double *loss,
                                  double *worst, double *bpc);
 int sm_cortex_predict_support(sm_cortex *cx, const char *text, double *known, double *pairs);
+int sm_cortex_predict_grounding(sm_cortex *cx, const char *text, double *known,
+                                double *pairs, double *phrases);
 /* The recent training loss of the current shape (0 before training). */
 double sm_cortex_predict_recent_loss(const sm_cortex *cx);
 /* Top-1 token accuracy on a text, read-only (no learning). */

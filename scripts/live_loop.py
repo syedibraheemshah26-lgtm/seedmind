@@ -32,6 +32,7 @@ CORE = ROOT / "bin" / "seedmind-core"
 sys.path.insert(0, str(ROOT / "server"))
 
 import living as living_mod  # noqa: E402
+import evolving_corpus  # noqa: E402
 
 
 class Engine:
@@ -232,7 +233,7 @@ def sample_replies(core: Engine, count: int) -> list[dict]:
 
 
 def report(loop, engine: Engine, holdout: list[str], beat: int, elapsed: float,
-           counts: dict, replies_k: int, log_fh) -> dict:
+           counts: dict, replies_k: int, log_fh, evolve=None) -> dict:
     loss, loss_bpc = mean_loss(engine, holdout) if holdout else (None, None)
     st, px = model_stats(engine)
     rec = {
@@ -258,6 +259,7 @@ def report(loop, engine: Engine, holdout: list[str], beat: int, elapsed: float,
         "values": {a: round(float(loop.values[a]["value"]), 4) for a in living_mod.ACTS},
         "memories": len(loop.memories),
         "inbox": len(loop.inbox),
+        "corpus": evolve.stats() if evolve is not None else None,
         "replies": sample_replies(engine, replies_k) if replies_k > 0 else [],
     }
     if log_fh is not None:
@@ -272,7 +274,9 @@ def report(loop, engine: Engine, holdout: list[str], beat: int, elapsed: float,
           f"loss={_field(m.get('loss'), '{:.4f}')} "
           f"recent={_field(m.get('loss_recent'), '{:.4f}')} "
           f"merges={m.get('merges')} growth={m.get('growth')} "
-          f"values={rec['values']} acts={rec['acts']}", flush=True)
+          f"values={rec['values']} acts={rec['acts']}"
+          + (f" evolved={rec['corpus']['generated']} corpus_units={rec['corpus']['units']}"
+             if rec.get("corpus") else ""), flush=True)
     for r in rec["replies"]:
         if r.get("quiet"):
             print(f"[reply] quiet source={r.get('source', '')}"
@@ -307,6 +311,10 @@ def main() -> int:
                     help="pre-coin N word-piece merges from the reading feed and freeze them")
     ap.add_argument("--quiet-moments", action="store_true",
                     help="do not print every beat line; reports still print")
+    ap.add_argument("--no-evolve", action="store_true",
+                    help="wrap the first feed instead of composing new passages from it")
+    ap.add_argument("--evolve-seed", type=int, default=0,
+                    help="seed for the evolving corpus stream (default: derived from --seed)")
     args = ap.parse_args()
 
     if not CORE.is_file():
@@ -354,31 +362,56 @@ def main() -> int:
         counts = {a: 0 for a in living_mod.ACTS}
         before, before_bpc = mean_loss(engine, holdout)
         print(f"[live] {len(feed)} reading chunks to offer, {len(holdout)} held out, "
-              f"{args.beats} beats, start tick {loop.tick_count}", flush=True)
+              f"{args.beats} beats, start tick {loop.tick_count}, "
+              f"stream={'wrap' if args.no_evolve else 'evolve'}", flush=True)
         if args.report_every > 0:
             report(loop, engine, holdout, 0, time.time() - t0, counts,
                    args.replies, log_fh)
         cursor = 0
+        evolve = None
+        evolved_chunks = 0
+        evolve_seed = args.evolve_seed or (args.seed * 7919 + 17)
         for i in range(args.beats):
             # The world keeps presenting what happens; the loop chooses what
-            # to attend to. The stream wraps so a long run never starves after
-            # the first pass through a fixed corpus.
-            if feed and cursor >= len(feed):
-                cursor = 0
-            if feed and len(loop.inbox) < 8:
-                loop.offer(feed[cursor], kind="world")
-                cursor += 1
+            # to attend to. After the first pass the stream composes fresh
+            # passages from the same true source sentences (holdout excluded),
+            # so a long run never starves and never repeats the same order.
+            if len(loop.inbox) < 8:
+                chunk = None
+                if feed and cursor < len(feed):
+                    chunk = feed[cursor]
+                    cursor += 1
+                elif not args.no_evolve:
+                    if evolve is None:
+                        evolve = evolving_corpus.EvolvingCorpus(
+                            paths, seed=evolve_seed, exclude_texts=holdout,
+                            store_path=work / "evolved-corpus.jsonl")
+                    elif evolved_chunks and evolved_chunks % 64 == 0:
+                        evolve.refresh()
+                    chunk = evolve.compose()
+                    if chunk:
+                        evolved_chunks += 1
+                elif feed:
+                    cursor = 0
+                    chunk = feed[cursor]
+                    cursor += 1
+                if chunk:
+                    loop.offer(chunk, kind="world")
             m = loop.tick(engine.call)
             counts[m.get("act", "")] = counts.get(m.get("act", ""), 0) + 1
             if not args.quiet_moments:
                 print(show_moment(m), flush=True)
             if args.report_every > 0 and (i + 1) % args.report_every == 0 and i + 1 < args.beats:
                 report(loop, engine, holdout, i + 1, time.time() - t0, counts,
-                       args.replies, log_fh)
+                       args.replies, log_fh, evolve)
         after, after_bpc = mean_loss(engine, holdout)
         if args.report_every > 0:
             report(loop, engine, holdout, args.beats, time.time() - t0, counts,
-                   args.replies, log_fh)
+                   args.replies, log_fh, evolve)
+        if evolve is not None:
+            cs = evolve.stats()
+            print(f"[live] evolving corpus units={cs['units']} words={cs['words']} "
+                  f"generated={cs['generated']} bytes={cs['bytes']}", flush=True)
         vals = " ".join(f"{a}={loop.values[a]['value']:.3f}({loop.values[a]['n']})"
                         for a in living_mod.ACTS)
         spoke = sum(1 for m in loop.moments if m.get("act") == "speak" and not m.get("quiet"))

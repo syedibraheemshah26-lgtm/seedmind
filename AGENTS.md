@@ -921,10 +921,27 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   model d160x5, and kept every spoken sample to read phrases. Growth no longer
   waits for a loss plateau: `sm_predict_grow_next` needs a quarter of a live
   weight in trained tokens. `live_loop.py --report-every N --replies K --log`
-  records held-out loss (nats/token and bits/char), shape, tokens, acts and
-  sampled replies; `--pre-codec N` coins and freezes a word-piece alphabet; the
-  feed wraps so a fixed corpus does not starve. The curve is logged in
-  `runtime/living-controlled*/curve.jsonl` (runtime is gitignored).
+  records held-out loss (nats/token and bits/char), shape, tokens, acts,
+  corpus stats and sampled replies; `--pre-codec N` coins and freezes a
+  word-piece alphabet. After the first feed pass, `live_loop.py` composes a
+  fresh passage on every offer through `server/evolving_corpus.py`: complete
+  source sentences (or dialogue turns) are joined only with related units, kept
+  verbatim, holdout text excluded, recent duplicates avoided, and new/changed
+  `.txt` files reload on refresh. Every passage is as true as its source; the
+  composer never writes a new claim. Passages lengthen as the stream matures
+  (`4..16` units). `--no-evolve` restores the old fixed-corpus wrap for
+  comparison. The stream is logged in `work/evolved-corpus.jsonl` (one JSON
+  record per new passage), and the curve in `runtime/living-*/curve.jsonl`
+  (runtime is gitignored). A 30-beat run with a 7-chunk first feed generated 23
+  new passages and reached held-out 6.6696 -> 3.2638 nats/token. Checkpoint and
+  prior readers no longer reject shapes above width 1024 or depth 16
+  (`px_shape_sane` only stops integer overflow); the region bytes are the limit.
+  Speech grounding now checks words, adjacent pairs and (for 4+ word lines) at
+  least one adjacent triple in replay (`sm_predict_grounding`). Rough early
+  replies are expected at small size/low tokens; do not present that as a
+  defect or claim factual truth from self-scoring. Chat exchanges and
+  corrections are already learned back into the same weights, which is the
+  real listener-feedback path.
 * **The unprompted voice starts from a learned symbol.** `PX_START` (token 1,
   byte SOH, never present in readable text) is trained only on greeting
   openings: `px_learn_text` scans lines, labels a line that starts with a
@@ -947,8 +964,9 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   merges only inside a word (`px_chunk_len`; `PX_BOUNDARY` marks the edge), and
   calls `px_bpe_night` every 24 passages. The night encodes the replay ring
   with the merges it already owns before counting pairs, so it coins new
-  symbols instead of re-finding old ones. `PX_LEXICON_MAX` is 512; the cap is
-  a few hundred symbols, not eight thousand.
+  symbols instead of re-finding old ones. `PX_LEXICON_MAX` is 8192; that is the
+  current lexicon ceiling, separate from the parameter-count growth that is
+  bounded only by the cortex region.
 * **The birth prior ("the birth image").** `sm_predict_prior_save(px, path)`
   writes the model's shape, BPE merges, float32 weights, start-symbol flag and
   experience counters to a standalone file (magic `SPR1`, version 2); the bench does this when
