@@ -923,23 +923,40 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   weight in trained tokens. `live_loop.py --report-every N --replies K --log`
   records held-out loss (nats/token and bits/char), shape, tokens, acts,
   web stats and sampled replies; `--pre-codec N` coins and freezes a
-  word-piece alphabet. After the local feed, `live_loop.py` uses real web
-  reading (`WebFeed` around `server/stream.py`): `poll_web(1)` fetches real
-  pages from the expanded open-host crawler (Wikipedia, Wikibooks, Wikiversity,
-  Wikivoyage, arXiv and more; `SEEDMIND_WEB_EXTRA_HOSTS` adds hosts), the
-  persistent seen-set stops repeats, and `Stream.take` mixes domains. Each
-  fetched passage is digested with `server/digest.py` (`digest_lessons`:
-  `self_questions`, dialogue pairs, `digest_line`) into question/answer and
-  dialogue practice, with `--web-raw` (default 0.25) also offering raw text;
-  page titles are added as future topics. No synthetic passage is generated:
-  the removed `evolving_corpus.py` shuffled the same sentences and is gone.
-  `--offline` wraps the local feed instead. In `living.py`, `split_cue` splits
-  question/answer lines at `? `, digested kinds train as `domain="dialogue"`
-  with weight 2, and raw reading uses weight 1. A 20-beat real-network check
-  with `--simple-web` and runtime/living-web/curve.jsonl fetched 6 pages, read
-  30 digested lessons plus 2 raw passages, added 1 topic, had 0 fetch errors,
-  and reached held-out 6.6696 -> 3.2863 nats/token (6.8263 -> 3.3617
-  bits/char). Checkpoint and prior readers no longer reject shapes above width
+  word-piece alphabet. `live_loop.py` offers only `--web-after` local chunks
+  first (default 2), then prefers real web reading (`WebFeed` around
+  `server/stream.py`) while the rest of the local feed stays as a fallback when
+  the web yields nothing: `poll_web(1)` fetches real pages from the expanded
+  open-host crawler (Wikipedia, Wikibooks, Wikiversity, Wikivoyage, arXiv and
+  more; `SEEDMIND_WEB_EXTRA_HOSTS` adds hosts), the persistent seen-set stops
+  repeats, and `Stream.take` mixes domains. Each fetched passage is digested
+  with `server/digest.py` (`digest_lessons`: `self_questions`, dialogue pairs,
+  `digest_line`) into question/answer and dialogue practice, with `--web-raw`
+  (default 0.25) also offering raw text; page titles are added as future
+  topics. No synthetic passage is generated: the removed `evolving_corpus.py`
+  shuffled the same sentences and is gone. `--offline` wraps the local feed
+  instead. In `living.py`, `split_cue` splits question/answer lines at `? `,
+  digested kinds train as `domain="dialogue"` with weight 2, and raw reading
+  uses weight 1. Inbox items carry `origin` (`digest`, `web_raw`, `local`),
+  reads only batch items with the same origin, and `LivingLoop` counts the
+  engine's `cortex.predict.tokens` delta after each nurture into
+  `token_account` (`digest`, `web_raw`, `local`, `other`); this is saved,
+  exposed in `status()` and reports (`tok_digest`, `tok_web_raw`, `tok_local`,
+  `tok_other`), and matches the engine total. Digested tokens include the
+  weight-2 practice count. `READ_BATCH=16` lets short same-origin digested
+  lines pack one read; local chunks are still bounded by `MAX_READ_TEXT=8192`.
+  A 20-beat fixture check matched exactly: 3,994 digest + 1,555 raw web + 8,244
+  local = 13,793 engine tokens. A 20-beat real-network check with `--simple-web`
+  and runtime/living-web/curve.jsonl fetched 6 pages, read 30 digested lessons
+  plus 2 raw passages, added 1 topic, had 0 fetch errors, and reached held-out
+  6.6696 -> 3.2863 nats/token (6.8263 -> 3.3617 bits/char). A longer same-seed
+  check (306 ticks, runtime/living-web-talk/curve*.jsonl, greeting openings
+  included) trained 181,798 tokens: 60.8% digested lessons, 19.2% raw web,
+  20.1% old local corpus (fresh web 79.9%). It grew d64x2 -> d96x2 -> d96x3 ->
+  d128x3 and fell 6.6672 -> 3.1679 held-out with growth dips at tick 140 and
+  after growth 3. Unprompted speech appeared twice (`Hi.` at tick 139,
+  `Good\n.` at tick 257); sampled replies were otherwise quiet, so this is
+  early rough speech, not fluency. Checkpoint and prior readers no longer reject shapes above width
   1024 or depth 16 (`px_shape_sane` only stops integer overflow); region bytes
   are the limit. Speech grounding checks words, adjacent pairs and (for 4+ word
   lines) at least one adjacent triple in replay (`sm_predict_grounding`). Rough

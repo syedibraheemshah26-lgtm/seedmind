@@ -6,12 +6,14 @@ shows it without a chat client or a task list:
 
     python3 scripts/live_loop.py --dir runtime/living --fresh --beats 30
 
-The environment offers passages from local text first. After that first feed,
-with the network on, the loop reads real pages through ``server/stream.py``
-(deduplicated, mixed, and remembered across restarts) and digests them with
-``server/digest.py`` into question/answer and dialogue practice. It never
-invents a passage or shuffles one sentence into another. If the network is off
-or empty, it rests or wraps the local feed instead of making up data.
+The environment offers a couple of local chunks to start, then, with the
+network on, prefers real pages through ``server/stream.py`` (deduplicated,
+mixed, and remembered across restarts) and digests them with
+``server/digest.py`` into question/answer and dialogue practice. The rest of
+the local feed is still used if the web gives nothing. It never invents a
+passage or shuffles one sentence into another. Trained tokens are counted by
+source (digested lessons, raw web, local corpus) and reported as it learns.
+If the network is off, it wraps the local feed instead of making up data.
 
 For a controlled run, ``--report-every N --replies K --log <path>`` records the
 held-out loss, model shape, token count, act values and K sampled greetings at
@@ -286,11 +288,11 @@ class WebFeed:
                 continue
             self.docs += 1
             for line, kind in digest_lessons(text, self.lessons_per_doc):
-                if loop.offer(line, kind=kind) is not None:
+                if loop.offer(line, kind=kind, origin="digest") is not None:
                     self.lessons += 1
                     offered += 1
             if self.every and (self.docs - 1) % self.every == 0:
-                if loop.offer(text, kind="world") is not None:
+                if loop.offer(text, kind="world", origin="web_raw") is not None:
                     self.raw_offered += 1
                     offered += 1
             title = str(doc.get("title") or "").strip()
@@ -477,6 +479,8 @@ def report(loop, engine: Engine, holdout: list[str], beat: int, elapsed: float,
         },
         "acts": dict(counts),
         "values": {a: round(float(loop.values[a]["value"]), 4) for a in living_mod.ACTS},
+        "trained_tokens": {k: int(loop.token_account.get(k, 0))
+                           for k in living_mod.TOKEN_SOURCES},
         "memories": len(loop.memories),
         "inbox": len(loop.inbox),
         "web": web.stats() if web is not None else None,
@@ -495,7 +499,11 @@ def report(loop, engine: Engine, holdout: list[str], beat: int, elapsed: float,
           f"loss={_field(m.get('loss'), '{:.4f}')} "
           f"recent={_field(m.get('loss_recent'), '{:.4f}')} "
           f"merges={m.get('merges')} growth={m.get('growth')} "
-          f"values={rec['values']} acts={rec['acts']}"
+          f"values={rec['values']} acts={rec['acts']} "
+          f"tok_digest={rec['trained_tokens'].get('digest', 0)} "
+          f"tok_web_raw={rec['trained_tokens'].get('web_raw', 0)} "
+          f"tok_local={rec['trained_tokens'].get('local', 0)} "
+          f"tok_other={rec['trained_tokens'].get('other', 0)}"
           + (f" web_pages={rec['web'].get('pages', 0)} web_docs={rec['web'].get('docs_in', 0)}"
              f" web_lessons={rec['web'].get('lessons', 0)} web_seen={rec['web'].get('seen', 0)}"
              if rec.get("web") and rec['web'].get('enabled') else "")
@@ -548,6 +556,8 @@ def main() -> int:
                     help="digested question/answer lines per fetched passage (default 3, 0=off)")
     ap.add_argument("--web-batch", type=int, default=4,
                     help="passages taken from the web queue per refill (default 4)")
+    ap.add_argument("--web-after", type=int, default=2,
+                    help="local chunks offered before the web is preferred (default 2)")
     ap.add_argument("--simple-web", action="store_true",
                     help="prefer Simple English Wikipedia pages while the seed is young")
     ap.add_argument("--no-anchor", action="store_true",
@@ -613,19 +623,26 @@ def main() -> int:
             report(loop, engine, holdout, 0, time.time() - t0, counts,
                    args.replies, log_fh, web=web, anchor=anchor)
         cursor = 0
+        refills = 0
         for i in range(args.beats):
             # The world keeps presenting what happens; the loop chooses what
-            # to attend to. After the local feed, real web pages are fetched
-            # and digested into practice. No synthetic passage is made up.
+            # to attend to. A couple of local chunks start the mind, then real
+            # web pages are preferred and digested into practice while the
+            # rest of the local corpus still waits. No synthetic text is made.
             if len(loop.inbox) < 8:
-                if feed and cursor < len(feed):
-                    loop.offer(feed[cursor], kind="world")
+                refills += 1
+                got = 0
+                local_left = bool(feed) and cursor < len(feed)
+                prefer_web = (not args.offline and web.stream is not None
+                              and (refills > args.web_after or not local_left))
+                if prefer_web:
+                    got = web.offer(loop)
+                if got == 0 and local_left:
+                    loop.offer(feed[cursor], kind="world", origin="local")
                     cursor += 1
-                elif not args.offline:
-                    web.offer(loop)
-                elif feed:
+                elif got == 0 and args.offline and feed:
                     cursor = 0
-                    loop.offer(feed[cursor], kind="world")
+                    loop.offer(feed[cursor], kind="world", origin="local")
                     cursor += 1
             m = loop.tick(engine.call)
             counts[m.get("act", "")] = counts.get(m.get("act", ""), 0) + 1
@@ -655,7 +672,7 @@ def main() -> int:
             print(f"[live] web pages={ws.get('pages', 0)} docs={ws.get('docs_in', 0)} "
                   f"deduped={ws.get('docs_deduped', 0)} seen={ws.get('seen', 0)} "
                   f"lessons={ws.get('lessons', 0)} raw={ws.get('raw', 0)} "
-                  f"topics_added={ws.get('topics_added', 0)} "
+                  f"topics={ws.get('topics', 0)} errors={ws.get('errors', 0)} "
                   f"error={ws.get('last_error') or 'none'}", flush=True)
         vals = " ".join(f"{a}={loop.values[a]['value']:.3f}({loop.values[a]['n']})"
                         for a in living_mod.ACTS)
@@ -663,6 +680,13 @@ def main() -> int:
         print(f"[live] acts read={counts.get('read', 0)} recall={counts.get('recall', 0)} "
               f"speak={counts.get('speak', 0)} rest={counts.get('rest', 0)} "
               f"spoke_recent={spoke} memories={len(loop.memories)}", flush=True)
+        acct = {k: int(loop.token_account.get(k, 0)) for k in living_mod.TOKEN_SOURCES}
+        total_tok = sum(acct.values())
+        digest_share = (100.0 * acct.get("digest", 0) / total_tok) if total_tok else 0.0
+        print(f"[live] trained tokens digest={acct.get('digest', 0)} "
+              f"web_raw={acct.get('web_raw', 0)} local={acct.get('local', 0)} "
+              f"other={acct.get('other', 0)} total={total_tok} "
+              f"digest_share={digest_share:.1f}%", flush=True)
         print(f"[live] values {vals}", flush=True)
         if holdout:
             print(f"[live] held-out loss {before:.4f} -> {after:.4f} nats/token, "

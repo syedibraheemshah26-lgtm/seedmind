@@ -34,12 +34,13 @@ from pathlib import Path
 __version__ = "0.1.0"
 
 ACTS = ("read", "recall", "speak", "rest")
+TOKEN_SOURCES = ("digest", "web_raw", "local", "other")
 MAX_MEMORIES = 256
 MAX_MOMENTS = 120
 MAX_INBOX = 48
 MAX_TEXT = 2048
 MAX_READ_TEXT = 8192
-READ_BATCH = 4
+READ_BATCH = 16  # short digested lines pack many ideas into one read
 VALUE_PRIOR = 0.15
 TAU = 0.08
 EXPLORE = 0.12
@@ -176,6 +177,7 @@ class LivingLoop:
         self.rng = random.Random(seed)
         self.tick_count = 0
         self.values = {a: {"n": 0, "value": VALUE_PRIOR} for a in ACTS}
+        self.token_account = {k: 0 for k in TOKEN_SOURCES}
         self.inbox = []
         self.memories = []
         self.moments = []
@@ -206,6 +208,7 @@ class LivingLoop:
             "rng": _rng_to_json(self.rng.getstate()),
             "tick_count": self.tick_count,
             "values": self.values,
+            "token_account": self.token_account,
             "inbox": self.inbox,
             "memories": self.memories,
             "moments": self.moments[-MAX_MOMENTS:],
@@ -248,6 +251,12 @@ class LivingLoop:
                                       "value": _clip(float(row.get("value", VALUE_PRIOR)))}
                 except (TypeError, ValueError):
                     pass
+        acct = data.get("token_account") or {}
+        for k in TOKEN_SOURCES:
+            try:
+                self.token_account[k] = max(0, int(acct.get(k, 0) or 0))
+            except (TypeError, ValueError, AttributeError):
+                pass
         self.inbox = [x for x in (data.get("inbox") or []) if isinstance(x, dict) and x.get("text")]
         self.memories = [x for x in (data.get("memories") or [])
                          if isinstance(x, dict) and x.get("text")]
@@ -264,7 +273,7 @@ class LivingLoop:
                 pass
 
     # ---------------------------------------------------------------- senses
-    def offer(self, text: str, kind: str = "world", now=None):
+    def offer(self, text: str, kind: str = "world", now=None, origin: str = ""):
         """An event arrives from the world. It waits in the inbox to be attended."""
         now = self.clock() if now is None else float(now)
         s = _clean(text)
@@ -272,7 +281,8 @@ class LivingLoop:
             return None
         if any(str(old.get("text", "")) == s for old in self.inbox[-8:]):
             return None
-        item = {"t": _finite(now), "kind": str(kind or "world")[:24], "text": s}
+        item = {"t": _finite(now), "kind": str(kind or "world")[:24],
+                "origin": str(origin or "")[:24], "text": s}
         self.inbox.append(item)
         if len(self.inbox) > MAX_INBOX:
             self.inbox = self.inbox[-MAX_INBOX:]
@@ -303,8 +313,9 @@ class LivingLoop:
         val = v if n == 1 else float(old.get("value", 0.0)) + (v - float(old.get("value", 0.0))) / n
         self.values[action] = {"n": n, "value": _clip(val)}
 
-    def _remember(self, text, kind, now, surprise, after, error=""):
+    def _remember(self, text, kind, now, surprise, after, error="", origin=""):
         mem = {"t": _finite(now), "text": text, "kind": kind,
+               "origin": str(origin or "")[:24],
                "surprise": None if surprise is None else _finite(float(surprise)),
                "after": None if after is None else _finite(float(after)),
                "measured": surprise is not None and after is not None,
@@ -336,7 +347,20 @@ class LivingLoop:
         return min(pool, key=need)
 
     # ---------------------------------------------------------------- actions
-    def _study(self, call, text, now, kind, weight_fn):
+    @staticmethod
+    def _token_source(origin, kind=""):
+        """Which stream paid for the trained tokens: digest, web raw or local."""
+        o = str(origin or "").lower()
+        if o:
+            return o if o in TOKEN_SOURCES else "other"
+        k = str(kind or "").lower()
+        if k in ("dialogue", "reason", "concept"):
+            return "digest"
+        if k in ("local", "web_raw"):
+            return k
+        return "other"
+
+    def _study(self, call, text, now, kind, weight_fn, tokens_before=None, origin=""):
         """Predict, measure, learn, measure again. Failures stay visible."""
         cue, actual = split_cue(text)
         guess, guess_err = _predict_raw(call, cue)
@@ -359,6 +383,17 @@ class LivingLoop:
         except Exception as exc:
             res = {}
             train_err = f"nurture failed: {type(exc).__name__}: {exc}"
+        tok_after = None
+        try:
+            cx = res.get("cortex") if isinstance(res, dict) else None
+            px = cx.get("predict") if isinstance(cx, dict) else None
+            if isinstance(px, dict) and px.get("tokens") is not None:
+                tok_after = int(px["tokens"])
+        except (TypeError, ValueError):
+            tok_after = None
+        trained = None
+        if tok_after is not None and tokens_before is not None:
+            trained = max(0, tok_after - int(tokens_before))
         after, after_err = _eval_loss(call, text)
         measured = surprise is not None and after is not None
         gain = (surprise - after) / max(surprise, 1e-3) if measured else None
@@ -369,7 +404,10 @@ class LivingLoop:
             "gain": None if gain is None else _finite(gain),
             "measured": bool(measured),
             "hit": hit, "guess": guess[:120], "cue": cue[:240], "actual": actual[:240],
-            "source_kind": kind, "memory": text[:160], "weight": weight,
+            "source_kind": kind, "origin": str(origin or ""),
+            "token_source": self._token_source(origin, kind),
+            "trained_tokens": trained,
+            "memory": text[:160], "weight": weight,
             "eval_error": eval_error or None,
             "predict_error": guess_err or None,
             "train_error": train_err or None,
@@ -377,26 +415,30 @@ class LivingLoop:
             "reward": _outcome(gain) if measured else None,
         }, surprise, after, eval_error
 
-    def _do_read(self, call, item, now, extra=()):
+    def _do_read(self, call, item, now, extra=(), tokens_before=None):
         parts = [_clean(item.get("text", ""))]
         for other in extra:
             parts.append(_clean(other.get("text", "")))
         text = _clean("\n".join(p for p in parts if p), MAX_READ_TEXT)
         kind = str(item.get("kind", "world"))
+        origin = str(item.get("origin") or "")
         practice = kind in ("dialogue", "reason", "concept")
         detail, surprise, after, eval_error = self._study(
-            call, text, now, kind, lambda hit: 2 if practice else 1)
+            call, text, now, kind, lambda hit: 2 if practice else 1,
+            tokens_before=tokens_before, origin=origin)
         detail["batch"] = len(parts)
-        self._remember(text, kind, now, surprise, after, eval_error)
+        self._remember(text, kind, now, surprise, after, eval_error, origin=origin)
         return detail
 
-    def _do_recall(self, call, now):
+    def _do_recall(self, call, now, tokens_before=None):
         mem = self._pick_memory()
         if mem is None:
             return {"measured": False, "eval_error": "no memory to recall"}
         text = _clean(mem.get("text", ""), MAX_READ_TEXT)
+        origin = str(mem.get("origin") or "")
         detail, surprise, after, eval_error = self._study(
-            call, text, now, str(mem.get("kind", "memory")), lambda hit: 1 if hit else 2)
+            call, text, now, str(mem.get("kind", "memory")), lambda hit: 1 if hit else 2,
+            tokens_before=tokens_before, origin=origin)
         mem["surprise"] = detail["surprise"]
         mem["after"] = detail["after"]
         mem["measured"] = detail["measured"]
@@ -511,6 +553,14 @@ class LivingLoop:
                 status_error = f"status failed: {type(exc).__name__}: {exc}"
         fe_before = float(status.get("free_energy", 0.5) or 0.5)
         mood_before = str(status.get("mood", "") or "")
+        tokens_before = None
+        try:
+            cx = status.get("cortex") if isinstance(status, dict) else None
+            px = cx.get("predict") if isinstance(cx, dict) else None
+            if isinstance(px, dict) and px.get("tokens") is not None:
+                tokens_before = int(px["tokens"])
+        except (TypeError, ValueError):
+            tokens_before = None
         options = [a for a in ACTS
                    if (a != "read" or self.inbox) and (a != "recall" or self.memories)]
         if force is not None:
@@ -523,16 +573,19 @@ class LivingLoop:
             item = self.inbox.pop(0)
             extra = []
             total = len(str(item.get("text", "")))
+            origin = str(item.get("origin") or "")
             while self.inbox and len(extra) + 1 < READ_BATCH:
                 nxt = self.inbox[0]
+                if str(nxt.get("origin") or "") != origin:
+                    break
                 n = len(str(nxt.get("text", "")))
                 if total + 1 + n > MAX_READ_TEXT:
                     break
                 extra.append(self.inbox.pop(0))
                 total += 1 + n
-            detail = self._do_read(call, item, now, extra)
+            detail = self._do_read(call, item, now, extra, tokens_before=tokens_before)
         elif action == "recall":
-            detail = self._do_recall(call, now)
+            detail = self._do_recall(call, now, tokens_before=tokens_before)
         elif action == "speak":
             detail = self._do_speak(call, now)
         else:
@@ -540,6 +593,12 @@ class LivingLoop:
         reward = detail.pop("reward", None)
         if reward is not None:
             self._reward(action, reward)
+        trained = detail.get("trained_tokens")
+        if trained is not None:
+            bucket = str(detail.get("token_source") or "other")
+            if bucket not in self.token_account:
+                bucket = "other"
+            self.token_account[bucket] = int(self.token_account.get(bucket, 0)) + max(0, int(trained))
         fe_after = detail.get("free_energy", fe_before)
         if fe_after is None:
             fe_after = fe_before
@@ -584,6 +643,7 @@ class LivingLoop:
             "values": {a: {"n": int(self.values[a].get("n", 0)),
                            "value": _finite(float(self.values[a].get("value", 0.0)))}
                        for a in ACTS},
+            "token_account": dict(self.token_account),
             "last": self.last,
             "moments": self.moments[-max(0, int(moments)):],
         }

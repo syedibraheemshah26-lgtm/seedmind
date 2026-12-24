@@ -846,10 +846,12 @@ or reply is hard-coded. Model growth follows trained tokens, not a plateau:
    every quarter of a live weight in trained tokens buys the next Net2Net shape
    step, checked after each passage, and the cortex grant is the only room limit.
    The old 1024-wide / 16-layer checkpoint caps are gone; a checkpoint is limited
-   by the region the machine grants, not by a fixed shape. After the local feed,
-   `live_loop.py` learns from real pages through `server/stream.py` (Wikipedia,
-   Wikibooks, Wikiversity, Wikivoyage, arXiv and other open hosts; more can be
-   added with `SEEDMIND_WEB_EXTRA_HOSTS`). Pages are deduplicated, mixed by
+   by the region the machine grants, not by a fixed shape. `live_loop.py`
+   offers only a couple of local chunks first (`--web-after`, default 2), then
+   prefers real pages through `server/stream.py` (Wikipedia, Wikibooks,
+   Wikiversity, Wikivoyage, arXiv and other open hosts; more can be added with
+   `SEEDMIND_WEB_EXTRA_HOSTS`) while the rest of the local feed still waits as a
+   fallback when the web gives nothing. Pages are deduplicated, mixed by
    domain and remembered in `work/stream` across restarts. `server/digest.py`
    turns each page into question/answer and dialogue practice from sentences the
    page actually contained (`--web-lessons`, default 3; `--web-raw`, default
@@ -858,6 +860,10 @@ or reply is hard-coded. Model growth follows trained tokens, not a plateau:
    invented. `--offline` disables the web and wraps the local feed instead. In
    `living.py`, digested lessons use the question as the prediction cue, are
    filed as dialogue practice and get weight 2; raw reading gets weight 1.
+   Trained tokens are counted from the engine's own token counter by source:
+   `digest`, `web_raw`, `local`, `other`. `LivingLoop.status()` and each report
+   show the totals, so a run shows how much came from digested web lessons
+   instead of the old local corpus.
    Growth is also directed: `sm_predict_grow_next` waits when recent error is
    more than 25% worse than the shape's running mean, and `live_loop.py` keeps
    the best held-out checkpoint (`work/anchor.ckpt` plus `anchor.json`) as an
@@ -941,6 +947,38 @@ merges, 103 reading chunks of up to 2048 characters, 4 spread held-out chunks):
   covered by a fake-engine check). Both speak beats were quiet. Sample lessons
   it read: `What are data structures? Data structures are ...` and `What is an
   array? An array is ...`.
+* Token-source check, 20 beats with the offline fixture web (`SEEDMIND_WEB_FIXTURES=1`,
+  `--web-after 2`, `--pre-codec 256`, 256 merges). Trained tokens summed exactly
+  to the engine count: digest 3,994 + raw web 1,555 + local 8,244 = **13,793**
+  (29.0% digested at that early point; 33 digested lessons from 9 fixture
+  pages).
+* Real-web growth check, 240 beats over 465.9 s (`runtime/living-web-long/curve.jsonl`),
+  `--simple-web --web-after 2 --web-lessons 4 --web-raw 0.20` on the full local
+  corpus with 4 held out. It fetched **46 real Simple Wikipedia pages** with 0
+  errors and trained on **108,248 tokens**: 62,708 digested practice tokens
+  (57.9%), 24,590 raw web tokens (22.7%) and 20,950 local-corpus tokens (19.4%).
+  Fresh web was **80.6%** of trained tokens. The model grew d64x2 -> d96x2 at
+  beat 100 -> d96x3 at beat 160. Held-out loss fell **6.6755 -> 3.1129
+  nats/token**, with a growth dip to 3.424 at beat 140 before recovering to
+  3.159 at beat 160 and 3.113 at beat 240; the anchor never needed a restore.
+  All 3 sampled replies at every report were quiet: the offered local chunks
+  were computer-science prose with no greeting openings, so `PX_START` never
+  trained. That run measures growth and token mix, not speech.
+* Web speech/growth check, 306 ticks (200 + 106 continuation) with a 4-file
+  first feed ordered so the second local chunk had greeting openings, real
+  `--simple-web --web-after 2`, later `--web-lessons 6 --web-batch 6` and
+  `READ_BATCH=16` (`runtime/living-web-talk/curve*.jsonl`). Fresh web supplied
+  **79.9%** of **181,798 trained tokens**: 60.8% digested lessons and 19.2% raw
+  web; the old local corpus was 20.1%. The runs fetched 39 pages in the first
+  200 ticks and 26 more pages in the continuation (0 errors), saw 116 URLs,
+  made 478 digested lessons and offered 21 raw passages. The model grew d64x2
+  -> d96x2 at tick 100 -> d96x3 at tick 180 -> d128x3 at tick 250. Held-out
+  loss fell **6.6672 -> 3.1679**, with a growth dip after tick 120 (3.378 ->
+  3.609 at tick 140, then 3.278 at 160) and a smaller dip after growth 3
+  (3.178 -> 3.214, then 3.168); the anchor kept best 3.1679 with no restores.
+  It spoke unprompted twice: `Hi.` at tick 139 (own loss 1.36) and `Good\n.` at
+  tick 257 (own loss 2.85). Every sampled report reply was quiet, so speech is
+  still far from fluent.
 * After reading batching and the grounding check, a second controlled check of
   120 beats (`runtime/living-controlled-final/curve.jsonl`) used up to four
   chunks (8192 characters) per read beat, 256 memories and the replay
