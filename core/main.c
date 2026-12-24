@@ -1203,13 +1203,21 @@ static void cmd_predict_raw(sm_buf *sb, sm_brain *b, const char *line) {
     json_get_str(line, "prompt", prompt, sizeof(prompt));
     json_get_num(line, "max_tokens", &tokens);
     json_get_num(line, "temperature", &temp);
-    if (!b->cortex || !prompt[0]) {
-        sm_buf_puts(sb, "{\"ok\":false,\"text\":\"\"}");
+    if (!b->cortex) {
+        sm_buf_puts(sb, "{\"ok\":false,\"error\":\"no cortex\",\"text\":\"\"}");
+        return;
+    }
+    if (!prompt[0]) {
+        sm_buf_puts(sb, "{\"ok\":false,\"error\":\"empty prompt\",\"text\":\"\"}");
         return;
     }
     n = sm_cortex_predict_raw((sm_cortex *)b->cortex, prompt, text, sizeof(text),
                               (int)tokens, (float)temp);
-    sm_buf_printf(sb, "{\"ok\":%s,\"text\":", n ? "true" : "false");
+    if (!n) {
+        sm_buf_puts(sb, "{\"ok\":false,\"error\":\"empty prediction\",\"text\":\"\"}");
+        return;
+    }
+    sm_buf_puts(sb, "{\"ok\":true,\"text\":");
     json_escape(sb, text);
     sm_buf_puts(sb, "}");
 }
@@ -1217,12 +1225,23 @@ static void cmd_predict_raw(sm_buf *sb, sm_brain *b, const char *line) {
 static void cmd_predict_eval(sm_buf *sb, sm_brain *b, const char *line) {
     char text[2048] = "";
     double loss = 0.0, acc = 0.0;
+    int ok = 0;
     json_get_str(line, "text", text, sizeof(text));
-    if (b->cortex && text[0]) {
-        loss = sm_cortex_predict_eval((sm_cortex *)b->cortex, text);
-        acc = sm_cortex_predict_eval_acc((sm_cortex *)b->cortex, text);
+    if (!b->cortex) {
+        sm_buf_puts(sb, "{\"ok\":false,\"error\":\"no cortex\",\"loss\":null,\"acc\":null}");
+        return;
     }
-    sm_buf_printf(sb, "{\"ok\":true,\"loss\":%.4f,\"acc\":%.4f}", loss, acc);
+    if (!text[0]) {
+        sm_buf_puts(sb, "{\"ok\":false,\"error\":\"empty text\",\"loss\":null,\"acc\":null}");
+        return;
+    }
+    ok = sm_cortex_predict_eval_ex((sm_cortex *)b->cortex, text, &loss);
+    if (!ok) {
+        sm_buf_puts(sb, "{\"ok\":false,\"error\":\"prediction could not be evaluated\",\"loss\":null,\"acc\":null}");
+        return;
+    }
+    acc = sm_cortex_predict_eval_acc((sm_cortex *)b->cortex, text);
+    sm_buf_printf(sb, "{\"ok\":true,\"loss\":%.6f,\"acc\":%.4f}", loss, acc);
 }
 
 /* Grow one shape because the held-out score stalled. The engine still checks

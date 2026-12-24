@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -93,29 +94,63 @@ def mean_loss(core: Engine, texts: list[str]) -> float:
         return 0.0
     vals = []
     for text in texts:
-        try:
-            vals.append(float(core.call(cmd="predict_eval", text=text).get("loss") or 0.0))
-        except Exception:
-            vals.append(0.0)
+        ev = core.call(cmd="predict_eval", text=text)
+        if not isinstance(ev, dict) or ev.get("ok") is False or ev.get("loss") is None:
+            raise RuntimeError(f"held-out evaluation failed: {ev!r}")
+        v = float(ev["loss"])
+        if not math.isfinite(v) or v <= 0.0:
+            raise RuntimeError(f"held-out evaluation gave non-real loss: {ev!r}")
+        vals.append(v)
     return sum(vals) / len(vals)
+
+
+def _field(value, fmt: str = "{:.3f}") -> str:
+    return "unmeasured" if value is None else fmt.format(float(value))
+
+
+def _errors(m) -> str:
+    return "; ".join(str(m[k]) for k in
+                     ("eval_error", "predict_error", "train_error", "speak_error",
+                      "rest_error", "status_error")
+                     if m.get(k)) or "no measurement"
 
 
 def show_moment(m, width: int = 0) -> str:
     head = f"[{int(m.get('id', 0)):0{width}d}] {m.get('act', '?'):<6}"
     act = m.get("act")
     if act in ("read", "recall"):
-        return (f"{head} surprise={float(m.get('surprise', 0)):.3f} -> "
-                f"{float(m.get('after', 0)):.3f} gain={float(m.get('gain', 0)):+.3f} "
+        if m.get("surprise") is None or m.get("after") is None:
+            return (f"{head} UNMEASURED error={_errors(m)} "
+                    f"value={_field(m.get('value'))} | {str(m.get('memory', ''))[:46]}")
+        extra = ""
+        if m.get("predict_error"):
+            extra = f" predict_error={m.get('predict_error')}"
+        if m.get("eval_error") or m.get("train_error"):
+            extra += f" error={_errors(m)}"
+        return (f"{head} surprise={_field(m.get('surprise'))} -> "
+                f"{_field(m.get('after'))} gain={float(m.get('gain') or 0):+.3f} "
                 f"hit={'yes' if m.get('hit') else 'no'} guess={m.get('guess', '')!r} "
-                f"value={float(m.get('value', 0)):.3f} | {str(m.get('memory', ''))[:46]}")
+                f"value={_field(m.get('value'))}{extra} | {str(m.get('memory', ''))[:46]}")
     if act == "speak":
         if m.get("quiet"):
-            return f"{head} quiet (no words) value={float(m.get('value', 0)):.3f}"
+            extra = f" error={_errors(m)}" if m.get("speak_error") else ""
+            state = "UNMEASURED" if m.get("value") is None else "quiet"
+            words = "" if state == "quiet" else " (no words)"
+            return (f"{head} {state}{words}{extra} "
+                    f"value={_field(m.get('value'))}")
+        if m.get("own_loss") is None:
+            return (f"{head} UNMEASURED said={m.get('reply', '')!r} "
+                    f"error={_errors(m)} value={_field(m.get('value'))}")
+        extra = f" error={_errors(m)}" if m.get("eval_error") else ""
         return (f"{head} said={m.get('reply', '')!r} source={m.get('source', '')} "
-                f"own_loss={float(m.get('own_loss', 0)):.2f} value={float(m.get('value', 0)):.3f}")
+                f"own_loss={float(m.get('own_loss')):.2f}{extra} "
+                f"value={_field(m.get('value'))}")
+    if m.get("value") is None or m.get("rest_error"):
+        return (f"{head} UNMEASURED error={_errors(m)} "
+                f"value={_field(m.get('value'))}")
     return (f"{head} fe {float(m.get('fe_before', 0)):.3f} -> "
             f"{float(m.get('fe_after', 0)):.3f} mood={m.get('mood_after', '')} "
-            f"value={float(m.get('value', 0)):.3f}")
+            f"value={_field(m.get('value'))}")
 
 
 def main() -> int:

@@ -97,6 +97,9 @@ int sm_predict_ready(const sm_predict *px);
 /* The mean next-token loss on `text`, computed without learning from it. */
 double sm_predict_eval(sm_predict *px, const char *text);
 double sm_predict_eval_acc(sm_predict *px, const char *text);
+/* The same measurement, with an explicit ok flag. A failed or empty
+ * evaluation returns 0 and never a fake 0.0 loss. */
+int sm_predict_eval_ex(sm_predict *px, const char *text, double *loss);
 
 /* Compose up to `sentences` sentences continuing `prompt`, biased towards the
  * words in `bias` (the cortex's own retrieval). Returns the characters

@@ -3413,14 +3413,16 @@ size_t sm_predict_recall(sm_predict *px, const char *query, char *out, size_t ca
  * step by ctx-1, so every token of the text is a target exactly once - the
  * old fixed 2048-byte buffer scored only the first line or two of a held-out
  * set and quietly reported that as the model's error. */
-static double px_eval_text(sm_predict *px, const char *text, int *top1) {
+static double px_eval_text(sm_predict *px, const char *text, int *top1, int *ok) {
     uint16_t *ids;
     char *lc;
-    int n, pos, chunks = 0, ctx = (int)px->h->ctx;
+    int n, pos, chunks = 0, ctx = 2;
     double total = 0.0;
     int hits = 0, preds = 0;
     size_t k, len;
+    if (ok) *ok = 0;
     if (!px || !px->h || !text) return 0.0;
+    ctx = (int)px->h->ctx;
     /* The model learned lowercase text; a capital is a different byte and
      * would make a sentence the seed knows look like one it has never seen. */
     len = strlen(text);
@@ -3456,17 +3458,31 @@ static double px_eval_text(sm_predict *px, const char *text, int *top1) {
     }
     free(ids);
     if (top1) *top1 = preds ? (int)(100.0 * hits / preds) : 0;
-    return chunks ? total / chunks : 0.0;
+    /* A real next-token loss is finite and positive. Zero means the
+     * evaluation did not happen, and a non-finite sum is a broken run. */
+    if (!chunks || !isfinite(total) || total <= 0.0) {
+        if (ok) *ok = 0;
+        return 0.0;
+    }
+    if (ok) *ok = 1;
+    return total / chunks;
 }
 
 double sm_predict_eval(sm_predict *px, const char *text) {
-    return px_eval_text(px, text, NULL);
+    return px_eval_text(px, text, NULL, NULL);
 }
 
 double sm_predict_eval_acc(sm_predict *px, const char *text) {
     int pct = 0;
-    px_eval_text(px, text, &pct);
+    px_eval_text(px, text, &pct, NULL);
     return (double)pct / 100.0;
+}
+
+int sm_predict_eval_ex(sm_predict *px, const char *text, double *loss) {
+    int ok = 0;
+    double got = px_eval_text(px, text, NULL, &ok);
+    if (ok && loss) *loss = got;
+    return ok;
 }
 
 /* ------------------------------------------------------------------ growth */

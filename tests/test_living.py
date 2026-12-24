@@ -50,6 +50,8 @@ class FakeEngine:
         self.fe = 0.5
         self.can_speak = False
         self.calls: list[str] = []
+        self.eval_mode = "ok"
+        self.raw_mode = "ok"
 
     def call(self, **kw) -> dict:
         cmd = str(kw.get("cmd") or "")
@@ -57,10 +59,24 @@ class FakeEngine:
         if cmd == "status":
             return {"free_energy": self.fe, "mood": "curious"}
         if cmd == "predict_eval":
+            if self.eval_mode == "raise":
+                raise RuntimeError("engine unavailable")
+            if self.eval_mode == "zero":
+                return {"ok": True, "loss": 0.0, "acc": 0.0}
+            if self.eval_mode == "nan":
+                return {"ok": True, "loss": float("nan"), "acc": 0.0}
+            if self.eval_mode == "not_ok":
+                return {"ok": False, "error": "no predictor", "loss": None}
+            if self.eval_mode == "fail_after" and self.taught.get(str(kw.get("text") or ""), 0):
+                return {"ok": False, "error": "after evaluation failed", "loss": None}
             text = str(kw.get("text") or "")
             n = self.taught.get(text, 0)
             return {"loss": 5.0 / (1.0 + 0.6 * n)}
         if cmd == "predict_raw":
+            if self.raw_mode == "not_ok":
+                return {"ok": False, "error": "empty prediction", "text": ""}
+            if self.raw_mode == "raise":
+                raise RuntimeError("no continuation")
             return {"text": "the"}
         if cmd == "nurture":
             text = str(kw.get("text") or "")
@@ -186,8 +202,52 @@ def test_restart():
           f"{a['act']} / {b['act']}")
 
 
+def test_failed_measurement_is_visible():
+    print("\n\033[1m5. a failed measurement is visible, never a fake zero\033[0m")
+    text = "the small bird sang a quiet song in the old tree by the garden"
+    for label, mode in (("zero loss", "zero"), ("NaN loss", "nan"),
+                        ("not ok", "not_ok"), ("exception", "raise"),
+                        ("after failure", "fail_after")):
+        e = FakeEngine()
+        e.eval_mode = mode
+        loop = fresh(7)
+        loop.offer(text, kind="world", now=100.0)
+        before = int(loop.values["read"]["n"])
+        m = loop.tick(e.call, now=101.0, force="read")
+        check(f"{label}: no fake zero surprise",
+              m["surprise"] is None if mode != "fail_after" else m["surprise"] == 5.0,
+              f"surprise={m.get('surprise')!r}")
+        check(f"{label}: after is not a copied or made-up number", m["after"] is None,
+              f"after={m.get('after')!r}")
+        check(f"{label}: gain is not invented", m["gain"] is None)
+        check(f"{label}: failure text is recorded",
+              bool(m.get("eval_error")) and m.get("measured") is False,
+              str(m.get("eval_error", "")))
+        check(f"{label}: unmeasured beat does not train the act value",
+              loop.values["read"]["n"] == before and m["value"] is None,
+              f"n={loop.values['read']['n']} value={m['value']!r}")
+        check(f"{label}: memory keeps the error, not a zero",
+              loop.memories[-1]["after"] is None
+              and loop.memories[-1]["surprise"] is None if mode != "fail_after"
+              else loop.memories[-1]["surprise"] == 5.0
+              and loop.memories[-1]["after"] is None,
+              f"mem={loop.memories[-1].get('surprise')!r}/{loop.memories[-1].get('after')!r}")
+        rows = [json.loads(x) for x in loop.journal_path.read_text(encoding="utf-8").splitlines()]
+        check(f"{label}: journal shows the failure",
+              rows[-1].get("after") is None and bool(rows[-1].get("eval_error")))
+    e = FakeEngine()
+    e.raw_mode = "not_ok"
+    loop = fresh(8)
+    loop.offer(text, kind="world", now=200.0)
+    m = loop.tick(e.call, now=201.0, force="read")
+    check("a failed prediction is visible while the read still measures",
+          bool(m.get("predict_error")) and m["measured"] is True
+          and m["surprise"] == 5.0 and m["guess"] == "",
+          str(m.get("predict_error")))
+
+
 def test_real_engine():
-    print("\n\033[1m5. the real engine learns from a lived read\033[0m")
+    print("\n\033[1m6. the real engine learns from a lived read\033[0m")
     core_path = ROOT / "bin" / "seedmind-core"
     if not core_path.is_file():
         check("engine binary exists", False, "run make")
@@ -208,6 +268,9 @@ def test_real_engine():
         check("a real read lowers the model's loss on that text", m["after"] < before,
               f"{before:.3f} -> {m['after']:.3f}")
         check("the real loop saved a memory", len(loop.memories) == 1)
+        bad = engine.call(cmd="predict_eval", text="a")
+        check("the real engine marks an unmeasurable text as failed",
+              bad.get("ok") is False and bad.get("loss") is None, str(bad))
         ms = loop.tick(engine.call, now=102.0, force="speak")
         if ms["quiet"]:
             check("a quiet real mouth invents nothing", ms["reply"] == "")
@@ -228,6 +291,7 @@ def main() -> int:
     test_predict_then_learn()
     test_honest_quiet()
     test_restart()
+    test_failed_measurement_is_visible()
     test_real_engine()
     print(f"\n{PASSES} passed, {len(FAILS)} failed")
     if FAILS:

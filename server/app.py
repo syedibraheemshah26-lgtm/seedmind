@@ -1075,11 +1075,33 @@ class Seed:
         with self.lock:
             if self.core and self.core.alive():
                 return
+            budget = int(self.meta.get("cortex_max", DEFAULT_CORTEX_MAX))
+            # A new cortex file starts within the disk that is really free.
+            # A grant larger than the free space makes the engine open no
+            # cortex at all until a later tick shrinks it: the first beat then
+            # runs without a predictor. Fit the birth budget up front.
+            fresh = True
+            try:
+                fresh = not self.cortex_file.exists() or self.cortex_file.stat().st_size == 0
+            except OSError:
+                fresh = True
+            if fresh:
+                try:
+                    free = shutil.disk_usage(self.cortex_file.parent).free
+                except OSError:
+                    free = 0
+                if free:
+                    fit = max(CORTEX_MIN_BUDGET, min(budget, int(free * 0.5)))
+                    if fit < budget:
+                        budget = fit
+                        self.meta["cortex_max"] = fit
+                        self._last_config = None
+                        self.save()
             self.core = Core(
                 self.brain_path,
                 int(self.meta.get("seed_value", 1)),
                 self.cortex_file,
-                int(self.meta.get("cortex_max", DEFAULT_CORTEX_MAX)),
+                budget,
             )
             self._apply_config()
             self.restore_mass()
@@ -2659,10 +2681,19 @@ class Seed:
             return None
         self._living_last = t
         try:
-            return self.living.tick(self.core.call, now=t, status=st)  # type: ignore[union-attr]
+            m = self.living.tick(self.core.call, now=t, status=st)  # type: ignore[union-attr]
         except Exception as exc:  # a bad beat must not stop the seed
             log(f"seed {self.id}: living tick: {exc}")
             return None
+        if isinstance(m, dict):
+            errs = [f"{k}={m[k]}" for k in
+                    ("eval_error", "predict_error", "train_error", "speak_error",
+                     "rest_error", "status_error")
+                    if m.get(k)]
+            if errs:
+                log(f"seed {self.id}: living beat {m.get('id')} {m.get('act')} "
+                    f"has a failed measurement: " + "; ".join(errs))
+        return m
 
     def contemplate(self) -> dict:
         """One quiet tick of thought between passages."""

@@ -110,6 +110,46 @@ def _outcome(value):
     return _clip(float(value))
 
 
+def _predict_raw(call, cue):
+    """The engine's own greedy continuation, or the reason it failed."""
+    try:
+        raw = call(cmd="predict_raw", prompt=cue, max_tokens=8, temperature=0.0)
+    except Exception as exc:
+        return "", f"predict_raw failed: {type(exc).__name__}: {exc}"
+    if not isinstance(raw, dict):
+        return "", "predict_raw returned no object"
+    if raw.get("ok") is False:
+        return "", str(raw.get("error") or "predict_raw not ok")
+    if "text" not in raw:
+        return "", str(raw.get("error") or "predict_raw gave no text")
+    return str(raw.get("text") or "").strip(), ""
+
+
+def _eval_loss(call, text):
+    """The model's own loss on text, or the reason it could not be measured.
+
+    A failed or empty call never becomes a real zero surprise. Zero is only
+    a surprise when the engine measured a positive, finite loss.
+    """
+    try:
+        ev = call(cmd="predict_eval", text=text)
+    except Exception as exc:
+        return None, f"predict_eval failed: {type(exc).__name__}: {exc}"
+    if not isinstance(ev, dict):
+        return None, "predict_eval returned no object"
+    if ev.get("ok") is False:
+        return None, str(ev.get("error") or "predict_eval not ok")
+    if ev.get("loss") is None:
+        return None, str(ev.get("error") or "predict_eval gave no loss")
+    try:
+        loss = float(ev["loss"])
+    except (TypeError, ValueError):
+        return None, f"predict_eval gave bad loss {ev.get('loss')!r}"
+    if not math.isfinite(loss) or loss <= 0.0:
+        return None, f"predict_eval gave non-real loss {loss!r}"
+    return loss, ""
+
+
 class LivingLoop:
     """One persistent loop. There is one of these per seed."""
 
@@ -247,126 +287,155 @@ class LivingLoop:
         val = v if n == 1 else float(old.get("value", 0.0)) + (v - float(old.get("value", 0.0))) / n
         self.values[action] = {"n": n, "value": _clip(val)}
 
-    def _remember(self, text, kind, now, surprise, after):
+    def _remember(self, text, kind, now, surprise, after, error=""):
         mem = {"t": _finite(now), "text": text, "kind": kind,
-               "surprise": _finite(float(surprise)), "after": _finite(float(after))}
+               "surprise": None if surprise is None else _finite(float(surprise)),
+               "after": None if after is None else _finite(float(after)),
+               "measured": surprise is not None and after is not None}
+        if error:
+            mem["eval_error"] = error[:240]
         self.memories.append(mem)
         if len(self.memories) > MAX_MEMORIES:
             self.memories = self.memories[-MAX_MEMORIES:]
 
     # ---------------------------------------------------------------- actions
+    def _study(self, call, text, now, kind, weight_fn):
+        """Predict, measure, learn, measure again. Failures stay visible."""
+        cue, actual = split_cue(text)
+        guess, guess_err = _predict_raw(call, cue)
+        surprise, sur_err = _eval_loss(call, text)
+        hit = bool(guess) and _first_word(guess) == _first_word(actual)
+        weight = int(weight_fn(hit))
+        res = {}
+        train_err = ""
+        try:
+            res = call(cmd="nurture", text=text, domain="living", weight=weight, surface=1)
+            if not isinstance(res, dict):
+                res = {}
+                train_err = "nurture returned no object"
+            elif res.get("ok") is False:
+                train_err = str(res.get("error") or "nurture not ok")
+        except Exception as exc:
+            res = {}
+            train_err = f"nurture failed: {type(exc).__name__}: {exc}"
+        after, after_err = _eval_loss(call, text)
+        measured = surprise is not None and after is not None
+        gain = (surprise - after) / max(surprise, 1e-3) if measured else None
+        eval_error = "; ".join(e for e in (sur_err, after_err) if e)
+        return {
+            "surprise": None if surprise is None else _finite(surprise),
+            "after": None if after is None else _finite(after),
+            "gain": None if gain is None else _finite(gain),
+            "measured": bool(measured),
+            "hit": hit, "guess": guess[:120], "cue": cue[:240], "actual": actual[:240],
+            "source_kind": kind, "memory": text[:160], "weight": weight,
+            "eval_error": eval_error or None,
+            "predict_error": guess_err or None,
+            "train_error": train_err or None,
+            "free_energy": res.get("free_energy"), "mood": res.get("mood"),
+            "reward": _outcome(gain) if measured else None,
+        }, surprise, after, eval_error
+
     def _do_read(self, call, item, now):
         text = _clean(item.get("text", ""))
-        cue, actual = split_cue(text)
-        guess = ""
-        try:
-            raw = call(cmd="predict_raw", prompt=cue, max_tokens=8, temperature=0.0)
-            guess = str(raw.get("text") or "").strip()
-        except Exception:
-            guess = ""
-        try:
-            surprise = float(call(cmd="predict_eval", text=text).get("loss") or 0.0)
-        except Exception:
-            surprise = 0.0
-        res = {}
-        try:
-            res = call(cmd="nurture", text=text, domain="living", weight=1, surface=1)
-        except Exception:
-            res = {}
-        try:
-            after = float(call(cmd="predict_eval", text=text).get("loss") or surprise)
-        except Exception:
-            after = surprise
-        gain = (surprise - after) / max(surprise, 1e-3)
-        hit = bool(guess) and _first_word(guess) == _first_word(actual)
-        self._remember(text, item.get("kind", "world"), now, surprise, after)
-        return {
-            "surprise": _finite(surprise), "after": _finite(after), "gain": _finite(gain),
-            "hit": hit, "guess": guess[:120], "cue": cue[:240], "actual": actual[:240],
-            "source_kind": str(item.get("kind", "world")),
-            "memory": text[:160],
-            "free_energy": res.get("free_energy"), "mood": res.get("mood"),
-            "reward": _clip(gain),
-        }
+        kind = str(item.get("kind", "world"))
+        detail, surprise, after, eval_error = self._study(
+            call, text, now, kind, lambda hit: 1)
+        self._remember(text, kind, now, surprise, after, eval_error)
+        return detail
 
     def _do_recall(self, call, now):
         mem = self.rng.choice(self.memories)
         text = _clean(mem.get("text", ""))
-        cue, actual = split_cue(text)
-        guess = ""
-        try:
-            raw = call(cmd="predict_raw", prompt=cue, max_tokens=8, temperature=0.0)
-            guess = str(raw.get("text") or "").strip()
-        except Exception:
-            guess = ""
-        try:
-            surprise = float(call(cmd="predict_eval", text=text).get("loss") or 0.0)
-        except Exception:
-            surprise = 0.0
-        hit = bool(guess) and _first_word(guess) == _first_word(actual)
-        weight = 1 if hit else 2
-        res = {}
-        try:
-            res = call(cmd="nurture", text=text, domain="living", weight=weight, surface=1)
-        except Exception:
-            res = {}
-        try:
-            after = float(call(cmd="predict_eval", text=text).get("loss") or surprise)
-        except Exception:
-            after = surprise
-        gain = (surprise - after) / max(surprise, 1e-3)
-        mem["surprise"] = _finite(surprise)
-        mem["after"] = _finite(after)
-        return {
-            "surprise": _finite(surprise), "after": _finite(after), "gain": _finite(gain),
-            "hit": hit, "guess": guess[:120], "cue": cue[:240], "actual": actual[:240],
-            "source_kind": str(mem.get("kind", "memory")),
-            "memory": text[:160], "weight": weight,
-            "free_energy": res.get("free_energy"), "mood": res.get("mood"),
-            "reward": _clip(gain),
-        }
+        detail, surprise, after, eval_error = self._study(
+            call, text, now, str(mem.get("kind", "memory")), lambda hit: 1 if hit else 2)
+        mem["surprise"] = detail["surprise"]
+        mem["after"] = detail["after"]
+        mem["measured"] = detail["measured"]
+        if eval_error:
+            mem["eval_error"] = eval_error[:240]
+        else:
+            mem.pop("eval_error", None)
+        return detail
 
     def _do_speak(self, call, now):
         reply, source, quiet = "", "none", True
         res = {}
+        speak_err = ""
         try:
             res = call(cmd="greet")
+            if not isinstance(res, dict):
+                res = {}
+                speak_err = "greet returned no object"
+            elif res.get("ok") is False:
+                speak_err = str(res.get("error") or "greet not ok")
             reply = str(res.get("reply") or "").strip()
             source = str(res.get("source") or "none")
             quiet = not bool(reply)
-        except Exception:
+        except Exception as exc:
             res = {}
-        own_loss = 0.0
+            speak_err = f"greet failed: {type(exc).__name__}: {exc}"
+        own_loss = None
+        eval_err = ""
         if reply:
-            try:
-                own_loss = float(call(cmd="predict_eval", text=reply[:480]).get("loss") or 0.0)
-            except Exception:
-                own_loss = 0.0
-        reward = 1.0 / (1.0 + max(0.0, own_loss)) if reply else 0.0
+            own_loss, eval_err = _eval_loss(call, reply[:480])
+        if speak_err:
+            measured = False
+            reward = None
+        elif reply:
+            measured = own_loss is not None
+            reward = _outcome(1.0 / (1.0 + max(0.0, own_loss))) if measured else None
+        else:
+            measured = True
+            reward = 0.0
         return {
             "reply": reply[:300], "source": source, "quiet": quiet,
-            "own_loss": _finite(own_loss),
+            "own_loss": None if own_loss is None else _finite(own_loss),
+            "measured": bool(measured),
+            "speak_error": speak_err or None,
+            "eval_error": eval_err or None,
             "thought": str(res.get("thought") or "")[:160],
             "free_energy": res.get("free_energy"), "mood": res.get("mood"),
-            "reward": _outcome(reward),
+            "reward": reward,
         }
 
-    def _do_rest(self, call, now, fe_before):
+    def _do_rest(self, call, now, fe_before, fe_known=True):
         res = {}
-        try:
-            res = call(cmd="contemplate")
-        except Exception:
-            res = {}
+        rest_err = "" if fe_known else "status failed: no free energy to compare"
+        if not rest_err:
+            try:
+                res = call(cmd="contemplate")
+                if not isinstance(res, dict):
+                    res = {}
+                    rest_err = "contemplate returned no object"
+                elif res.get("ok") is False:
+                    rest_err = str(res.get("error") or "contemplate not ok")
+            except Exception as exc:
+                res = {}
+                rest_err = f"contemplate failed: {type(exc).__name__}: {exc}"
+        if rest_err:
+            return {
+                "thought": str(res.get("thought") or "")[:200],
+                "free_energy": None, "mood": res.get("mood"),
+                "measured": False, "rest_error": rest_err, "reward": None,
+            }
         fe_after = res.get("free_energy", fe_before)
         try:
             fe_after = float(fe_after)
         except (TypeError, ValueError):
-            fe_after = float(fe_before)
+            fe_after = float("nan")
+        if not math.isfinite(fe_after):
+            return {
+                "thought": str(res.get("thought") or "")[:200],
+                "free_energy": None, "mood": res.get("mood"),
+                "measured": False,
+                "rest_error": "contemplate gave bad free energy", "reward": None,
+            }
         gain = (float(fe_before) - fe_after) / max(float(fe_before), 0.05)
         return {
             "thought": str(res.get("thought") or "")[:200],
             "free_energy": _finite(fe_after), "mood": res.get("mood"),
-            "reward": _clip(gain),
+            "measured": True, "reward": _clip(gain),
         }
 
     # ------------------------------------------------------------------ tick
@@ -374,11 +443,13 @@ class LivingLoop:
         """One beat of the loop. ``call(**kw)`` is the live engine (or a fake)."""
         now = self.clock() if now is None else float(now)
         self.tick_count += 1
+        status_error = ""
         if status is None:
             try:
                 status = call(cmd="status") or {}
-            except Exception:
+            except Exception as exc:
                 status = {}
+                status_error = f"status failed: {type(exc).__name__}: {exc}"
         fe_before = float(status.get("free_energy", 0.5) or 0.5)
         mood_before = str(status.get("mood", "") or "")
         options = [a for a in ACTS
@@ -397,19 +468,24 @@ class LivingLoop:
         elif action == "speak":
             detail = self._do_speak(call, now)
         else:
-            detail = self._do_rest(call, now, fe_before)
-        reward = detail.pop("reward", 0.0)
-        self._reward(action, reward)
+            detail = self._do_rest(call, now, fe_before, fe_known=not status_error)
+        reward = detail.pop("reward", None)
+        if reward is not None:
+            self._reward(action, reward)
         fe_after = detail.get("free_energy", fe_before)
+        if fe_after is None:
+            fe_after = fe_before
         try:
             fe_after = float(fe_after)
         except (TypeError, ValueError):
+            fe_after = fe_before
+        if not math.isfinite(fe_after):
             fe_after = fe_before
         moment = {
             "id": self.tick_count,
             "t": _finite(now),
             "act": action,
-            "value": _finite(float(reward)),
+            "value": None if reward is None else _finite(float(reward)),
             "fe_before": _finite(fe_before),
             "fe_after": _finite(fe_after),
             "mood_before": mood_before,
@@ -417,6 +493,10 @@ class LivingLoop:
             "inbox": len(self.inbox),
             "memories": len(self.memories),
         }
+        if "measured" not in detail:
+            detail["measured"] = reward is not None
+        if status_error:
+            detail["status_error"] = status_error
         moment.update(detail)
         self.moments.append(moment)
         if len(self.moments) > MAX_MOMENTS:

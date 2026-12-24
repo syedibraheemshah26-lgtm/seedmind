@@ -885,13 +885,26 @@ Peak RSS must stay **under 120 MB** (currently ~23 MB at the 1T bench).
   `speak` calls `greet` and invents no words when it is quiet; `rest` calls
   `contemplate` and scores the free-energy drop. Every beat appends a moment,
   saves state, and keeps the RNG so a reload chooses the same next acts.
-  `Seed.step()` calls `_living_tick(st)` every `SEEDMIND_LIVING_EVERY`
-  seconds (default 30; `SEEDMIND_LIVING=0` disables). `GET
-  /api/seeds/<id>/living` returns the stream. `sm_predict_raw` greedy decode
-  starts at token 1, never the null slot. Tests: `tests/test_living.py`
-  (29 checks, includes a small real-engine read). Measured: 30-beat standalone
-  run held-out loss 5.5811 -> 2.9000, acts 7/7/5/11, speak quiet on a fresh
-  model; do not claim this loop is consciousness or has a self-model yet.
+  A failed prediction or evaluation never becomes a real zero: `living.py`
+  stores `surprise`/`after`/`gain` as `null`, `measured: false` and error text
+  (`predict_error`, `eval_error`, `train_error`, `speak_error`, `rest_error`),
+  skips the act-value update, and the server logs the failed beat.
+  `sm_predict_eval_ex`/`sm_cortex_predict_eval_ex` give an explicit ok flag;
+  `cmd_predict_eval` returns `ok:false, loss:null` for no cortex, no predictor,
+  empty text or unmeasurable loss, and `cmd_predict_raw` names its failure.
+  `Seed.start()` fits a new cortex budget to half the free disk, so a fresh
+  seed actually opens its cortex before the first beat instead of running one
+  beat without a predictor. `Seed.step()` calls `_living_tick(st)` every
+  `SEEDMIND_LIVING_EVERY` seconds (default 30; `SEEDMIND_LIVING=0` disables).
+  `GET /api/seeds/<id>/living` returns the stream. `sm_predict_raw` greedy
+  decode starts at token 1, never the null slot. Tests: `tests/test_living.py`
+  (66 checks, includes real-engine read and failed-evaluation cases). Measured:
+  30-beat standalone run held-out loss 5.5811 -> 2.9000, acts 7/7/5/11, speak
+  quiet on a fresh model; 28-beat live run over ~17 min grew the model to
+  d128x3 (729 passages, 661k tokens) with 0 failed measurements but all 6
+  speak beats quiet; a 720-beat standalone run had 137 speak beats, all quiet.
+  Longer training alone did not produce greeting speech yet; do not claim this
+  loop is consciousness or has a self-model yet.
 * **The speaking model answers before the fold.** `sm_probe_say` and
   `sm_reply` try `sm_predictive_reply` first and use `sm_fold_answer` only
   when the model produced nothing. Putting the fold first reintroduces the

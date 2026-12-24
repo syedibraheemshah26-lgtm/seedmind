@@ -845,7 +845,11 @@ or reply is hard-coded.
 3. **Predict, then learn.** Before learning it predicts a continuation with
 `predict_raw` and measures its own loss on the event. Then it acts, sees the
 result, and records surprise, loss after, its guess, and whether the first
-word matched.
+word matched. If a prediction or evaluation fails, the moment keeps
+`surprise: null`, sets `measured: false`, and records the error
+(`predict_error`, `eval_error`, `train_error`). It does not update the act's
+value. A zero surprise is stored only when the engine measured a positive,
+finite loss.
 4. **Memory and stream.** Each `read` becomes a memory it can meet again in
 `recall`. Each beat becomes a moment in `living.json` and `living.jsonl`;
 a reloaded loop resumes with the same RNG, values, inbox, memories and
@@ -865,14 +869,30 @@ python3 scripts/live_loop.py --dir runtime/living --fresh --beats 30 --no-bpe
 
 Measured local runs (WSL, 2 cores):
 
-* `tests/test_living.py` — **29 checks passed**, including a real-engine read
+* `tests/test_living.py` — **66 checks passed**, including a real-engine read
   that lowered the model's loss on that text from 5.562 to 5.290, a quiet
-  fresh mouth inventing nothing, and a reload continuing the same act.
+  fresh mouth inventing nothing, a reload continuing the same act, and failed
+  evaluations (zero, NaN, not-ok, exception) staying `null` with visible error
+  text and no act-value update.
 * Standalone `stories.txt` run, fixed letter alphabet, fresh seed, 30 beats
   with 30 offered passages and 6 held out: acts read 7, recall 7, speak 5,
   rest 11; 7 memories; held-out loss **5.5811 -> 2.9000**. Learned act values:
   read 0.041, recall 0.055, rest 0.044, speak 0.000. The fresh model produced
   no unprompted words, so all 5 speak beats stayed quiet.
+* Live server run, fresh seed, default 30 s cadence, **28 beats over ~17 min**:
+  acts read 4, recall 7, speak 6, rest 11; 0 failed measurements. The first
+  read at beat 4 measured a real surprise **2.6037 -> 2.5285** (guess
+  "simple is"); no beat stored a fake zero. The model grew from d64x2 to
+  d128x3, read 729 passages (661k tokens), and reached loss 2.417 (recent
+  2.172). All **6 speak beats stayed quiet**, and the learned speak value
+  stayed **0.0**. Longer training alone did not make greeting speech emerge:
+  the model still produced fragments like "a should is a shor" when prompted.
+  The unprompted greeting path has no learned start token: an empty prompt
+  generates nothing, and the `"."` / `"?"` fallback prompts did not produce a
+  greeting on this model.
+* Long standalone loop (720 beats, mixed corpus, fresh seed, no BPE): acts
+  read 177, recall 242, speak 137, rest 164; all **137 speak beats stayed
+  quiet**, speak value 0.0, and 0 beats failed to measure.
 * Live server check: after one chat and two ticks the loop had 2 moments,
   1 memory, an inbox of 20 offered passages and updated act values; the first
   read was the visitor exchange (surprise 3.0523). The fresh mouth's reply was

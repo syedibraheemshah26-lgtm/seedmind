@@ -91,6 +91,9 @@ double sm_cortex_predict_loss(const sm_cortex *cx);
 /* The model's own error on a sentence it just wrote: a decode it does not
  * believe is not spoken, however low the running mean happens to be. */
 double sm_cortex_predict_eval(sm_cortex *cx, const char *text);
+/* The same measurement, with an explicit ok flag: no predictor or no scored
+ * tokens returns 0, never a fake 0.0 loss. */
+int sm_cortex_predict_eval_ex(sm_cortex *cx, const char *text, double *loss);
 /* Top-1 token accuracy on a text, read-only (no learning). */
 double sm_cortex_predict_eval_acc(sm_cortex *cx, const char *text);
 void sm_cortex_predict_prior(sm_cortex *cx, int reps);
